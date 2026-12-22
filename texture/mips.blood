@@ -1,0 +1,178 @@
+/// Mip chains for RGBA8 textures.
+///
+/// A chain holds every level of a texture from full size down to 1x1, each after the one before.
+/// Colour averages in linear light, weighted by alpha, so cut-away texels do not darken the edges
+/// around them. Directions average and are made unit length again. An alpha-tested texture keeps,
+/// at every level, the share of texels that pass its cutoff, so foliage does not thin out with
+/// distance.
+namespace artery.texture
+
+/// How texels combine into the next level.
+@derive(Copy, Eq) pub enum Texels {
+    Color
+    /// Colour that is alpha-tested at `cutoff`.
+    Cutout { cutoff: f32 }
+    /// Directions in the colour channels.
+    Direction
+}
+
+pub fn level_count(width: u64, height: u64) -> u32 requires width > 0 && height > 0 {
+    let levels: u32 = 1
+    let side = std.num.max(width, height)
+    while side > 1 {
+        side = side / 2
+        levels += 1
+    }
+    levels
+}
+
+pub fn half(side: u64) -> u64 { std.num.max(side / 2, 1) }
+
+/// The bytes of the first `levels` levels as RGBA8.
+pub fn plain_bytes(width: u64, height: u64, levels: u32) -> u64 {
+    let (w, h, total) = (width, height, 0u64)
+    for _ in 0..levels {
+        total += w * h * 4
+        w = half(w)
+        h = half(h)
+    }
+    total
+}
+
+/// Steps of linear light in the table that encodes it back to sRGB bytes.
+const LIGHT_STEPS: u64 = 4096
+/// Steps the alpha of a level is sorted into to find the share that passes a cutoff.
+const ALPHA_STEPS: u64 = 4096
+
+fn byte_of(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_i32().to_u8() }
+
+fn srgb_decode(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+}
+
+fn srgb_encode(v: f32) -> f32 {
+    if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+}
+
+/// Tables between colour bytes and the space they average in.
+struct Space { decode: Vec<f32>, encode: Vec<u8>, scale: f32, offset: f32 }
+
+fn Space.new(srgb: bool, texels: Texels) -> Space {
+    let s = Space { decode: Vec.with_capacity(256), encode: [], scale: 255.0, offset: 0.5 }
+    for i in 0..256 {
+        let v: f32 = i.to_f32() / 255.0
+        s.decode.push(if texels is .Direction { v * 2.0 - 1.0 } else if srgb { srgb_decode(v) } else { v })
+    }
+    if texels is .Direction {
+        s.scale = 127.5
+        s.offset = 128.0
+    } else if srgb {
+        s.scale = (LIGHT_STEPS - 1).to_f32()
+        for i in 0..LIGHT_STEPS { s.encode.push(byte_of(srgb_encode(i.to_f32() / (LIGHT_STEPS - 1).to_f32()))) }
+    }
+    s
+}
+
+/// One texel of the next level from the sum of four and the sum of their colours weighted by alpha.
+@inline
+fn combine(sum: simd<f32, 4>, weighted: simd<f32, 4>, direction: bool) -> simd<f32, 4> {
+    let alpha = sum.lane(3)
+    let color: simd<f32, 4> = if direction {
+        let square: simd<f32, 4> = sum * sum
+        let length: f32 = (square.lane(0) + square.lane(1) + square.lane(2)).sqrt()
+        if length > 0.000001 {
+            sum * std.simd.f32x4.splat(1.0 / length)
+        } else {
+            std.simd.f32x4.from_array([0.0, 0.0, 1.0, 0.0])
+        }
+    } else if alpha > 0.0001 {
+        weighted * std.simd.f32x4.splat(1.0 / alpha)
+    } else {
+        sum * std.simd.f32x4.splat(0.25)
+    }
+    let mask: simd<bool, 4> = std.simd.boolx4.from_array([true, true, true, false])
+    std.simd.f32x4.select(mask, color, std.simd.f32x4.splat(alpha * 0.25))
+}
+
+/// How much to scale a level's alpha so that `share` of its texels reach `target`: the target over
+/// the alpha of the last texel that has to pass.
+fn alpha_scale(level: [f32], share: f32, target: f32, mut steps: [u32]) -> f32 {
+    for count in mut steps { count = 0 }
+    let texels = level.len() / 4
+    let last = (ALPHA_STEPS - 1).to_f32()
+    for i in 0..texels { steps[(level[i * 4 + 3].max(0.0).min(1.0) * last).to_u64()] += 1 }
+    let needed = (share * texels.to_f32()).ceil().to_u64()
+    let (passed, step) = (0u64, ALPHA_STEPS)
+    while step > 1 && passed < needed {
+        step -= 1
+        passed += steps[step].to_u64()
+    }
+    if needed == 0 { 1.0 } else { (target * last / step.to_f32()).min(8.0) }
+}
+
+/// Fills `out` with the full chain below and including `level0`.
+pub fn build_mips(level0: [u8], width: u64, height: u64, srgb: bool, texels: Texels, mut out: [u8])
+    requires width > 0 && height > 0
+    requires level0.len() == width * height * 4
+{
+    assert out.len() == plain_bytes(width, height, level_count(width, height))
+    std.slice.copy_bytes(mut out[0..level0.len()], level0)
+    let space = Space.new(srgb, texels)
+    let direction = texels is .Direction
+    let (cutout, cutoff) = match texels { .Cutout { cutoff } => (true, cutoff), _ => (false, 0.0f32) }
+    // The least alpha byte that passes, as a fraction, so a level still passes once it is bytes.
+    let target: f32 = (cutoff * 255.0).ceil().max(1.0) / 255.0
+    let share: f32 = 1.0
+    let steps: Vec<u32> = []
+    if cutout {
+        for _ in 0..ALPHA_STEPS { steps.push(0) }
+        let passing: u64 = 0
+        for i in 0..width * height { if level0[i * 4 + 3].to_f32() >= cutoff * 255.0 { passing += 1 } }
+        share = passing.to_f32() / (width * height).to_f32()
+    }
+    // Each level is written over the front of the one above it: a texel lands at or before the
+    // first of the four it is made from.
+    let level: Vec<f32> = Vec.filled(half(width) * half(height) * 4, 0.0)
+    let (w, h, at, first) = (width, height, level0.len(), true)
+    while w > 1 || h > 1 {
+        let (next_w, next_h) = (half(w), half(h))
+        let right: u64 = if w > 1 { 4 } else { 0 }
+        let down: u64 = if h > 1 { w * 4 } else { 0 }
+        for y in 0..next_h {
+            for x in 0..next_w {
+                let corner = (y * 2 * w + x * 2) * 4
+                let sum: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+                let weighted: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+                for i in 0..4 {
+                    let from = corner + (if i % 2 == 1 { right } else { 0 }) + (if i >= 2 { down } else { 0 })
+                    let texel: simd<f32, 4> = if first {
+                        std.simd.f32x4.from_array([
+                            space.decode[level0[from].to_u64()],
+                            space.decode[level0[from + 1].to_u64()],
+                            space.decode[level0[from + 2].to_u64()],
+                            level0[from + 3].to_f32() * (1.0 / 255.0),
+                        ])
+                    } else {
+                        std.simd.f32x4.load_slice(level, from)
+                    }
+                    sum = sum + texel
+                    weighted = weighted + texel * std.simd.f32x4.splat(texel.lane(3))
+                }
+                combine(sum, weighted, direction).store_slice(mut level, (y * next_w + x) * 4)
+            }
+        }
+        w = next_w
+        h = next_h
+        first = false
+        let count = w * h
+        let scale: f32 = if cutout { alpha_scale(level[0..count * 4], share, target, mut steps) } else { 1.0 }
+        for i in 0..count {
+            for c in 0..3 {
+                let v = (level[i * 4 + c] * space.scale + space.offset).to_i32()
+                out[at + i * 4 + c] = if space.encode.len() > 0 { space.encode[v.to_u64()] } else { std.num.min(v, 255).to_u8() }
+            }
+            out[at + i * 4 + 3] = byte_of(level[i * 4 + 3] * scale)
+        }
+        at += count * 4
+    }
+}

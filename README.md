@@ -1,0 +1,54 @@
+# Artery
+
+A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
+
+So far it has the base: a renderer, a desktop host, a browser host, and First Light, a scene that shows them working. Entities, assets, animation, physics, sound and an editor are still to come.
+
+## Building
+
+You need Linux on x86-64, Blood 0.0.19, Clang and SDL3. Put [wgpu-native 29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip) in `desktop/vendor/wgpu`, so that it holds `include/webgpu.h`, `include/wgpu.h` and `lib/libwgpu_native.a`. The zip's SHA-256 is `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`, and its headers sit in a folder deeper, `include/webgpu`.
+
+On the desktop:
+
+```sh
+mkdir -p build
+blood build first_light.main --release -o build/first_light
+build/first_light
+```
+
+Drag to look round and scroll to come closer. `build/first_light --shot picture.png 3 1280 720` plays 3 seconds without a window and saves the last picture.
+
+In the browser:
+
+```sh
+blood build first_light_web --release --emit cdylib --target wasm32-unknown-unknown -o web/program.wasm
+```
+
+Then serve `web/` with any static file server that sends `.wasm` as `application/wasm`, and open it in a browser with WebGPU. `?shot=3&width=1280&height=720` stops at the same picture as the desktop's `--shot`.
+
+## How it fits together
+
+| Folder | What it does |
+| --- | --- |
+| `gpu` | The stream of numbers that all GPU work is written as, and a checker that reads one without a GPU |
+| `texture` | Mip chains |
+| `render` | Meshes, materials, cascaded sun shadows, physically based shading, sky and tone mapping |
+| `app` | What a program is to its host, and the input it gets |
+| `desktop` | Plays streams with wgpu, in a window or to a picture |
+| `web` | Plays streams with the browser's WebGPU |
+| `first_light` | The scene, and its two thin programs |
+
+The engine never calls a graphics API. Each frame it fills an `artery.gpu.Stream`, and the host plays it: `desktop/play.c` or `web/play.js`. Those two are the only code that differs between desktop and browser. `gpu/stream.blood` defines every command; change it, both players and `VERSION` together.
+
+SDL opens the desktop window and reads the mouse and keyboard, and only `desktop/window.c` knows of it.
+
+## Checking
+
+```sh
+blood check
+blood lint
+blood test
+blood test --seeds 100
+```
+
+After a change to drawing, compare a `--shot` from the desktop with one from the browser. They should be the same, pixel for pixel, on one graphics card.

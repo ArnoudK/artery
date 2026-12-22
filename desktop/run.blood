@@ -1,0 +1,85 @@
+/// Runs a program on this machine.
+namespace artery.desktop
+
+pub extern service Player {
+    fn open(title: [u8], width: u32, height: u32, window: u32) -> u32 = "artery_open";
+    fn poll(mut input: [u32]) -> u32 = "artery_poll";
+    fn play(words: [u32], width: u32, height: u32) -> u32 = "artery_play";
+    fn read(mut texels: [u8]) -> u32 = "artery_read";
+    fn error(mut text: [u8]) -> u32 = "artery_error";
+    fn close() = "artery_close";
+}
+
+/// Runs `P` in a window until the player closes it. With `--shot FILE [SECONDS [WIDTH HEIGHT]]` it
+/// instead plays that long without a window, 60 steps a second, and saves the last picture as PNG.
+pub fn run<P: artery.app.Program>(title: str) -> u8 needs { Player, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let how = std.sys.Env.arg(0) ?? ""
+    if how == "--shot" {
+        let .Some(path) = std.sys.Env.arg(1) else { return usage() }
+        let seconds: u64 = number(2, 1) ?? return usage()
+        let width: u64 = number(3, 1280) ?? return usage()
+        let height: u64 = number(4, 720) ?? return usage()
+        return shot<P>(path, seconds * 60 + 1, width.to_u32(), height.to_u32())
+    }
+    if how != "" { return usage() }
+    if Player.open(title, 1280, 720, 1) == 0 { return failed() }
+    defer Player.close()
+    let program = P.start()
+    let words: Vec<u32> = Vec.filled(artery.app.INPUT_WORDS, 0)
+    while Player.poll(mut words) != 0 {
+        program.frame(artery.app.Input.read(words))
+        if Player.play(program.words(), words[0], words[1]) == 0 { return failed() }
+        program.begin()
+    }
+    0
+}
+
+fn shot<P: artery.app.Program>(path: str, frames: u64, width: u32, height: u32) -> u8 needs { Player, std.sys.Fs, std.sys.Stdio } {
+    if Player.open("", width, height, 0) == 0 { return failed() }
+    defer Player.close()
+    let program = P.start()
+    let words: Vec<u32> = Vec.filled(artery.app.INPUT_WORDS, 0)
+    words[0] = width
+    words[1] = height
+    for i in 0..frames {
+        // The first frame shows the start, before any time has passed.
+        words[2] = (if i == 0 { 0.0f32 } else { 1.0f32 / 60.0 }).to_bits()
+        program.frame(artery.app.Input.read(words))
+        if Player.play(program.words(), width, height) == 0 { return failed() }
+        program.begin()
+    }
+    let texels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 0)
+    if Player.read(mut texels) == 0 { return failed() }
+    try {
+        let png = image.png.encode(image.Image { w: width, h: height, pixels: texels })?
+        std.sys.Fs.write_atomic(path, png)?
+        0
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("a picture of $width by $height cannot be saved as PNG")
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("$path could not be written")
+            1
+        }
+    }
+}
+
+/// The whole number at argument `i`, `otherwise` when there is none, or nothing when it is no number.
+fn number(i: u64, otherwise: u64) -> Option<u64> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.arg(i) else { return .Some(otherwise) }
+    try { std.num.parse_u64(text)? }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: [--shot FILE [SECONDS [WIDTH HEIGHT]]]")
+    2
+}
+
+fn failed() -> u8 needs { Player, std.sys.Stdio } {
+    let text: Vec<u8> = Vec.filled(2048, 0)
+    let len = Player.error(mut text).to_u64()
+    std.sys.Stdio.eprintln(std.text.from_utf8_lossy(text[0..len]))
+    1
+}

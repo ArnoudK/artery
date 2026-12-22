@@ -1,0 +1,94 @@
+/// Where the camera looks, and the boxes of light that hold the shadows of what it sees.
+namespace artery.render
+
+/// Floats in the shaders' `Frame`.
+const FRAME_FLOATS: u64 = 16 * 4 + 4 * 11
+
+/// A box of sunlight that one layer of the shadow map covers.
+struct Cascade { matrix: math.Mat4, look: math.Mat4, x: f32, y: f32, radius: f32, texel: f32, depth: f32 }
+
+struct View {
+    view_proj: math.Mat4
+    eye: math.Vec3
+    right: math.Vec3
+    up: math.Vec3
+    forward: math.Vec3
+    /// Half the width and height of the picture one metre away.
+    wide: f32
+    tall: f32
+    cascades: Vec<Cascade>
+}
+
+fn View.new(camera: Camera, light: Light, aspect: f32) -> View {
+    let forward = camera.target.sub(camera.eye).normalize_or_zero()
+    let right = forward.cross(math.Vec3.Y).normalize_or_zero()
+    assert right.length() > 0.5
+    let up = right.cross(forward)
+    let tall = (camera.fov * 0.5).tan()
+    let v = View {
+        view_proj: math.Mat4.perspective_infinite_reverse_rh(camera.fov, aspect, camera.near)
+            .mul(math.Mat4.look_to_rh(camera.eye, forward, math.Vec3.Y)),
+        eye: camera.eye, right: right, up: up, forward: forward, wide: tall * aspect, tall: tall, cascades: []
+    }
+    let near = camera.near
+    for i in 0..CASCADES {
+        // Halfway between slices that grow evenly and slices that grow by a factor.
+        let part: f32 = (i + 1).to_f32() / CASCADES.to_f32()
+        let first: f32 = camera.near.max(0.5)
+        let far: f32 = 0.25 * light.shadow_distance * part + 0.75 * first * (light.shadow_distance / first).pow(part)
+        v.cascades.push(Cascade.new(v, near, far, light.to_sun))
+        near = far
+    }
+    v
+}
+
+/// The box round everything between `near` and `far`. It wraps a ball, so it keeps its size as the
+/// camera turns, and moves by whole texels, so the edges of shadows hold still.
+fn Cascade.new(v: View, near: f32, far: f32, to_sun: math.Vec3) -> Cascade {
+    let spread: f32 = v.wide * v.wide + v.tall * v.tall
+    // The ball through the corners of both ends, or round the far end when that is wider.
+    let middle: f32 = (0.5 * (near + far) * (1.0 + spread)).min(far)
+    let radius: f32 = ((far - middle) * (far - middle) + far * far * spread).sqrt()
+    let texel: f32 = radius * 2.0 / SHADOW_SIZE.to_f32()
+    let side = if to_sun.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    let look = math.Mat4.look_to_rh(math.Vec3.ZERO, to_sun.neg(), side)
+    let at = look.transform_point3(v.eye.add(v.forward.scale(middle)))
+    let (x, y): (f32, f32) = ((at.x / texel).floor() * texel, (at.y / texel).floor() * texel)
+    let box = math.Mat4.orthographic_rh_zo(x - radius, x + radius, y - radius, y + radius, -at.z - radius - CASTER_REACH, -at.z + radius)
+    Cascade { matrix: box.mul(look), look: look, x: x, y: y, radius: radius, texel: texel, depth: at.z }
+}
+
+/// Whether a ball may cast a shadow into the box.
+fn Cascade.sees(c: Cascade, center: math.Vec3, radius: f32) -> bool {
+    let p = c.look.transform_point3(center)
+    let reach: f32 = c.radius + radius
+    (p.x - c.x).abs() < reach && (p.y - c.y).abs() < reach && p.z > c.depth - reach && p.z < c.depth + reach + CASTER_REACH
+}
+
+fn View.sees(v: View, center: math.Vec3, radius: f32) -> bool {
+    let d = center.sub(v.eye)
+    let deep: f32 = d.dot(v.forward)
+    deep > -radius
+        && d.dot(v.right).abs() < deep * v.wide + radius * (1.0 + v.wide * v.wide).sqrt()
+        && d.dot(v.up).abs() < deep * v.tall + radius * (1.0 + v.tall * v.tall).sqrt()
+}
+
+fn push_matrix(mut out: Vec<f32>, m: math.Mat4) {
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+        for f in [c.x, c.y, c.z, c.w] { out.push(f) }
+    }
+}
+
+/// Fills `out` with the shaders' `Frame`.
+fn View.write(v: View, light: Light, mut out: Vec<f32>) {
+    out.clear()
+    push_matrix(mut out, v.view_proj)
+    for c in v.cascades { push_matrix(mut out, c.matrix) }
+    for c in v.cascades { out.push(c.texel) }
+    out.push(0.0)
+    for a in [v.eye, v.right.scale(v.wide), v.up.scale(v.tall), v.forward, light.to_sun, light.sun, light.zenith, light.horizon, light.ground] {
+        for f in [a.x, a.y, a.z, 0.0] { out.push(f) }
+    }
+    for f in [light.haze, 0.0, 0.0, 0.0] { out.push(f) }
+    assert out.len() == FRAME_FLOATS
+}

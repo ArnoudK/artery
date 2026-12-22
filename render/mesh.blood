@@ -1,0 +1,197 @@
+/// Triangle meshes and the shapes that can be made without a file.
+///
+/// Texture coordinates of made shapes are in metres, so a material keeps its scale on all of them.
+namespace artery.render
+
+const TAU: f32 = std.f32.TAU
+
+/// One corner of a triangle. `tangent` points the way the texture's U grows, and its `w` is the
+/// side V grows on.
+@derive(Copy)
+pub struct Vertex { pub position: math.Vec3, pub normal: math.Vec3, pub tangent: math.Vec4, pub uv: math.Vec2 }
+
+/// Floats in a vertex as the GPU reads it.
+pub const VERTEX_FLOATS: u64 = 12
+
+/// Triangles whose corners run anticlockwise seen from outside.
+pub struct Mesh { pub vertices: Vec<Vertex>, pub indices: Vec<u32> }
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn Mesh.corner(mut m: Mesh, position: math.Vec3, normal: math.Vec3, u: f32, v: f32) {
+    m.vertices.push(Vertex { position: position, normal: normal, tangent: math.Vec4.new(0.0, 0.0, 0.0, 1.0), uv: math.Vec2.new(u, v) })
+}
+
+/// Joins a grid of corners, `across` quads wide and `down` high, that starts at vertex `first`.
+fn Mesh.join(mut m: Mesh, first: u64, across: u64, down: u64) {
+    for y in 0..down {
+        for x in 0..across {
+            let a = (first + y * (across + 1) + x).to_u32()
+            let b = a + (across + 1).to_u32()
+            for i in [a, b, a + 1, a + 1, b, b + 1] { m.indices.push(i) }
+        }
+    }
+}
+
+/// A flat square facing up, `size` metres to a side.
+pub fn Mesh.plane(size: f32) -> Mesh {
+    let m = Mesh { vertices: [], indices: [] }
+    for z in 0..2 {
+        for x in 0..2 {
+            let (px, pz) = ((x.to_f32() - 0.5) * size, (z.to_f32() - 0.5) * size)
+            m.corner(v3(px, 0.0, pz), math.Vec3.Y, px, pz)
+        }
+    }
+    m.join(0, 1, 1)
+    m.add_tangents()
+    m
+}
+
+pub fn Mesh.sphere(radius: f32, rings: u64) -> Mesh requires rings >= 3 {
+    let m = Mesh { vertices: [], indices: [] }
+    let around = rings * 2
+    // Whole repeats of a metre round the middle, so the texture meets itself.
+    let turns: f32 = (TAU * radius + 0.5).floor().max(1.0)
+    for y in 0..rings + 1 {
+        let polar: f32 = std.f32.PI * y.to_f32() / rings.to_f32()
+        for x in 0..around + 1 {
+            let turn: f32 = TAU * x.to_f32() / around.to_f32()
+            let n = v3(polar.sin() * turn.sin(), polar.cos(), polar.sin() * turn.cos())
+            m.corner(n.scale(radius), n, turns * x.to_f32() / around.to_f32(), polar * radius)
+        }
+    }
+    m.join(0, around, rings)
+    m.add_tangents()
+    m
+}
+
+/// Quads across the rounding of one edge.
+const ROUND_STEPS: u64 = 5
+
+/// A box of a full `size` whose edges are rounded by `round` metres.
+pub fn Mesh.block(size: math.Vec3, round: f32) -> Mesh
+    requires round > 0.0 && size.x >= round * 2.0 && size.y >= round * 2.0 && size.z >= round * 2.0
+{
+    let m = Mesh { vertices: [], indices: [] }
+    let half = size.scale(0.5)
+    let faces: [(math.Vec3, math.Vec3); 6] = [
+        (v3(1.0, 0.0, 0.0), v3(0.0, 0.0, -1.0)), (v3(-1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)),
+        (v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0)), (v3(0.0, -1.0, 0.0), v3(1.0, 0.0, 0.0)),
+        (v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0)), (v3(0.0, 0.0, -1.0), v3(-1.0, 0.0, 0.0)),
+    ]
+    for face in faces {
+        let (out, right) = face
+        let up = out.cross(right)
+        let first = m.vertices.len()
+        let (w, h, d) = (half.dot(absolute(right)), half.dot(absolute(up)), half.dot(absolute(out)))
+        // Each side of a face is two half roundings with the flat between them.
+        for y in 0..ROUND_STEPS * 2 + 2 {
+            for x in 0..ROUND_STEPS * 2 + 2 {
+                let (sx, ax) = edge(x)
+                let (sy, ay) = edge(y)
+                let n = out.add(right.scale(sx * ax.tan())).add(up.scale(sy * ay.tan())).normalize_or_zero()
+                let core = out.scale(d - round).add(right.scale(sx * (w - round))).add(up.scale(sy * (h - round)))
+                let p = core.add(n.scale(round))
+                m.corner(p, n, p.dot(right), -p.dot(up))
+            }
+        }
+        // Rows run up here, so the grid is joined the other way round.
+        let across = ROUND_STEPS * 2 + 1
+        for y in 0..across {
+            for x in 0..across {
+                let a = (first + y * (across + 1) + x).to_u32()
+                let b = a + (across + 1).to_u32()
+                for i in [a, a + 1, b, a + 1, b + 1, b] { m.indices.push(i) }
+            }
+        }
+    }
+    m.add_tangents()
+    m
+}
+
+/// Which edge a grid line belongs to, and how far it turns round it.
+fn edge(i: u64) -> (f32, f32) {
+    let quarter: f32 = std.f32.PI * 0.25
+    if i <= ROUND_STEPS {
+        (-1.0, quarter * (1.0 - i.to_f32() / ROUND_STEPS.to_f32()))
+    } else {
+        (1.0, quarter * (i - ROUND_STEPS - 1).to_f32() / ROUND_STEPS.to_f32())
+    }
+}
+
+fn absolute(v: math.Vec3) -> math.Vec3 { v3(v.x.abs(), v.y.abs(), v.z.abs()) }
+
+/// The middle of a knot's tube at `t` radians along it.
+fn knot_at(radius: f32, p: u32, q: u32, t: f32) -> math.Vec3 {
+    let (round, through) = (p.to_f32() * t, q.to_f32() * t)
+    let r: f32 = radius * (0.7 + 0.3 * through.cos())
+    v3(r * round.cos(), radius * 0.42 * through.sin(), r * round.sin())
+}
+
+/// A tube tied round a ring, winding `p` times round its axis and `q` times through its hole.
+pub fn Mesh.knot(radius: f32, tube: f32, p: u32, q: u32) -> Mesh requires p > 0 && q > 0 {
+    let m = Mesh { vertices: [], indices: [] }
+    let (along, around) = (320u64, 28u64)
+    let turns: f32 = (TAU * tube + 0.5).floor().max(1.0)
+    let length: f32 = 0.0
+    let last = knot_at(radius, p, q, 0.0)
+    for i in 0..along + 1 {
+        let t: f32 = TAU * i.to_f32() / along.to_f32()
+        let here = knot_at(radius, p, q, t)
+        length += here.sub(last).length()
+        last = here
+        let forward = knot_at(radius, p, q, t + 0.001).sub(knot_at(radius, p, q, t - 0.001)).normalize_or_zero()
+        // The way out from the ring's centre never lines up with the tube, so the frame never twists.
+        let side = forward.cross(here.normalize_or_zero()).normalize_or_zero()
+        let out = forward.cross(side)
+        for j in 0..around + 1 {
+            let turn: f32 = TAU * j.to_f32() / around.to_f32()
+            let n = out.scale(turn.cos()).add(side.scale(turn.sin()))
+            m.corner(here.add(n.scale(tube)), n, turns * j.to_f32() / around.to_f32(), length)
+        }
+    }
+    m.join(0, around, along)
+    m.add_tangents()
+    m
+}
+
+/// Works out each vertex's tangent from how the texture lies on the triangles round it.
+fn Mesh.add_tangents(mut m: Mesh) {
+    let us: Vec<math.Vec3> = Vec.filled(m.vertices.len(), math.Vec3.ZERO)
+    let vs: Vec<math.Vec3> = Vec.filled(m.vertices.len(), math.Vec3.ZERO)
+    let at: u64 = 0
+    while at < m.indices.len() {
+        let (i, j, k) = (m.indices[at].to_u64(), m.indices[at + 1].to_u64(), m.indices[at + 2].to_u64())
+        at += 3
+        let (a, b, c) = (m.vertices[i], m.vertices[j], m.vertices[k])
+        let (e1, e2) = (b.position.sub(a.position), c.position.sub(a.position))
+        let (u1, u2) = (b.uv.x - a.uv.x, c.uv.x - a.uv.x)
+        let (v1, v2) = (b.uv.y - a.uv.y, c.uv.y - a.uv.y)
+        let area: f32 = u1 * v2 - u2 * v1
+        if area.abs() < 0.000000000001 { continue }
+        let u = e1.scale(v2 / area).sub(e2.scale(v1 / area))
+        let v = e2.scale(u1 / area).sub(e1.scale(u2 / area))
+        for corner in [i, j, k] {
+            us[corner] = us[corner].add(u)
+            vs[corner] = vs[corner].add(v)
+        }
+    }
+    for i in 0..m.vertices.len() {
+        let n = m.vertices[i].normal
+        let t = us[i].sub(n.scale(n.dot(us[i]))).normalize_or_zero()
+        // A corner no texture runs over still needs a direction along the surface.
+        let any = if n.x.abs() < 0.9 { math.Vec3.X } else { math.Vec3.Z }
+        let along = if t.length() > 0.5 { t } else { any.cross(n).normalize_or_zero() }
+        m.vertices[i].tangent = along.extend(if n.cross(along).dot(vs[i]) < 0.0 { -1.0 } else { 1.0 })
+    }
+}
+
+/// The vertices as the GPU reads them.
+fn Mesh.floats(m: Mesh) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m.vertices.len() * VERTEX_FLOATS)
+    for v in m.vertices {
+        for f in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z,
+            v.tangent.x, v.tangent.y, v.tangent.z, v.tangent.w, v.uv.x, v.uv.y] { out.push(f) }
+    }
+    out
+}

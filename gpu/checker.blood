@@ -1,0 +1,181 @@
+/// Reads streams the way a player does, without a GPU, and says what is wrong with them.
+namespace artery.gpu
+
+@derive(Copy, Eq) enum Held {
+    Nothing
+    Buffer { use: u32, bytes: u32 }
+    Texture { format: u32, layers: u32, samples: u32, target: bool }
+    Sampler { compare: bool }
+    Shader
+    Layout { at: u64 }
+    BindGroup { layout: u32 }
+    Pipeline { at: u64 }
+}
+
+struct PipelineShape { color: u32, depth: u32, samples: u32, stride: u32, layouts: Vec<u32> }
+
+/// Follows one program's streams from its first.
+pub struct Checker {
+    held: Vec<Held>
+    layouts: Vec<Vec<u32>>
+    pipelines: Vec<PipelineShape>
+    /// Of the last stream.
+    pub passes: u64
+    pub draws: u64
+    pub instances: u64
+}
+
+@derive(Eq, Show) pub struct Fault { pub at: u64, pub what: str }
+
+/// What the open pass has been told.
+struct PassState { open: bool, color: u32, depth: u32, samples: u32, pipeline: Option<u64>, groups: Vec<u32>, stride: Option<u32>, indices: Option<u32> }
+
+fn PassState.none() -> PassState {
+    PassState { open: false, color: NONE, depth: NONE, samples: 0, pipeline: .None, groups: [NONE, NONE, NONE, NONE], stride: .None, indices: .None }
+}
+
+pub fn Checker.new() -> Checker { Checker { held: [], layouts: [], pipelines: [], passes: 0, draws: 0, instances: 0 } }
+
+fn expect(ok: bool, at: u64, what: str) fails { Fault } { if !ok { fail Fault { at: at, what: what.clone() } } }
+
+fn Checker.of(c: Checker, id: u32) -> Held { if id.to_u64() < c.held.len() { c.held[id.to_u64()] } else { .Nothing } }
+
+fn Checker.put(mut c: Checker, at: u64, id: u32, it: Held) fails { Fault } {
+    expect(id != 0 && c.of(id) is .Nothing, at, "makes a thing under an id that is taken")?
+    while c.held.len() <= id.to_u64() { c.held.push(.Nothing) }
+    c.held[id.to_u64()] = it
+}
+
+/// Reads one frame's stream, and fails at the first word a player could not follow.
+pub fn Checker.read(mut c: Checker, words: [u32]) fails { Fault } {
+    c.passes = 0
+    c.draws = 0
+    c.instances = 0
+    let pass = PassState.none()
+    expect(words.len() >= 3 && words[0] == OP_VERSION && words[2] == VERSION, 0, "does not begin with its version")?
+    let at: u64 = 0
+    while at < words.len() {
+        expect(at + 2 <= words.len() && at + 2 + words[at + 1].to_u64() <= words.len(), at, "ends inside a command")?
+        let w = words[at + 2..at + 2 + words[at + 1].to_u64()]
+        if words[at] >= OP_BEGIN_PASS { c.drawing(mut pass, at, words[at], w)? } else { c.making(pass.open, at, words[at], w)? }
+        at += 2 + w.len()
+    }
+    expect(!pass.open, at, "ends inside a pass")?
+}
+
+fn Checker.making(mut c: Checker, in_pass: bool, at: u64, op: u32, w: [u32]) fails { Fault } {
+    // Writes and frees reach the GPU before any of the stream's passes, whatever their order.
+    expect(!in_pass && (op == OP_VERSION || c.passes == 0), at, "makes or changes things once it is drawing")?
+    let least: u64 = match op {
+        1 => 1, 2 => 3, 3 => 2, 4 => 9, 5 => 6, 6 => 5, 7 => 2, 8 => 1, 9 => 2, 10 => 12, 11 => 1, _ => 0
+    }
+    expect(least > 0 && w.len() >= least, at, "has an unknown operation or one with too few words")?
+    if op == OP_BUFFER {
+        c.put(at, w[0], .Buffer { use: w[1], bytes: w[2] })?
+    } else if op == OP_WRITE_BUFFER {
+        let .Buffer { use: _, bytes } = c.of(w[0]) else { fail Fault { at: at, what: "writes to what is no buffer" } }
+        expect(w[1].to_u64() + (w.len() - 2) * 4 <= bytes.to_u64(), at, "writes past the end of a buffer")?
+    } else if op == OP_TEXTURE {
+        c.put(at, w[0], .Texture { format: w[1], layers: w[4], samples: w[6], target: w[8] != 0 })?
+    } else if op == OP_WRITE_TEXTURE {
+        expect(c.of(w[0]) is .Texture { .. }, at, "writes to what is no texture")?
+        expect((w.len() - 6) * 4 == w[4].to_u64() * w[5].to_u64(), at, "writes a level of the wrong size")?
+    } else if op == OP_SAMPLER {
+        c.put(at, w[0], .Sampler { compare: w[4] != 0 })?
+    } else if op == OP_SHADER {
+        expect(words_of(w[1].to_u64()) == w.len() - 2, at, "has a shader of the wrong length")?
+        c.put(at, w[0], .Shader)?
+    } else if op == OP_LAYOUT {
+        let kinds: Vec<u32> = []
+        for i in 0..(w.len() - 1) / 2 { kinds.push(w[1 + i * 2]) }
+        c.layouts.push(kinds)
+        c.put(at, w[0], .Layout { at: c.layouts.len() - 1 })?
+    } else if op == OP_BIND_GROUP {
+        let .Layout { at: layout } = c.of(w[1]) else { fail Fault { at: at, what: "binds by what is no layout" } }
+        expect(c.layouts[layout].len() == w.len() - 2, at, "binds another number of things than its layout has")?
+        for i in 0..w.len() - 2 {
+            let fits = match c.of(w[2 + i]) {
+                .Buffer { use, bytes: _ } => use == c.layouts[layout][i] + 2
+                .Texture { format, layers: _, samples, target: _ } => samples == 1 && (if format == 4 { 4u32 } else { 2u32 }) == c.layouts[layout][i] & 6
+                .Sampler { compare } => c.layouts[layout][i] == (if compare { 7u32 } else { 6u32 })
+                _ => false
+            }
+            expect(fits, at, "binds a thing of another kind than its layout has")?
+        }
+        c.put(at, w[0], .BindGroup { layout: w[1] })?
+    } else if op == OP_PIPELINE {
+        expect(c.of(w[1]) is .Shader, at, "has a pipeline without a shader")?
+        let layouts: Vec<u32> = []
+        for i in 0..w[10].to_u64() {
+            expect(c.of(w[11 + i]) is .Layout { .. }, at, "has a pipeline with what is no layout")?
+            layouts.push(w[11 + i])
+        }
+        let stride: u32 = 0
+        for i in 12 + layouts.len()..w.len() { stride += 8 + 4 * w[i] }
+        c.pipelines.push(PipelineShape { color: w[4], depth: w[5], samples: w[3], stride: stride, layouts: layouts })
+        c.put(at, w[0], .Pipeline { at: c.pipelines.len() - 1 })?
+    } else if op == OP_FREE {
+        expect(!(c.of(w[0]) is .Nothing), at, "frees what it does not have")?
+        c.held[w[0].to_u64()] = .Nothing
+    }
+}
+
+/// The format and samples of what a pass draws into.
+fn Checker.target(c: Checker, at: u64, id: u32, layer: u32) -> (u32, u32) fails { Fault } {
+    if id == 0 { return (0, 1) }
+    let .Texture { format, layers, samples, target } = c.of(id) else { fail Fault { at: at, what: "draws into what is no texture" } }
+    expect(target && layer < layers, at, "draws into a texture or layer that is not for drawing")?
+    (format, samples)
+}
+
+fn Checker.drawing(mut c: Checker, mut pass: PassState, at: u64, op: u32, w: [u32]) fails { Fault } {
+    expect(pass.open != (op == OP_BEGIN_PASS), at, "draws outside a pass, or opens one inside another")?
+    if op == OP_BEGIN_PASS {
+        pass = PassState.none()
+        pass.open = true
+        c.passes += 1
+        if w[0] != NONE {
+            let (format, samples) = c.target(at, w[0], 0)?
+            pass.color = format
+            pass.samples = samples
+            if w[1] != NONE {
+                let (to, one) = c.target(at, w[1], 0)?
+                expect(samples > 1 && one == 1 && to == format, at, "resolves between textures that do not match")?
+            }
+        }
+        if w[6] != NONE {
+            let (format, samples) = c.target(at, w[6], w[7])?
+            expect(format == 4 && (pass.samples == 0 || pass.samples == samples), at, "has a depth that does not fit its colour")?
+            pass.depth = format
+            pass.samples = samples
+        }
+    } else if op == OP_END_PASS {
+        pass.open = false
+    } else if op == OP_SET_PIPELINE {
+        let .Pipeline { at: i } = c.of(w[0]) else { fail Fault { at: at, what: "draws with what is no pipeline" } }
+        let p = c.pipelines.view_of()[i..i + 1]
+        expect(p[0].color == pass.color && p[0].depth == pass.depth && p[0].samples == pass.samples, at, "draws with a pipeline for another kind of pass")?
+        pass.pipeline = .Some(i)
+    } else if op == OP_SET_BIND_GROUP {
+        let .BindGroup { layout } = c.of(w[1]) else { fail Fault { at: at, what: "binds what is no group" } }
+        expect(w[0] < 4, at, "binds a group past the last place")?
+        pass.groups[w[0].to_u64()] = layout
+    } else if op == OP_SET_VERTICES || op == OP_SET_INDICES {
+        let .Buffer { use, bytes } = c.of(w[0]) else { fail Fault { at: at, what: "takes corners from what is no buffer" } }
+        expect(use == op - OP_SET_VERTICES, at, "takes corners from a buffer of another kind")?
+        if op == OP_SET_INDICES { pass.indices = .Some(bytes) } else { pass.stride = .Some(bytes) }
+    } else {
+        expect(op == OP_DRAW || op == OP_DRAW_INDEXED, at, "has an unknown operation")?
+        let .Some(i) = pass.pipeline else { fail Fault { at: at, what: "draws without a pipeline" } }
+        for g in 0..c.pipelines[i].layouts.len() {
+            expect(pass.groups[g] == c.pipelines[i].layouts[g], at, "draws without a group its pipeline needs")?
+        }
+        expect(c.pipelines[i].stride == 0 || (pass.stride is .Some(_)), at, "draws without vertices")?
+        c.draws += 1
+        if op == OP_DRAW_INDEXED {
+            let .Some(bytes) = pass.indices else { fail Fault { at: at, what: "draws without indices" } }
+            expect(w[0].to_u64() * 4 <= bytes.to_u64(), at, "draws more indices than there are")?
+            c.instances += w[2].to_u64()
+        }
+    }
+}

@@ -1,0 +1,328 @@
+/// Draws a scene: shadows of the sun in three cascades, lit surfaces and sky into a multisampled
+/// high-range picture, and that onto the screen.
+///
+/// Depth in the picture runs from 1 at the near plane to 0 at infinity, which keeps it precise far
+/// away. Things out of sight are left out of each pass, and the rest are drawn in batches that
+/// share a mesh and material.
+namespace artery.render
+
+const CASCADES: u64 = 3
+const SHADOW_SIZE: u32 = 2048
+const SAMPLES: u32 = 4
+/// How far behind a cascade, towards the sun, things still cast shadows into it.
+const CASTER_REACH: f32 = 80.0
+const PLACED_FLOATS: u64 = 12
+
+@derive(Copy, Eq) pub struct MeshId { at: u64 }
+@derive(Copy, Eq) pub struct MaterialId { at: u64 }
+
+/// How a surface looks, as three RGBA8 images of one size that repeat.
+pub struct Material {
+    pub width: u32
+    pub height: u32
+    /// As sRGB.
+    pub color: Vec<u8>
+    /// Directions, X along U and Y along V.
+    pub normal: Vec<u8>
+    /// Occlusion, roughness and metalness.
+    pub surface: Vec<u8>
+    /// Metres one repeat covers.
+    pub size: math.Vec2
+    pub tint: math.Vec3 = math.Vec3.ONE
+}
+
+/// A mesh somewhere in the world.
+@derive(Copy) pub struct Thing { pub mesh: MeshId, pub material: MaterialId, pub place: math.Transform }
+
+@derive(Copy) pub struct Camera {
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    /// Top to bottom, in radians.
+    pub fov: f32 = 0.8
+    pub near: f32 = 0.05
+}
+
+/// Light on the scene. Colours are linear, and `exposure` scales them to the screen.
+pub struct Light {
+    pub to_sun: math.Vec3
+    pub sun: math.Vec3
+    pub zenith: math.Vec3
+    pub horizon: math.Vec3
+    pub ground: math.Vec3
+    pub haze: f32 = 0.0
+    pub shadow_distance: f32 = 40.0
+    pub exposure: f32 = 1.0
+    pub contrast: f32 = 1.0
+    pub saturation: f32 = 1.0
+}
+
+@derive(Copy) struct MeshOnGpu { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32, center: math.Vec3, radius: f32 }
+
+/// What the passes draw into, which follows the screen's size.
+@derive(Copy) struct Targets { width: u32, height: u32, color: artery.gpu.Texture, depth: artery.gpu.Texture, light: artery.gpu.Texture, screen: artery.gpu.BindGroup }
+
+/// Buffers and groups that grow with the number of things.
+struct Room { things: u64, placed: artery.gpu.Buffer, scene: artery.gpu.BindGroup, shadows: Vec<artery.gpu.BindGroup> }
+
+/// Things from `first` on that share a mesh and material.
+@derive(Copy) struct Batch { mesh: u64, material: u64, first: u32, count: u32 }
+
+pub struct Renderer {
+    pub gpu: artery.gpu.Stream
+    priv meshes: Vec<MeshOnGpu>
+    priv materials: Vec<artery.gpu.BindGroup>
+    priv fixed: Fixed
+    priv look: artery.gpu.Buffer
+    priv material_layout: artery.gpu.Layout
+    priv screen_layout: artery.gpu.Layout
+    priv shadow_pipeline: artery.gpu.Pipeline
+    priv surface_pipeline: artery.gpu.Pipeline
+    priv sky_pipeline: artery.gpu.Pipeline
+    priv screen_pipeline: artery.gpu.Pipeline
+    priv targets: Targets
+    priv room: Room
+    priv order: Vec<u64>
+    priv placed: Vec<f32>
+    priv numbers: Vec<f32>
+}
+
+pub fn Renderer.new() -> Renderer {
+    let gpu = artery.gpu.Stream.new()
+    let shadow_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, vertex: true }, artery.gpu.Slot { kind: .Storage, vertex: true }])
+    let scene_layout = gpu.layout([
+        artery.gpu.Slot { kind: .Uniform, vertex: true, fragment: true }, artery.gpu.Slot { kind: .Storage, vertex: true },
+        artery.gpu.Slot { kind: .DepthArray, fragment: true }, artery.gpu.Slot { kind: .Compare, fragment: true }, artery.gpu.Slot { kind: .Filter, fragment: true },
+    ])
+    let material_layout = gpu.layout([
+        artery.gpu.Slot { kind: .Uniform, vertex: true, fragment: true },
+        artery.gpu.Slot { kind: .Image, fragment: true }, artery.gpu.Slot { kind: .Image, fragment: true }, artery.gpu.Slot { kind: .Image, fragment: true },
+    ])
+    let screen_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, fragment: true }, artery.gpu.Slot { kind: .Image, fragment: true }])
+    let shadow_shader = gpu.shader("${SHARED_WGSL}${SHADOW_WGSL}")
+    let surface_shader = gpu.shader("${SHARED_WGSL}${SKY_WGSL}${SURFACE_WGSL}")
+    let sky_shader = gpu.shader("${SHARED_WGSL}${SKY_WGSL}${SKY_PASS_WGSL}")
+    let screen_shader = gpu.shader(SCREEN_WGSL)
+    let shadow_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: shadow_shader, layouts: [shadow_layout], vertex: [.Float3, .Float3, .Float4, .Float2], color: .None,
+        depth: .Some(artery.gpu.DepthSpec { compare: .Less, bias: 1, slope_bias: 1.5 })
+    })
+    let surface_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: surface_shader, layouts: [scene_layout, material_layout], vertex: [.Float3, .Float3, .Float4, .Float2],
+        color: .Some(.Rgba16Float), depth: .Some(artery.gpu.DepthSpec { compare: .Greater }), samples: SAMPLES
+    })
+    let sky_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: sky_shader, layouts: [scene_layout], vertex: [], color: .Some(.Rgba16Float),
+        depth: .Some(artery.gpu.DepthSpec { compare: .GreaterEqual, write: false }), cull: .None, samples: SAMPLES
+    })
+    let screen_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: screen_shader, layouts: [screen_layout], vertex: [], color: .Some(.Screen), depth: .None, cull: .None
+    })
+    let cascades = [gpu.buffer(.Uniform, 64), gpu.buffer(.Uniform, 64), gpu.buffer(.Uniform, 64)]
+    let frame = gpu.buffer(.Uniform, FRAME_FLOATS * 4)
+    let look = gpu.buffer(.Uniform, 16)
+    let shadow_map = gpu.texture(artery.gpu.TextureSpec {
+        format: .Depth32, width: SHADOW_SIZE, height: SHADOW_SIZE, layers: CASCADES.to_u32(), shape: .Array, target: true
+    })
+    let shadow_test = gpu.sampler(artery.gpu.SamplerSpec { compare: true })
+    let texels = gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat, anisotropy: 8 })
+    let fixed = Fixed {
+        frame: frame, cascades: cascades, shadow_map: shadow_map, shadow_test: shadow_test, texels: texels,
+        shadow_layout: shadow_layout, scene_layout: scene_layout
+    }
+    let targets = Targets.new(mut gpu, 1, 1, screen_layout, look)
+    let room = Room.new(mut gpu, 64, fixed)
+    Renderer {
+        gpu: gpu, meshes: [], materials: [], fixed: fixed, look: look, material_layout: material_layout,
+        screen_layout: screen_layout, shadow_pipeline: shadow_pipeline, surface_pipeline: surface_pipeline,
+        sky_pipeline: sky_pipeline, screen_pipeline: screen_pipeline, targets: targets, room: room,
+        order: [], placed: [], numbers: []
+    }
+}
+
+pub fn Renderer.add_mesh(mut r: Renderer, mesh: Mesh) -> MeshId requires mesh.vertices.len() > 0 && mesh.indices.len() > 0 {
+    let floats = mesh.floats()
+    let vertices = r.gpu.buffer(.Vertices, floats.len() * 4)
+    r.gpu.write_floats(vertices, 0, floats)
+    let indices = r.gpu.buffer(.Indices, mesh.indices.len() * 4)
+    r.gpu.write(indices, 0, mesh.indices)
+    let (low, high) = (mesh.vertices[0].position, mesh.vertices[0].position)
+    for v in mesh.vertices {
+        low = low.min(v.position)
+        high = high.max(v.position)
+    }
+    let center = low.add(high).scale(0.5)
+    let radius: f32 = 0.0
+    for v in mesh.vertices { radius = radius.max(v.position.distance(center)) }
+    r.meshes.push(MeshOnGpu { vertices: vertices, indices: indices, count: mesh.indices.len().to_u32(), center: center, radius: radius })
+    MeshId { at: r.meshes.len() - 1 }
+}
+
+pub fn Renderer.add_material(mut r: Renderer, m: Material) -> MaterialId requires m.size.x > 0.0 && m.size.y > 0.0 {
+    let color = r.image(m.width, m.height, m.color, true, .Color)
+    let normal = r.image(m.width, m.height, m.normal, false, .Direction)
+    let surface = r.image(m.width, m.height, m.surface, false, .Color)
+    let numbers = r.gpu.buffer(.Uniform, 32)
+    r.gpu.write_floats(numbers, 0, [m.tint.x, m.tint.y, m.tint.z, 1.0, 1.0 / m.size.x, 1.0 / m.size.y, 1.0, 0.0])
+    r.materials.push(r.gpu.bind_group(r.material_layout, [
+        .Buffer { it: numbers }, .Texture { it: color }, .Texture { it: normal }, .Texture { it: surface }
+    ]))
+    MaterialId { at: r.materials.len() - 1 }
+}
+
+fn Renderer.image(mut r: Renderer, width: u32, height: u32, texels: [u8], srgb: bool, kind: artery.texture.Texels) -> artery.gpu.Texture {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let levels = artery.texture.level_count(w, h)
+    let chain: Vec<u8> = Vec.filled(artery.texture.plain_bytes(w, h, levels), 0)
+    artery.texture.build_mips(texels, w, h, srgb, kind, mut chain)
+    let format: artery.gpu.Format = if srgb { .Rgba8Srgb } else { .Rgba8 }
+    let texture = r.gpu.texture(artery.gpu.TextureSpec { format: format, width: width, height: height, mips: levels })
+    let at: u64 = 0
+    for level in 0..levels {
+        let bytes = w * h * 4
+        r.gpu.write_texture(texture, format, level, 0, w.to_u32(), h.to_u32(), chain[at..at + bytes])
+        at += bytes
+        w = artery.texture.half(w)
+        h = artery.texture.half(h)
+    }
+    texture
+}
+
+/// Adds the work of one frame, `width` by `height` pixels, to `gpu`.
+pub fn Renderer.draw(mut r: Renderer, width: u32, height: u32, camera: Camera, light: Light, things: [Thing])
+    requires width > 0 && height > 0
+{
+    r.fit_targets(width, height)
+    r.fit_room(things.len())
+    let view = View.new(camera, light, width.to_f32() / height.to_f32())
+
+    // Things that share a mesh and material come together, so they draw as one.
+    r.order.clear()
+    for i in 0..things.len() { r.order.push(i) }
+    r.order.sort_by_key { i => things[i].material.at << 32 | things[i].mesh.at }
+
+    r.placed.clear()
+    let shadow_batches: Vec<Vec<Batch>> = []
+    for c in view.cascades { shadow_batches.push(r.gather(things) { (center: math.Vec3, radius: f32) -> bool => c.sees(center, radius) }) }
+    let seen = r.gather(things) { (center: math.Vec3, radius: f32) -> bool => view.sees(center, radius) }
+
+    view.write(light, mut r.numbers)
+    r.gpu.write_floats(r.fixed.frame, 0, r.numbers)
+    r.gpu.write_floats(r.look, 0, [light.exposure, light.contrast, light.saturation, 0.0])
+    for i in 0..CASCADES {
+        r.numbers.clear()
+        push_matrix(mut r.numbers, view.cascades[i].matrix)
+        r.gpu.write_floats(r.fixed.cascades[i], 0, r.numbers)
+    }
+    if r.placed.len() > 0 { r.gpu.write_floats(r.room.placed, 0, r.placed) }
+
+    for i in 0..CASCADES {
+        r.gpu.begin_pass(artery.gpu.PassSpec {
+            color: .None, resolve: .None, depth: .Some(r.fixed.shadow_map), depth_layer: i.to_u32(), keep_depth: true
+        })
+        r.gpu.set_pipeline(r.shadow_pipeline)
+        r.gpu.set_bind_group(0, r.room.shadows[i])
+        r.draw_batches(shadow_batches[i], false)
+        r.gpu.end_pass()
+    }
+
+    r.gpu.begin_pass(artery.gpu.PassSpec {
+        color: .Some(r.targets.color), resolve: .Some(r.targets.light), depth: .Some(r.targets.depth), clear_depth: 0.0
+    })
+    r.gpu.set_bind_group(0, r.room.scene)
+    r.gpu.set_pipeline(r.surface_pipeline)
+    r.draw_batches(seen, true)
+    r.gpu.set_pipeline(r.sky_pipeline)
+    r.gpu.draw(3)
+    r.gpu.end_pass()
+
+    r.gpu.begin_pass(artery.gpu.PassSpec { color: .Some(artery.gpu.SCREEN), resolve: .None, depth: .None })
+    r.gpu.set_pipeline(r.screen_pipeline)
+    r.gpu.set_bind_group(0, r.targets.screen)
+    r.gpu.draw(3)
+    r.gpu.end_pass()
+}
+
+/// Lists the places of the things that `sees` keeps, given a ball round each, as batches.
+fn Renderer.gather(mut r: Renderer, things: [Thing], sees: (math.Vec3, f32) -> bool) -> Vec<Batch> {
+    let batches: Vec<Batch> = []
+    for i in r.order {
+        let thing = things[i]
+        let (mesh, p) = (r.meshes[thing.mesh.at], thing.place)
+        let grown: f32 = p.x_axis.length_sq().max(p.y_axis.length_sq()).max(p.z_axis.length_sq()).sqrt()
+        if !sees(p.transform_point3(mesh.center), mesh.radius * grown) { continue }
+        let at = (r.placed.len() / PLACED_FLOATS).to_u32()
+        for f in [p.x_axis.x, p.y_axis.x, p.z_axis.x, p.translation.x, p.x_axis.y, p.y_axis.y, p.z_axis.y, p.translation.y,
+            p.x_axis.z, p.y_axis.z, p.z_axis.z, p.translation.z] { r.placed.push(f) }
+        let n = batches.len()
+        if n > 0 && batches[n - 1].mesh == thing.mesh.at && batches[n - 1].material == thing.material.at {
+            batches[n - 1].count += 1
+        } else {
+            batches.push(Batch { mesh: thing.mesh.at, material: thing.material.at, first: at, count: 1 })
+        }
+    }
+    batches
+}
+
+fn Renderer.draw_batches(mut r: Renderer, batches: [Batch], with_materials: bool) {
+    let (mesh, material) = (0xFFFFFFFFu64, 0xFFFFFFFFu64)
+    for b in batches {
+        if with_materials && b.material != material { r.gpu.set_bind_group(1, r.materials[b.material]) }
+        if b.mesh != mesh {
+            r.gpu.set_vertices(r.meshes[b.mesh].vertices)
+            r.gpu.set_indices(r.meshes[b.mesh].indices)
+        }
+        mesh = b.mesh
+        material = b.material
+        r.gpu.draw_indexed(r.meshes[b.mesh].count, b.first, b.count)
+    }
+}
+
+fn Renderer.fit_targets(mut r: Renderer, width: u32, height: u32) {
+    if r.targets.width == width && r.targets.height == height { return }
+    r.gpu.free_bind_group(r.targets.screen)
+    r.gpu.free_texture(r.targets.color)
+    r.gpu.free_texture(r.targets.depth)
+    r.gpu.free_texture(r.targets.light)
+    r.targets = Targets.new(mut r.gpu, width, height, r.screen_layout, r.look)
+}
+
+fn Targets.new(mut gpu: artery.gpu.Stream, width: u32, height: u32, layout: artery.gpu.Layout, look: artery.gpu.Buffer) -> Targets {
+    let color = gpu.texture(artery.gpu.TextureSpec { format: .Rgba16Float, width: width, height: height, samples: SAMPLES, target: true })
+    let depth = gpu.texture(artery.gpu.TextureSpec { format: .Depth32, width: width, height: height, samples: SAMPLES, target: true })
+    let light = gpu.texture(artery.gpu.TextureSpec { format: .Rgba16Float, width: width, height: height, target: true })
+    let screen = gpu.bind_group(layout, [.Buffer { it: look }, .Texture { it: light }])
+    Targets { width: width, height: height, color: color, depth: depth, light: light, screen: screen }
+}
+
+/// The buffers and textures that every room's groups hold.
+@derive(Copy) struct Fixed {
+    frame: artery.gpu.Buffer
+    cascades: [artery.gpu.Buffer; 3]
+    shadow_map: artery.gpu.Texture
+    shadow_test: artery.gpu.Sampler
+    texels: artery.gpu.Sampler
+    shadow_layout: artery.gpu.Layout
+    scene_layout: artery.gpu.Layout
+}
+
+fn Renderer.fit_room(mut r: Renderer, things: u64) {
+    if r.room.things >= things { return }
+    for g in r.room.shadows { r.gpu.free_bind_group(g) }
+    r.gpu.free_bind_group(r.room.scene)
+    r.gpu.free_buffer(r.room.placed)
+    let space = r.room.things
+    while space < things { space = space * 2 }
+    r.room = Room.new(mut r.gpu, space, r.fixed)
+}
+
+fn Room.new(mut gpu: artery.gpu.Stream, things: u64, f: Fixed) -> Room {
+    // Each cascade and the picture keep their own list.
+    let placed = gpu.buffer(.Storage, things * (CASCADES + 1) * PLACED_FLOATS * 4)
+    let scene = gpu.bind_group(f.scene_layout, [
+        .Buffer { it: f.frame }, .Buffer { it: placed }, .Texture { it: f.shadow_map },
+        .Sampler { it: f.shadow_test }, .Sampler { it: f.texels }
+    ])
+    let shadows: Vec<artery.gpu.BindGroup> = []
+    for c in f.cascades { shadows.push(gpu.bind_group(f.shadow_layout, [.Buffer { it: c }, .Buffer { it: placed }])) }
+    Room { things: things, placed: placed, scene: scene, shadows: shadows }
+}
