@@ -1,0 +1,329 @@
+/// A made-up country: an island with mountains, valleys, rivers, plains and a coast, from a seed.
+///
+/// It is made in two parts. First the lie of the whole land, as rivers and time would shape it: the
+/// ground rises where noise says there are mountains, water runs down it and cuts in the more of it
+/// comes together (the stream power law, solved as Braun and Willett do), and slopes too steep to
+/// stand slide. That runs on a grid over the world, coarse first and then finer, a step a call.
+/// Then any tile can be made from it on its own, with gullies, hills, rock and river beds added:
+/// each sample follows from its place alone, so tiles meet without seams whatever the order.
+namespace artery.terrain
+
+@derive(Copy) pub struct CountrySpec {
+    pub shape: Shape
+    pub seed: u64
+    /// Metres of the highest mountains, about.
+    pub peaks: f32 = 640.0
+    /// How much of the world is land, from 0 to 1.
+    pub land: f32 = 0.8
+    /// How steep loose ground stands, in metres of rise for each across.
+    pub steepest: f32 = 0.85
+    /// How deep gullies cut into slopes, 0 for none.
+    pub gullies: f32 = 1.0
+    /// How much rock shows as steps, 0 for none.
+    pub terraces: f32 = 0.6
+    /// Square metres of land whose rain makes a stream.
+    pub spring: f32 = 90000.0
+    /// Nodes along the grid that the lie of the land is worked out on, a power of two. Valleys
+    /// smaller than two of them are left to the gullies. Time goes with their square.
+    pub nodes: u32 = 512
+}
+
+/// Nodes along the grid of the first stage, unless all of it is smaller. Each stage has twice the
+/// nodes of the one before.
+const FIRST_NODES: u64 = 128
+/// Steps of the first stages. Later ones take as many as the last.
+const STAGE_STEPS: [u64; 4] = [90, 50, 36, 24]
+/// Levels that heights are sorted into to find where water runs.
+const STEPS: u64 = 8192
+const NIL: u32 = 0xFFFFFFFF
+
+pub struct Country {
+    pub spec: CountrySpec
+    /// What lies where. Change them before the first tile is made.
+    pub rules: Vec<LayerRule>
+    /// The streams and rivers, from their springs to the sea.
+    pub reaches: Vec<Reach>
+    priv blocks: Blocks
+    priv seed: u32
+    priv stage: u64
+    priv step: u64
+    priv nodes: u64
+    /// Metres above the sea.
+    priv heights: Vec<f32>
+    /// Square metres whose rain runs through a node.
+    priv drains: Vec<f32>
+    /// How much rougher than a plain the land is, 0 to 1.
+    priv rough: Vec<f32>
+    priv rise: Vec<f32>
+    priv soft: Vec<f32>
+    priv level: Vec<f32>
+    priv down: Vec<u32>
+    priv order: Vec<u32>
+    priv heads: Vec<u32>
+    priv nexts: Vec<u32>
+    priv drive: f32
+}
+
+pub fn Country.new(spec: CountrySpec) -> Country requires spec.nodes >= 32 && spec.nodes <= 4096 && spec.nodes & (spec.nodes - 1) == 0 {
+    let c = Country {
+        spec: spec, rules: natural_layers(), reaches: [], blocks: Blocks { starts: [], items: [] }, seed: ((spec.seed ^ spec.seed >> 32) & 0xFFFFFFFF).to_u32()
+        stage: 0, step: 0, nodes: 0, heights: [], drains: [], rough: [], rise: [], soft: [], level: [], down: [], order: [], heads: [], nexts: [], drive: 1.0
+    }
+    c.begin_stage()
+    c
+}
+
+/// Whether the lie of the land is done, and tiles can be made.
+pub fn Country.is_ready(c: Country) -> bool { c.stage == c.stages() }
+
+/// Nodes along the grid of a stage, and how many stages there are.
+fn Country.nodes_at(c: Country, stage: u64) -> u64 { std.num.min(c.spec.nodes.to_u64(), FIRST_NODES) << stage.to_u32() }
+fn Country.stages(c: Country) -> u64 {
+    let n: u64 = 1
+    while c.nodes_at(n - 1) < c.spec.nodes.to_u64() { n += 1 }
+    n
+}
+fn steps_of(stage: u64) -> u64 { STAGE_STEPS[std.num.min(stage, STAGE_STEPS.len() - 1)] }
+
+/// Shapes the land a little further, and says whether it is done. The last steps take longest,
+/// some 20 milliseconds each for 512 nodes.
+pub fn Country.work(mut c: Country) -> bool {
+    if c.is_ready() { return true }
+    c.run_water()
+    c.cut()
+    c.slide()
+    c.step += 1
+    if c.step < steps_of(c.stage) { return false }
+    c.step = 0
+    c.stage += 1
+    if c.is_ready() { c.finish() } else { c.begin_stage() }
+    c.is_ready()
+}
+
+/// Calls to `work` still to come.
+pub fn Country.steps_left(c: Country) -> u64 {
+    let left: u64 = 0
+    for i in c.stage..c.stages() { left += steps_of(i) }
+    left - (if c.is_ready() { 0u64 } else { c.step })
+}
+
+/// How far inland a place is: above 0 on land, and below in the sea.
+fn Country.inland(c: Country, x: f32, z: f32) -> f32 {
+    let size = c.spec.shape.size()
+    let warp = layered(x, z, size * 0.22, size * 0.05, 0.5, 3, c.seed + 11)
+    let warp2 = layered(z, x, size * 0.22, size * 0.05, 0.5, 3, c.seed + 12)
+    let (px, pz): (f32, f32) = (((x + warp.value) * 2.0 / size).abs(), ((z + warp2.value) * 2.0 / size).abs())
+    let far: f32 = (px * px + pz * pz).sqrt() * 0.92
+    let bays = layered(x, z, size * 0.32, 0.62, 0.5, 4, c.seed + 13).value
+    let edge: f32 = ((x * 2.0 / size).abs()).max((z * 2.0 / size).abs())
+    c.spec.land + 0.02 - far + bays - ease(0.78, 1.0, edge) * 1.2
+}
+
+/// Sets out the grid of a stage, from the one before if there was one.
+fn Country.begin_stage(mut c: Country) {
+    let (n, before) = (c.nodes_at(c.stage), c.nodes)
+    let size = c.spec.shape.size()
+    let old = std.mem.take(mut c.heights)
+    c.nodes = n
+    c.heights = Vec.filled(n * n, 0.0)
+    c.drains = Vec.filled(n * n, 0.0)
+    c.rise = Vec.filled(n * n, 0.0)
+    c.soft = Vec.filled(n * n, 0.0)
+    c.level = Vec.filled(n * n, 0.0)
+    c.down = Vec.filled(n * n, 0)
+    c.nexts = Vec.filled(n * n, 0)
+    c.heads = Vec.filled(STEPS, NIL)
+    let apart: f32 = size / n.to_f32()
+    for j in 0..n {
+        for i in 0..n {
+            let (x, z): (f32, f32) = ((i.to_f32() + 0.5) * apart - size * 0.5, (j.to_f32() + 0.5) * apart - size * 0.5)
+            let at = j * n + i
+            let inland = c.inland(x, z)
+            if inland <= 0.0 {
+                c.rise[at] = -1.0
+                c.heights[at] = -1.5 - 70.0 * ease(0.0, 0.5, -inland)
+                continue
+            }
+            // Mountains stand along bent belts, away from most of the coast.
+            let bend = layered(x, z, size * 0.4, size * 0.12, 0.5, 2, c.seed + 21)
+            let belt = crests(x + bend.value, z - bend.value, size * 0.62, 1.0, 1, c.seed + 22)
+            let mass: f32 = ease(0.22, 0.66, inland + layered(x, z, size * 0.25, 0.35, 0.5, 3, c.seed + 23).value) * ease(0.35, 0.95, belt)
+            let hills: f32 = ease(-0.2, 0.7, layered(x, z, size * 0.15, 1.0, 0.5, 3, c.seed + 24).value)
+            c.rise[at] = ease(0.0, 0.2, inland) * (0.045 + 0.10 * hills) + mass * (0.6 + 0.4 * hills)
+            c.soft[at] = (layered(x, z, size * 0.06, 1.6, 0.6, 3, c.seed + 25).value).exp()
+            c.heights[at] = if before == 0 { 2.0 + 60.0 * c.rise[at] + 6.0 * share_of(scramble(i.to_u32(), j.to_u32(), c.seed)) } else {
+                // The grid before had a node amid each four of this.
+                let (u, v): (f32, f32) = ((i.to_f32() + 0.5) * 0.5 - 0.5, (j.to_f32() + 0.5) * 0.5 - 0.5)
+                (between_nodes(old, before, u, v) + 0.02 * apart * (share_of(scramble(i.to_u32(), j.to_u32(), c.seed + 26)) - 0.5)).max(0.1)
+            }
+        }
+    }
+}
+
+/// A grid's value between four nodes, held at its sides.
+@inline pub fn between_nodes(grid: [f32], n: u64, u: f32, v: f32) -> f32 {
+    let most: f32 = (n - 1).to_f32()
+    let (u, v): (f32, f32) = (u.max(0.0).min(most), v.max(0.0).min(most))
+    let (i, j) = (std.num.min(u.to_u32().to_u64(), n - 2), std.num.min(v.to_u32().to_u64(), n - 2))
+    let (s, t): (f32, f32) = (u - i.to_f32(), v - j.to_f32())
+    let at = j * n + i
+    mix(mix(grid[at], grid[at + 1], s), mix(grid[at + n], grid[at + n + 1], s), t)
+}
+
+/// Finds where the water of each node runs, and the order from the sea upwards.
+///
+/// The sea spreads inland over the lowest ground first, so each node is reached from where its
+/// water can leave, also out of a hollow. Sorting heights into steps makes that take a time in
+/// proportion to the nodes (after Barnes' priority flood).
+fn Country.run_water(mut c: Country) {
+    let n = c.nodes
+    let top: f32 = 1.0
+    for h in c.heights { top = top.max(h) }
+    let fine: f32 = (STEPS - 1).to_f32() / (top + 1.0)
+    let (heads, nexts, level, down, order) = (std.mem.take(mut c.heads), std.mem.take(mut c.nexts), std.mem.take(mut c.level), std.mem.take(mut c.down), std.mem.take(mut c.order))
+    order.clear()
+    for h in mut heads { h = NIL }
+    // Not yet reached, reached, and done, as levels below, above and by `down`.
+    for i in 0..n * n {
+        down[i] = NIL
+        level[i] = -9999.0
+        if c.rise[i] < 0.0 {
+            level[i] = c.heights[i]
+            nexts[i] = heads[0]
+            heads[0] = i.to_u32()
+        }
+    }
+    let around: [(i64, i64, f32); 8] = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 0.7071), (1, -1, 0.7071), (-1, 1, 0.7071), (1, 1, 0.7071)]
+    let step: u64 = 0
+    let side = n.to_i64()
+    while step < STEPS {
+        let here = heads[step]
+        if here == NIL {
+            step += 1
+            continue
+        }
+        let i = here.to_u64()
+        heads[step] = nexts[i]
+        order.push(here)
+        let (x, z) = ((i % n).to_i64(), (i / n).to_i64())
+        let (best, lowest, to): (f32, f32, u32) = (0.0, 99999.0, here)
+        for k in 0..8u64 {
+            let (dx, dz, near) = around[k]
+            let (nx, nz) = (x + dx, z + dz)
+            if nx < 0 || nz < 0 || nx >= side || nz >= side { continue }
+            let j = (nz * side + nx).to_u64()
+            if level[j] < -9000.0 {
+                level[j] = c.heights[j].max(level[i])
+                let s = (level[j].max(0.0) * fine).to_u32().to_u64()
+                nexts[j] = heads[s]
+                heads[s] = j.to_u32()
+            } else if down[j] != NIL && c.rise[i] >= 0.0 {
+                // Steepest, but for a whim of the ground that keeps rivers off the grid's lines.
+                let whim: f32 = 0.55 + 0.9 * share_of(scramble(here, k.to_u32(), c.seed + 31))
+                let fall: f32 = (level[i] - level[j]) * near * whim
+                if fall > best || best == 0.0 && level[j] < lowest {
+                    best = best.max(fall)
+                    lowest = level[j]
+                    to = j.to_u32()
+                }
+            }
+        }
+        down[i] = to
+    }
+    c.heads = move heads
+    c.nexts = move nexts
+    c.level = move level
+    c.down = move down
+    c.order = move order
+    let apart: f32 = c.spec.shape.size() / n.to_f32()
+    for d in mut c.drains { d = apart * apart }
+    for k in 0..c.order.len() {
+        let i = c.order[c.order.len() - 1 - k].to_u64()
+        let to = c.down[i].to_u64()
+        if to != i { c.drains[to] += c.drains[i] }
+    }
+}
+
+/// Lets the ground rise and the water cut into it, from the sea upwards.
+fn Country.cut(mut c: Country) {
+    let n = c.nodes
+    let apart: f32 = c.spec.shape.size() / n.to_f32()
+    let top: f32 = 1.0
+    for i in c.order {
+        let at = i.to_u64()
+        let rise = c.rise[at]
+        if rise < 0.0 { continue }
+        let to = c.down[at].to_u64()
+        let straight = to + 1 == at || at + 1 == to || to + n == at || at + n == to
+        let far: f32 = if straight { apart } else { apart * 1.4142 }
+        let bite: f32 = 0.55 * c.soft[at] * c.drains[at].sqrt() / far
+        let base: f32 = c.heights[to].max(0.0)
+        let h: f32 = (c.heights[at] + c.drive * rise + bite * base) / (1.0 + bite)
+        // What washes down fills hollows to the brim.
+        c.heights[at] = h.max(base + 0.002 * far)
+        top = top.max(h)
+    }
+    c.drive = c.drive * (c.spec.peaks / top).max(0.25).min(4.0).pow(0.35)
+}
+
+/// Lets slopes too steep to stand slide, and smooths soft ground a little.
+fn Country.slide(mut c: Country) {
+    let n = c.nodes
+    let apart: f32 = c.spec.shape.size() / n.to_f32()
+    let moved = std.mem.take(mut c.level)
+    for round in 0..4 {
+        for m in mut moved { m = 0.0 }
+        for j in 1..n - 1 {
+            for i in 1..n - 1 {
+                let at = j * n + i
+                if c.rise[at] < 0.0 { continue }
+                // Hard rock stands steeper.
+                let stands: f32 = c.spec.steepest * (1.35 - 0.35 * c.soft[at]).max(0.6).min(1.3)
+                let here = c.heights[at]
+                for to in [at + 1, at + n, at + n + 1, at + n - 1] {
+                    let far: f32 = if to == at + 1 || to == at + n { apart } else { apart * 1.4142 }
+                    let fall: f32 = here - c.heights[to]
+                    let over: f32 = (fall.abs() - stands * far).max(0.0) * 0.055 + fall.abs() * 0.004
+                    let part: f32 = if fall > 0.0 { over } else { -over }
+                    moved[at] -= part
+                    if c.rise[to] >= 0.0 { moved[to] += part }
+                }
+            }
+        }
+        for i in 0..n * n { c.heights[i] += moved[i] }
+    }
+    c.level = move moved
+}
+
+/// Works out what tiles are made from, once the land is shaped.
+fn Country.finish(mut c: Country) {
+    c.run_water()
+    let n = c.nodes
+    let apart: f32 = c.spec.shape.size() / n.to_f32()
+    c.rough = Vec.filled(n * n, 0.0)
+    for j in 1..n - 1 {
+        for i in 1..n - 1 {
+            let at = j * n + i
+            let (dx, dz): (f32, f32) = ((c.heights[at + 1] - c.heights[at - 1]) / (2.0 * apart), (c.heights[at + n] - c.heights[at - n]) / (2.0 * apart))
+            c.rough[at] = ease(0.08, 0.55, (dx * dx + dz * dz).sqrt())
+        }
+    }
+    for _ in 0..3 { smooth(mut c.rough, n) }
+    c.trace_rivers()
+    c.rise = []
+    c.soft = []
+    c.level = []
+    c.heads = []
+    c.nexts = []
+}
+
+fn smooth(mut grid: Vec<f32>, n: u64) {
+    let old = grid.clone()
+    for j in 1..n - 1 {
+        for i in 1..n - 1 {
+            let at = j * n + i
+            grid[at] = 0.25 * old[at] + 0.125 * (old[at - 1] + old[at + 1] + old[at - n] + old[at + n])
+                + 0.0625 * (old[at - n - 1] + old[at - n + 1] + old[at + n - 1] + old[at + n + 1])
+        }
+    }
+}

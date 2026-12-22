@@ -1,0 +1,100 @@
+/// Noise for making ground: the same for a seed and a place on every machine, and with slopes, so
+/// that ground can follow its own lie.
+namespace artery.terrain
+
+/// A value and how it changes along X and Z.
+@derive(Copy) pub struct Sloped { pub value: f32, pub dx: f32, pub dz: f32 }
+
+@overflow(wrap) @inline
+pub fn scramble(x: u32, z: u32, seed: u32) -> u32 {
+    let h = seed ^ x * 0x27D4EB2D ^ z * 0x9E3779B1
+    h = (h ^ h >> 15) * 0x2C1B3C6D
+    h = (h ^ h >> 12) * 0x297A2D39
+    h ^ h >> 15
+}
+
+/// The bits of a hash as 0 up to 1.
+@inline pub fn share_of(h: u32) -> f32 { std.f32.from_bits(h >> 9 | 0x3F800000) - 1.0 }
+@inline fn low_share(h: u32) -> f32 { std.f32.from_bits((h & 0xFFFF) << 7 | 0x3F800000) - 1.0 }
+@inline fn high_share(h: u32) -> f32 { std.f32.from_bits((h >> 16) << 7 | 0x3F800000) - 1.0 }
+
+/// Lattice lines are counted from here, so that they are never negative.
+const LATTICE: f32 = 1048576.0
+
+/// Smooth noise with a bump about every unit, from -1 to 1 and mostly within half of that.
+@inline
+pub fn noise(x: f32, z: f32, seed: u32) -> Sloped {
+    let (fx, fz) = (x.floor(), z.floor())
+    let (u, v): (f32, f32) = (x - fx, z - fz)
+    let (ix, iz) = ((fx + LATTICE).to_u32(), (fz + LATTICE).to_u32())
+    let (a, b, c, d) = (scramble(ix, iz, seed), scramble(ix + 1, iz, seed), scramble(ix, iz + 1, seed), scramble(ix + 1, iz + 1, seed))
+    let (ax, az): (f32, f32) = (low_share(a) * 2.0 - 1.0, high_share(a) * 2.0 - 1.0)
+    let (bx, bz): (f32, f32) = (low_share(b) * 2.0 - 1.0, high_share(b) * 2.0 - 1.0)
+    let (cx, cz): (f32, f32) = (low_share(c) * 2.0 - 1.0, high_share(c) * 2.0 - 1.0)
+    let (ex, ez): (f32, f32) = (low_share(d) * 2.0 - 1.0, high_share(d) * 2.0 - 1.0)
+    let va: f32 = ax * u + az * v
+    let vb: f32 = bx * (u - 1.0) + bz * v
+    let vc: f32 = cx * u + cz * (v - 1.0)
+    let vd: f32 = ex * (u - 1.0) + ez * (v - 1.0)
+    let (su, sv): (f32, f32) = (u * u * u * (u * (u * 6.0 - 15.0) + 10.0), v * v * v * (v * (v * 6.0 - 15.0) + 10.0))
+    let (du, dv): (f32, f32) = (30.0 * u * u * (u - 1.0) * (u - 1.0), 30.0 * v * v * (v - 1.0) * (v - 1.0))
+    let k: f32 = va - vb - vc + vd
+    Sloped {
+        value: va + su * (vb - va) + sv * (vc - va) + su * sv * k
+        dx: ax + su * (bx - ax) + sv * (cx - ax) + su * sv * (ax - bx - cx + ex) + du * (vb - va + sv * k)
+        dz: az + su * (bz - az) + sv * (cz - az) + su * sv * (az - bz - cz + ez) + dv * (vc - va + su * k)
+    }
+}
+
+/// Noise of a size in metres, in metres.
+@inline
+pub fn bumps(x: f32, z: f32, size: f32, height: f32, seed: u32) -> Sloped {
+    let f: f32 = 1.0 / size
+    let n = noise(x * f, z * f, seed)
+    Sloped { value: n.value * height, dx: n.dx * height * f, dz: n.dz * height * f }
+}
+
+/// Layers of noise, each half the size and `keep` the height of the one before. Its slopes turn
+/// it from layer to layer, which hides the lattice.
+pub fn layered(x: f32, z: f32, size: f32, height: f32, keep: f32, layers: u32, seed: u32) -> Sloped {
+    let out = Sloped { value: 0.0, dx: 0.0, dz: 0.0 }
+    let (s, h) = (size, height)
+    let (px, pz) = (x, z)
+    // Each layer is turned by the angle of a 3-4-5 triangle against the one before.
+    let (c, d): (f32, f32) = (1.0, 0.0)
+    for i in 0..layers {
+        let n = bumps(px, pz, s, h, seed + i * 7919)
+        out.value += n.value
+        out.dx += n.dx * c + n.dz * d
+        out.dz += n.dz * c - n.dx * d
+        let (tx, tz): (f32, f32) = (px * 0.8 - pz * 0.6, px * 0.6 + pz * 0.8)
+        px = tx
+        pz = tz
+        let (nc, nd): (f32, f32) = (c * 0.8 - d * 0.6, c * 0.6 + d * 0.8)
+        c = nc
+        d = nd
+        s = s * 0.5
+        h = h * keep
+    }
+    out
+}
+
+/// Sharp crests between round hollows, from 0 to `height`.
+pub fn crests(x: f32, z: f32, size: f32, height: f32, layers: u32, seed: u32) -> f32 {
+    let (sum, weight, s, h, total): (f32, f32, f32, f32, f32) = (0.0, 1.0, size, 1.0, 0.0)
+    let (px, pz) = (x, z)
+    for i in 0..layers {
+        let n: f32 = 1.0 - (noise(px / s, pz / s, seed + i * 6151).value * 1.6).abs().min(1.0)
+        let crest: f32 = n * n * weight
+        sum += crest * h
+        total += h
+        // Crests carry smaller crests, and hollows stay smooth.
+        weight = (crest * 1.6).min(1.0)
+        let (tx, tz): (f32, f32) = (px * 0.8 - pz * 0.6, px * 0.6 + pz * 0.8)
+        px = tx
+        pz = tz
+        s = s * 0.5
+        h = h * 0.5
+    }
+    height * sum / total
+}

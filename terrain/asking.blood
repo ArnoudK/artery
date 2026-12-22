@@ -1,0 +1,204 @@
+/// What the ground is like at a place.
+///
+/// These answer from tiles of level 0 alone, which are what is drawn right before the eye, down to
+/// the way squares are cut into triangles: from the corner with the low X and Z to the one with
+/// the high. Where level 0 is not loaded there is no answer, so that nothing in a world depends on
+/// who has looked where.
+namespace artery.terrain
+
+@derive(Copy) pub struct Spot {
+    pub height: f32
+    /// Of the triangle there.
+    pub normal: math.Vec3
+    /// The layer with the largest share.
+    pub layer: u32
+    /// 0 to 1.
+    pub wet: f32
+    /// Whether there is a hole instead of ground.
+    pub hole: bool
+}
+
+@derive(Copy) pub struct Hit { pub at: math.Vec3, pub normal: math.Vec3, pub distance: f32 }
+
+/// Heights as a plain grid, for physics. `heights` holds `rows` rows of `columns` along X, the
+/// first at `x`, `z`. `holes` holds, for each cell but in the same way with one less of both,
+/// whether it is open.
+pub struct Grid { pub x: f32, pub z: f32, pub columns: u32, pub rows: u32, pub spacing: f32, pub heights: Vec<f32>, pub holes: Vec<bool> }
+
+/// The tile, sample and place in its cell of a point.
+fn Ground.find(g: Ground, x: f32, z: f32) -> Option<(u64, u64, f32, f32)> {
+    let (u, v) = (g.shape.cell(x), g.shape.cell(z))
+    let most: f32 = g.shape.across().to_f32()
+    if !(u >= 0.0 && v >= 0.0 && u < most && v < most) { return .None }
+    let (i, j) = (u.to_u32(), v.to_u32())
+    let cells = CELLS.to_u32()
+    let at = g.place_of(Key { level: 0, x: i / cells, z: j / cells })?
+    .Some((at, ((j % cells).to_u64() + BEFORE) * ACROSS + (i % cells).to_u64() + BEFORE, u - i.to_f32(), v - j.to_f32()))
+}
+
+/// The height of a cell's triangles at a place in it.
+@inline pub fn on_triangle(a: f32, b: f32, c: f32, d: f32, s: f32, t: f32) -> f32 {
+    if s > t { a + s * (b - a) + t * (d - b) } else { a + t * (c - a) + s * (d - c) }
+}
+
+pub fn Ground.height(g: Ground, x: f32, z: f32) -> Option<f32> {
+    let (at, i, s, t) = g.find(x, z)?
+    let h = g.held[at].tile.heights.view_of()
+    .Some(on_triangle(h[i], h[i + 1], h[i + ACROSS], h[i + ACROSS + 1], s, t))
+}
+
+/// The height from the finest tile that is loaded, for whatever only looks.
+pub fn Ground.about(g: Ground, x: f32, z: f32) -> Option<f32> {
+    let at = g.finest(x, z)?
+    let (key, h) = (g.held[at].key, g.held[at].tile.heights.view_of())
+    let (first_x, first_z) = key.first()
+    let step: f32 = doubled(1, key.level).to_f32()
+    let (u, v): (f32, f32) = ((g.shape.cell(x) - first_x.to_f32()) / step, (g.shape.cell(z) - first_z.to_f32()) / step)
+    let (i, j) = (u.to_u32().to_u64(), v.to_u32().to_u64())
+    let k = (j + BEFORE) * ACROSS + i + BEFORE
+    .Some(on_triangle(h[k], h[k + 1], h[k + ACROSS], h[k + ACROSS + 1], u - i.to_f32(), v - j.to_f32()))
+}
+
+fn normal_of(a: f32, b: f32, c: f32, d: f32, upper: bool, spacing: f32) -> math.Vec3 {
+    let (dx, dz): (f32, f32) = if upper { (b - a, d - b) } else { (d - c, c - a) }
+    math.Vec3.new(-dx, spacing, -dz).normalize_or_zero()
+}
+
+pub fn Ground.spot(g: Ground, x: f32, z: f32) -> Option<Spot> {
+    let (at, i, s, t) = g.find(x, z)?
+    let tile: view Tile = g.held[at].tile
+    let h = tile.heights.view_of()
+    let (a, b, c, d) = (h[i], h[i + 1], h[i + ACROSS], h[i + ACROSS + 1])
+    let near = i + (if s > 0.5 { 1u64 } else { 0u64 }) + (if t > 0.5 { ACROSS } else { 0u64 })
+    let (layer, most) = (0u32, 0u32)
+    for l in 0..LAYERS {
+        let share = tile.share(near, l)
+        if share > most {
+            most = share
+            layer = l.to_u32()
+        }
+    }
+    .Some(Spot {
+        height: on_triangle(a, b, c, d, s, t), normal: normal_of(a, b, c, d, s > t, g.shape.spacing), layer: layer
+        wet: tile.paint[near * PAINT + 7].to_f32() / 255.0, hole: is_hole(a)
+    })
+}
+
+/// What rules see at a place.
+pub fn Ground.masks(g: Ground, x: f32, z: f32) -> Option<Masks> {
+    let (at, i, _, _) = g.find(x, z)?
+    let tile: view Tile = g.held[at].tile
+    .Some(masks_at(tile.heights, i, i % ACROSS, i / ACROSS, g.shape.spacing, curve_step(g.shape.spacing), tile.paint[i * PAINT + 7].to_f32() / 255.0))
+}
+
+/// The heights of `columns` by `rows` samples from the one at or before `x`, `z`, or nothing where
+/// not all of them are loaded.
+pub fn Ground.grid(g: Ground, x: f32, z: f32, columns: u32, rows: u32) -> Option<Grid> requires columns > 1 && rows > 1 {
+    let (u, v) = (g.shape.cell(x).floor(), g.shape.cell(z).floor())
+    let most: f32 = g.shape.across().to_f32()
+    if u < 0.0 || v < 0.0 || u + columns.to_f32() - 1.0 > most || v + rows.to_f32() - 1.0 > most { return .None }
+    let (i, j) = (u.to_u32().to_i64(), v.to_u32().to_i64())
+    let out = Grid { x: g.shape.at(i), z: g.shape.at(j), columns: columns, rows: rows, spacing: g.shape.spacing, heights: [], holes: [] }
+    for row in 0..rows.to_i64() {
+        for column in 0..columns.to_i64() {
+            let h = g.sample(i + column, j + row)?
+            out.heights.push(h)
+            if row + 1 < rows.to_i64() && column + 1 < columns.to_i64() { out.holes.push(is_hole(h)) }
+        }
+    }
+    .Some(out)
+}
+
+/// The height of a sample of level 0, counted from the world's low corner.
+pub fn Ground.sample(g: Ground, i: i64, j: i64) -> Option<f32> {
+    let (cells, across) = (CELLS.to_i64(), g.shape.across())
+    if i < 0 || j < 0 || i > across || j > across { return .None }
+    // The last samples of the world belong to the tiles before them.
+    let (kx, kz) = (std.num.min(i / cells, across / cells - 1), std.num.min(j / cells, across / cells - 1))
+    let at = g.place_of(Key { level: 0, x: kx.to_u32(), z: kz.to_u32() })?
+    .Some(g.held[at].tile.heights[((j - kz * cells).to_u64() + BEFORE) * ACROSS + (i - kx * cells).to_u64() + BEFORE])
+}
+
+/// The first place where a ray meets the ground from above or below within `reach` metres. It sees
+/// loaded ground of level 0, and passes through holes.
+pub fn Ground.ray(g: Ground, from: math.Vec3, toward: math.Vec3, reach: f32) -> Option<Hit> {
+    let dir = toward.normalize_or_zero()
+    if dir.length() < 0.5 || !(reach > 0.0) { return .None }
+    let s = g.shape
+    let most: f32 = s.across().to_f32()
+    // Along the grid, one unit a cell.
+    let (ox, oz): (f32, f32) = (s.cell(from.x), s.cell(from.z))
+    let (dx, dz): (f32, f32) = (dir.x / s.spacing, dir.z / s.spacing)
+    let (start, end) = clip(ox, dx, 0.0, most, 0.0, reach)
+    let (start, end) = clip(oz, dz, 0.0, most, start, end)
+    if start > end { return .None }
+    let size: f32 = BLOCK.to_f32()
+    let t = start
+    while t <= end {
+        // The block a hair further on.
+        let ahead: f32 = t + 0.0005 * s.spacing + t * 0.000001
+        let (bx, bz): (f32, f32) = (((ox + dx * ahead) / size).floor(), ((oz + dz * ahead) / size).floor())
+        if bx < 0.0 || bz < 0.0 || bx * size >= most || bz * size >= most { return .None }
+        let (_, out) = clip(ox, dx, bx * size, (bx + 1.0) * size, t, end + 1.0)
+        let (_, out) = clip(oz, dz, bz * size, (bz + 1.0) * size, t, out)
+        let leave: f32 = out.max(ahead)
+        let (ix, iz) = (bx.to_u32(), bz.to_u32())
+        let across = BLOCKS_ACROSS.to_u32()
+        if g.place_of(Key { level: 0, x: ix / across, z: iz / across }) is .Some(at) {
+            let (low, high) = g.held[at].blocks[(iz % across).to_u64() * BLOCKS_ACROSS + (ix % across).to_u64()]
+            let (y0, y1): (f32, f32) = (from.y + dir.y * t, from.y + dir.y * leave.min(end))
+            if y0.min(y1) <= high + 0.001 && y0.max(y1) >= low - 0.001 {
+                if g.ray_in_block(at, from, dir, ox, oz, dx, dz, t, leave.min(end)) is .Some(hit) { return .Some(hit) }
+            }
+        }
+        t = leave
+    }
+    .None
+}
+
+/// The part of `start` to `end` in which `o + d * t` lies from `low` to `high`.
+@inline fn clip(o: f32, d: f32, low: f32, high: f32, start: f32, end: f32) -> (f32, f32) {
+    if d.abs() < 0.000000001 { return if o >= low && o <= high { (start, end) } else { (1.0, 0.0) } }
+    let (a, b): (f32, f32) = ((low - o) / d, (high - o) / d)
+    (start.max(a.min(b)), end.min(a.max(b)))
+}
+
+/// Walks the cells of a block from one to the next.
+fn Ground.ray_in_block(g: Ground, tile: u64, from: math.Vec3, dir: math.Vec3, ox: f32, oz: f32, dx: f32, dz: f32, start: f32, end: f32) -> Option<Hit> {
+    let (key, h, spacing) = (g.held[tile].key, g.held[tile].tile.heights.view_of(), g.shape.spacing)
+    let (fx, fz) = key.first()
+    let t = start
+    while t < end {
+        let ahead: f32 = t + 0.0002 * spacing + t * 0.0000005
+        let (cx, cz): (f32, f32) = ((ox + dx * ahead).floor(), (oz + dz * ahead).floor())
+        let (_, out) = clip(ox, dx, cx, cx + 1.0, t, end + 1.0)
+        let (_, out) = clip(oz, dz, cz, cz + 1.0, t, out)
+        let leave: f32 = out.max(ahead)
+        let (i, j) = (cx.to_i32().to_i64() - fx + BEFORE.to_i64(), cz.to_i32().to_i64() - fz + BEFORE.to_i64())
+        // Rounding may put the first or last step a cell outside, which a tile still has.
+        if i >= 0 && j >= 0 && i + 1 < ACROSS.to_i64() && j + 1 < ACROSS.to_i64() {
+            let k = (j * ACROSS.to_i64() + i).to_u64()
+            if !is_hole(h[k]) {
+                let best: Option<Hit> = .None
+                let (a, b, c, d) = (h[k], h[k + 1], h[k + ACROSS], h[k + ACROSS + 1])
+                for upper in [true, false] {
+                    // Each triangle is a plane over the cell: the ray's height above it falls to 0.
+                    let (px, pz): (f32, f32) = if upper { (b - a, d - b) } else { (d - c, c - a) }
+                    let over: f32 = from.y - (a + (ox - cx) * px + (oz - cz) * pz)
+                    let fall: f32 = dir.y - dx * px - dz * pz
+                    if fall.abs() < 0.000000001 { continue }
+                    let hit: f32 = -over / fall
+                    if hit < t - 0.001 * spacing || hit > leave + 0.001 * spacing || hit < 0.0 || hit > end { continue }
+                    let (u, v): (f32, f32) = (ox + dx * hit - cx, oz + dz * hit - cz)
+                    if (u > v) != upper && (u - v).abs() > 0.001 { continue }
+                    let n = normal_of(a, b, c, d, upper, spacing)
+                    if best is .Some(b) && b.distance <= hit { continue }
+                    best = .Some(Hit { at: from.add(dir.scale(hit)), normal: if dir.dot(n) > 0.0 { n.neg() } else { n }, distance: hit })
+                }
+                if best is .Some(_) { return best }
+            }
+        }
+        t = leave
+    }
+    .None
+}

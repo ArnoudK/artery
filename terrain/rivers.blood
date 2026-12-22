@@ -1,0 +1,115 @@
+/// Streams and rivers as lines, and the beds and valley floors they leave in the ground.
+namespace artery.terrain
+
+/// A piece of a river, from where water comes to where it goes. Levels are those of the water.
+@derive(Copy) pub struct Reach {
+    pub from: math.Vec2
+    pub to: math.Vec2
+    pub from_level: f32
+    pub to_level: f32
+    /// Half the water's width at each end.
+    pub from_half: f32
+    pub to_half: f32
+}
+
+/// The reaches near each square of the world, as lists one after another.
+struct Blocks { starts: Vec<u32>, items: Vec<u32> }
+
+const BLOCKS: u64 = 128
+/// Metres from a river within which it shapes the ground.
+const VALLEY: f32 = 90.0
+
+fn half_width(drains: f32) -> f32 { 0.0022 * drains.max(0.0).sqrt() + 0.35 }
+
+/// Draws the rivers through the nodes that enough land drains through.
+fn Country.trace_rivers(mut c: Country) {
+    let n = c.nodes
+    let (size, spring) = (c.spec.shape.size(), c.spec.spring)
+    let apart: f32 = size / n.to_f32()
+    let at: Vec<math.Vec2> = Vec.filled(n * n, math.Vec2.ZERO)
+    let level: Vec<f32> = c.heights.clone()
+    // The larger of the waters that come together at a node.
+    let up: Vec<u32> = Vec.filled(n * n, NIL)
+    for i in 0..n * n {
+        at[i] = math.Vec2.new(((i % n).to_f32() + 0.5) * apart - size * 0.5, ((i / n).to_f32() + 0.5) * apart - size * 0.5)
+        let to = c.down[i].to_u64()
+        if c.drains[i] < spring || to == i { continue }
+        if up[to] == NIL || c.drains[i] > c.drains[up[to].to_u64()] { up[to] = i.to_u32() }
+    }
+    for _ in 0..4 {
+        let (old_at, old_level) = (at.clone(), level.clone())
+        for i in 0..n * n {
+            let to = c.down[i].to_u64()
+            if c.drains[i] < spring || c.rise[i] < 0.0 || up[i] == NIL { continue }
+            let from = up[i].to_u64()
+            at[i] = old_at[i].scale(0.5).add(old_at[from].add(old_at[to]).scale(0.25))
+            level[i] = 0.5 * old_level[i] + 0.25 * (old_level[from] + old_level[to].max(-0.3))
+        }
+    }
+    // Water never runs up, and ends a little below the sea.
+    for k in c.order {
+        let i = k.to_u64()
+        level[i] = if c.rise[i] < 0.0 { -0.3 } else { level[i].max(level[c.down[i].to_u64()]) }
+    }
+    c.reaches = []
+    for i in 0..n * n {
+        let to = c.down[i].to_u64()
+        if c.drains[i] < spring || c.rise[i] < 0.0 || to == i { continue }
+        // Springs start narrow.
+        let first: f32 = if up[i] == NIL { 0.2 } else { half_width(c.drains[i]) }
+        c.reaches.push(Reach {
+            from: at[i], to: at[to], from_level: level[i], to_level: level[to], from_half: first, to_half: half_width(c.drains[to].min(c.drains[i] * 2.0))
+        })
+    }
+    let lists: Vec<Vec<u32>> = []
+    for _ in 0..BLOCKS * BLOCKS { lists.push([]) }
+    for k in 0..c.reaches.len() {
+        let r = c.reaches[k]
+        let (low, high) = (r.from.min(r.to), r.from.max(r.to))
+        for bz in block_of(low.y - VALLEY, size)..block_of(high.y + VALLEY, size) + 1 {
+            for bx in block_of(low.x - VALLEY, size)..block_of(high.x + VALLEY, size) + 1 { lists[bz * BLOCKS + bx].push(k.to_u32()) }
+        }
+    }
+    c.blocks.starts = [0]
+    c.blocks.items = []
+    for l in lists {
+        for k in l { c.blocks.items.push(k) }
+        c.blocks.starts.push(c.blocks.items.len().to_u32())
+    }
+}
+
+@inline fn block_of(v: f32, size: f32) -> u64 { ((v / size + 0.5) * BLOCKS.to_f32()).max(0.0).min((BLOCKS - 1).to_f32()).to_u32().to_u64() }
+
+/// The ground at a place that was at `height`, once rivers have run there, and how wet it is.
+fn Country.carve(c: Country, x: f32, z: f32, height: f32) -> (f32, f32) {
+    let size = c.spec.shape.size()
+    let b = block_of(z, size) * BLOCKS + block_of(x, size)
+    let (above, below, bed, wet): (f32, f32, f32, f32) = (99999.0, -99999.0, 99999.0, 0.0)
+    for k in c.blocks.starts[b].to_u64()..c.blocks.starts[b + 1].to_u64() {
+        let r = c.reaches[c.blocks.items[k].to_u64()]
+        let (ex, ez): (f32, f32) = (r.to.x - r.from.x, r.to.y - r.from.y)
+        let (px, pz): (f32, f32) = (x - r.from.x, z - r.from.y)
+        let t: f32 = ((px * ex + pz * ez) / (ex * ex + ez * ez).max(0.0001)).max(0.0).min(1.0)
+        let (ox, oz): (f32, f32) = (px - ex * t, pz - ez * t)
+        let d: f32 = (ox * ox + oz * oz).sqrt()
+        if d >= VALLEY { continue }
+        let (level, half): (f32, f32) = (mix(r.from_level, r.to_level, t), mix(r.from_half, r.to_half, t))
+        let out: f32 = (d - half).max(0.0)
+        // Great rivers have wide floors, and brooks run in notches.
+        let tight: f32 = out * 7.0 / (half * 1.2 + 0.5)
+        let fade: f32 = ease(VALLEY * 0.6, VALLEY, d)
+        above = above.min(level + 0.3 + 0.05 * tight + 0.0035 * tight * tight + 400.0 * fade * fade)
+        below = below.max(level + 0.3 - 0.45 * out)
+        if d < half {
+            let across: f32 = d / half
+            bed = bed.min(level + 0.3 - (0.5 + 0.42 * half) * (1.0 - across * across))
+        }
+        wet = wet.max(1.0 - ease(0.0, 5.0 + half * 1.5, out))
+    }
+    if above > 90000.0 { return (height, 0.0) }
+    // A soft lesser of two, so that valley sides have no crease.
+    let k: f32 = 5.0
+    let near: f32 = (0.5 + 0.5 * (above - height) / k).max(0.0).min(1.0)
+    let cut: f32 = mix(above, height, near) - k * near * (1.0 - near)
+    (cut.max(below).min(bed), wet)
+}

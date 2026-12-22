@@ -1,0 +1,239 @@
+/// Ground in files: tiles of its own compact kind, and height maps from elsewhere.
+///
+/// A tile's file holds its samples beyond its sides as well, so each stands alone. Heights are
+/// whole steps of `STEP` metres, written as how far each is off what its neighbours foretell, and
+/// packed with zlib. A tile of 256 metres of mountain takes some 90 KB.
+namespace artery.terrain
+
+@derive(Eq, Show) pub struct BadGround { pub what: str }
+
+/// Metres between the heights a file can hold, which span a little over 2 km.
+pub const STEP: f32 = 0.03125
+/// The lowest height a file can hold.
+pub const FLOOR: f32 = -512.0
+
+const MAGIC: [u8; 4] = [65, 71, 84, 49]
+
+/// A tile as a file. Heights are rounded to `STEP` and held within what a file can say.
+pub fn Tile.write(t: Tile) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(SAMPLES * (2 + PAINT) + SAMPLES / 8)
+    let steps: Vec<i32> = Vec.with_capacity(SAMPLES)
+    for h in t.heights { steps.push(((h - FLOOR) / STEP + 0.5).max(0.0).min(65535.0).to_i32()) }
+    let (low, high): (Vec<u8>, Vec<u8>) = (Vec.with_capacity(SAMPLES), Vec.with_capacity(SAMPLES))
+    for i in 0..SAMPLES {
+        let off = folded(steps[i] - foretold(steps, i))
+        low.push((off & 0xFF).to_u8())
+        high.push((off >> 8).to_u8())
+    }
+    // Alike bytes together pack best.
+    raw.append_move(move high)
+    raw.append_move(move low)
+    for i in 0..SAMPLES / 8 {
+        let bits: u32 = 0
+        for k in 0..8u64 { if is_hole(t.heights[i * 8 + k]) { bits = bits | 1 << k.to_u32() } }
+        raw.push(bits.to_u8())
+    }
+    for b in 0..PAINT { for i in 0..SAMPLES { raw.push(t.paint[i * PAINT + b]) } }
+    let out: Vec<u8> = []
+    for m in MAGIC { out.push(m) }
+    std.compress.deflate.deflate_zlib_into(raw, mut out)
+    out
+}
+
+/// What the samples before one along X and Z say it will be, if the ground went on as a plane.
+@inline fn foretold(steps: [i32], i: u64) -> i32 {
+    let (x, z) = (i % ACROSS, i / ACROSS)
+    if x == 0 && z == 0 { 0 } else if z == 0 { steps[i - 1] } else if x == 0 { steps[i - ACROSS] } else {
+        std.num.max(std.num.min(steps[i - 1] + steps[i - ACROSS] - steps[i - ACROSS - 1], 65535), 0)
+    }
+}
+
+/// Small numbers of either sign as small ones, within 16 bits, around which they wrap.
+@inline fn folded(off: i32) -> u32 {
+    let wrapped = ((off.to_i64() + 32768) & 0xFFFF) - 32768
+    (if wrapped >= 0 { wrapped * 2 } else { -wrapped * 2 - 1 }).to_u32()
+}
+
+@inline fn unfolded(v: u32) -> i32 { if v & 1 == 0 { (v / 2).to_i32() } else { -((v / 2).to_i32()) - 1 } }
+
+pub fn read_tile(file: [u8]) -> Tile fails { BadGround } {
+    let size = SAMPLES * (2 + PAINT) + SAMPLES / 8
+    if file.len < 4 || !file[0..4].eq(MAGIC) { fail BadGround { what: "is no tile of ground" } }
+    let raw = try { std.compress.deflate.inflate_zlib(file[4..file.len], std.compress.deflate.Options { max_out: size })? } catch {
+        _ => fail BadGround { what: "has a tile that does not unpack" }
+    }
+    if raw.len() != size { fail BadGround { what: "has a tile of the wrong size" } }
+    let steps: Vec<i32> = Vec.with_capacity(SAMPLES)
+    let t = Tile { heights: Vec.with_capacity(SAMPLES), paint: Vec.filled(SAMPLES * PAINT, 0) }
+    for i in 0..SAMPLES {
+        let v = foretold(steps, i) + unfolded(raw[i].to_u32() << 8 | raw[SAMPLES + i].to_u32())
+        steps.push((v.to_i64() & 0xFFFF).to_i32())
+        let h: f32 = steps[i].to_f32() * STEP + FLOOR
+        t.heights.push(if raw[SAMPLES * 2 + i / 8].to_u32() >> (i % 8).to_u32() & 1 != 0 { hollow(h) } else { solid(h) })
+    }
+    let from = SAMPLES * 2 + SAMPLES / 8
+    for b in 0..PAINT { for i in 0..SAMPLES { t.paint[i * PAINT + b] = raw[from + b * SAMPLES + i] } }
+    for i in 0..SAMPLES {
+        let all: u32 = 0
+        for b in 0..LAYERS - 1 { all += t.paint[i * PAINT + b].to_u32() }
+        if all > 255 { fail BadGround { what: "has a sample with more than all of its layers" } }
+    }
+    t
+}
+
+/// Where a tile's file lies in the folder of its ground.
+pub fn Key.file(k: Key) -> str { "${k.level}/${k.x}_${k.z}.ground" }
+
+/// Loads the tiles a ground misses from files, at most so many at a time.
+pub struct Files { priv folder: str, priv asked: Vec<(u32, Key)>, priv at_once: u64 }
+
+pub fn Files.new(folder: str, at_once: u64) -> Files requires at_once > 0 { Files { folder: folder.clone(), asked: [], at_once: at_once } }
+
+/// Call once a frame, after `Ground.tend`. Fails when a tile that must be there is not, or is broken.
+pub fn Files.work(mut f: Files, mut g: Ground, arrivals: [artery.app.Arrival], mut ask: artery.app.Requests) fails { BadGround } {
+    for a in arrivals {
+        let .Some(at) = f.asked.find_index { x => x.0 == a.request } else { continue }
+        let key = f.asked[at].1
+        f.asked.swap_remove(at) catch { std.NotFound => (a.request, key) }
+        let path = key.file()
+        let .Some(bytes) = a.bytes else { fail BadGround { what: "${f.folder}/$path is missing" } }
+        let tile = read_tile(bytes) catch { BadGround { what } => fail BadGround { what: "${f.folder}/$path $what" } }
+        // By now nobody may need it, nor its parent be there.
+        if key.level == g.shape.levels || g.place_of(key.parent()) is .Some(_) { g.give(key, move tile) }
+    }
+    for key in g.missing {
+        if f.asked.len() >= f.at_once { break }
+        if (f.asked.any { x => x.1 == key }) { continue }
+        f.asked.push((ask.read("${f.folder}/${key.file()}"), key))
+    }
+}
+
+/// Makes the tiles a ground misses from a country, so many rows at a time.
+pub struct Maker { priv making: Option<Making> }
+
+pub fn Maker.new() -> Maker { Maker { making: .None } }
+
+/// Call once a frame, after `Ground.tend`. A tile takes `ROWS` rows.
+pub fn Maker.work(mut m: Maker, c: Country, mut g: Ground, rows: u64) {
+    let left = rows
+    while left > 0 {
+        if m.making is .None {
+            // Tiles given since the last `tend` are no longer missing.
+            for key in g.missing {
+                if g.place_of(key) is .Some(_) { continue }
+                m.making = .Some(c.begin(key))
+                break
+            }
+        }
+        let .Some(making) = std.mem.replace(mut m.making, .None) else { return }
+        let making = move making
+        let now = std.num.min(left, ROWS)
+        left -= now
+        let key = making.key
+        if c.step(mut making, now) is .Some(tile) {
+            if key.level == g.shape.levels || g.place_of(key.parent()) is .Some(_) { g.give(key, move tile) }
+        } else {
+            m.making = .Some(move making)
+        }
+    }
+}
+
+/// Heights from a map of elsewhere, over a whole world, row by row from its low corner.
+pub struct HeightMap { pub width: u32, pub height: u32, pub heights: Vec<f32> }
+
+/// Reads raw 16-bit heights, little-endian, where 0 is `low` and 65535 `high`.
+pub fn read_raw(file: [u8], width: u32, height: u32, low: f32, high: f32) -> HeightMap fails { BadGround } requires width > 1 && height > 1 {
+    let n = width.to_u64() * height.to_u64()
+    if file.len != n * 2 { fail BadGround { what: "has ${file.len} bytes where $width by $height heights take ${n * 2}" } }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(mix(low, high, (file[i * 2].to_u32() | file[i * 2 + 1].to_u32() << 8).to_f32() / 65535.0)) }
+    HeightMap { width: width, height: height, heights: out }
+}
+
+/// Reads a grey PNG of 8 or 16 bits, where black is `low` and white `high`.
+pub fn read_png(file: [u8], low: f32, high: f32) -> HeightMap fails { BadGround } {
+    let mark = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    if file.len < 33 || !file[0..8].eq(mark) || !file[12..16].eq(b"IHDR") { fail BadGround { what: "is no PNG" } }
+    let (width, height, bits, color, laced) = (big(file, 16), big(file, 20), file[24].to_u32(), file[25], file[28])
+    if color != 0 || bits != 8 && bits != 16 || laced != 0 { fail BadGround { what: "is a PNG, but not a plain grey one of 8 or 16 bits" } }
+    if width < 2 || height < 2 || width > 16384 || height > 16384 { fail BadGround { what: "is a PNG of $width by $height, which is no size for a map" } }
+    let packed: Vec<u8> = []
+    let at: u64 = 33
+    while at + 12 <= file.len {
+        let len = big(file, at).to_u64()
+        if len > file.len - at - 12 { fail BadGround { what: "is a PNG that ends too soon" } }
+        if file[at + 4..at + 8].eq(b"IDAT") { for b in file[at + 8..at + 8 + len] { packed.push(b) } }
+        at += 12 + len
+    }
+    let (bytes, row) = ((bits / 8).to_u64(), (bits / 8).to_u64() * width.to_u64())
+    let size = (row + 1) * height.to_u64()
+    let raw = try { std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: size })? } catch {
+        _ => fail BadGround { what: "is a PNG that does not unpack" }
+    }
+    if raw.len() != size { fail BadGround { what: "is a PNG with too few rows" } }
+    let out: Vec<f32> = Vec.with_capacity(width.to_u64() * height.to_u64())
+    let most: f32 = if bits == 16 { 65535.0 } else { 255.0 }
+    for j in 0..height.to_u64() {
+        let start = j * (row + 1) + 1
+        let filter = raw[start - 1]
+        if filter > 4 { fail BadGround { what: "is a PNG with a row of an unknown filter" } }
+        for i in 0..row {
+            let k = start + i
+            let left: i32 = if i >= bytes { raw[k - bytes].to_i32() } else { 0 }
+            let up: i32 = if j > 0 { raw[k - row - 1].to_i32() } else { 0 }
+            let corner: i32 = if j > 0 && i >= bytes { raw[k - row - 1 - bytes].to_i32() } else { 0 }
+            let add: i32 = match filter { 0 => 0, 1 => left, 2 => up, 3 => (left + up) / 2, _ => paeth(left, up, corner) }
+            raw[k] = ((raw[k].to_i32() + add) % 256).to_u8()
+        }
+        for i in 0..width.to_u64() {
+            let k = start + i * bytes
+            let v = if bytes == 2 { raw[k].to_u32() << 8 | raw[k + 1].to_u32() } else { raw[k].to_u32() }
+            out.push(mix(low, high, v.to_f32() / most))
+        }
+    }
+    HeightMap { width: width, height: height, heights: out }
+}
+
+fn big(b: [u8], at: u64) -> u32 { b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32() }
+
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let (da, db, dc) = ((p - a).abs(), (p - b).abs(), (p - c).abs())
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+/// The height of the map at a place in a world it is stretched over, smooth between its points.
+pub fn HeightMap.at(m: HeightMap, s: Shape, x: f32, z: f32) -> f32 {
+    let (u, v): (f32, f32) = ((x / s.size() + 0.5) * (m.width - 1).to_f32(), (z / s.size() + 0.5) * (m.height - 1).to_f32())
+    let (u, v): (f32, f32) = (u.max(0.0).min((m.width - 1).to_f32()), v.max(0.0).min((m.height - 1).to_f32()))
+    let (i, j) = (std.num.min(u.to_u32(), m.width - 2).to_i64(), std.num.min(v.to_u32(), m.height - 2).to_i64())
+    let (s1, t1): (f32, f32) = (u - i.to_f32(), v - j.to_f32())
+    let rows = [0.0f32, 0.0, 0.0, 0.0]
+    for k in 0..4u64 {
+        let row = std.num.max(std.num.min(j + k.to_i64() - 1, m.height.to_i64() - 1), 0) * m.width.to_i64()
+        let p = [0.0f32, 0.0, 0.0, 0.0]
+        for n in 0..4u64 { p[n] = m.heights[(row + std.num.max(std.num.min(i + n.to_i64() - 1, m.width.to_i64() - 1), 0)).to_u64()] }
+        rows[k] = smooth_between(p, s1)
+    }
+    smooth_between(rows, t1)
+}
+
+/// The curve through four points a step apart, between the middle two.
+fn smooth_between(p: [f32; 4], t: f32) -> f32 {
+    p[1] + 0.5 * t * (p[2] - p[0] + t * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3] + t * (3.0 * (p[1] - p[2]) + p[3] - p[0])))
+}
+
+/// A tile of a world stretched under the map, painted by rules.
+pub fn HeightMap.tile(m: HeightMap, s: Shape, key: Key, rules: [LayerRule], seed: u32) -> Tile {
+    let (first_x, first_z) = key.first()
+    let apart: f32 = s.spacing * doubled(1, key.level).to_f32()
+    let t = Tile { heights: Vec.with_capacity(SAMPLES), paint: Vec.with_capacity(SAMPLES * PAINT) }
+    for j in 0..ACROSS { for i in 0..ACROSS { t.heights.push(solid(m.at(s, place(s, first_x, key.level, i), place(s, first_z, key.level, j)))) } }
+    for j in 0..ACROSS {
+        for i in 0..ACROSS {
+            let masks = masks_at(t.heights, j * ACROSS + i, i, j, apart, curve_step(apart), 0.0)
+            paint_by(rules, masks, place(s, first_x, key.level, i), place(s, first_z, key.level, j), seed, mut t.paint)
+        }
+    }
+    t
+}

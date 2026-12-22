@@ -1,0 +1,283 @@
+/// Changing the ground: brushes for editors and craters, and paths and pits that belong to it.
+///
+/// A brush reads and writes the samples of level 0 under it and hands the results to every coarser
+/// tile that has a sample at the same place. A path or a pit is a rule that any tile can follow on
+/// its own, so it is also there in tiles that come later.
+namespace artery.terrain
+
+@derive(Copy) pub enum Brush {
+    /// Lifts the ground by so many metres in the middle, or lowers it.
+    Raise { by: f32 }
+    /// Brings it a share nearer to the mean of what lies round it.
+    Smooth { share: f32 }
+    /// Brings it a share nearer to a height.
+    Flatten { to: f32, share: f32 }
+    /// Gives a layer a share of what others have.
+    Paint { layer: u32, share: f32 }
+    /// Opens holes, or closes them.
+    Hole { open: bool }
+}
+
+/// Samples round one that `Smooth` takes the mean of.
+const ROUND: i64 = 2
+
+/// Changes the ground within `radius` metres of a place, falling off over the outer share `soft` of
+/// it. Says whether it could: all ground there must be loaded at level 0.
+pub fn Ground.brush(mut g: Ground, at: math.Vec2, radius: f32, soft: f32, brush: Brush) -> bool requires radius > 0.0 && soft >= 0.0 && soft <= 1.0 {
+    let s = g.shape
+    let across = s.across()
+    let (u, v, r): (f32, f32, f32) = (s.cell(at.x), s.cell(at.y), radius / s.spacing)
+    if !(u + r >= 0.0 && v + r >= 0.0 && u - r <= across.to_f32() && v - r <= across.to_f32()) { return false }
+    let (x0, z0) = (std.num.max((u - r).ceil().max(0.0).to_u32().to_i64(), 0), std.num.max((v - r).ceil().max(0.0).to_u32().to_i64(), 0))
+    let (x1, z1) = (std.num.min((u + r).to_u32().to_i64(), across), std.num.min((v + r).to_u32().to_i64(), across))
+    if x1 < x0 || z1 < z0 { return true }
+    // What was there, with a margin for the mean.
+    let (w, wide) = ((x1 - x0 + 1).to_u64(), (x1 - x0 + 1 + 2 * ROUND).to_u64())
+    let deep = (z1 - z0 + 1 + 2 * ROUND).to_u64()
+    let old: Vec<f32> = Vec.with_capacity(wide * deep)
+    for j in z0 - ROUND..z1 + ROUND + 1 {
+        for i in x0 - ROUND..x1 + ROUND + 1 {
+            let .Some(h) = g.sample(std.num.max(std.num.min(i, across), 0), std.num.max(std.num.min(j, across), 0)) else { return false }
+            old.push(h)
+        }
+    }
+    let heights: Vec<f32> = Vec.with_capacity(w * (z1 - z0 + 1).to_u64())
+    let shares: Vec<f32> = Vec.with_capacity(w * (z1 - z0 + 1).to_u64())
+    for j in 0..(z1 - z0 + 1).to_u64() {
+        for i in 0..w {
+            let k = (j + ROUND.to_u64()) * wide + i + ROUND.to_u64()
+            // A hole is a whole cell, so its middle counts.
+            let half: f32 = if brush is .Hole { .. } { 0.5 } else { 0.0 }
+            let (dx, dz): (f32, f32) = ((x0 + i.to_i64()).to_f32() + half - u, (z0 + j.to_i64()).to_f32() + half - v)
+            let far: f32 = (dx * dx + dz * dz).sqrt() / r
+            let share: f32 = if far > 1.0 { 0.0 } else if soft <= 0.0 { 1.0 } else { 1.0 - ease(1.0 - soft, 1.0001, far) }
+            let was = old[k]
+            let now: f32 = match brush {
+                .Raise { by } => was + by * share
+                .Smooth { share: most } => {
+                    let sum: f32 = 0.0
+                    for a in 0..ROUND.to_u64() * 2 + 1 {
+                        for b in 0..ROUND.to_u64() * 2 + 1 { sum += old[k + a * wide + b - ROUND.to_u64() * (wide + 1)] }
+                    }
+                    mix(was, sum / 25.0, share * most)
+                }
+                .Flatten { to, share: most } => mix(was, to, share * most)
+                .Paint { .. } | .Hole { .. } => was
+            }
+            let open = if brush is .Hole { open } && share > 0.0 { open } else { is_hole(was) }
+            heights.push(if open { hollow(now) } else { solid(now) })
+            shares.push(share)
+        }
+    }
+    let painted: Option<(u32, f32)> = if brush is .Paint { layer, share } { .Some((layer, share)) } else { .None }
+    let changes = Changes { x: x0, z: z0, across: w.to_i64(), down: z1 - z0 + 1, heights: move heights, shares: move shares, paint: painted }
+    for i in 0..g.held.len() {
+        let key = g.held[i].key
+        if !changes.reach(key) { continue }
+        changes.write(key, mut g.held[i].tile)
+        g.versions += 1
+        g.held[i].version = g.versions
+        g.held[i].edited = true
+        measure(mut g.held[i])
+    }
+    let put_by: Vec<Key> = []
+    for k in g.kept.keys_view() { if changes.reach(k) { put_by.push(k) } }
+    for k in put_by {
+        if g.kept.remove(k) is .Some(tile) {
+            let tile = move tile
+            changes.write(k, mut tile)
+            g.kept.insert(k, move tile)
+        }
+    }
+    true
+}
+
+/// New samples of level 0, from `x`, `z` on.
+struct Changes { x: i64, z: i64, across: i64, down: i64, heights: Vec<f32>, shares: Vec<f32>, paint: Option<(u32, f32)> }
+
+/// The first and last of a tile's samples that fall in a run of `count` from `from`.
+fn span(first: i64, level: u32, from: i64, count: i64) -> (i64, i64) {
+    let step = doubled(1, level)
+    let low = first - BEFORE.to_i64() * step
+    // The first at or after `from`, and the last before its end.
+    let a = std.num.max(from - low + step - 1, 0) / step
+    let last = from + count - 1 - low
+    if last < 0 { return (0, -1) }
+    (a, std.num.min(last / step, ACROSS.to_i64() - 1))
+}
+
+fn Changes.reach(c: Changes, key: Key) -> bool {
+    let (x, z) = key.first()
+    let ((a, b), (d, e)) = (span(x, key.level, c.x, c.across), span(z, key.level, c.z, c.down))
+    a <= b && d <= e
+}
+
+fn Changes.write(c: Changes, key: Key, mut tile: Tile) {
+    let (x, z) = key.first()
+    let step = doubled(1, key.level)
+    let ((a, b), (d, e)) = (span(x, key.level, c.x, c.across), span(z, key.level, c.z, c.down))
+    for j in d..e + 1 {
+        for i in a..b + 1 {
+            let (nx, nz) = (x + (i - BEFORE.to_i64()) * step - c.x, z + (j - BEFORE.to_i64()) * step - c.z)
+            let (from, to) = ((nz * c.across + nx).to_u64(), (j * ACROSS.to_i64() + i).to_u64())
+            tile.heights[to] = c.heights[from]
+            if c.paint is .Some(p) { tile.cover(to, p.0, p.1 * c.shares[from]) }
+        }
+    }
+}
+
+/// Gives a layer a share of what the others have at a sample.
+pub fn Tile.cover(mut t: Tile, sample: u64, layer: u32, share: f32) requires layer < 8 {
+    if share <= 0.0 { return }
+    let at = sample * PAINT
+    let left: u32 = 255
+    for i in 1..LAYERS {
+        let old: f32 = t.paint[at + i - 1].to_f32()
+        let aim: f32 = if i.to_u32() == layer { 255.0 } else { 0.0 }
+        let new = std.num.min((mix(old, aim, share.min(1.0)) + 0.5).to_u32(), left)
+        left -= new
+        t.paint[at + i - 1] = new.to_u8()
+    }
+}
+
+/// A road or path. It smooths the ground to its own height, and covers it with a layer.
+pub struct Path {
+    /// Its middle line, close enough together to be straight in between. `along` makes them.
+    pub line: Vec<math.Vec3>
+    /// Half the width that is flat, and the metres beside it that lead back to the ground.
+    pub half: f32
+    pub shoulder: f32
+    pub layer: Option<u32>
+}
+
+/// A path through `points` on ground given by `height`, that rises no more than `steepest` metres
+/// for each across, where cutting and filling can keep it to that.
+pub fn Path.along(points: [math.Vec2], half: f32, shoulder: f32, layer: Option<u32>, steepest: f32, height: (f32, f32) -> f32) -> Path
+    requires points.len > 1 && half > 0.0 && shoulder > 0.0 && steepest > 0.0
+{
+    let line: Vec<math.Vec3> = []
+    for i in 0..points.len - 1 {
+        let (a, b) = (points[if i > 0 { i - 1 } else { 0 }], points[i])
+        let (c, d) = (points[i + 1], points[std.num.min(i + 2, points.len - 1)])
+        let steps = std.num.max((b.distance(c) / 2.0).ceil().to_u32(), 1)
+        for k in 0..steps {
+            let p = through(a, b, c, d, k.to_f32() / steps.to_f32())
+            line.push(math.Vec3.new(p.x, height(p.x, p.y), p.y))
+        }
+    }
+    let last = points[points.len - 1]
+    line.push(math.Vec3.new(last.x, height(last.x, last.y), last.y))
+    // Evened out over some metres, then held to its steepest from both ends.
+    for _ in 0..24 {
+        let old = line.clone()
+        for i in 1..line.len() - 1 { line[i].y = 0.5 * old[i].y + 0.25 * (old[i - 1].y + old[i + 1].y) }
+    }
+    for _ in 0..4 {
+        for i in 1..line.len() { hold(line[i - 1], mut line[i], steepest) }
+        for i in 1..line.len() { hold(line[line.len() - i], mut line[line.len() - 1 - i], steepest) }
+    }
+    Path { line: line, half: half, shoulder: shoulder, layer: layer }
+}
+
+fn hold(from: math.Vec3, mut to: math.Vec3, steepest: f32) {
+    let most: f32 = steepest * math.Vec2.new(to.x - from.x, to.z - from.z).length()
+    // Half the way, so that cutting and filling share the work.
+    let over: f32 = to.y - from.y
+    if over > most { to.y = from.y + most + (over - most) * 0.25 }
+    if over < -most { to.y = from.y - most + (over + most) * 0.25 }
+}
+
+/// A place on the curve from `b` to `c` that passes `a` before and `d` after.
+fn through(a: math.Vec2, b: math.Vec2, c: math.Vec2, d: math.Vec2, t: f32) -> math.Vec2 {
+    let (t2, t3): (f32, f32) = (t * t, t * t * t)
+    a.scale(-0.5 * t3 + t2 - 0.5 * t).add(b.scale(1.5 * t3 - 2.5 * t2 + 1.0)).add(c.scale(-1.5 * t3 + 2.0 * t2 + 0.5 * t)).add(d.scale(0.5 * t3 - 0.5 * t2))
+}
+
+/// A hole through the ground, for a cave or a shaft. It opens the cells whose middle it covers.
+@derive(Copy) pub struct Pit { pub x: f32, pub z: f32, pub radius: f32 }
+
+pub fn Ground.add_path(mut g: Ground, move path: Path) {
+    for i in 0..g.held.len() {
+        let key = g.held[i].key
+        if path.lay(g.shape, key, mut g.held[i].tile) { g.touch(i) }
+    }
+    g.paths.push(move path)
+}
+
+pub fn Ground.add_pit(mut g: Ground, pit: Pit) {
+    for i in 0..g.held.len() {
+        let key = g.held[i].key
+        if pit.dig(g.shape, key, mut g.held[i].tile) { g.touch(i) }
+    }
+    g.pits.push(pit)
+}
+
+fn Ground.touch(mut g: Ground, at: u64) {
+    g.versions += 1
+    g.held[at].version = g.versions
+    measure(mut g.held[at])
+}
+
+/// The samples of a tile between two coordinates, as a range that may be empty.
+fn covered(s: Shape, first: i64, level: u32, low: f32, high: f32) -> (u64, u64) {
+    let step: f32 = doubled(1, level).to_f32()
+    let start: f32 = first.to_f32() - BEFORE.to_f32() * step
+    let (a, b): (f32, f32) = (((s.cell(low) - start) / step).ceil(), ((s.cell(high) - start) / step).floor())
+    if b < 0.0 || a > (ACROSS - 1).to_f32() { return (1, 0) }
+    (a.max(0.0).to_u32().to_u64(), b.min((ACROSS - 1).to_f32()).to_u32().to_u64())
+}
+
+/// Lays the path through a tile, and says whether it touches it.
+fn Path.lay(p: Path, s: Shape, key: Key, mut tile: Tile) -> bool {
+    let (first_x, first_z) = key.first()
+    let reach: f32 = p.half + p.shoulder
+    // How far each sample is from the line, and how high the line runs there.
+    let near: Vec<(f32, f32)> = []
+    for i in 1..p.line.len() {
+        let (a, b) = (p.line[i - 1], p.line[i])
+        let (x0, x1) = covered(s, first_x, key.level, a.x.min(b.x) - reach, a.x.max(b.x) + reach)
+        let (z0, z1) = covered(s, first_z, key.level, a.z.min(b.z) - reach, a.z.max(b.z) + reach)
+        if x0 > x1 || z0 > z1 { continue }
+        if near.len() == 0 { near = Vec.filled(SAMPLES, (reach, 0.0)) }
+        let (ex, ez): (f32, f32) = (b.x - a.x, b.z - a.z)
+        for j in z0..z1 + 1 {
+            for k in x0..x1 + 1 {
+                let (px, pz): (f32, f32) = (place(s, first_x, key.level, k) - a.x, place(s, first_z, key.level, j) - a.z)
+                let t: f32 = ((px * ex + pz * ez) / (ex * ex + ez * ez).max(0.000001)).max(0.0).min(1.0)
+                let (ox, oz): (f32, f32) = (px - ex * t, pz - ez * t)
+                let d: f32 = (ox * ox + oz * oz).sqrt()
+                let at = j * ACROSS + k
+                if d < near[at].0 { near[at] = (d, mix(a.y, b.y, t)) }
+            }
+        }
+    }
+    if near.len() == 0 { return false }
+    for at in 0..SAMPLES {
+        let (d, y) = near[at]
+        if d >= reach { continue }
+        let share: f32 = 1.0 - ease(p.half, reach, d)
+        let h = tile.heights[at]
+        let new: f32 = mix(h, y, share)
+        tile.heights[at] = if is_hole(h) { hollow(new) } else { solid(new) }
+        if p.layer is .Some(l) { tile.cover(at, l, 1.0 - ease(p.half * 0.75, p.half + p.shoulder * 0.25, d)) }
+    }
+    true
+}
+
+fn Pit.dig(p: Pit, s: Shape, key: Key, mut tile: Tile) -> bool {
+    let (first_x, first_z) = key.first()
+    let half: f32 = 0.5 * s.spacing
+    let (x0, x1) = covered(s, first_x, key.level, p.x - p.radius - half, p.x + p.radius)
+    let (z0, z1) = covered(s, first_z, key.level, p.z - p.radius - half, p.z + p.radius)
+    let any = false
+    if x0 > x1 || z0 > z1 { return false }
+    for j in z0..z1 + 1 {
+        for k in x0..x1 + 1 {
+            let (dx, dz): (f32, f32) = (place(s, first_x, key.level, k) + half - p.x, place(s, first_z, key.level, j) + half - p.z)
+            if dx * dx + dz * dz >= p.radius * p.radius { continue }
+            tile.heights[j * ACROSS + k] = hollow(tile.heights[j * ACROSS + k])
+            any = true
+        }
+    }
+    any
+}

@@ -1,0 +1,234 @@
+namespace artery.terrain
+
+/// Ground that costs little to make, with all the slopes a test could want.
+fn quick_tile(s: Shape, key: Key, seed: u32) -> Tile {
+    let t = Tile { heights: [], paint: [] }
+    let (x, z) = key.first()
+    for j in 0..ACROSS {
+        for i in 0..ACROSS {
+            let (px, pz) = (place(s, x, key.level, i), place(s, z, key.level, j))
+            t.heights.push(solid(bumps(px, pz, 37.0, 30.0, seed).value + px * 0.05))
+            let r = scramble((px * 4.0 + 9000000.0).to_u32(), (pz * 4.0 + 9000000.0).to_u32(), seed)
+            for b in 0..PAINT { t.paint.push(((r >> (b * 4).to_u32()) % 36).to_u8()) }
+        }
+    }
+    t
+}
+
+/// Every two tiles hold the same at each place they share.
+fn check_agree(a_key: Key, a: Tile, b_key: Key, b: Tile) {
+    // The coarser one's samples, looked up in the finer.
+    if a_key.level > b_key.level { return check_agree(b_key, b, a_key, a) }
+    let ((ax, az), (bx, bz)) = (a_key.first(), b_key.first())
+    let (fine, coarse) = (doubled(1, a_key.level), doubled(1, b_key.level))
+    let before = BEFORE.to_i64()
+    for j in 0..ACROSS.to_i64() {
+        let nz = bz + (j - before) * coarse - az
+        if nz % fine != 0 || nz / fine + before < 0 || nz / fine + before >= ACROSS.to_i64() { continue }
+        for i in 0..ACROSS.to_i64() {
+            let nx = bx + (i - before) * coarse - ax
+            if nx % fine != 0 || nx / fine + before < 0 || nx / fine + before >= ACROSS.to_i64() { continue }
+            let (p, q) = (((nz / fine + before) * ACROSS.to_i64() + nx / fine + before).to_u64(), (j * ACROSS.to_i64() + i).to_u64())
+            assert a.heights[p].to_bits() == b.heights[q].to_bits()
+            for k in 0..PAINT { assert a.paint[p * PAINT + k] == b.paint[q * PAINT + k] }
+        }
+    }
+}
+
+fn check_ground(g: Ground) {
+    for i in 0..g.held.len() {
+        let h: view Held = g.held[i]
+        assert h.key.level == g.shape.levels || g.place_of(h.key.parent()) is .Some(_)
+        for j in 0..i { check_agree(h.key, h.tile, g.held[j].key, g.held[j].tile) }
+        for k in g.kept.keys_view() { if g.kept.get_view(k) is .Some(t) { check_agree(h.key, h.tile, k, t) } }
+    }
+}
+
+fn fill(mut g: Ground, eyes: [math.Vec3], seed: u32) {
+    while true {
+        g.tend(eyes)
+        if g.missing.len() == 0 { return }
+        for k in g.missing.clone() { g.give(k, quick_tile(g.shape, k, seed)) }
+    }
+}
+
+test "tiles of a country agree wherever they meet"(seed: u64) {
+    let c = small_country(seed, 3)
+    let d = artery.world.Dice { state: seed }
+    let level = d.below(3)
+    let (x, z) = (d.below((1u32 << (3 - level)) - 1), d.below((1u32 << (3 - level)) - 1))
+    let key = Key { level: level, x: x, z: z }
+    let t = c.tile(key)
+    for other in [Key { level: level, x: x + 1, z: z }, Key { level: level, x: x + 1, z: z + 1 }, key.parent()] {
+        let o = c.tile(other)
+        // Layers follow slopes, which a coarser tile sees coarser, so only heights must agree there.
+        if other.level != level { for i in 0..SAMPLES * PAINT { o.paint[i] = 0 } }
+        let mine = t.clone()
+        if other.level != level { for i in 0..SAMPLES * PAINT { mine.paint[i] = 0 } }
+        // At the outer rim slopes are one-sided.
+        for i in 0..ACROSS {
+            for rim in 0..5u64 {
+                for at in [rim * ACROSS + i, (ACROSS - 1 - rim) * ACROSS + i, i * ACROSS + rim, i * ACROSS + ACROSS - 1 - rim] {
+                    for b in 0..PAINT {
+                        mine.paint[at * PAINT + b] = 0
+                        o.paint[at * PAINT + b] = 0
+                    }
+                }
+            }
+        }
+        for h in mine.heights { assert h.is_finite() && h.abs() < 2000.0 }
+        if other.level != level { check_agree(key, mine, other, o) } else {
+            let (from_x, from_z) = ((other.x - x).to_u64() * CELLS, (other.z - z).to_u64() * CELLS)
+            for j in 5..ACROSS - CELLS - 5 { for i in 5..ACROSS - CELLS - 5 {
+                let at = (j + from_z) * ACROSS + i + from_x
+                let to = j * ACROSS + i
+                assert mine.heights[at].to_bits() == o.heights[to].to_bits()
+                for b in 0..PAINT { assert mine.paint[at * PAINT + b] == o.paint[to * PAINT + b] }
+            } }
+        }
+    }
+}
+
+test "ground agrees with itself through brushes, paths, pits and travel"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let g = Ground.new(Shape { spacing: 0.5, levels: 3 })
+    let s = seed.to_u32()
+    for step in 0..5 {
+        let eye = math.Vec3.new(d.between(-600.0, 600.0), 0.0, d.between(-600.0, 600.0))
+        fill(mut g, [eye], s)
+        for _ in 0..6 {
+            // Close to the seams, where it is hardest.
+            let at = math.Vec2.new((eye.x / 128.0).round() * 128.0 + d.between(-9.0, 9.0), eye.z + d.between(-70.0, 70.0))
+            let kind = match d.below(5) {
+                0 => Brush.Raise { by: d.between(-5.0, 5.0) }, 1 => Brush.Smooth { share: d.between(0.0, 1.0) }
+                2 => Brush.Flatten { to: d.between(-9.0, 9.0), share: d.between(0.0, 1.0) }
+                3 => Brush.Paint { layer: d.below(8), share: d.between(0.0, 1.0) }, _ => Brush.Hole { open: d.below(3) > 0 }
+            }
+            let radius: f32 = d.between(0.1, 20.0)
+            let before = g.height(at.x, at.y)
+            let done = g.brush(at, radius, d.between(0.0, 1.0), kind)
+            if g.height(at.x, at.y) is .Some(h) && before is .Some(b) && done && kind is .Raise { by } && radius > 1.0 { assert (h - b - by).abs() <= by.abs() + 0.01 }
+        }
+        if step == 1 {
+            let (a, b) = (math.Vec2.new(eye.x - 90.0, eye.z), math.Vec2.new(eye.x + 90.0, eye.z + d.between(-90.0, 90.0)))
+            g.add_path(Path.along([a, math.Vec2.new(eye.x, eye.z + 30.0), b], 2.0, 3.0, .Some(TRACK), 0.12) { (x: f32, z: f32) -> f32 => 5.0 + (x + z) * 0.01 })
+            g.add_pit(Pit { x: eye.x, z: eye.z, radius: d.between(0.3, 9.0) })
+        }
+        check_ground(g)
+    }
+    for h in g.held { if h.edited { assert h.tile.heights.len() == SAMPLES } }
+}
+
+test "answers follow the samples, and rays the answers"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let g = Ground.new(Shape { spacing: 0.5, levels: 2 })
+    fill(mut g, [math.Vec3.ZERO], seed.to_u32())
+    g.add_pit(Pit { x: 3.0, z: -4.0, radius: 6.0 })
+    assert g.height(900.0, 0.0) is .None && g.height(0.0, -256.1) is .None
+    let grid = g.grid(-20.0, -31.0, 60, 40)
+    let .Some(grid) = grid else { assert false; return }
+    for _ in 0..60 {
+        let (i, j) = (d.below(58), d.below(38))
+        let (x, z): (f32, f32) = (grid.x + i.to_f32() * 0.5, grid.z + j.to_f32() * 0.5)
+        let k = (j * 60 + i).to_u64()
+        assert (g.height(x, z) ?? 999.0) == grid.heights[k]
+        let hole = (g.spot(x + 0.1, z + 0.1) ?? Spot { height: 0.0, normal: math.Vec3.Y, layer: 0, wet: 0.0, hole: false }).hole
+        assert hole == grid.holes[(j * 59 + i).to_u64()]
+    }
+    for _ in 0..60 {
+        let from = math.Vec3.new(d.between(-120.0, 120.0), d.between(-30.0, 60.0), d.between(-120.0, 120.0))
+        let toward = math.Vec3.new(d.between(-1.0, 1.0), d.between(-1.0, 0.5), d.between(-1.0, 1.0)).normalize_or_zero()
+        let reach: f32 = d.between(1.0, 200.0)
+        let hit = g.ray(from, toward, reach)
+        // Small steps along it, for a crossing outside of holes.
+        let (first, t): (f32, f32) = (99999.0, 0.0)
+        let side = from.y - (g.height(from.x, from.z) ?? 0.0)
+        while t < reach {
+            let p = from.add(toward.scale(t))
+            let .Some(h) = g.height(p.x, p.z) else { break }
+            let now: f32 = p.y - h
+            if (now > 0.0) != (side > 0.0) {
+                if !(g.spot(p.x, p.z) ?? Spot { height: 0.0, normal: math.Vec3.Y, layer: 0, wet: 0.0, hole: false }).hole { first = t; break }
+                side = now
+            }
+            t += 0.004
+        }
+        if hit is .Some(h) {
+            assert h.distance <= reach && h.at.distance(from.add(toward.scale(h.distance))) < 0.001
+            assert (h.at.y - (g.height(h.at.x, h.at.z) ?? 999.0)).abs() < 0.01
+            assert h.distance <= first + 0.01
+            assert h.normal.dot(toward) <= 0.0
+        } else { assert first > reach - 0.05 }
+    }
+    // Straight down, where nothing moves along the grid.
+    let down = g.ray(math.Vec3.new(20.3, 500.0, 20.7), math.Vec3.Y.neg(), 1000.0)
+    assert ((down ?? Hit { at: math.Vec3.ZERO, normal: math.Vec3.Y, distance: 0.0 }).at.y - (g.height(20.3, 20.7) ?? 0.0)).abs() < 0.001
+}
+
+test "tiles come back from files, and broken files are refused"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let t = quick_tile(Shape { spacing: 1.0, levels: 3 }, Key { level: d.below(3), x: 0, z: 1 }, seed.to_u32())
+    for _ in 0..50 { t.heights[d.below(SAMPLES.to_u32()).to_u64()] = hollow(d.between(-512.0, 1500.0)) }
+    let file = t.write()
+    let back = read_tile(file)?
+    for i in 0..SAMPLES {
+        assert (back.heights[i] - t.heights[i]).abs() <= STEP * 0.5 + 0.0002 && is_hole(back.heights[i]) == is_hole(t.heights[i])
+    }
+    assert back.paint == t.paint
+    // Written again it is the same file.
+    assert back.write() == file
+    for _ in 0..20 {
+        let bad = file.clone()
+        let at = d.below(bad.len().to_u32()).to_u64()
+        bad[at] = (bad[at].to_u32() ^ (1 + d.below(255))).to_u8()
+        if d.below(3) == 0 { bad.truncate(at) }
+        let refused = try { read_tile(bad)?; false } catch { BadGround { .. } => true }
+        assert refused
+    }
+}
+
+test "height maps read as they were written"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (w, h, bytes) = (2 + d.below(40), 2 + d.below(40), 1 + d.below(2))
+    let plain: Vec<u8> = []
+    for _ in 0..w * h * bytes { plain.push(d.below(256).to_u8()) }
+    // A PNG by hand, with a filter of its own for each row.
+    let (row, raw) = ((w * bytes).to_u64(), Vec.new<u8>())
+    for j in 0..h.to_u64() {
+        let filter = d.below(5)
+        raw.push(filter.to_u8())
+        for i in 0..row {
+            let k = j * row + i
+            let b = bytes.to_u64()
+            let left: i32 = if i >= b { plain[k - b].to_i32() } else { 0 }
+            let up: i32 = if j > 0 { plain[k - row].to_i32() } else { 0 }
+            let corner: i32 = if j > 0 && i >= b { plain[k - row - b].to_i32() } else { 0 }
+            let foretell: i32 = match filter { 0 => 0, 1 => left, 2 => up, 3 => (left + up) / 2, _ => paeth(left, up, corner) }
+            raw.push(((plain[k].to_i32() - foretell + 256) % 256).to_u8())
+        }
+    }
+    let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let head: Vec<u8> = [0, 0, 0, w.to_u8(), 0, 0, 0, h.to_u8(), (bytes * 8).to_u8(), 0, 0, 0, 0]
+    chunk(mut png, "IHDR", head)
+    let packed = std.compress.deflate.deflate_zlib(raw)
+    let cut = packed.len() / 2
+    chunk(mut png, "IDAT", packed.view_of()[0..cut])
+    chunk(mut png, "IDAT", packed.view_of()[cut..packed.len()])
+    chunk(mut png, "IEND", [])
+    let map = read_png(png, 10.0, 20.0)?
+    assert map.width == w && map.height == h
+    for i in 0..(w * h).to_u64() {
+        let v = if bytes == 1 { plain[i].to_f32() / 255.0 } else { (plain[i * 2].to_u32() * 256 + plain[i * 2 + 1].to_u32()).to_f32() / 65535.0 }
+        assert (map.heights[i] - (10.0 + 10.0 * v)).abs() < 0.0001
+    }
+    let s = Shape { spacing: 1.0, levels: 1 }
+    assert (map.at(s, -256.0, -256.0) - map.heights[0]).abs() < 0.0001 && (map.at(s, 256.0, 256.0) - map.heights[(w * h - 1).to_u64()]).abs() < 0.0001
+}
+
+fn chunk(mut png: Vec<u8>, name: str, data: [u8]) {
+    let n = data.len().to_u32()
+    for b in [n >> 24, n >> 16 & 255, n >> 8 & 255, n & 255] { png.push(b.to_u8()) }
+    for b in std.bytes.of_str(name) { png.push(b) }
+    for b in data { png.push(b) }
+    for _ in 0..4 { png.push(0) }
+}

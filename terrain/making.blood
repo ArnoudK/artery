@@ -1,0 +1,217 @@
+/// Tiles of a `Country`, some rows at a time.
+namespace artery.terrain
+
+/// A tile on its way. `Country.step` takes it further.
+pub struct Making { pub key: Key, priv row: u64, priv heights: Vec<f32>, priv wet: Vec<f32>, priv paint: Vec<u8> }
+
+pub fn Country.begin(c: Country, key: Key) -> Making {
+    assert c.is_ready()
+    Making { key: key, row: 0, heights: Vec.with_capacity(SAMPLES), wet: Vec.with_capacity(SAMPLES), paint: Vec.with_capacity(SAMPLES * PAINT) }
+}
+
+/// Rows of work in a tile: its heights, then its layers.
+pub const ROWS: u64 = ACROSS * 2
+
+/// Makes up to `rows` more rows, and gives the tile once it is whole.
+pub fn Country.step(c: Country, mut m: Making, rows: u64) -> Option<Tile> {
+    for _ in 0..rows {
+        if m.row >= ROWS { break }
+        if m.row < ACROSS { c.make_heights(mut m, m.row) } else { c.make_paint(mut m, m.row - ACROSS) }
+        m.row += 1
+    }
+    if m.row < ROWS { return .None }
+    .Some(Tile { heights: std.mem.take(mut m.heights), paint: std.mem.take(mut m.paint) })
+}
+
+/// Makes a whole tile at once.
+pub fn Country.tile(c: Country, key: Key) -> Tile {
+    let m = c.begin(key)
+    c.step(mut m, ROWS) ?? Tile.flat(0.0)
+}
+
+/// Where row or column `i` of a tile that starts at `first` lies.
+@inline fn place(s: Shape, first: i64, level: u32, i: u64) -> f32 { s.at(first + doubled(i.to_i64() - BEFORE.to_i64(), level)) }
+
+fn Country.make_heights(c: Country, mut m: Making, row: u64) {
+    let s = c.spec.shape
+    let (first_x, first_z) = m.key.first()
+    let z = place(s, first_z, m.key.level, row)
+    for i in 0..ACROSS {
+        let (h, wet) = c.ground(place(s, first_x, m.key.level, i), z)
+        m.heights.push(solid(h))
+        m.wet.push(wet)
+    }
+}
+
+/// The height of the ground at any place, and how wet it is from 0 to 1.
+pub fn Country.ground(c: Country, x: f32, z: f32) -> (f32, f32) {
+    let (size, seed, nodes) = (c.spec.shape.size(), c.seed, c.nodes)
+    // Bends the grid's lines out of the land.
+    let (w1, w2) = (layered(x, z, 260.0, 26.0, 0.42, 3, seed + 41), layered(x, z, 260.0, 26.0, 0.42, 3, seed + 42))
+    let (px, pz): (f32, f32) = (x + w1.value, z + w2.value)
+    let apart: f32 = size / nodes.to_f32()
+    let (u, v): (f32, f32) = ((px + size * 0.5) / apart - 0.5, (pz + size * 0.5) / apart - 0.5)
+    let lie = lie_at(c.heights, nodes, u, v)
+    let rough = between_nodes(c.rough, nodes, u, v)
+    // Its slope as it lies in the world, through the bend.
+    let (gx, gz): (f32, f32) = (lie.dx / apart, lie.dz / apart)
+    let slope_x: f32 = gx * (1.0 + w1.dx) + gz * w2.dx
+    let slope_z: f32 = gx * w1.dz + gz * (1.0 + w2.dz)
+    let h = lie.value
+    // Nothing is added at the waterline, which stays smooth.
+    let shore: f32 = ease(0.5, 9.0, h.abs())
+
+    // Plains roll, and slopes are cut by gullies.
+    let hills = layered(x, z, 170.0, 9.0, 0.4, 3, seed + 43)
+    let part: f32 = shore * (0.25 + 0.75 * rough)
+    h += hills.value * part
+    let steep: f32 = rough * shore
+    if steep > 0.02 && c.spec.gullies > 0.0 {
+        h += c.spec.gullies * steep * gullies(x, z, slope_x + hills.dx * part, slope_z + hills.dz * part, seed + 44)
+    }
+    let slope: f32 = (slope_x * slope_x + slope_z * slope_z).sqrt()
+    let rock: f32 = ease(0.55, 1.0, slope) * shore
+    if rock > 0.0 {
+        h += rock * (crests(x, z, 46.0, 9.0, 4, seed + 45) - 3.0)
+        if c.spec.terraces > 0.0 {
+            // Layers of rock that lie a little aslant, each with a face and a ledge.
+            let tilt: f32 = x * 0.09 + z * 0.05 + layered(x, z, 300.0, 24.0, 0.5, 2, seed + 46).value
+            let thick: f32 = 15.0
+            let up: f32 = (h + tilt) / thick
+            let base = up.floor()
+            let t: f32 = up - base
+            let stepped: f32 = (base + ease(0.30, 0.80, t)) * thick - tilt
+            h = mix(h, stepped, c.spec.terraces * rock * ease(-0.1, 0.4, noise(x / 190.0, z / 190.0, seed + 47).value))
+        }
+    }
+    h += layered(x, z, 11.0, 0.22 + 0.5 * rough, 0.5, 3, seed + 48).value * shore
+    // The shore runs out flat.
+    let beach: f32 = 1.0 - ease(1.0, 6.0, h.abs())
+    if beach > 0.0 { h = h * (1.0 - 0.45 * beach) }
+    let (cut, wet) = c.carve(px, pz, h)
+    let seeps: f32 = ease(0.35, 0.8, (between_nodes(c.drains, nodes, u, v).max(1.0).ln() - 7.0) / 8.0) * 0.5
+    (cut, wet.max(seeps))
+}
+
+/// A grid's value at a place among its nodes, through a cubic B-spline, and its slope a node.
+@inline
+fn lie_at(grid: [f32], n: u64, u: f32, v: f32) -> Sloped {
+    let most: f32 = n.to_f32() - 3.001
+    let (u, v): (f32, f32) = (u.max(1.0).min(most), v.max(1.0).min(most))
+    let (i, j) = (u.to_u32().to_u64(), v.to_u32().to_u64())
+    let (s, t): (f32, f32) = (u - i.to_f32(), v - j.to_f32())
+    let (a, da) = spline(s)
+    let (b, db) = spline(t)
+    let out = Sloped { value: 0.0, dx: 0.0, dz: 0.0 }
+    for k in 0..4 {
+        let four: simd<f32, 4> = std.simd.f32x4.load_slice(grid, (j + k - 1) * n + i - 1)
+        let (across, slope) = (std.simd.f32x4.reduce_add(four * a), std.simd.f32x4.reduce_add(four * da))
+        out.value += across * b.lane(k)
+        out.dx += slope * b.lane(k)
+        out.dz += across * db.lane(k)
+    }
+    out
+}
+
+/// The weights of the four nodes round a place, and their slopes.
+@inline
+fn spline(t: f32) -> (simd<f32, 4>, simd<f32, 4>) {
+    let r: f32 = 1.0 - t
+    let sixth: f32 = 1.0 / 6.0
+    (std.simd.f32x4.from_array([r * r * r * sixth, (3.0 * t * t * t - 6.0 * t * t + 4.0) * sixth, (3.0 * r * r * r - 6.0 * r * r + 4.0) * sixth, t * t * t * sixth]),
+        std.simd.f32x4.from_array([-0.5 * r * r, 1.5 * t * t - 2.0 * t, -1.5 * r * r + 2.0 * r, 0.5 * t * t]))
+}
+
+/// A wave of period 1 from -1 to 1, close to a cosine, and one close to its slope, a sine.
+@inline fn wave(t: f32) -> f32 {
+    let s: f32 = (t - t.floor()) * 2.0 - 1.0
+    let u = s.abs()
+    2.0 * u * u * (3.0 - 2.0 * u) - 1.0
+}
+
+/// Furrows that run down a slope, as rain cuts them, each size branching off the one above.
+///
+/// Every cell of a lattice has a wave across the slope, and a place blends those near it. The
+/// slope that the larger furrows make turns the smaller ones.
+fn gullies(x: f32, z: f32, slope_x: f32, slope_z: f32, seed: u32) -> f32 {
+    let (sx, sz, h, size): (f32, f32, f32, f32) = (slope_x, slope_z, 0.0, 74.0)
+    for octave in 0..3u32 {
+        let steep: f32 = (sx * sx + sz * sz).sqrt()
+        // How often the wave comes in a cell, less on gentle slopes, where furrows die out.
+        let often: f32 = 1.35 / (steep + 0.12)
+        let (ax, az): (f32, f32) = (-sz * often, sx * often)
+        let (u, v): (f32, f32) = (x / size, z / size)
+        let (fu, fv) = (u.floor(), v.floor())
+        let (sum, dx, dz, all): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0001)
+        for j in 0..3 {
+            for i in 0..3 {
+                let (cu, cv): (f32, f32) = (fu + i.to_f32() - 1.0, fv + j.to_f32() - 1.0)
+                let r = scramble((cu + LATTICE).to_u32(), (cv + LATTICE).to_u32(), seed + octave * 977)
+                let (ox, oz): (f32, f32) = (u - cu - low_share(r), v - cv - high_share(r))
+                let near: f32 = 1.0 - (ox * ox + oz * oz) * 0.75
+                if near <= 0.0 { continue }
+                let w: f32 = near * near * near
+                let t: f32 = ox * ax + oz * az + share_of(r << 11 | r >> 21)
+                sum += wave(t) * w
+                let slant: f32 = wave(t + 0.25) * w
+                dx += slant * ax
+                dz += slant * az
+                all += w
+            }
+        }
+        let height: f32 = size * 0.085 * steep.min(1.1)
+        h += height * (sum / all - 0.25)
+        sx += height * dx / all * 6.0 / size
+        sz += height * dz / all * 6.0 / size
+        size = size * 0.42
+    }
+    h
+}
+
+/// What a sample of a tile is like, from those round it. `step` samples are about 4 metres.
+@inline
+fn masks_at(heights: [f32], at: u64, x: u64, z: u64, apart: f32, step: u64, flow: f32) -> Masks {
+    let (l, r) = (if x > 0 { at - 1 } else { at }, if x + 1 < ACROSS { at + 1 } else { at })
+    let (d, u) = (if z > 0 { at - ACROSS } else { at }, if z + 1 < ACROSS { at + ACROSS } else { at })
+    let sx: f32 = (heights[r] - heights[l]) / ((r - l).to_f32() * apart)
+    let sz: f32 = (heights[u] - heights[d]) / (((u - d) / ACROSS).to_f32() * apart)
+    let h = heights[at]
+    let curve: f32 = if x < step || z < step || x + step >= ACROSS || z + step >= ACROSS { 0.0 } else {
+        h - 0.25 * (heights[at - step] + heights[at + step] + heights[at - step * ACROSS] + heights[at + step * ACROSS])
+    }
+    let wide: f32 = step.to_f32() * apart / 4.0
+    Masks { height: h, slope: (sx * sx + sz * sz).sqrt(), flow: flow, curve: curve / (wide * wide) }
+}
+
+/// Samples that make about 4 metres.
+fn curve_step(apart: f32) -> u64 { std.num.max(std.num.min((4.0 / apart + 0.5).to_u32().to_u64(), BEFORE), 1) }
+
+fn Country.make_paint(c: Country, mut m: Making, row: u64) {
+    let s = c.spec.shape
+    let (first_x, first_z) = m.key.first()
+    let apart: f32 = s.spacing * doubled(1, m.key.level).to_f32()
+    let (z, step) = (place(s, first_z, m.key.level, row), curve_step(apart))
+    for i in 0..ACROSS {
+        let at = row * ACROSS + i
+        let masks = masks_at(m.heights, at, i, row, apart, step, m.wet[at])
+        paint_by(c.rules, masks, place(s, first_x, m.key.level, i), z, c.seed, mut m.paint)
+    }
+}
+
+/// Adds a sample's paint as rules give it, each rule over those before.
+pub fn paint_by(rules: [LayerRule], masks: Masks, x: f32, z: f32, seed: u32, mut paint: Vec<u8>) {
+    let shares = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for r in rules {
+        let s = r.share(masks, x, z, seed)
+        if s <= 0.0 { continue }
+        for i in 0..LAYERS { shares[i] = shares[i] * (1.0 - s) }
+        shares[r.layer.to_u64()] += s
+    }
+    let left: u32 = 255
+    for i in 1..LAYERS {
+        let v = std.num.min((shares[i] * 255.0 + 0.5).max(0.0).to_u32(), left)
+        left -= v
+        paint.push(v.to_u8())
+    }
+    paint.push((masks.flow.max(0.0).min(1.0) * 255.0 + 0.5).to_u32().to_u8())
+}
