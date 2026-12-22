@@ -37,7 +37,7 @@ Then serve `web/` with any static file server that sends `.wasm` as `application
 | `render` | Meshes, materials, surfaces with shaders of one's own, cascaded sun shadows, physically based shading, sky and tone mapping |
 | `app` | What a program is to its host: the input it gets, and what it can ask for |
 | `desktop` | Plays streams with wgpu, in a window or to a picture |
-| `web` | Plays streams with the browser's WebGPU |
+| `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js` |
 | `first_light` | The scene, and its two thin programs |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
