@@ -1,0 +1,331 @@
+/// Unpacks `KHR_meshopt_compression` and `EXT_meshopt_compression`, whose streams and names here are
+/// as their specification has them.
+namespace artery.gltf
+
+/// Reads a stream up to where its tail begins.
+struct Bytes { data: [u8], at: u64, end: u64 }
+
+@inline
+fn Bytes.next(mut b: Bytes) -> u8 fails { Fault } {
+    if b.at >= b.end { fail short() }
+    b.at += 1
+    b.data[b.at - 1]
+}
+
+@cold fn short() -> Fault { wrong("a packed view ends too soon") }
+fn broken() -> Fault { wrong("a packed view is broken") }
+
+fn Bytes.varint(mut b: Bytes) -> u32 fails { Fault } {
+    let (out, shift) = (0u32, 0u32)
+    for _ in 0..5u64 {
+        let v = b.next()?.to_u32()
+        out = out | (v & 127) << shift
+        if v < 128 { return out }
+        shift += 7
+    }
+    fail broken()
+}
+
+fn unpack(data: [u8], p: Packed) -> Vec<u8> fails { Fault } {
+    let out: Vec<u8> = Vec.filled(p.count * p.stride, 0)
+    if data.len == 0 { fail short() }
+    match p.mode {
+        .Attributes => {
+            unpack_attributes(data, p.count, p.stride, mut out)?
+            match p.filter {
+                .None => {}, .Octahedral => { filter_octahedral(p.stride == 8, mut out) }, .Quaternion => { filter_quaternion(mut out) }
+                .Exponential => { filter_exponential(mut out) }, .Color => { filter_color(p.stride == 8, mut out) }
+            }
+        }
+        .Triangles => { unpack_triangles(data, p.count, p.stride, mut out)? }
+        .Indices => { unpack_indices(data, p.count, p.stride, mut out)? }
+    }
+    out
+}
+
+fn unpack_attributes(data: [u8], count: u64, stride: u64, mut out: [u8]) fails { Fault } {
+    if data[0] != 0xA0 && data[0] != 0xA1 { fail broken() }
+    let version = data[0] - 0xA0
+    let tail = stride + (if version == 1 { stride / 4 } else { 0 })
+    let padded = std.num.max(tail, if version == 1 { 24 } else { 32 })
+    if data.len < 1 + padded { fail short() }
+    let b = Bytes { data: data, at: 1, end: data.len - padded }
+    let last: Vec<u8> = data[data.len - tail..data.len - tail + stride].to_vec()
+    let modes = data[data.len - tail + stride..data.len]
+    for m in modes { if m & 15 > 2 || m & 15 < 2 && m >> 4 != 0 { fail broken() } }
+    let most = std.num.min(8192 / stride / 16 * 16, 256)
+    let deltas: Vec<u8> = Vec.filled(256 * stride, 0)
+    let done: u64 = 0
+    while done < count {
+        let n = std.num.min(count - done, most)
+        let control_at = b.at
+        if version == 1 { for _ in 0..stride / 4 { let _ = b.next()? } }
+        for k in 0..stride {
+            let control: u32 = if version == 1 { data[control_at + k / 4].to_u32() >> (k % 4 * 2).to_u32() & 3 } else { 4 }
+            unpack_column(mut b, control, n, mut deltas[k * 256..k * 256 + 256])?
+        }
+        for channel in 0..stride / 4 {
+            undo_deltas(deltas, channel * 4, if version == 1 { modes[channel] } else { 0 }, n, stride, mut last, mut out[done * stride..(done + n) * stride])
+        }
+        done += n
+    }
+    if b.at != b.end { fail broken() }
+}
+
+/// One byte of each element of a block. `control` 4 stands for version 0.
+fn unpack_column(mut b: Bytes, control: u32, count: u64, mut out: [u8]) fails { Fault } {
+    let groups = (count + 15) / 16
+    if control == 2 {
+        std.slice.fill(mut out, 0u8)
+        return
+    }
+    if control == 3 {
+        for i in 0..count { out[i] = b.next()? }
+        return
+    }
+    let widths: [u32; 4] = if control == 0 { [0, 1, 2, 4] } else if control == 1 { [1, 2, 4, 8] } else { [0, 2, 4, 8] }
+    let header = b.at
+    for _ in 0..(groups + 3) / 4 { let _ = b.next()? }
+    for g in 0..groups {
+        let width = widths[(b.data[header + g / 4].to_u32() >> (g % 4 * 2).to_u32() & 3).to_u64()]
+        let from = g * 16
+        if width == 0 {
+            for i in 0..16 { out[from + i] = 0 }
+        } else if width == 8 {
+            for i in 0..16 { out[from + i] = b.next()? }
+        } else {
+            let first = b.at
+            for _ in 0..width * 2 { let _ = b.next()? }
+            let sentinel = (1u32 << width) - 1
+            for i in 0..16u64 {
+                let bit = i.to_u32() * width
+                let byte = b.data[first + (bit / 8).to_u64()].to_u32()
+                // Single bits run up from the lowest, wider ones down from the highest.
+                let v = (if width == 1 { byte >> (bit % 8) } else { byte >> (8 - width - bit % 8) }) & sentinel
+                out[from + i] = if v == sentinel { b.next()? } else { v.to_u8() }
+            }
+        }
+    }
+}
+
+/// Adds up the deltas of four bytes of each element, in one of three ways.
+@overflow(wrap)
+fn undo_deltas(deltas: [u8], at: u64, mode: u8, count: u64, stride: u64, mut last: [u8], mut out: [u8]) {
+    let kind = mode & 15
+    let turn = (mode >> 4).to_u32()
+    for i in 0..count {
+        let to = i * stride + at
+        let d: u32 = deltas[at * 256 + i].to_u32() | deltas[(at + 1) * 256 + i].to_u32() << 8 | deltas[(at + 2) * 256 + i].to_u32() << 16
+            | deltas[(at + 3) * 256 + i].to_u32() << 24
+        let before = std.bytes.load_u32_le(last, at)
+        let now: u32 = if kind == 0 {
+            let (sum, k) = (0u32, 0u32)
+            while k < 32 {
+                let z = d >> k & 0xFF
+                sum = sum | ((before >> k) + ((z >> 1) ^ (0u32 - (z & 1))) & 0xFF) << k
+                k += 8
+            }
+            sum
+        } else if kind == 1 {
+            let (sum, k) = (0u32, 0u32)
+            while k < 32 {
+                let z = d >> k & 0xFFFF
+                sum = sum | ((before >> k) + ((z >> 1) ^ (0u32 - (z & 1))) & 0xFFFF) << k
+                k += 16
+            }
+            sum
+        } else {
+            before ^ (if turn == 0 { d } else { d << turn | d >> (32 - turn) })
+        }
+        for k in 0..4u64 {
+            let v = (now >> (k * 8).to_u32() & 0xFF).to_u8()
+            last[at + k] = v
+            out[to + k] = v
+        }
+    }
+}
+
+/// Sixteen things, of which the newest is 0.
+struct Fifo { a: [u32; 16], b: [u32; 16], count: u64 }
+
+fn Fifo.new() -> Fifo { Fifo { a: [0u32; 16], b: [0u32; 16], count: 0 } }
+
+fn Fifo.push(mut f: Fifo, a: u32, b: u32) {
+    f.a[f.count % 16] = a
+    f.b[f.count % 16] = b
+    f.count += 1
+}
+
+fn Fifo.get(f: Fifo, back: u64) -> (u32, u32) fails { Fault } {
+    if back >= f.count || back > 15 { fail broken() }
+    let i = (f.count - 1 - back) % 16
+    (f.a[i], f.b[i])
+}
+
+/// What the indices so far foretell.
+struct Foretold { next: u32, last: u32, edges: Fifo, vertices: Fifo }
+
+@overflow(wrap)
+fn Foretold.fresh(mut f: Foretold) -> u32 {
+    f.next += 1
+    f.next - 1
+}
+
+@overflow(wrap)
+fn Foretold.spelled(mut f: Foretold, mut b: Bytes) -> u32 fails { Fault } {
+    let v = b.varint()?
+    f.last += (v >> 1) ^ (0u32 - (v & 1))
+    f.last
+}
+
+fn put_index(mut out: [u8], i: u64, stride: u64, v: u32) {
+    for k in 0..stride { out[i * stride + k] = (v >> (k * 8).to_u32() & 0xFF).to_u8() }
+}
+
+@overflow(wrap)
+fn unpack_triangles(data: [u8], count: u64, stride: u64, mut out: [u8]) fails { Fault } {
+    let triangles = count / 3
+    if data[0] != 0xE1 { fail broken() }
+    if data.len < 1 + triangles + 16 { fail short() }
+    let table = data[data.len - 16..data.len]
+    let b = Bytes { data: data, at: 1 + triangles, end: data.len - 16 }
+    let f = Foretold { next: 0, last: 0, edges: Fifo.new(), vertices: Fifo.new() }
+    for t in 0..triangles {
+        let code = data[1 + t].to_u64()
+        let (high, low) = (code >> 4, code & 15)
+        let (x, y, z) = (0u32, 0u32, 0u32)
+        if high < 15 {
+            let edge = f.edges.get(high)?
+            x = edge.0
+            y = edge.1
+            if low == 0 {
+                z = f.fresh()
+            } else if low < 13 {
+                z = f.vertices.get(low)?.0
+            } else if low < 15 {
+                f.last = if low == 13 { f.last - 1 } else { f.last + 1 }
+                z = f.last
+            } else {
+                z = f.spelled(mut b)?
+            }
+            if low == 0 || low >= 13 { f.vertices.push(z, 0) }
+        } else {
+            let plain = low < 14
+            let aux = (if plain { table[low] } else { b.next()? }).to_u64()
+            if !plain && aux == 0 { f.next = 0 }
+            let (from_y, from_z) = (aux >> 4, aux & 15)
+            if plain && (from_y == 15 || from_z == 15) { fail broken() }
+            x = if low < 15 { f.fresh() } else { f.spelled(mut b)? }
+            y = if from_y == 0 { f.fresh() } else if from_y < 15 { f.vertices.get(from_y - 1)?.0 } else { f.spelled(mut b)? }
+            z = if from_z == 0 { f.fresh() } else if from_z < 15 { f.vertices.get(from_z - 1)?.0 } else { f.spelled(mut b)? }
+            f.vertices.push(x, 0)
+            if from_y == 0 || from_y == 15 { f.vertices.push(y, 0) }
+            if from_z == 0 || from_z == 15 { f.vertices.push(z, 0) }
+            f.edges.push(y, x)
+        }
+        f.edges.push(z, y)
+        f.edges.push(x, z)
+        put_index(mut out, t * 3, stride, x)
+        put_index(mut out, t * 3 + 1, stride, y)
+        put_index(mut out, t * 3 + 2, stride, z)
+    }
+    if b.at != b.end { fail broken() }
+}
+
+@overflow(wrap)
+fn unpack_indices(data: [u8], count: u64, stride: u64, mut out: [u8]) fails { Fault } {
+    if data[0] != 0xD1 { fail broken() }
+    if data.len < 5 { fail short() }
+    let b = Bytes { data: data, at: 1, end: data.len - 4 }
+    let last: [u32; 2] = [0, 0]
+    for i in 0..count {
+        let v = b.varint()?
+        let line = (v & 1).to_u64()
+        last[line] = last[line] + ((v >> 2) ^ (0u32 - (v >> 1 & 1)))
+        put_index(mut out, i, stride, last[line])
+    }
+    if b.at != b.end { fail broken() }
+}
+
+fn half_at(data: [u8], at: u64) -> f32 { std.bytes.load_i16_le(data, at).to_f32() }
+fn signed_at(data: [u8], at: u64) -> f32 { ((data[at].to_i32() ^ 128) - 128).to_f32() }
+
+/// Rounds away from zero, and holds what the file has no right to within its bits.
+fn rounded(v: f32, most: f32) -> i32 {
+    let held: f32 = if v >= -most && v <= most { v } else if v > 0.0 { most } else { -most }
+    (held + (if held >= 0.0 { 0.5f32 } else { -0.5f32 })).to_i32()
+}
+
+fn put_short(mut out: [u8], at: u64, v: i32) {
+    out[at] = (v & 0xFF).to_u8()
+    out[at + 1] = (v >> 8 & 0xFF).to_u8()
+}
+
+fn filter_octahedral(wide: bool, mut out: [u8]) {
+    let (size, most): (u64, f32) = if wide { (2, 32767.0) } else { (1, 127.0) }
+    for i in 0..out.len / (size * 4) {
+        let at = i * size * 4
+        let (x, y, one) = if wide { (half_at(out, at), half_at(out, at + 2), half_at(out, at + 4)) } else {
+            (signed_at(out, at), signed_at(out, at + 1), signed_at(out, at + 2))
+        }
+        one = if one == 0.0 { 1.0 } else { one }
+        x = x / one
+        y = y / one
+        let z: f32 = 1.0 - x.abs() - y.abs()
+        let fold: f32 = z.min(0.0)
+        x -= fold.copysign(x)
+        y -= fold.copysign(y)
+        let scale: f32 = most / (x * x + y * y + z * z).sqrt().max(0.000001)
+        for (k, v) in [(0u64, x), (1u64, y), (2u64, z)] {
+            let r = rounded(v * scale, most)
+            if wide { put_short(mut out, at + k * 2, r) } else { out[at + k] = (r & 0xFF).to_u8() }
+        }
+    }
+}
+
+fn filter_quaternion(mut out: [u8]) {
+    for i in 0..out.len / 8 {
+        let at = i * 8
+        let tail = std.bytes.load_u16_le(out, at + 6).to_u64()
+        let one = std.num.max(tail & 0x7FFF | 3, 1).to_f32()
+        let scale: f32 = 1.0 / (one * 2.0f32.sqrt())
+        let (x, y, z) = (half_at(out, at) * scale, half_at(out, at + 2) * scale, half_at(out, at + 4) * scale)
+        let w: f32 = (1.0 - x * x - y * y - z * z).max(0.0).sqrt()
+        let first = tail & 3
+        for (k, v) in [(1u64, x), (2u64, y), (3u64, z), (0u64, w)] { put_short(mut out, at + (first + k) % 4 * 2, rounded(v * 32767.0, 32767.0)) }
+    }
+}
+
+fn filter_exponential(mut out: [u8]) {
+    for i in 0..out.len / 4 {
+        let v = std.bytes.load_i32_le(out, i * 4)
+        let power = std.num.min(std.num.max(v >> 24, -100), 100)
+        let mantissa = ((v & 0xFFFFFF) ^ 0x800000) - 0x800000
+        let f = mantissa.to_f32() * std.f32.from_bits((power + 127).to_u32() << 23)
+        let bits = f.to_bits()
+        for k in 0..4u64 { out[i * 4 + k] = (bits >> (k * 8).to_u32() & 0xFF).to_u8() }
+    }
+}
+
+fn filter_color(wide: bool, mut out: [u8]) {
+    let (size, most): (u64, f32) = if wide { (2, 65535.0) } else { (1, 255.0) }
+    for i in 0..out.len / (size * 4) {
+        let at = i * size * 4
+        let (y, co, cg, a): (i32, i32, i32, i32) = if wide {
+            (std.bytes.load_u16_le(out, at).to_i32(), std.bytes.load_i16_le(out, at + 2).to_i32(), std.bytes.load_i16_le(out, at + 4).to_i32(),
+                std.bytes.load_u16_le(out, at + 6).to_i32())
+        } else {
+            (out[at].to_i32(), (out[at + 1].to_i32() ^ 128) - 128, (out[at + 2].to_i32() ^ 128) - 128, out[at + 3].to_i32())
+        }
+        // The highest bit of alpha tells how many bits there are.
+        let all: i32 = 1
+        while all <= a { all = all * 2 }
+        let half = (all - 1) >> 1
+        let alpha = (a & half) * 2 + (a & half & 1)
+        let scale: f32 = most / std.num.max(all - 1, 1).to_f32()
+        for (k, v) in [(0u64, y + co - cg), (1u64, y + cg), (2u64, y - co - cg), (3u64, alpha)] {
+            let r = std.num.max(rounded(v.to_f32() * scale, most), 0)
+            if wide { put_short(mut out, at + k * 2, r) } else { out[at + k] = r.to_u8() }
+        }
+    }
+}

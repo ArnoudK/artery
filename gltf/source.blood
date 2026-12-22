@@ -1,0 +1,123 @@
+/// The numbers behind a file's accessors.
+namespace artery.gltf
+
+/// A buffer's bytes, which begin at `at`, once they are here.
+struct Chunk { bytes: Vec<u8>, at: u64, here: bool }
+
+struct Source {
+    document: Document
+    /// One for each buffer.
+    chunks: Vec<Chunk>
+    /// Views that were packed, once they are not.
+    unpacked: Vec<Vec<u8>>
+    /// Values read so far. A small file can name the same data without end.
+    spent: u64
+}
+
+fn Source.buffer(s: Source, i: u32, at: u64, bytes: u64) -> [u8] from { s } fails { Fault } {
+    let b = i.to_u64()
+    if !s.chunks[b].here { fail wrong("buffer $b has no bytes") }
+    let from = s.chunks[b].at + at
+    s.chunks[b].bytes[from..from + bytes]
+}
+
+fn Source.view(s: Source, i: u32) -> [u8] from { s } fails { Fault } {
+    let v = s.document.views[i.to_u64()]
+    if v.packed is .Some(_) { return s.unpacked[i.to_u64()] }
+    s.buffer(v.buffer, v.at, v.bytes)?
+}
+
+fn Source.spend(mut s: Source, values: u64) fails { Fault } {
+    s.spent += values
+    if s.spent > MOST { fail wrong("holds more than can be read") }
+}
+
+/// All numbers of an accessor, one value after the other. Normalised ones run from 0 or -1 to 1.
+fn Source.floats(mut s: Source, i: u32) -> Vec<f32> fails { Fault } {
+    let a = s.document.accessors[i.to_u64()]
+    let width = a.width()
+    s.spend(a.count * width)?
+    let out: Vec<f32> = Vec.filled(a.count * width, 0.0)
+    if a.view is .Some(v) { decode(s.view(v)?, a, a.at, s.document.views[v.to_u64()].stride ?? a.bytes(), a.count, mut out) }
+    if a.sparse is .Some(p) {
+        let places = s.sparse_places(p, a.count)?
+        let values: Vec<f32> = Vec.filled(p.count * width, 0.0)
+        decode(s.view(p.value_view)?, a, p.value_at, a.bytes(), p.count, mut values)
+        for k in 0..p.count { for c in 0..width { out[places[k].to_u64() * width + c] = values[k * width + c] } }
+    }
+    // Every bit of the exponent is set in what is no number or endless.
+    let highest: u32 = 0
+    for f in out { highest = std.num.max(highest, f.to_bits() & 0x7F800000) }
+    if highest == 0x7F800000 { fail wrong("accessor $i holds what is no number") }
+    out
+}
+
+fn decode(data: [u8], a: Accessor, from: u64, stride: u64, count: u64, mut out: [f32]) {
+    let (size, column, rows) = (a.kind.bytes(), a.column_bytes(), a.rows)
+    let to: u64 = 0
+    for i in 0..count {
+        for c in 0..a.columns {
+            let at = from + i * stride + c * column
+            for r in 0..rows {
+                out[to] = number(data, at + r * size, a.kind, a.normalized)
+                to += 1
+            }
+        }
+    }
+}
+
+@inline
+fn number(data: [u8], at: u64, kind: Component, normalized: bool) -> f32 {
+    match kind {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(data, at))
+        .U8 => data[at].to_f32() * (if normalized { 1.0f32 / 255.0 } else { 1.0 })
+        .U16 => std.bytes.load_u16_le(data, at).to_f32() * (if normalized { 1.0f32 / 65535.0 } else { 1.0 })
+        .I8 => { let v = (data[at].to_i32() ^ 128) - 128; if normalized { (v.to_f32() / 127.0).max(-1.0) } else { v.to_f32() } }
+        .I16 => { let v = std.bytes.load_i16_le(data, at).to_f32(); if normalized { (v / 32767.0).max(-1.0) } else { v } }
+        .U32 => std.bytes.load_u32_le(data, at).to_f32()
+    }
+}
+
+/// Whole numbers of an accessor, such as indices and joints.
+fn Source.wholes(mut s: Source, i: u32) -> Vec<u32> fails { Fault } {
+    let a = s.document.accessors[i.to_u64()]
+    let width = a.width()
+    s.spend(a.count * width)?
+    let out: Vec<u32> = Vec.filled(a.count * width, 0)
+    if a.view is .Some(v) { decode_wholes(s.view(v)?, a, a.at, s.document.views[v.to_u64()].stride ?? a.bytes(), a.count, mut out) }
+    if a.sparse is .Some(p) {
+        let places = s.sparse_places(p, a.count)?
+        let values: Vec<u32> = Vec.filled(p.count * width, 0)
+        decode_wholes(s.view(p.value_view)?, a, p.value_at, a.bytes(), p.count, mut values)
+        for k in 0..p.count { for c in 0..width { out[places[k].to_u64() * width + c] = values[k * width + c] } }
+    }
+    out
+}
+
+fn decode_wholes(data: [u8], a: Accessor, from: u64, stride: u64, count: u64, mut out: [u32]) {
+    let (size, width) = (a.kind.bytes(), a.width())
+    for i in 0..count { for c in 0..width {
+        let at = from + i * stride + c * size
+        out[i * width + c] = match size { 1 => data[at].to_u32(), 2 => std.bytes.load_u16_le(data, at).to_u32(), _ => std.bytes.load_u32_le(data, at) }
+    } }
+}
+
+fn Source.sparse_places(s: Source, p: Sparse, count: u64) -> Vec<u32> fails { Fault } {
+    let out: Vec<u32> = Vec.filled(p.count, 0)
+    let as_read = Accessor {
+        view: .None, at: 0, kind: p.index_kind, columns: 1, rows: 1, count: p.count, normalized: false, sparse: .None
+    }
+    decode_wholes(s.view(p.index_view)?, as_read, p.index_at, p.index_kind.bytes(), p.count, mut out)
+    for v in out { if v.to_u64() >= count { fail wrong("a sparse accessor replaces value $v of $count") } }
+    out
+}
+
+fn Source.vec3s(mut s: Source, i: u32) -> Vec<math.Vec3> fails { Fault } {
+    let f = s.floats(i)?
+    Vec.from_fn(f.len() / 3) { k => math.Vec3.new(f[k * 3], f[k * 3 + 1], f[k * 3 + 2]) }
+}
+
+fn Source.vec2s(mut s: Source, i: u32) -> Vec<math.Vec2> fails { Fault } {
+    let f = s.floats(i)?
+    Vec.from_fn(f.len() / 2) { k => math.Vec2.new(f[k * 2], f[k * 2 + 1]) }
+}

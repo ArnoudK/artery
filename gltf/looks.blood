@@ -1,0 +1,82 @@
+/// Materials, textures and samplers.
+namespace artery.gltf
+
+/// How a texture takes its image.
+@derive(Copy) struct TextureOf { image: u32, wrap_u: artery.model.Wrap, wrap_v: artery.model.Wrap, smooth: bool }
+
+fn wrap_of(n: std.json.DocNode, key: str) -> artery.model.Wrap fails { Fault } {
+    match whole(n, key)? ?? 10497 { 10497 => .Repeat, 33648 => .Mirror, 33071 => .Hold, w => { fail wrong("wraps in the unknown way $w") } }
+}
+
+/// Reads the textures with their samplers. One whose image is of a kind that is not read is none.
+fn read_textures(root: std.json.DocNode, images: u64, mut t: Trail) -> Vec<Option<TextureOf>> fails { Fault } {
+    let samplers: Vec<(artery.model.Wrap, artery.model.Wrap, bool)> = []
+    each(root, "samplers", mut t) { n, mut t =>
+        samplers.push((wrap_of(n, "wrapS")?, wrap_of(n, "wrapT")?, (whole(n, "magFilter")? ?? 9729) != 9728))
+    }?
+    let out: Vec<Option<TextureOf>> = []
+    each(root, "textures", mut t) { n, mut t =>
+        let image = index(n, "source", images)?
+        if n.get("extensions") is .Some(all) {
+            if all.get("EXT_texture_webp") is .Some(e) { image = index(e, "source", images)? }
+        }
+        let (u, v, smooth): (artery.model.Wrap, artery.model.Wrap, bool) =
+            if index(n, "sampler", samplers.len())? is .Some(s) { samplers[s.to_u64()] } else { (.Repeat, .Repeat, true) }
+        out.push(if image is .Some(it) { .Some(TextureOf { image: it, wrap_u: u, wrap_v: v, smooth: smooth }) } else { .None })
+    }?
+    out
+}
+
+/// A material's use of a texture.
+fn texture_use(n: std.json.DocNode, key: str, textures: [Option<TextureOf>]) -> Option<artery.model.TextureUse> fails { Fault } {
+    let .Some(it) = n.get(key) else { return .None }
+    let at = must_index(it, "index", textures.len)?
+    let .Some(t) = textures[at.to_u64()] else { fail wrong("`$key` uses texture $at, whose image is of a kind that is not read") }
+    let out = artery.model.TextureUse { image: t.image, smooth: t.smooth }
+    let set = whole(it, "texCoord")? ?? 0
+    if it.get("extensions") is .Some(all) {
+        if all.get("KHR_texture_transform") is .Some(x) {
+            if reals(x, "offset", 2)? is .Some(o) { out.offset = math.Vec2.new(o[0], o[1]) }
+            if reals(x, "scale", 2)? is .Some(s) { out.scale = math.Vec2.new(s[0], s[1]) }
+            out.turn = real(x, "rotation")? ?? 0.0
+            set = whole(x, "texCoord")? ?? set
+        }
+    }
+    if set > 1 { fail wrong("`$key` lies by texture coordinates $set, and only 0 and 1 are read") }
+    out.second_uvs = set == 1
+    out.repeat = t.wrap_u is .Repeat && t.wrap_v is .Repeat
+    if !out.repeat {
+        out.wrap_u = .Some(t.wrap_u)
+        out.wrap_v = .Some(t.wrap_v)
+    }
+    .Some(out)
+}
+
+fn Document.read_materials(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    let textures = read_textures(root, d.images.len(), mut t)?
+    each(root, "materials", mut t) { n, mut t =>
+        let m = artery.model.Material { name: name_of(n)?, two_sided: truth(n, "doubleSided")?, extras: extras_of(n) }
+        if n.get("pbrMetallicRoughness") is .Some(p) {
+            if reals(p, "baseColorFactor", 4)? is .Some(c) { m.color = math.Vec4.new(c[0], c[1], c[2], c[3]) }
+            m.metal = real(p, "metallicFactor")? ?? 1.0
+            m.roughness = real(p, "roughnessFactor")? ?? 1.0
+            m.color_map = texture_use(p, "baseColorTexture", textures)?
+            m.rough_metal_map = texture_use(p, "metallicRoughnessTexture", textures)?
+        }
+        m.normal_map = texture_use(n, "normalTexture", textures)?
+        if n.get("normalTexture") is .Some(it) { m.relief = real(it, "scale")? ?? 1.0 }
+        m.occlusion_map = texture_use(n, "occlusionTexture", textures)?
+        if n.get("occlusionTexture") is .Some(it) { m.occlusion = real(it, "strength")? ?? 1.0 }
+        m.emission_map = texture_use(n, "emissiveTexture", textures)?
+        if reals(n, "emissiveFactor", 3)? is .Some(e) { m.emission = math.Vec3.new(e[0], e[1], e[2]) }
+        m.alpha = match text(n, "alphaMode")? ?? "OPAQUE" {
+            "OPAQUE" => .Solid, "MASK" => .Holes { cutoff: real(n, "alphaCutoff")? ?? 0.5 }, "BLEND" => .Through
+            a => { fail wrong("has the unknown alpha mode $a") }
+        }
+        if n.get("extensions") is .Some(all) {
+            m.unlit = all.get("KHR_materials_unlit") is .Some(_)
+            if all.get("KHR_materials_emissive_strength") is .Some(e) { m.emission = m.emission.scale(real(e, "emissiveStrength")? ?? 1.0) }
+        }
+        d.materials.push(m)
+    }?
+}

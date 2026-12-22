@@ -1,0 +1,148 @@
+/// Nodes and meshes.
+namespace artery.gltf
+
+/// The accessor under `key`, which must hold `count` values of `width` numbers.
+fn Document.attribute(d: Document, n: std.json.DocNode, key: str, width: u64, count: u64) -> Option<u32> fails { Fault } {
+    let .Some(a) = index(n, key, d.accessors.len())? else { return .None }
+    let it = d.accessors[a.to_u64()]
+    if it.width() != width { fail wrong("$key has ${it.width()} numbers a vertex, not $width") }
+    if it.count != count { fail wrong("$key has ${it.count} values for $count vertices") }
+    .Some(a)
+}
+
+fn Document.read_part(d: Document, n: std.json.DocNode, materials: u64) -> PartOf fails { Fault } {
+    let mode = whole(n, "mode")? ?? 4
+    if mode < 4 || mode > 6 { fail wrong("holds points or lines, and only triangles are read") }
+    let .Some(a) = n.get("attributes") else { fail wrong("`attributes` is missing") }
+    let first = must_index(a, "POSITION", d.accessors.len())?
+    let count = d.accessors[first.to_u64()].count
+    let p = PartOf {
+        positions: d.attribute(a, "POSITION", 3, count)? ?? first, normals: d.attribute(a, "NORMAL", 3, count)?
+        tangents: d.attribute(a, "TANGENT", 4, count)?, uvs: [], color: .None, joints: [], weights: []
+        indices: index(n, "indices", d.accessors.len())?, material: index(n, "material", materials)?, mode: mode, morphs: []
+    }
+    for key in ["TEXCOORD_0", "TEXCOORD_1"] { if d.attribute(a, key, 2, count)? is .Some(uv) { p.uvs.push(uv) } else { break } }
+    // Colours come with or without alpha.
+    if index(a, "COLOR_0", d.accessors.len())? is .Some(c) {
+        p.color = d.attribute(a, "COLOR_0", if d.accessors[c.to_u64()].width() == 3 { 3 } else { 4 }, count)?
+    }
+    let set: u64 = 0
+    while d.attribute(a, "JOINTS_$set", 4, count)? is .Some(j) {
+        let .Some(w) = d.attribute(a, "WEIGHTS_$set", 4, count)? else { fail wrong("WEIGHTS_$set is missing") }
+        if !(d.accessors[j.to_u64()].kind is .U8 | .U16) { fail wrong("JOINTS_$set holds no joints") }
+        p.joints.push(j)
+        p.weights.push(w)
+        set += 1
+    }
+    if p.indices is .Some(i) {
+        let it = d.accessors[i.to_u64()]
+        if it.width() != 1 || !(it.kind is .U8 | .U16 | .U32) { fail wrong("has indices that are none") }
+    }
+    if n.get("targets") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(m) {
+            p.morphs.push(MorphOf { positions: d.attribute(m, "POSITION", 3, count)?, normals: d.attribute(m, "NORMAL", 3, count)? })
+        }
+    }
+    p
+}
+
+fn Document.read_meshes(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "meshes", mut t) { n, mut t =>
+        let m = MeshOf { name: name_of(n)?, parts: [], morphs: [] }
+        each(n, "primitives", mut t) { p, mut t => m.parts.push(d.read_part(p, d.materials.len())?) }?
+        // Some tools leave a mesh empty rather than take it out.
+        let count: u64 = if m.parts.len() > 0 { m.parts[0].morphs.len() } else { 0 }
+        for p in m.parts { if p.morphs.len() != count { fail wrong("has parts with different morphs") } }
+        let weights: Vec<f32> = if count > 0 { reals(n, "weights", count)? ?? Vec.filled(count, 0.0) } else { [] }
+        for k in 0..count { m.morphs.push(artery.model.MorphName { name: "", weight: weights[k] }) }
+        if n.get("extras") is .Some(x) {
+            if x.get("targetNames") is .Some(names) {
+                for k in 0..std.num.min(count, names.len()) { if names.at(k) is .Some(s) { m.morphs[k].name = s.as_str() ?? "" } }
+            }
+        }
+        d.meshes.push(m)
+    }?
+}
+
+fn Document.read_nodes(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    let count = count_of(root, "nodes")?
+    each(root, "nodes", mut t) { n, mut t =>
+        let node = artery.model.Node {
+            name: name_of(n)?, children: indices(n, "children", count)?, rest: rest_of(n)?, mesh: index(n, "mesh", d.meshes.len())?
+            // Skins come after nodes, and are checked with them.
+            skin: small(n, "skin")?, camera: index(n, "camera", d.cameras.len())?, extras: extras_of(n)
+        }
+        if n.get("extensions") is .Some(all) {
+            if all.get("KHR_lights_punctual") is .Some(e) { node.lamp = index(e, "light", d.lamps.len())? }
+        }
+        d.nodes.push(node)
+    }?
+    for i in 0..count {
+        for k in 0..d.nodes[i].children.len() {
+            let c = d.nodes[i].children[k].to_u64()
+            if d.nodes[c].parent is .Some(_) { fail wrong("nodes $c: hangs from two others") }
+            d.nodes[c].parent = .Some(i.to_u32())
+        }
+    }
+    // With one parent each, whatever cannot be reached from a root hangs in a ring.
+    let (open, reached): (Vec<u32>, u64) = ([], 0)
+    for i in 0..count { if d.nodes[i].parent is .None { open.push(i.to_u32()) } }
+    while reached < open.len() {
+        for c in d.nodes[open[reached].to_u64()].children { open.push(c) }
+        reached += 1
+    }
+    if reached < count { fail wrong("has nodes that hang from themselves") }
+}
+
+fn rest_of(n: std.json.DocNode) -> artery.world.Pose fails { Fault } {
+    if reals(n, "matrix", 16)? is .Some(m) {
+        return pose_of(math.Vec3.new(m[0], m[1], m[2]), math.Vec3.new(m[4], m[5], m[6]), math.Vec3.new(m[8], m[9], m[10]), math.Vec3.new(m[12], m[13], m[14]))?
+    }
+    let p = artery.world.Pose {}
+    if reals(n, "translation", 3)? is .Some(v) { p.at = math.Vec3.new(v[0], v[1], v[2]) }
+    if reals(n, "rotation", 4)? is .Some(q) {
+        let .Some(turn) = math.Quat.from_xyzw(q[0], q[1], q[2], q[3]).try_normalize() else { fail wrong("`rotation` turns by nothing") }
+        p.turn = turn
+    }
+    if reals(n, "scale", 3)? is .Some(v) { p.scale = math.Vec3.new(v[0], v[1], v[2]) }
+    p
+}
+
+/// Takes a matrix apart. One that slants cannot be told as a pose.
+fn pose_of(x: math.Vec3, y: math.Vec3, z: math.Vec3, at: math.Vec3) -> artery.world.Pose fails { Fault } {
+    let scale = math.Vec3.new(x.length(), y.length(), z.length())
+    let axes = [x.normalize_or_zero(), y.normalize_or_zero(), z.normalize_or_zero()]
+    // Axes that are flat to nothing point wherever the others leave room.
+    for i in 0..3u64 {
+        if axes[i].length_sq() > 0.5 { continue }
+        let (a, b) = (axes[(i + 1) % 3], axes[(i + 2) % 3])
+        let made = a.cross(b)
+        if made.length_sq() < 0.25 {
+            let kept = if a.length_sq() > 0.5 { a } else { b }
+            let aside = if kept.x.abs() < 0.8 { math.Vec3.X } else { math.Vec3.Y }
+            made = if kept.length_sq() > 0.5 { kept.cross(aside) } else { [math.Vec3.X, math.Vec3.Y, math.Vec3.Z][i] }
+        }
+        axes[i] = made.normalize_or_zero()
+    }
+    for i in 0..3u64 { if axes[i].dot(axes[(i + 1) % 3]).abs() > 0.001 { fail wrong("`matrix` slants, which a pose cannot") } }
+    if axes[0].cross(axes[1]).dot(axes[2]) < 0.0 {
+        axes[0] = axes[0].neg()
+        scale.x = -scale.x
+    }
+    artery.world.Pose { at: at, turn: quat_of(axes[0], axes[1], axes[2]), scale: scale }
+}
+
+/// The turn that takes the world's axes to these, which are at right angles.
+fn quat_of(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    let q = if x.x + y.y + z.z > 0.0 {
+        math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + x.x + y.y + z.z)
+    } else if x.x > y.y && x.x > z.z {
+        math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, y.x + x.y, z.x + x.z, y.z - z.y)
+    } else if y.y > z.z {
+        math.Quat.from_xyzw(y.x + x.y, 1.0 + y.y - x.x - z.z, z.y + y.z, z.x - x.z)
+    } else {
+        math.Quat.from_xyzw(z.x + x.z, z.y + y.z, 1.0 + z.z - x.x - y.y, x.y - y.x)
+    }
+    q.normalize_or_identity()
+}

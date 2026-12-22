@@ -1,0 +1,347 @@
+/// What a glTF file says of itself, with every reference checked, before any of its data is read.
+namespace artery.gltf
+
+/// How the bytes of a view are packed, if they are.
+@derive(Copy, Eq) enum Mode { Attributes, Triangles, Indices }
+@derive(Copy, Eq) enum Filter { None, Octahedral, Quaternion, Exponential, Color }
+@derive(Copy) struct Packed { buffer: u32, at: u64, bytes: u64, stride: u64, count: u64, mode: Mode, filter: Filter }
+
+struct View { buffer: u32, at: u64, bytes: u64, stride: Option<u64>, packed: Option<Packed> }
+
+@derive(Copy, Eq) enum Component { I8, U8, I16, U16, U32, F32 }
+
+fn Component.bytes(c: Component) -> u64 { match c { .I8 | .U8 => 1, .I16 | .U16 => 2, .U32 | .F32 => 4 } }
+
+/// Values that replace some of an accessor's.
+@derive(Copy) struct Sparse { count: u64, index_view: u32, index_at: u64, index_kind: Component, value_view: u32, value_at: u64 }
+
+@derive(Copy) struct Accessor {
+    view: Option<u32>, at: u64, kind: Component, columns: u64, rows: u64, count: u64, normalized: bool, sparse: Option<Sparse>
+}
+
+@derive(Copy) struct MorphOf { positions: Option<u32>, normals: Option<u32> }
+
+struct PartOf {
+    positions: u32
+    normals: Option<u32>
+    tangents: Option<u32>
+    uvs: Vec<u32>
+    color: Option<u32>
+    joints: Vec<u32>
+    weights: Vec<u32>
+    indices: Option<u32>
+    material: Option<u32>
+    /// 4 for triangles, 5 for a strip and 6 for a fan.
+    mode: u64
+    morphs: Vec<MorphOf>
+}
+
+struct MeshOf { name: str, parts: Vec<PartOf>, morphs: Vec<artery.model.MorphName> }
+
+/// Where an image is: inside a view, or in a file of its own.
+struct ImageOf { name: str, view: Option<u32>, file: Option<u32> }
+
+struct SkinOf { name: str, joints: Vec<u32>, inverse_rest: Option<u32>, root: Option<u32> }
+
+@derive(Copy) struct TrackOf { node: u32, channel: artery.model.Channel, curve: artery.model.Curve, times: u32, values: u32 }
+struct ClipOf { name: str, tracks: Vec<TrackOf> }
+
+struct Document {
+    /// The bytes each buffer has.
+    buffers: Vec<u64>
+    /// The file each buffer is in, or none for the one inside a `.glb` and those that only fallbacks use.
+    buffer_files: Vec<Option<u32>>
+    /// The files beside this one that hold the rest, as written.
+    files: Vec<str>
+    views: Vec<View>
+    accessors: Vec<Accessor>
+    images: Vec<ImageOf>
+    materials: Vec<artery.model.Material>
+    meshes: Vec<MeshOf>
+    skins: Vec<SkinOf>
+    clips: Vec<ClipOf>
+    nodes: Vec<artery.model.Node>
+    scenes: Vec<artery.model.Scene>
+    lamps: Vec<artery.model.Lamp>
+    cameras: Vec<artery.model.Camera>
+}
+
+/// Extensions whose files are read rightly. Others may be used, but not required.
+const KNOWN: [str; 9] = [
+    "KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_mesh_quantization", "KHR_lights_punctual"
+    "KHR_meshopt_compression", "EXT_meshopt_compression", "EXT_texture_webp", "KHR_node_visibility"
+]
+
+/// More of anything than a real file has, so that a small file cannot ask for endless memory.
+const MOST: u64 = 1 << 28
+
+fn Document.read(json: [u8]) -> Document fails { Fault } {
+    let trail = Trail { steps: [] }
+    try { Document.read_all(json, mut trail)? } catch { e => fail wrong("${trail.format()}${e.what}") }
+}
+
+fn Document.read_all(json: [u8], mut trail: Trail) -> Document fails { Fault } {
+    let doc = try { std.json.Doc.parse_bytes(json)? } catch { e => fail wrong("is no JSON: ${e.format()}") }
+    let root = doc.root()
+    let .Some(asset) = root.get("asset") else { fail wrong("has no `asset`") }
+    let version = text(asset, "version")? ?? ""
+    if !version.starts_with("2.") { fail wrong("is glTF $version, not 2.0") }
+    if root.get("extensionsRequired") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(e) {
+            let name = e.as_str() ?? ""
+            if !std.slice.any(KNOWN, { k => k == name }) { fail wrong("needs the extension $name") }
+        }
+    }
+    let d = Document {
+        buffers: [], buffer_files: [], files: [], views: [], accessors: [], images: [], materials: [], meshes: [], skins: [], clips: [], nodes: []
+        scenes: [], lamps: [], cameras: []
+    }
+    d.read_buffers(root, mut trail)?
+    d.read_views(root, mut trail)?
+    d.read_accessors(root, mut trail)?
+    d.read_images(root, mut trail)?
+    d.read_materials(root, mut trail)?
+    d.read_meshes(root, mut trail)?
+    d.read_lamps_and_cameras(root, mut trail)?
+    d.read_nodes(root, mut trail)?
+    d.read_skins(root, mut trail)?
+    d.read_scenes(root, mut trail)?
+    d.read_clips(root, mut trail)?
+    d
+}
+
+/// Fails when `bytes` from `from` on run past `end`.
+fn within(from: u64, bytes: u64, end: u64, what: str) fails { Fault } {
+    if from > end || bytes > end - from { fail wrong("$what runs past the end of its $end bytes") }
+}
+
+/// Which thing of which list is being read, from the outside in, for faults to name.
+struct Trail { steps: Vec<(str, u64)> }
+
+fn Trail.format(t: Trail) -> str {
+    let out = ""
+    for s in t.steps { out.push("${s.0} ${s.1}: ") }
+    out
+}
+
+/// Calls `f` for each thing of a list.
+fn each(root: std.json.DocNode, key: str, mut trail: Trail, f: (std.json.DocNode, mut Trail) -> () fails E) fails { Fault, E } {
+    let _ = count_of(root, key)?
+    let .Some(list) = root.get(key) else { return }
+    trail.steps.push((key.clone(), 0))
+    let (it, i, at) = (list.elems(), 0u64, trail.steps.len() - 1)
+    while it.next(list) is .Some(n) {
+        trail.steps[at].1 = i
+        f(n, mut trail)?
+        i += 1
+    }
+    trail.steps.truncate(at)
+}
+
+fn Document.file(mut d: Document, uri: str) -> u32 {
+    for i in 0..d.files.len() { if d.files[i] == uri { return i.to_u32() } }
+    d.files.push(uri.clone())
+    (d.files.len() - 1).to_u32()
+}
+
+fn Document.read_buffers(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "buffers", mut t) { n, mut t =>
+        let .Some(bytes) = whole(n, "byteLength")? else { fail wrong("`byteLength` is missing") }
+        if bytes > MOST * 16 { fail wrong("is too large") }
+        d.buffers.push(bytes)
+        d.buffer_files.push(if text(n, "uri")? is .Some(uri) { .Some(d.file(uri)) } else { .None })
+    }?
+}
+
+fn Document.read_views(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "bufferViews", mut t) { n, mut t =>
+        let v = View {
+            buffer: must_index(n, "buffer", d.buffers.len())?, at: whole(n, "byteOffset")? ?? 0, bytes: whole(n, "byteLength")? ?? 0
+            stride: whole(n, "byteStride")?, packed: .None
+        }
+        if v.stride is .Some(s) { if s < 1 || s > 256 { fail wrong("has a stride of $s bytes") } }
+        within(v.at, v.bytes, d.buffers[v.buffer.to_u64()], "the view")?
+        if n.get("extensions") is .Some(all) {
+            for name in ["KHR_meshopt_compression", "EXT_meshopt_compression"] {
+                if all.get(name) is .Some(e) { v.packed = .Some(d.read_packed(e, v.bytes)?) }
+            }
+        }
+        d.views.push(v)
+    }?
+}
+
+fn Document.read_packed(d: Document, n: std.json.DocNode, out: u64) -> Packed fails { Fault } {
+    let mode: Mode = match text(n, "mode")? ?? "" {
+        "ATTRIBUTES" => .Attributes, "TRIANGLES" => .Triangles, "INDICES" => .Indices, _ => { fail wrong("is packed in an unknown mode") }
+    }
+    let filter: Filter = match text(n, "filter")? ?? "NONE" {
+        "NONE" => .None, "OCTAHEDRAL" => .Octahedral, "QUATERNION" => .Quaternion, "EXPONENTIAL" => .Exponential, "COLOR" => .Color
+        _ => { fail wrong("is packed with an unknown filter") }
+    }
+    let p = Packed {
+        buffer: must_index(n, "buffer", d.buffers.len())?, at: whole(n, "byteOffset")? ?? 0, bytes: whole(n, "byteLength")? ?? 0
+        stride: whole(n, "byteStride")? ?? 0, count: whole(n, "count")? ?? 0, mode: mode, filter: filter
+    }
+    within(p.at, p.bytes, d.buffers[p.buffer.to_u64()], "the packed view")?
+    let stride_fits = if mode is .Attributes { p.stride >= 4 && p.stride <= 256 && p.stride % 4 == 0 } else { p.stride == 2 || p.stride == 4 }
+    let filter_fits = match filter {
+        .None => true, .Quaternion => p.stride == 8, .Exponential => mode is .Attributes, _ => mode is .Attributes && (p.stride == 4 || p.stride == 8)
+    }
+    if !stride_fits || !filter_fits || p.count > MOST || p.count * p.stride != out || mode is .Triangles && p.count % 3 != 0 {
+        fail wrong("is packed in a way that does not fit its size")
+    }
+    p
+}
+
+fn component(n: std.json.DocNode) -> Component fails { Fault } {
+    match whole(n, "componentType")? ?? 0 {
+        5120 => .I8, 5121 => .U8, 5122 => .I16, 5123 => .U16, 5125 => .U32, 5126 => .F32
+        c => { fail wrong("has the unknown component type $c") }
+    }
+}
+
+/// Bytes from one column of a matrix to the next, which starts at a multiple of four.
+fn Accessor.column_bytes(a: Accessor) -> u64 {
+    let plain = a.rows * a.kind.bytes()
+    if a.columns > 1 { (plain + 3) / 4 * 4 } else { plain }
+}
+
+fn Accessor.bytes(a: Accessor) -> u64 { a.columns * a.column_bytes() }
+fn Accessor.width(a: Accessor) -> u64 { a.columns * a.rows }
+
+fn Document.read_accessors(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "accessors", mut t) { n, mut t =>
+        let (columns, rows): (u64, u64) = match text(n, "type")? ?? "" {
+            "SCALAR" => (1, 1), "VEC2" => (1, 2), "VEC3" => (1, 3), "VEC4" => (1, 4), "MAT2" => (2, 2), "MAT3" => (3, 3), "MAT4" => (4, 4)
+            t => { fail wrong("has the unknown type $t") }
+        }
+        let a = Accessor {
+            view: index(n, "bufferView", d.views.len())?, at: whole(n, "byteOffset")? ?? 0, kind: component(n)?, columns: columns, rows: rows
+            count: whole(n, "count")? ?? 0, normalized: truth(n, "normalized")?, sparse: .None
+        }
+        if a.count == 0 || a.count > MOST { fail wrong("holds ${a.count} values") }
+        if a.view is .Some(v) { d.fits(v, a.at, a.bytes(), a.count, d.views[v.to_u64()].stride ?? a.bytes())? }
+        if n.get("sparse") is .Some(s) {
+            let (.Some(of), .Some(values)) = (s.get("indices"), s.get("values")) else { fail wrong("`sparse` lacks its indices or values") }
+            let p = Sparse {
+                count: whole(s, "count")? ?? 0, index_view: must_index(of, "bufferView", d.views.len())?, index_at: whole(of, "byteOffset")? ?? 0
+                index_kind: component(of)?, value_view: must_index(values, "bufferView", d.views.len())?, value_at: whole(values, "byteOffset")? ?? 0
+            }
+            if p.count > a.count || !(p.index_kind is .U8 | .U16 | .U32) { fail wrong("`sparse` does not fit") }
+            if p.count > 0 {
+                d.fits(p.index_view, p.index_at, p.index_kind.bytes(), p.count, p.index_kind.bytes())?
+                d.fits(p.value_view, p.value_at, a.bytes(), p.count, a.bytes())?
+                a.sparse = .Some(p)
+            }
+        }
+        d.accessors.push(a)
+    }?
+}
+
+/// Fails unless `count` values, `stride` apart, lie within a view.
+fn Document.fits(d: Document, view: u32, at: u64, bytes: u64, count: u64, stride: u64) fails { Fault } {
+    let end = d.views[view.to_u64()].bytes
+    within(at, (count - 1) * stride + bytes, end, "the accessor")?
+}
+
+fn Document.read_images(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "images", mut t) { n, mut t =>
+        let view = index(n, "bufferView", d.views.len())?
+        let file: Option<u32> = if text(n, "uri")? is .Some(uri) { .Some(d.file(uri)) } else { .None }
+        if (view is .None) == (file is .None) { fail wrong("is neither in a view nor in a file") }
+        d.images.push(ImageOf { name: name_of(n)?, view: view, file: file })
+    }?
+}
+
+fn Document.read_lamps_and_cameras(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "cameras", mut t) { n, mut t =>
+        let lens: artery.model.Lens = if n.get("perspective") is .Some(p) {
+            let (.Some(fov), .Some(near)) = (real(p, "yfov")?, real(p, "znear")?) else { fail wrong("lacks its angle or `znear`") }
+            .Perspective { fov: fov, aspect: real(p, "aspectRatio")?, near: near, far: real(p, "zfar")? }
+        } else if n.get("orthographic") is .Some(o) {
+            let (.Some(wide), .Some(tall)) = (real(o, "xmag")?, real(o, "ymag")?) else { fail wrong("lacks its size") }
+            let (.Some(near), .Some(far)) = (real(o, "znear")?, real(o, "zfar")?) else { fail wrong("lacks its depth") }
+            .Flat { wide: wide, tall: tall, near: near, far: far }
+        } else {
+            fail wrong("is of an unknown kind")
+        }
+        d.cameras.push(artery.model.Camera { name: name_of(n)?, lens: lens })
+    }?
+    let .Some(all) = root.get("extensions") else { return }
+    let .Some(lights) = all.get("KHR_lights_punctual") else { return }
+    each(lights, "lights", mut t) { n, mut t =>
+        let shining: artery.model.Shining = match text(n, "type")? ?? "" {
+            "directional" => .Sun
+            "point" => .Point
+            "spot" => {
+                let .Some(s) = n.get("spot") else { fail wrong("`spot` is missing") }
+                .Spot { inner: real(s, "innerConeAngle")? ?? 0.0, outer: real(s, "outerConeAngle")? ?? std.f32.PI * 0.25 }
+            }
+            t => { fail wrong("has the unknown type $t") }
+        }
+        let c: Vec<f32> = reals(n, "color", 3)? ?? [1.0, 1.0, 1.0]
+        d.lamps.push(artery.model.Lamp {
+            name: name_of(n)?, shining: shining, color: math.Vec3.new(c[0], c[1], c[2]), strength: real(n, "intensity")? ?? 1.0, reach: real(n, "range")?
+        })
+    }?
+}
+
+fn Document.read_scenes(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    let first = index(root, "scene", count_of(root, "scenes")?)? ?? 0
+    each(root, "scenes", mut t) { n, mut t =>
+        let roots = indices(n, "nodes", d.nodes.len())?
+        for r in roots { if d.nodes[r.to_u64()].parent is .Some(_) { fail wrong("begins with node $r, which hangs from another") } }
+        d.scenes.push(artery.model.Scene { name: name_of(n)?, roots: roots })
+    }?
+    if first > 0 { d.scenes.swap(0, first.to_u64()) }
+}
+
+fn Document.read_skins(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "skins", mut t) { n, mut t =>
+        let joints = indices(n, "joints", d.nodes.len())?
+        if joints.len() == 0 || joints.len() > 0xFFFF { fail wrong("has ${joints.len()} joints") }
+        let inverse = index(n, "inverseBindMatrices", d.accessors.len())?
+        if inverse is .Some(a) {
+            let it = d.accessors[a.to_u64()]
+            if it.columns != 4 || !(it.kind is .F32) || it.count < joints.len() { fail wrong("has matrices that do not fit its joints") }
+        }
+        d.skins.push(SkinOf { name: name_of(n)?, joints: joints, inverse_rest: inverse, root: index(n, "skeleton", d.nodes.len())? })
+    }?
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].skin is .Some(s) { if s.to_u64() >= d.skins.len() { fail wrong("nodes $i: `skin` is $s, past the end of a list of ${d.skins.len()}") } }
+    }
+}
+
+fn Document.read_clips(mut d: Document, root: std.json.DocNode, mut t: Trail) fails { Fault } {
+    each(root, "animations", mut t) { n, mut t =>
+        let tracks: Vec<TrackOf> = []
+        let .Some(samplers) = n.get("samplers") else { fail wrong("`samplers` is missing") }
+        each(n, "channels", mut t) { c, mut t =>
+            let .Some(target) = c.get("target") else { fail wrong("`target` is missing") }
+            // Without a node, an extension says what it moves.
+            let .Some(node) = index(target, "node", d.nodes.len())? else { return }
+            let path = text(target, "path")? ?? ""
+            let (channel, width): (artery.model.Channel, u64) = match path {
+                "translation" => (.At, 3), "rotation" => (.Turn, 4), "scale" => (.Scale, 3), "weights" => (.Morphs, 1)
+                "pointer" => { return }
+                p => { fail wrong("moves the unknown $p") }
+            }
+            let at = must_index(c, "sampler", samplers.len())?
+            let .Some(s) = samplers.at(at.to_u64()) else { fail wrong("`sampler` is missing") }
+            let curve: artery.model.Curve = match text(s, "interpolation")? ?? "LINEAR" {
+                "LINEAR" => .Linear, "STEP" => .Step, "CUBICSPLINE" => .Cubic, p => { fail wrong("follows the unknown curve $p") }
+            }
+            let (times, values) = (must_index(s, "input", d.accessors.len())?, must_index(s, "output", d.accessors.len())?)
+            let (t, v) = (d.accessors[times.to_u64()], d.accessors[values.to_u64()])
+            let morphs: u64 = if d.nodes[node.to_u64()].mesh is .Some(m) { d.meshes[m.to_u64()].morphs.len() } else { 0 }
+            if channel is .Morphs && morphs == 0 { fail wrong("moves the morphs of node $node, which has none") }
+            let each_key = (if curve is .Cubic { 3 } else { 1 }) * (if channel is .Morphs { morphs } else { 1 })
+            if t.width() != 1 || !(t.kind is .F32) || v.width() != width || v.count != t.count * each_key || v.kind is .U32 {
+                fail wrong("has ${v.count} values for ${t.count} times")
+            }
+            tracks.push(TrackOf { node: node, channel: channel, curve: curve, times: times, values: values })
+        }?
+        d.clips.push(ClipOf { name: name_of(n)?, tracks: tracks })
+    }?
+}

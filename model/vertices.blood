@@ -1,0 +1,158 @@
+/// What a part's vertices need before they can be drawn: normals, and tangents along its texture.
+namespace artery.model
+
+/// For each vertex, the first with the same `width` words in `keys`.
+pub fn first_alike(keys: [u32], width: u64) -> Vec<u32> requires width > 0 && keys.len() % width == 0 {
+    let count = keys.len / width
+    let size: u64 = 16
+    while size < count * 2 { size = size * 2 }
+    let table: Vec<u32> = Vec.filled(size, NOTHING)
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let slot = mixed(keys, i * width, width) & (size - 1)
+        while table[slot] != NOTHING && !alike(keys, table[slot].to_u64() * width, i * width, width) { slot = (slot + 1) & (size - 1) }
+        if table[slot] == NOTHING { table[slot] = i.to_u32() }
+        out.push(table[slot])
+    }
+    out
+}
+
+const NOTHING: u32 = 0xFFFFFFFF
+
+@overflow(wrap)
+fn mixed(keys: [u32], at: u64, width: u64) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15
+    for i in 0..width {
+        h = (h ^ keys[at + i].to_u64()) * 0xFF51AFD7ED558CCD
+        h = h ^ (h >> 32)
+    }
+    h
+}
+
+fn alike(keys: [u32], a: u64, b: u64, width: u64) -> bool {
+    for i in 0..width { if keys[a + i] != keys[b + i] { return false } }
+    true
+}
+
+/// The bits of a number, with one zero.
+fn same_bits(v: f32) -> u32 { (v + 0.0).to_bits() }
+
+fn picked<T: std.Copy>(from: [T], sources: [u32]) -> Vec<T> {
+    if from.len == 0 { return [] }
+    let out: Vec<T> = Vec.with_capacity(sources.len)
+    for s in sources { out.push(from[s.to_u64()].clone()) }
+    out
+}
+
+/// Replaces the vertices by those that `sources` names, which may name some more than once or not
+/// at all. The indices stay as they are.
+fn Part.pick(mut p: Part, sources: [u32]) {
+    p.positions = picked(p.positions, sources)
+    p.normals = picked(p.normals, sources)
+    p.tangents = picked(p.tangents, sources)
+    p.uvs = picked(p.uvs, sources)
+    p.uvs2 = picked(p.uvs2, sources)
+    p.colors = picked(p.colors, sources)
+    p.joints = picked(p.joints, sources)
+    p.weights = picked(p.weights, sources)
+    for m in mut p.morphs {
+        m.positions = picked(m.positions, sources)
+        m.normals = picked(m.normals, sources)
+    }
+}
+
+fn Part.corner(p: Part, i: u64) -> math.Vec3 { p.positions[p.indices[i].to_u64()] }
+
+/// Gives each triangle corners of its own, and the normal of its plane. Returns which vertex each
+/// was before.
+pub fn Part.add_flat_normals(mut p: Part) -> Vec<u32> {
+    let sources = p.indices.clone()
+    p.normals.clear()
+    p.pick(sources)
+    for i in 0..p.indices.len() { p.indices[i] = i.to_u32() }
+    for t in 0..p.indices.len() / 3 {
+        let (a, b, c) = (p.corner(t * 3), p.corner(t * 3 + 1), p.corner(t * 3 + 2))
+        // A triangle without a plane is not seen, but its normal must still be one.
+        let n = b.sub(a).cross(c.sub(a)).try_normalize() ?? math.Vec3.Y
+        for _ in 0..3u64 { p.normals.push(n) }
+    }
+    sources
+}
+
+/// Works out tangents along U of the first or second texture coordinates, as MikkTSpace does: each
+/// triangle counts by its angle at the corner, and only triangles whose texture is mirrored the same
+/// way are averaged. A vertex between texture and mirrored texture becomes two. Returns which vertex
+/// each was before.
+pub fn Part.add_tangents(mut p: Part, second_uvs: bool) -> Vec<u32> {
+    let uvs = if second_uvs { p.uvs2.clone() } else { p.uvs.clone() }
+    let count = p.positions.len()
+    assert uvs.len() == count && p.normals.len() == count
+    let keys: Vec<u32> = Vec.with_capacity(count * 8)
+    for i in 0..count {
+        let (a, n, t) = (p.positions[i], p.normals[i], uvs[i])
+        for f in [a.x, a.y, a.z, n.x, n.y, n.z, t.x, t.y] { keys.push(same_bits(f)) }
+    }
+    let shared = first_alike(keys, 8)
+
+    // For each vertex, the sum on the plain side and then on the mirrored one.
+    let sums: Vec<math.Vec3> = Vec.filled(count * 2, math.Vec3.ZERO)
+    let triangles = p.indices.len() / 3
+    let sides: Vec<u8> = Vec.with_capacity(triangles)
+    for t in 0..triangles {
+        let v = [p.indices[t * 3].to_u64(), p.indices[t * 3 + 1].to_u64(), p.indices[t * 3 + 2].to_u64()]
+        let (d1, d2) = (p.positions[v[1]].sub(p.positions[v[0]]), p.positions[v[2]].sub(p.positions[v[0]]))
+        let (t1, t2) = (uvs[v[1]].sub(uvs[v[0]]), uvs[v[2]].sub(uvs[v[0]]))
+        let area = t1.x.to_f64() * t2.y.to_f64() - t1.y.to_f64() * t2.x.to_f64()
+        let along = d1.scale(t2.y).sub(d2.scale(t1.y)).normalize_or_zero()
+        if area == 0.0 || along.length_sq() < 0.5 {
+            sides.push(2)
+            continue
+        }
+        let side: u64 = if area > 0.0 { 0 } else { 1 }
+        sides.push(side.to_u8())
+        if side == 1 { along = along.neg() }
+        for k in 0..3u64 {
+            let n = p.normals[v[k]]
+            let here = p.positions[v[k]]
+            let (e1, e2) = (flattened(p.positions[v[(k + 1) % 3]].sub(here), n), flattened(p.positions[v[(k + 2) % 3]].sub(here), n))
+            let angle: f32 = e1.dot(e2).max(-1.0).min(1.0).acos()
+            let at = shared[v[k]].to_u64() * 2 + side
+            sums[at] = sums[at].add(flattened(along, n).scale(angle))
+        }
+    }
+
+    // A vertex keeps its first side; the other goes to a copy.
+    let side_of: Vec<u8> = Vec.filled(count, 2)
+    let twin: Vec<u32> = Vec.filled(count, NOTHING)
+    let sources: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { sources.push(i.to_u32()) }
+    for t in 0..triangles {
+        if sides[t] == 2 { continue }
+        for k in t * 3..t * 3 + 3 {
+            let v = p.indices[k].to_u64()
+            if side_of[v] == 2 { side_of[v] = sides[t] }
+            if side_of[v] == sides[t] { continue }
+            if twin[v] == NOTHING {
+                twin[v] = sources.len().to_u32()
+                sources.push(v.to_u32())
+            }
+            p.indices[k] = twin[v]
+        }
+    }
+    p.tangents.clear()
+    if sources.len() > count { p.pick(sources) }
+    for i in 0..sources.len() {
+        let v = sources[i].to_u64()
+        let side: u64 = if i < count { side_of[v].to_u64() % 2 } else { 1 - side_of[v].to_u64() }
+        let n = p.normals[i]
+        let along = sums[shared[v].to_u64() * 2 + side].try_normalize() ?? any_across(n)
+        p.tangents.push(along.extend(if side == 0 { 1.0 } else { -1.0 }))
+    }
+    sources
+}
+
+/// The direction of `d` as seen along `n`.
+fn flattened(d: math.Vec3, n: math.Vec3) -> math.Vec3 { d.sub(n.scale(n.dot(d))).normalize_or_zero() }
+
+/// Some direction at a right angle to `n`.
+fn any_across(n: math.Vec3) -> math.Vec3 { n.cross(if n.x.abs() < 0.8 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero() }

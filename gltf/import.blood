@@ -1,0 +1,251 @@
+/// Reads glTF 2.0 files into models, a little at a time.
+///
+/// ```blood
+/// let i = artery.gltf.Import.open(move bytes)?
+/// for (at, path) in i.wanted() { i.give(at, move bytes_of(path))? }
+/// while !i.is_done() { i.step(100000)? }
+/// let model = (move i).finish()
+/// ```
+///
+/// All of glTF 2.0 is read but points and lines. So are the extensions in `KNOWN`. Missing normals
+/// become flat ones, as glTF asks, and missing tangents are worked out where there is a normal map.
+/// Of more than four joints a vertex keeps the four strongest. Matrices of nodes become poses.
+namespace artery.gltf
+
+@derive(Copy, Eq) enum Stage { Views, Meshes, Clips, Images, Done }
+
+/// A file on its way to a model.
+pub struct Import {
+    priv source: Source
+    priv model: artery.model.Model
+    priv stage: Stage
+    /// The next thing of the stage, and the next part of a mesh.
+    priv at: u64
+    priv part: u64
+    /// Which of the file's vertices each of the part's is, while its morphs are read.
+    priv sources: Vec<u32>
+    priv picture: Option<artery.model.Decoding>
+    /// The files that hold images, and which of all files are here.
+    priv files: Vec<Vec<u8>>
+    priv here: Vec<bool>
+}
+
+const GLB: u32 = 0x46546C67
+const JSON: u32 = 0x4E4F534A
+const BIN: u32 = 0x004E4942
+
+/// Reads what the file says of itself, from a `.glb` or a `.gltf`.
+pub fn Import.open(move bytes: Vec<u8>) -> Import fails { Fault } {
+    let (json, bin): ((u64, u64), Option<(u64, u64)>) = if bytes.len() >= 12 && std.bytes.load_u32_le(bytes, 0) == GLB {
+        if std.bytes.load_u32_le(bytes, 4) != 2 { fail wrong("is a .glb of version ${std.bytes.load_u32_le(bytes, 4)}, not 2") }
+        let end = std.bytes.load_u32_le(bytes, 8).to_u64()
+        if end > bytes.len() { fail wrong("ends too soon: it holds ${bytes.len()} of $end bytes") }
+        chunks_of(bytes, end)?
+    } else {
+        let mark: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+        ((mark, bytes.len()), .None)
+    }
+    let d = Document.read(bytes.view_of()[json.0..json.1])?
+    let chunks: Vec<Chunk> = []
+    for i in 0..d.buffers.len() { chunks.push(Chunk { bytes: [], at: 0, here: false }) }
+    if bin is .Some(b) {
+        if d.buffers.len() > 0 && d.buffer_files[0] is .None {
+            if b.1 - b.0 < d.buffers[0] { fail wrong("buffers 0: holds ${b.1 - b.0} of ${d.buffers[0]} bytes") }
+            chunks[0] = Chunk { bytes: move bytes, at: b.0, here: true }
+        }
+    }
+    let i = Import {
+        model: artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] }
+        stage: .Views, at: 0, part: 0, sources: [], picture: .None, files: [], here: []
+        source: Source { document: move d, chunks: move chunks, unpacked: [], spent: 0 }
+    }
+    for k in 0..i.source.document.files.len() {
+        i.files.push([])
+        i.here.push(false)
+        if i.source.document.files[k].starts_with("data:") { i.give(k, inline_data(i.source.document.files[k])?)? }
+    }
+    i
+}
+
+/// The spans of the text and the data in a `.glb`.
+fn chunks_of(bytes: [u8], end: u64) -> ((u64, u64), Option<(u64, u64)>) fails { Fault } {
+    let (at, json, bin): (u64, Option<(u64, u64)>, Option<(u64, u64)>) = (12, .None, .None)
+    while at + 8 <= end {
+        let (size, kind) = (std.bytes.load_u32_le(bytes, at).to_u64(), std.bytes.load_u32_le(bytes, at + 4))
+        at += 8
+        if size > end - at { fail wrong("has a chunk that runs past its end") }
+        if kind == JSON && json is .None { json = .Some((at, at + size)) }
+        if kind == BIN && bin is .None { bin = .Some((at, at + size)) }
+        at += size
+    }
+    let .Some(j) = json else { fail wrong("has no text") }
+    (j, bin)
+}
+
+/// The bytes of a `data:` address.
+fn inline_data(uri: str) -> Vec<u8> fails { Fault } {
+    let all: [u8] = uri
+    let .Some(comma) = std.slice.find_index(all, { c => c == ',' }) else { fail wrong("has a data address without data") }
+    let head: view str = uri[0..comma]
+    if head.ends_with(";base64") {
+        try { std.enc.base64_decode_vec(all[comma + 1..all.len], .Standard)? } catch { _ => fail wrong("has a data address that is no base64") }
+    } else {
+        try { std.enc.percent_decode_bytes(all[comma + 1..all.len])? } catch { _ => fail wrong("has a broken data address") }
+    }
+}
+
+/// The files that must be given before `step`, each with the number to give it under. Paths are
+/// from the folder of this file.
+pub fn Import.wanted(i: Import) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for k in 0..i.here.len() {
+        if i.here[k] { continue }
+        let path = ""
+        std.enc.push_percent_decode_lossy(mut path, i.source.document.files[k])
+        out.push((k, move path))
+    }
+    out
+}
+
+/// Takes the bytes of a file that `wanted` lists.
+pub fn Import.give(mut i: Import, file: u64, move bytes: Vec<u8>) fails { Fault } requires file < i.here.len() {
+    i.here[file] = true
+    for b in 0..i.source.document.buffers.len() {
+        if i.source.document.buffer_files[b] is .Some(f) {
+            if f.to_u64() != file { continue }
+            if bytes.len() < i.source.document.buffers[b] { fail wrong("buffers $b: holds ${bytes.len()} of ${i.source.document.buffers[b]} bytes") }
+            i.source.chunks[b] = Chunk { bytes: bytes.clone(), at: 0, here: true }
+        }
+    }
+    let shown = false
+    for image in i.source.document.images { if image.file is .Some(f) { shown = shown || f.to_u64() == file } }
+    if shown { i.files[file] = move bytes }
+}
+
+pub fn Import.is_done(i: Import) -> bool { i.stage is .Done }
+
+/// Reads on until about `work` vertices, texels or keys are done, and gives how many were. One
+/// part, clip or image that comes whole is never cut, so a step may do more.
+pub fn Import.step(mut i: Import, work: u64) -> u64 fails { Fault } {
+    for k in 0..i.here.len() { if !i.here[k] { fail wrong("lacks the file ${i.source.document.files[k]}") } }
+    let done: u64 = 0
+    while done < work && !(i.stage is .Done) { done += i.piece(work - done)? }
+    done
+}
+
+fn Import.next_stage(mut i: Import, stage: Stage) -> u64 {
+    i.stage = stage
+    i.at = 0
+    1
+}
+
+/// Reads one more thing.
+fn Import.piece(mut i: Import, work: u64) -> u64 fails { Fault } {
+    match i.stage {
+        .Views => {
+            if i.at == i.source.document.views.len() { return i.next_stage(.Meshes) }
+            let bytes: Vec<u8> = if i.source.document.views[i.at].packed is .Some(p) {
+                i.source.spend(p.count * p.stride / 4)?
+                try { unpack(i.source.buffer(p.buffer, p.at, p.bytes)?, p)? } catch { e => fail wrong("bufferViews ${i.at}: ${e.what}") }
+            } else { [] }
+            let size = bytes.len() / 4
+            i.source.unpacked.push(move bytes)
+            i.at += 1
+            size + 1
+        }
+        .Meshes => {
+            if i.at == i.source.document.meshes.len() { return i.next_stage(.Clips) }
+            if i.part == 0 && i.sources.len() == 0 {
+                let m = i.source.document.meshes[i.at]
+                i.model.meshes.push(artery.model.Mesh { name: m.name.clone(), parts: [], morphs: m.morphs.clone() })
+            }
+            if i.source.document.meshes[i.at].parts.len() == 0 {
+                i.at += 1
+                return 1
+            }
+            // The part comes first, and then each of its morphs.
+            let vertices = try {
+                if i.sources.len() == 0 {
+                    let (part, sources) = i.source.part(i.at, i.part)?
+                    i.model.meshes[i.at].parts.push(move part)
+                    i.sources = move sources
+                    i.sources.len() * 4
+                } else {
+                    i.source.add_morph(i.at, i.part, i.sources, mut i.model.meshes[i.at].parts[i.part])?
+                }
+            } catch { e => fail wrong("meshes ${i.at}: primitives ${i.part}: ${e.what}") }
+            if i.model.meshes[i.at].parts[i.part].morphs.len() < i.source.document.meshes[i.at].parts[i.part].morphs.len() { return vertices }
+            i.sources.clear()
+            i.part += 1
+            if i.part == i.source.document.meshes[i.at].parts.len() {
+                i.part = 0
+                i.at += 1
+            }
+            vertices
+        }
+        .Clips => {
+            if i.at == i.source.document.clips.len() {
+                i.connect()?
+                return i.next_stage(.Images)
+            }
+            let clip = try { i.source.clip(i.at)? } catch { e => fail wrong("animations ${i.at}: ${e.what}") }
+            let size: u64 = 1
+            for t in clip.tracks { size += t.values.len() }
+            i.model.clips.push(move clip)
+            i.at += 1
+            size
+        }
+        .Images => {
+            if i.at == i.source.document.images.len() { return i.next_stage(.Done) }
+            try { i.image(work)? } catch { artery.model.Unreadable { what } => fail wrong("images ${i.at}: $what"), Fault { what } => fail wrong("images ${i.at}: $what") }
+        }
+        .Done => 0
+    }
+}
+
+fn Import.image(mut i: Import, work: u64) -> u64 fails { Fault, artery.model.Unreadable } {
+    let d = if std.mem.take(mut i.picture) is .Some(begun) { move begun } else {
+        let it = i.source.document.images[i.at]
+        let bytes: Vec<u8> = if it.view is .Some(v) { i.source.view(v)?.to_vec() } else { i.files[(it.file ?? 0).to_u64()].clone() }
+        let opened = artery.model.Decoding.open(move bytes)?
+        i.source.spend(opened.size() / 4)?
+        move opened
+    }
+    let done = d.step(work)?
+    if d.is_done() {
+        i.model.images.push((move d).finish(i.source.document.images[i.at].name))
+        i.at += 1
+    } else {
+        i.picture = .Some(move d)
+    }
+    done
+}
+
+/// Puts in what binds the parts of the model together.
+fn Import.connect(mut i: Import) fails { Fault } {
+    for s in 0..i.source.document.skins.len() { i.model.skins.push(i.source.skin(s)?) }
+    let d = std.mem.take(mut i.source.document.nodes)
+    for k in 0..d.len() {
+        if d[k].parent is .None { i.model.roots.push(k.to_u32()) }
+        if d[k].mesh is .Some(m) { if d[k].skin is .Some(s) {
+            let joints = i.model.skins[s.to_u64()].joints.len()
+            for p in i.model.meshes[m.to_u64()].parts { for four in p.joints { for j in four {
+                if j.to_u64() >= joints { fail wrong("meshes $m: follows joint $j of $joints") }
+            } } }
+        } }
+    }
+    i.model.nodes = move d
+    i.model.materials = std.mem.take(mut i.source.document.materials)
+    i.model.scenes = std.mem.take(mut i.source.document.scenes)
+    i.model.lamps = std.mem.take(mut i.source.document.lamps)
+    i.model.cameras = std.mem.take(mut i.source.document.cameras)
+}
+
+pub fn Import.finish(move i: Import) -> artery.model.Model requires i.is_done() { move i.model }
+
+/// Reads a file that needs no others, in one go.
+pub fn read(move bytes: Vec<u8>) -> artery.model.Model fails { Fault } {
+    let i = Import.open(move bytes)?
+    while !i.is_done() { i.step(1 << 30)? }
+    (move i).finish()
+}

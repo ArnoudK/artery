@@ -1,0 +1,245 @@
+/// Decodes image files a little at a time, so that no frame waits for a large one.
+///
+/// PNG with 8 or 16 bits a channel comes row by row. Other PNG, JPEG and WebP come whole, in one
+/// go, as Blood's `image` package reads them.
+namespace artery.model
+
+/// Why something cannot be read.
+@derive(Eq, Show) pub struct Unreadable { pub what: str }
+
+fn unreadable(what: str) -> Unreadable { Unreadable { what: what.clone() } }
+
+/// An image file on its way to a `Picture`.
+pub struct Decoding {
+    priv bytes: Vec<u8>
+    priv width: u32
+    priv height: u32
+    priv texels: Vec<u8>
+    priv rows: Option<PngRows>
+    priv done: bool
+}
+
+struct PngRows {
+    /// Where the next chunk begins, or what is left of the chunk of pixels at hand.
+    at: u64
+    left: u64
+    inflate: std.compress.gzip.Decoder
+    /// How many bytes of the stream's own header are still to be skipped.
+    skip: u64
+    /// Whether all pixels of the file went in.
+    fed: bool
+    /// Unpacked bytes that are no whole row yet, and the row above, unfiltered.
+    raw: Vec<u8>
+    above: Vec<u8>
+    row: u32
+    /// Kind of colour: 0 grey, 2 colour, 3 by palette, 4 grey with alpha, 6 colour with alpha.
+    kind: u8
+    /// Bytes a channel.
+    wide: u64
+    channels: u64
+    palette: Vec<u8>
+    /// The colour that is clear, if one is.
+    clear: Option<[u32; 3]>
+}
+
+/// Pixels a picture may have.
+const MOST_PIXELS: u64 = 1 << 26
+
+/// Bytes of the file that are unpacked at once.
+const PIECE: u64 = 16384
+
+pub fn Decoding.open(move bytes: Vec<u8>) -> Decoding fails { Unreadable } {
+    let caps = image.Caps { max_pixels: MOST_PIXELS }
+    let head = try { image.inspect(bytes, caps)? } catch { e => fail refused(e) }
+    let d = Decoding { bytes: [], width: head.w, height: head.h, texels: [], rows: .None, done: false }
+    if head.format is .Png { d.rows = png_rows(bytes, head.w.to_u64())? }
+    d.bytes = move bytes
+    d
+}
+
+fn refused(e: image.Error) -> Unreadable {
+    match e {
+        .Malformed => unreadable("is no whole image"), .Unsupported => unreadable("is an image of a kind that is not read")
+        .PixelLimit { w, h } => unreadable("is $w by $h pixels, which is too large")
+    }
+}
+
+/// How to take a PNG row by row, or nothing when it must be taken whole.
+fn png_rows(bytes: [u8], width: u64) -> Option<PngRows> fails { Unreadable } {
+    let (depth, kind) = (bytes[24], bytes[25])
+    if depth != 8 && depth != 16 || bytes[28] != 0 { return .None }
+    let channels: u64 = match kind { 0 | 3 => 1, 4 => 2, 2 => 3, _ => 4 }
+    let r = PngRows {
+        at: 8, left: 0, inflate: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }), skip: 2, fed: false, raw: []
+        above: Vec.filled(width * channels * (depth / 8).to_u64(), 0), row: 0, kind: kind, wide: (depth / 8).to_u64(), channels: channels
+        palette: [], clear: .None
+    }
+    // The same stream in a gzip's clothes, which is what can be unpacked in steps.
+    let ignored: Vec<u8> = []
+    let (_, _) = try { r.inflate.push_bounded([0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF], 1, mut ignored)? } catch { _ => fail unreadable("is no whole image") }
+    // Palette and clear colours come before all pixels.
+    while r.at + 12 <= bytes.len {
+        let (size, name) = (std.bytes.load_u32_be(bytes, r.at).to_u64(), std.bytes.load_u32_be(bytes, r.at + 4))
+        if r.at + 12 + size > bytes.len { break }
+        let data = bytes[r.at + 8..r.at + 8 + size]
+        if name == IDAT { return .Some(move r) }
+        if name == PLTE {
+            r.palette.clear()
+            for i in 0..data.len / 3 { for v in [data[i * 3], data[i * 3 + 1], data[i * 3 + 2], 255] { r.palette.push(v) } }
+        } else if name == TRNS && kind == 3 {
+            for i in 0..std.num.min(data.len, r.palette.len() / 4) { r.palette[i * 4 + 3] = data[i] }
+        } else if name == TRNS && kind == 0 && data.len >= 2 {
+            let v = std.bytes.load_u16_be(data, 0).to_u32()
+            r.clear = .Some([v, v, v])
+        } else if name == TRNS && kind == 2 && data.len >= 6 {
+            r.clear = .Some([std.bytes.load_u16_be(data, 0).to_u32(), std.bytes.load_u16_be(data, 2).to_u32(), std.bytes.load_u16_be(data, 4).to_u32()])
+        }
+        r.at += 12 + size
+    }
+    fail unreadable("is an image without pixels")
+}
+
+const IDAT: u32 = 0x49444154
+const PLTE: u32 = 0x504C5445
+const TRNS: u32 = 0x74524E53
+
+pub fn Decoding.is_done(d: Decoding) -> bool { d.done }
+
+/// The bytes the picture takes as RGBA8, which tell how much work it is.
+pub fn Decoding.size(d: Decoding) -> u64 { d.width.to_u64() * d.height.to_u64() * 4 }
+
+/// Decodes on until `work` texels or somewhat more are done, and gives how many were.
+pub fn Decoding.step(mut d: Decoding, work: u64) -> u64 fails { Unreadable } {
+    if d.done { return 0 }
+    if d.rows is .None {
+        let it = try { image.decode(d.bytes, image.Caps { max_pixels: MOST_PIXELS })? } catch { e => fail refused(e) }
+        d.texels = move it.pixels
+        d.finish_file()
+        return d.size() / 4
+    }
+    if d.texels.len() == 0 { d.texels = Vec.with_capacity(d.size()) }
+    let .Some(r) = std.mem.take(mut d.rows) else { return 0 }
+    let (width, started) = (d.width.to_u64(), r.row)
+    while r.row < d.height && (r.row - started).to_u64() * width < work {
+        r.unpack(d.bytes)?
+        r.take_rows(d.height, mut d.texels)?
+    }
+    let done = (r.row - started).to_u64() * width
+    if r.row == d.height { d.finish_file() } else { d.rows = .Some(move r) }
+    done
+}
+
+fn Decoding.finish_file(mut d: Decoding) {
+    d.done = true
+    d.rows = .None
+    d.bytes = []
+}
+
+pub fn Decoding.finish(move d: Decoding, name: str) -> Picture requires d.is_done() {
+    Picture { name: name.clone(), width: d.width, height: d.height, texels: move d.texels }
+}
+
+/// Unpacks some more of the pixels.
+fn PngRows.unpack(mut r: PngRows, bytes: [u8]) fails { Unreadable } {
+    while r.left == 0 {
+        if r.at + 12 > bytes.len { fail unreadable("is an image that ends too soon") }
+        let (size, name) = (std.bytes.load_u32_be(bytes, r.at).to_u64(), std.bytes.load_u32_be(bytes, r.at + 4))
+        if name != IDAT && !r.fed {
+            r.fed = true
+            // The last bytes only come out once it is told that no more follow. It then misses the end
+            // that a gzip has, by which time all is out.
+            try { while r.inflate.finish_bounded(0, mut r.raw)? > 0 {} } catch { _ => {} }
+            return
+        }
+        if name != IDAT || r.at + 12 + size > bytes.len { fail unreadable("is an image that ends too soon") }
+        r.at += 8
+        r.left = size
+        if size == 0 { r.at += 4 }
+    }
+    let take = std.num.min(r.left, PIECE)
+    let skipped = std.num.min(r.skip, take)
+    r.skip -= skipped
+    let (_, _) = try { r.inflate.push_bounded(bytes[r.at + skipped..r.at + take], 0, mut r.raw)? } catch { _ => fail unreadable("is an image with broken pixels") }
+    r.at += take
+    r.left -= take
+    if r.left == 0 { r.at += 4 }
+}
+
+/// Turns the whole rows among the unpacked bytes into texels.
+fn PngRows.take_rows(mut r: PngRows, height: u32, mut out: Vec<u8>) fails { Unreadable } {
+    let size = r.above.len()
+    let step = r.channels * r.wide
+    let at: u64 = 0
+    while r.row < height && r.raw.len() - at > size {
+        let filter = r.raw[at]
+        if filter > 4 { fail unreadable("is an image with broken pixels") }
+        unfilter(filter, mut r.raw[at + 1..at + 1 + size], r.above, step)
+        std.slice.copy_bytes(mut r.above[0..size], r.raw[at + 1..at + 1 + size])
+        r.push_row(mut out)?
+        at += size + 1
+        r.row += 1
+    }
+    r.raw.consume(at)
+}
+
+/// Undoes what makes a row easier to pack: each byte is told from those left of it and above.
+@overflow(wrap)
+fn unfilter(filter: u8, mut row: [u8], above: [u8], step: u64) {
+    let size = row.len
+    if filter == 1 {
+        for i in step..size { row[i] = row[i] + row[i - step] }
+    } else if filter == 2 {
+        for i in 0..size { row[i] = row[i] + above[i] }
+    } else if filter == 3 {
+        for i in 0..step { row[i] = row[i] + above[i] / 2 }
+        for i in step..size { row[i] = row[i] + ((row[i - step].to_u32() + above[i].to_u32()) / 2).to_u8() }
+    } else if filter == 4 {
+        for i in 0..step { row[i] = row[i] + above[i] }
+        for i in step..size {
+            let (left, up, corner) = (row[i - step].to_i32(), above[i].to_i32(), above[i - step].to_i32())
+            let (by_left, by_up) = ((up - corner).abs(), (left - corner).abs())
+            let by_corner = (left + up - corner * 2).abs()
+            let near = if by_left <= by_up && by_left <= by_corner { left } else if by_up <= by_corner { up } else { corner }
+            row[i] = row[i] + near.to_u8()
+        }
+    }
+}
+
+/// Adds the row in `above` as RGBA8.
+fn PngRows.push_row(r: PngRows, mut out: Vec<u8>) fails { Unreadable } {
+    let (n, step) = (r.above.len() / (r.channels * r.wide), r.channels * r.wide)
+    let row = r.above.view_of()
+    let from = out.len()
+    out.resize_u8(from + n * 4, 255)
+    let to = out.slice_mut(from, from + n * 4)
+    if r.kind == 3 {
+        for i in 0..n {
+            let p = row[i].to_u64() * 4
+            if p >= r.palette.len() { fail unreadable("is an image with colours past its palette") }
+            for c in 0..4u64 { to[i * 4 + c] = r.palette[p + c] }
+        }
+        return
+    }
+    let w = r.wide
+    match r.kind {
+        6 => { for i in 0..n { for c in 0..4u64 { to[i * 4 + c] = row[i * step + c * w] } } }
+        2 => { for i in 0..n { for c in 0..3u64 { to[i * 4 + c] = row[i * step + c * w] } } }
+        _ => {
+            for i in 0..n {
+                for c in 0..3u64 { to[i * 4 + c] = row[i * step] }
+                if r.kind == 4 { to[i * 4 + 3] = row[i * step + w] }
+            }
+        }
+    }
+    if r.clear is .Some(key) {
+        for i in 0..n {
+            let same = true
+            for c in 0..r.channels {
+                let at = i * step + c * w
+                let v = if w == 1 { row[at].to_u32() } else { std.bytes.load_u16_be(row, at).to_u32() }
+                same = same && v == key[c]
+            }
+            if same { to[i * 4 + 3] = 0 }
+        }
+    }
+}
