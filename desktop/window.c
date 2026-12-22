@@ -2,7 +2,7 @@
 #include <SDL3/SDL.h>
 
 static SDL_Window *window;
-static Input state;
+static bool closed;
 static uint64_t last;
 
 bool window_open(const char *title, uint32_t width, uint32_t height, const char **error) {
@@ -28,51 +28,57 @@ WGPUSurface window_surface(WGPUInstance instance) {
     return wayland.surface || x11.window ? wgpuInstanceCreateSurface(instance, &d) : NULL;
 }
 
-bool window_poll(Input *input) {
-    state.moved_x = state.moved_y = state.wheel = 0;
-    float dense = SDL_GetWindowPixelDensity(window);
-    SDL_Event e;
-    while (SDL_PollEvent(&e)) {
-        switch (e.type) {
-        case SDL_EVENT_QUIT: return false;
-        case SDL_EVENT_MOUSE_MOTION:
-            state.x = e.motion.x * dense;
-            state.y = e.motion.y * dense;
-            state.moved_x += e.motion.xrel * dense;
-            state.moved_y += e.motion.yrel * dense;
-            break;
-        case SDL_EVENT_MOUSE_WHEEL: state.wheel += e.wheel.y; break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
-            // SDL counts left, middle and right from 1.
-            if (e.button.button <= 3) {
-                uint32_t bit = 1u << (e.button.button - 1);
-                state.buttons = e.button.down ? state.buttons | bit : state.buttons & ~bit;
-            }
-            break;
-        case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
-            // SDL's scancodes are USB HID usages.
-            if (e.key.scancode < 256) {
-                uint32_t bit = 1u << (e.key.scancode % 32), *word = &state.keys[e.key.scancode / 32];
-                *word = e.key.down ? *word | bit : *word & ~bit;
-            }
-            break;
-        case SDL_EVENT_WINDOW_FOCUS_LOST:
-            // Nobody tells us of a release while another window has the keys.
-            state.buttons = 0;
-            SDL_memset(state.keys, 0, sizeof state.keys);
-            break;
-        }
+static struct { uint32_t *words; size_t room, len; } out;
+
+static uint32_t bits(float f) {
+    uint32_t word;
+    SDL_memcpy(&word, &f, 4);
+    return word;
+}
+
+// Leaves out what there is no room for: only a flood of events within one frame gets there.
+static void put(uint32_t kind, uint32_t n, const uint32_t *words) {
+    if (out.len + 2 + n > out.room) return;
+    out.words[out.len] = kind;
+    out.words[out.len + 1] = n;
+    SDL_memcpy(out.words + out.len + 2, words, n * 4);
+    out.len += 2 + n;
+}
+
+static void event(const SDL_Event *e, float dense) {
+    switch (e->type) {
+    case SDL_EVENT_QUIT: closed = true; break;
+    // SDL's scancodes are USB HID usages.
+    case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
+        if (e->key.scancode < 256 && !e->key.repeat) put(2, 2, (uint32_t[]){e->key.scancode, e->key.down});
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (e->button.button <= 5) put(3, 2, (uint32_t[]){e->button.button - 1u, e->button.down});
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        put(4, 4, (uint32_t[]){bits(e->motion.x * dense), bits(e->motion.y * dense), bits(e->motion.xrel * dense), bits(e->motion.yrel * dense)});
+        break;
+    case SDL_EVENT_MOUSE_WHEEL: put(5, 2, (uint32_t[]){bits(e->wheel.x), bits(e->wheel.y)}); break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: put(10, 1, (uint32_t[]){1}); break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST: put(10, 1, (uint32_t[]){0}); break;
     }
+}
+
+size_t window_poll(uint32_t *words, size_t room) {
+    out.words = words;
+    out.room = room;
+    out.len = 0;
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    state.width = w > 0 ? (uint32_t)w : 1;
-    state.height = h > 0 ? (uint32_t)h : 1;
     uint64_t now = SDL_GetTicksNS();
+    float dense = SDL_GetWindowPixelDensity(window);
     // A stall, such as a dragged window, does not throw the world forward.
-    state.seconds = SDL_min((float)((double)(now - last) * 1e-9), 0.1f);
+    float seconds = SDL_min((float)((double)(now - last) * 1e-9), 0.1f);
     last = now;
-    *input = state;
-    return true;
+    put(1, 4, (uint32_t[]){w > 0 ? (uint32_t)w : 1, h > 0 ? (uint32_t)h : 1, bits(seconds), bits(SDL_GetWindowDisplayScale(window))});
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) event(&e, dense);
+    return closed ? 0 : out.len;
 }
 
 void window_close(void) {

@@ -3,50 +3,105 @@ namespace artery.desktop
 
 pub extern service Player {
     fn open(title: [u8], width: u32, height: u32, window: u32) -> u32 = "artery_open";
-    fn poll(mut input: [u32]) -> u32 = "artery_poll";
-    fn play(words: [u32], width: u32, height: u32) -> u32 = "artery_play";
+    fn features() -> u32 = "artery_features";
+    fn poll(mut events: [u32]) -> u32 = "artery_poll";
+    fn play(making: [u32], drawing: [u32], freeing: [u32], width: u32, height: u32) -> u32 = "artery_play";
     fn read(mut texels: [u8]) -> u32 = "artery_read";
     fn error(mut text: [u8]) -> u32 = "artery_error";
     fn close() = "artery_close";
 }
 
-/// Runs `P` in a window until the player closes it. With `--shot FILE [SECONDS [WIDTH HEIGHT]]` it
-/// instead plays that long without a window, 60 steps a second, and saves the last picture as PNG.
+/// Words of events a frame can bring.
+const EVENT_ROOM: u64 = 16384
+
+/// Runs `P` in a window until the player closes it or it quits. With `--shot FILE [SECONDS [WIDTH
+/// HEIGHT]]` it instead plays that long without a window, 60 steps a second, and saves the last
+/// picture as PNG. Its files are those in the folder `assets`, or in the one after `--assets`,
+/// which comes first.
 pub fn run<P: artery.app.Program>(title: str) -> u8 needs { Player, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let how = std.sys.Env.arg(0) ?? ""
+    let (at, assets) = (0u64, "assets")
+    if (std.sys.Env.arg(0) ?? "") == "--assets" {
+        assets = std.sys.Env.arg(1) ?? return usage()
+        at = 2
+    }
+    let how = std.sys.Env.arg(at) ?? ""
     if how == "--shot" {
-        let .Some(path) = std.sys.Env.arg(1) else { return usage() }
-        let seconds: u64 = number(2, 1) ?? return usage()
-        let width: u64 = number(3, 1280) ?? return usage()
-        let height: u64 = number(4, 720) ?? return usage()
-        return shot<P>(path, seconds * 60 + 1, width.to_u32(), height.to_u32())
+        let .Some(path) = std.sys.Env.arg(at + 1) else { return usage() }
+        let seconds: u64 = number(at + 2, 1) ?? return usage()
+        let width: u64 = number(at + 3, 1280) ?? return usage()
+        let height: u64 = number(at + 4, 720) ?? return usage()
+        return shot<P>(assets, path, seconds * 60 + 1, width.to_u32(), height.to_u32())
     }
     if how != "" { return usage() }
     if Player.open(title, 1280, 720, 1) == 0 { return failed() }
     defer Player.close()
-    let program = P.start()
-    let words: Vec<u32> = Vec.filled(artery.app.INPUT_WORDS, 0)
-    while Player.poll(mut words) != 0 {
-        program.frame(artery.app.Input.read(words))
-        if Player.play(program.words(), words[0], words[1]) == 0 { return failed() }
-        program.begin()
+    let (input, out, waiting) = (artery.app.Input.new(), artery.app.Output.new(), Waiting { events: [], quit: false })
+    let program: P = artery.app.Program.start<P>(artery.app.Host.read(Player.features(), 48000), mut out)
+    let room: Vec<u32> = Vec.filled(EVENT_ROOM, 0)
+    while !waiting.quit {
+        let n = Player.poll(mut room).to_u64()
+        if n == 0 { break }
+        for w in room.view_of()[0..n] { waiting.events.push(w) }
+        input.read(waiting.events)
+        waiting.events.clear()
+        if !step(mut program, input, mut out, assets, mut waiting) { return failed() }
     }
     0
 }
 
-fn shot<P: artery.app.Program>(path: str, frames: u64, width: u32, height: u32) -> u8 needs { Player, std.sys.Fs, std.sys.Stdio } {
+/// What answers requests in the next frame.
+struct Waiting { events: Vec<u32>, quit: bool }
+
+/// Runs one frame, plays it, and does what it asks for.
+fn step<P: artery.app.Program>(mut program: P, input: artery.app.Input, mut out: artery.app.Output, assets: str, mut waiting: Waiting) -> bool
+    needs { Player, std.sys.Fs }
+{
+    program.frame(input, mut out)
+    if Player.play(out.gpu.making, out.gpu.drawing, out.gpu.freeing, input.width, input.height) == 0 { return false }
+    answer(out.ask.words, assets, mut waiting)
+    out.begin()
+    true
+}
+
+fn answer(asked: [u32], assets: str, mut waiting: Waiting) needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < asked.len {
+        let w = asked[at + 2..at + 2 + asked[at + 1].to_u64()]
+        at += 2 + w.len
+        if asked[at - w.len - 2] == artery.app.ASK_READ {
+            let path = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[2..w.len], w[1].to_u64()))
+            let found: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("$assets/$path")?) } catch { std.sys.IoError { .. } => .None }
+            waiting.events.push(artery.app.EVENT_FILE)
+            let size = waiting.events.len()
+            for word in [0u32, w[0]] { waiting.events.push(word) }
+            if found is .Some(bytes) {
+                waiting.events.push(1)
+                waiting.events.push(bytes.len().to_u32())
+                artery.gpu.push_bytes(mut waiting.events, bytes)
+            } else {
+                waiting.events.push(0)
+                waiting.events.push(0)
+            }
+            waiting.events[size] = (waiting.events.len() - size - 1).to_u32()
+        } else if asked[at - w.len - 2] == artery.app.ASK_QUIT {
+            waiting.quit = true
+        }
+    }
+}
+
+fn shot<P: artery.app.Program>(assets: str, path: str, frames: u64, width: u32, height: u32) -> u8 needs { Player, std.sys.Fs, std.sys.Stdio } {
     if Player.open("", width, height, 0) == 0 { return failed() }
     defer Player.close()
-    let program = P.start()
-    let words: Vec<u32> = Vec.filled(artery.app.INPUT_WORDS, 0)
-    words[0] = width
-    words[1] = height
+    let (input, out, waiting) = (artery.app.Input.new(), artery.app.Output.new(), Waiting { events: [], quit: false })
+    let program: P = artery.app.Program.start<P>(artery.app.Host.read(Player.features(), 48000), mut out)
     for i in 0..frames {
         // The first frame shows the start, before any time has passed.
-        words[2] = (if i == 0 { 0.0f32 } else { 1.0f32 / 60.0 }).to_bits()
-        program.frame(artery.app.Input.read(words))
-        if Player.play(program.words(), width, height) == 0 { return failed() }
-        program.begin()
+        for w in [artery.app.EVENT_FRAME, 4, width, height, (if i == 0 { 0.0f32 } else { 1.0f32 / 60.0 }).to_bits(), 1.0f32.to_bits()] {
+            waiting.events.push(w)
+        }
+        input.read(waiting.events)
+        waiting.events.clear()
+        if !step(mut program, input, mut out, assets, mut waiting) { return failed() }
     }
     let texels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 0)
     if Player.read(mut texels) == 0 { return failed() }
@@ -73,7 +128,7 @@ fn number(i: u64, otherwise: u64) -> Option<u64> needs { std.sys.Env } {
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: [--shot FILE [SECONDS [WIDTH HEIGHT]]]")
+    std.sys.Stdio.eprintln("usage: [--assets FOLDER] [--shot FILE [SECONDS [WIDTH HEIGHT]]]")
     2
 }
 

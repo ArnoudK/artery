@@ -1,0 +1,110 @@
+/// Where things are, and what they are attached to.
+namespace artery.world
+
+/// A position, a turn and a size.
+@derive(Copy) pub struct Pose { pub at: math.Vec3 = math.Vec3.ZERO, pub turn: math.Quat = math.Quat.IDENTITY, pub scale: math.Vec3 = math.Vec3.ONE }
+
+pub fn Pose.transform(p: Pose) -> math.Transform { math.Transform.from_scale_rotation_translation(p.scale, p.turn, p.at) }
+
+/// The pose a share `t` of the way from one to another, turning the short way round.
+pub fn Pose.mix(a: Pose, b: Pose, t: f32) -> Pose { Pose { at: a.at.lerp(b.at, t), turn: a.turn.slerp(b.turn, t), scale: a.scale.lerp(b.scale, t) } }
+
+struct Placed { now: Pose, before: Pose, parent: Entity, depth: u32, world: math.Transform }
+
+/// The poses of all that has a place. Poses are in the space of the parent, or in the world's.
+///
+/// The world moves in steps and the screen does not, so each pose also keeps what it was a step
+/// ago. Each step: `begin_step`, then move things. Each picture: `settle(clock.between())`, then
+/// read `world` of what is drawn. Never feed that back into the simulation: that uses `now`.
+pub struct Places { priv table: Table<Placed>, priv order: Vec<u64>, priv sorted: bool }
+
+pub fn Places.new() -> Places { Places { table: Table.new(), order: [], sorted: true } }
+
+pub fn Places.put(mut p: Places, e: Entity, pose: Pose) {
+    p.sorted = false
+    p.table.put(e, Placed { now: pose, before: pose, parent: NOBODY, depth: 0, world: pose.transform() })
+}
+
+pub fn Places.has(p: Places, e: Entity) -> bool { p.table.has(e) }
+pub fn Places.len(p: Places) -> u64 { p.table.len() }
+
+pub fn Places.now(p: Places, e: Entity) -> Option<Pose> { if p.table.row(e) is .Some(row) { .Some(p.table.rows[row].now) } else { .None } }
+
+/// Moves a thing, so that pictures show it glide there over the step.
+pub fn Places.move_to(mut p: Places, e: Entity, pose: Pose) -> bool {
+    let .Some(row) = p.table.row(e) else { return false }
+    p.table.rows[row].now = pose
+    true
+}
+
+/// Puts a thing somewhere at once, with no gliding between.
+pub fn Places.jump_to(mut p: Places, e: Entity, pose: Pose) -> bool {
+    let .Some(row) = p.table.row(e) else { return false }
+    p.table.rows[row].now = pose
+    p.table.rows[row].before = pose
+    true
+}
+
+/// Attaches a thing, whose pose is from then on in the space of `parent`, or lets it go with
+/// `NOBODY`. Fails when either has no place or the parent hangs from the thing itself.
+pub fn Places.attach(mut p: Places, e: Entity, parent: Entity) -> bool {
+    let .Some(row) = p.table.row(e) else { return false }
+    let up = parent
+    while up != NOBODY {
+        if up == e { return false }
+        let .Some(above) = p.table.row(up) else { return false }
+        up = p.table.rows[above].parent
+    }
+    p.table.rows[row].parent = parent
+    p.sorted = false
+    true
+}
+
+pub fn Places.parent(p: Places, e: Entity) -> Entity { if p.table.row(e) is .Some(row) { p.table.rows[row].parent } else { NOBODY } }
+
+/// Removes ended things. What hung from them ends up loose, at its last pose in its parent.
+pub fn Places.sweep(mut p: Places, gone: [Entity]) {
+    if gone.len == 0 { return }
+    p.table.sweep(gone)
+    for i in 0..p.table.len() {
+        let parent = p.table.rows[i].parent
+        if parent != NOBODY && !p.table.has(parent) { p.table.rows[i].parent = NOBODY }
+    }
+    p.sorted = false
+}
+
+/// Call at the start of each step of the world.
+pub fn Places.begin_step(mut p: Places) { for x in mut p.table.rows { x.before = x.now } }
+
+/// Works out where everything is in the world, a share `between` of the way through a step.
+pub fn Places.settle(mut p: Places, between: f32) {
+    if !p.sorted { p.sort() }
+    for row in p.order {
+        let x = p.table.rows[row]
+        let own = Pose.mix(x.before, x.now, between).transform()
+        p.table.rows[row].world = if p.table.row(x.parent) is .Some(above) { p.table.rows[above].world.mul(own) } else { own }
+    }
+}
+
+/// Where a thing is in the world, as of the last `settle`.
+pub fn Places.world(p: Places, e: Entity) -> Option<math.Transform> {
+    if p.table.row(e) is .Some(row) { .Some(p.table.rows[row].world) } else { .None }
+}
+
+/// Orders rows so that parents come before what hangs from them.
+fn Places.sort(mut p: Places) {
+    p.order.clear()
+    for i in 0..p.table.len() {
+        let (depth, up) = (0u32, p.table.rows[i].parent)
+        while p.table.row(up) is .Some(above) {
+            depth += 1
+            up = p.table.rows[above].parent
+        }
+        p.table.rows[i].depth = depth
+        p.order.push(i)
+    }
+    let order = std.mem.take(mut p.order)
+    order.sort_by_key { i => p.table.rows[i].depth }
+    p.order = move order
+    p.sorted = true
+}

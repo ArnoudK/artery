@@ -1,0 +1,37 @@
+# How Artery is put together
+
+The README lists the packages. This says what they owe each other. Read it before adding one.
+
+## Rules for every package
+
+- A package does one thing and takes and returns plain data. It depends on another only for what it calls.
+- What only draws may read the world and never changes it. The world moves in fixed steps, from input and its own state alone, with randomness from `artery.world.Dice`. The same steps give the same world, so games can be saved, replayed and played together.
+- Nothing slow happens inside a step or a picture: load, compile and allocate ahead, and reuse memory. A frame that repeats the last should allocate nothing.
+- Right-handed, Y up, metres, seconds, radians, kilograms. A camera looks along -Z and a figure along +Z. Colours are linear unless named otherwise. Triangles run anticlockwise seen from outside.
+- Everything works with several players. Nothing knows of "the" player or "the" camera.
+
+## A frame
+
+`artery.app.Program` is the whole contract with the host. A game's `frame` reads the `Input`, then
+
+1. asks `Clock.advance` how many steps to take, and for each: `Places.begin_step`, then the game, animation events, physics, and `Clock.count`;
+2. calls `Places.settle(clock.between())`, poses the figures for the picture, and gathers what to draw;
+3. draws through `artery.render.Renderer`, then any interface over it with a pass that keeps `SCREEN`.
+
+`sound` is called apart from frames, for as many samples as the host needs.
+
+Files, saves and messages are asked for through `Output.ask` and arrive in a later `Input`. Code that loads is a state machine that is given arrivals.
+
+## The world
+
+A game writes its own world: a structure with `Entities`, `Places` and a `Table` for each kind of data. Systems are functions over the tables they need. After despawning, give every table `sweep(entities.gone())`, then call `forget`.
+
+## Drawing
+
+Everything goes through the streams of `artery.gpu`. Writes count for the whole frame, since hosts play them before any pass.
+
+What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups, 8 storage buffers a stage, and the other limits that every WebGPU browser has.
+
+## Programs
+
+A program that shows a package working lives in `demos/<name>`: the program itself, with `desktop` and `web` packages of a few lines beside it, as in `first_light`. Its files go in `demos/<name>/assets`.

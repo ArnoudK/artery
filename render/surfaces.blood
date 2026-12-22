@@ -1,0 +1,117 @@
+/// Shaders for what is drawn, from the renderer's own to any a game writes.
+namespace artery.render
+
+@derive(Copy, Eq) pub struct SurfaceId { at: u64 }
+
+@derive(Copy, Eq) pub enum See {
+    /// Hides what is behind it.
+    Solid
+    /// Has holes where its alpha is under a half.
+    Holes
+    /// Lets what is behind shine through, by its alpha. Drawn from far to near, without shadows.
+    Through
+}
+
+/// A surface in WGSL. See `SHARED_WGSL` for what `code` holds.
+pub struct SurfaceSpec {
+    pub code: str
+    /// The layouts of group 1 and on that the code uses.
+    pub layouts: Vec<artery.gpu.Layout>
+    pub vertices: Vec<artery.gpu.VertexBuffer>
+    pub see: See = .Solid
+    pub cull: artery.gpu.Cull = .Back
+}
+
+/// Something to draw with a surface of one's own. The caller keeps its buffers; the renderer
+/// leaves it out of the passes that cannot see the ball round it.
+pub struct Draw {
+    pub surface: SurfaceId
+    /// Groups 1, 2 and 3.
+    pub groups: [Option<artery.gpu.BindGroup>; 3] = [.None, .None, .None]
+    pub vertices: [Option<artery.gpu.Buffer>; 2] = [.None, .None]
+    /// Without these, `count` is vertices.
+    pub indices: Option<artery.gpu.Buffer> = .None
+    pub first: u32 = 0
+    pub count: u32
+    pub first_instance: u32 = 0
+    pub instances: u32 = 1
+    pub center: math.Vec3
+    pub radius: f32
+    pub shadows: bool = true
+}
+
+@derive(Copy) struct SurfacePipelines { see: See, color: artery.gpu.Pipeline, shadow: artery.gpu.Pipeline }
+
+fn vertex_buffers(vs: [artery.gpu.VertexBuffer]) -> Vec<artery.gpu.VertexBuffer> {
+    let out: Vec<artery.gpu.VertexBuffer> = []
+    for v in vs { out.push(artery.gpu.VertexBuffer { parts: v.parts.clone(), per_instance: v.per_instance }) }
+    out
+}
+
+/// Adds a surface. Its shaders are built at once, so do this while loading.
+pub fn Renderer.add_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, spec: SurfaceSpec) -> SurfaceId {
+    let switches = "const HOLES = ${spec.see is .Holes};\nconst SEE_THROUGH = ${spec.see is .Through};\n"
+    let code = spec.code.clone()
+    let color = gpu.shader("$SHARED_WGSL$SKY_WGSL$LIGHT_WGSL$switches$code$BETWEEN_WGSL$COLOR_WGSL")
+    let holes = if spec.see is .Holes { HOLES_WGSL } else { "" }
+    let shadow = gpu.shader("$SHARED_WGSL$code$BETWEEN_WGSL$holes")
+    let (color_layouts, shadow_layouts): (Vec<artery.gpu.Layout>, Vec<artery.gpu.Layout>) = ([r.scene_layout], [r.depth_layout])
+    for l in spec.layouts {
+        color_layouts.push(l)
+        shadow_layouts.push(l)
+    }
+    let through = spec.see is .Through
+    let color_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: color, layouts: color_layouts, vertices: vertex_buffers(spec.vertices), cull: spec.cull, samples: SAMPLES
+        colors: [artery.gpu.ColorSpec { format: .Rgba16Float, blend: if through { .Over } else { .Replace } }]
+        depth: .Some(artery.gpu.DepthSpec { compare: .Greater, write: !through })
+    })
+    let shadow_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: shadow, layouts: shadow_layouts, vertices: vertex_buffers(spec.vertices), cull: spec.cull, colors: []
+        fragment: spec.see is .Holes, depth: .Some(artery.gpu.DepthSpec { compare: .Less, bias: 1, slope_bias: 1.5 })
+    })
+    gpu.free_shader(color)
+    gpu.free_shader(shadow)
+    r.surfaces.push(SurfacePipelines { see: spec.see, color: color_pipeline, shadow: shadow_pipeline })
+    SurfaceId { at: r.surfaces.len() - 1 }
+}
+
+/// Which of the draws a pass takes.
+@derive(Copy, Eq) enum Pick { Shadows, Solid, Through }
+
+/// Draws those of `draws` that the pass takes, binding only what changes from one to the next.
+fn Renderer.record(r: Renderer, mut gpu: artery.gpu.Stream, draws: [Draw], pick: Pick) {
+    let (surface, groups, vertices, indices) = (NO_SURFACE, NO_GROUPS, NO_BUFFERS, artery.gpu.NONE)
+    for d in draws {
+        let s = r.surfaces[d.surface.at]
+        let taken = match pick { .Shadows => d.shadows && !(s.see is .Through), .Solid => !(s.see is .Through), .Through => s.see is .Through }
+        if !taken { continue }
+        if d.surface.at != surface {
+            gpu.set_pipeline(if pick is .Shadows { s.shadow } else { s.color })
+            surface = d.surface.at
+        }
+        for i in 0..3u64 {
+            if d.groups[i] is .Some(g) && g.id != groups[i] {
+                gpu.set_bind_group(i.to_u32() + 1, g)
+                groups[i] = g.id
+            }
+        }
+        for i in 0..2u64 {
+            if d.vertices[i] is .Some(b) && b.id != vertices[i] {
+                gpu.set_vertices(i.to_u32(), b, 0)
+                vertices[i] = b.id
+            }
+        }
+        if d.indices is .Some(b) {
+            if b.id != indices { gpu.set_indices(b, 0) }
+            indices = b.id
+            gpu.draw_indexed(d.first, d.count, d.first_instance, d.instances)
+        } else {
+            gpu.draw(d.count, d.first_instance, d.instances)
+        }
+    }
+}
+
+const NO_SURFACE: u64 = 0xFFFFFFFF
+const NO_GROUPS: [u32; 3] = [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF]
+const NO_BUFFERS: [u32; 2] = [0xFFFFFFFF, 0xFFFFFFFF]

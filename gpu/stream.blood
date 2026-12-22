@@ -1,16 +1,21 @@
-/// GPU work as a stream of numbers.
+/// GPU work as streams of numbers.
 ///
 /// The engine never calls a graphics API. It writes what it wants into a `Stream`, and the host
 /// plays it: `desktop/play.c` with wgpu, `web/play.js` with the browser's WebGPU. Both read the
 /// same words, so a frame is the same work on either, and a test can read the stream without a GPU.
 ///
+/// A stream has three parts. A host plays all of `making` (what is created and written), then all
+/// of `drawing` (passes and copies, in order), then `freeing`. So a write counts for the whole
+/// frame wherever in the frame it was asked for, and a freed thing may still be drawn with until
+/// the frame is over. To give one buffer two contents within a frame, use two buffers or offsets.
+///
 /// Every command is its operation, the count of words that follow, and those words. Numbers are
 /// 32 bits and little-endian, floats by their bits, and text and data packed four bytes a word.
-/// Resources are named by ids the stream hands out. The enums below are numbered in order; the
-/// hosts hold the same tables, and `VERSION` changes with any of them.
+/// Resources are named by ids the stream hands out. The hosts hold the same tables as the enums
+/// here, and `VERSION` changes with any of them.
 namespace artery.gpu
 
-pub const VERSION: u32 = 1
+pub const VERSION: u32 = 2
 
 /// Stands for no resource.
 pub const NONE: u32 = 0xFFFFFFFF
@@ -20,12 +25,17 @@ pub const OP_BUFFER: u32 = 2
 pub const OP_WRITE_BUFFER: u32 = 3
 pub const OP_TEXTURE: u32 = 4
 pub const OP_WRITE_TEXTURE: u32 = 5
-pub const OP_SAMPLER: u32 = 6
-pub const OP_SHADER: u32 = 7
-pub const OP_LAYOUT: u32 = 8
-pub const OP_BIND_GROUP: u32 = 9
-pub const OP_PIPELINE: u32 = 10
-pub const OP_FREE: u32 = 11
+pub const OP_VIEW: u32 = 6
+pub const OP_SAMPLER: u32 = 7
+pub const OP_SHADER: u32 = 8
+pub const OP_LAYOUT: u32 = 9
+pub const OP_BIND_GROUP: u32 = 10
+pub const OP_PIPELINE: u32 = 11
+pub const OP_COMPUTE_PIPELINE: u32 = 12
+pub const OP_FREE: u32 = 13
+pub const OP_COPY_BUFFER: u32 = 14
+pub const OP_COPY_TEXTURE: u32 = 15
+pub const OP_LABEL: u32 = 19
 pub const OP_BEGIN_PASS: u32 = 20
 pub const OP_SET_PIPELINE: u32 = 21
 pub const OP_SET_BIND_GROUP: u32 = 22
@@ -34,29 +44,76 @@ pub const OP_SET_INDICES: u32 = 24
 pub const OP_DRAW: u32 = 25
 pub const OP_DRAW_INDEXED: u32 = 26
 pub const OP_END_PASS: u32 = 27
+pub const OP_DRAW_INDIRECT: u32 = 28
+pub const OP_DRAW_INDEXED_INDIRECT: u32 = 29
+pub const OP_SCISSOR: u32 = 30
+pub const OP_VIEWPORT: u32 = 31
+pub const OP_BEGIN_COMPUTE: u32 = 40
+pub const OP_DISPATCH: u32 = 41
+pub const OP_DISPATCH_INDIRECT: u32 = 42
+pub const OP_END_COMPUTE: u32 = 43
 
 @derive(Copy, Eq) pub struct Buffer { pub id: u32 }
+/// A texture, or a view of part of one.
 @derive(Copy, Eq) pub struct Texture { pub id: u32 }
 @derive(Copy, Eq) pub struct Sampler { pub id: u32 }
 @derive(Copy, Eq) pub struct Shader { pub id: u32 }
 @derive(Copy, Eq) pub struct Layout { pub id: u32 }
 @derive(Copy, Eq) pub struct BindGroup { pub id: u32 }
 @derive(Copy, Eq) pub struct Pipeline { pub id: u32 }
+@derive(Copy, Eq) pub struct ComputePipeline { pub id: u32 }
 
-/// What the player sees. A pass may draw to it, once a frame.
+/// What the player sees. Passes draw to it, and nothing reads it.
 pub const SCREEN: Texture = Texture { id: 0 }
 
-@derive(Copy, Eq) pub enum BufferUse { Vertices, Indices, Uniform, Storage }
+/// What a buffer is for, as bits: `VERTICES | STORAGE` can be written by compute and drawn from.
+pub const VERTICES: u32 = 1
+pub const INDICES: u32 = 2
+pub const UNIFORM: u32 = 4
+pub const STORAGE: u32 = 8
+pub const INDIRECT: u32 = 16
 
-/// `Screen` is whatever the screen has, always holding colours already encoded as sRGB.
-@derive(Copy, Eq) pub enum Format { Screen, Rgba8, Rgba8Srgb, Rgba16Float, Depth32 }
-
-pub fn Format.texel_bytes(f: Format) -> u64 {
-    match f { .Screen => 4, .Rgba8 => 4, .Rgba8Srgb => 4, .Rgba16Float => 8, .Depth32 => 4 }
+/// `Screen` is whatever the screen has, always holding colours already encoded as sRGB. The `Bc`
+/// formats pack 4x4 blocks and need `artery.app.Host.packed_textures`.
+@derive(Copy, Eq) pub enum Format {
+    Screen, R8, Rg8, Rgba8, Rgba8Srgb, Rgb10a2, R16Float, Rg16Float, Rgba16Float, R32Float, Rg32Float, Rgba32Float, R32Uint, Rg11b10Float,
+    Depth32, Bc1Srgb, Bc3Srgb, Bc4, Bc5, Bc7, Bc7Srgb, Bc6h
 }
 
-/// How shaders see a texture: one image or several.
-@derive(Copy, Eq) pub enum Shape { Flat, Array }
+/// Bytes of a texel, or of a 4x4 block.
+pub fn Format.block_bytes(f: Format) -> u64 {
+    match f {
+        .R8 => 1, .Rg8 | .R16Float => 2
+        .Screen | .Rgba8 | .Rgba8Srgb | .Rgb10a2 | .Rg16Float | .R32Float | .R32Uint | .Rg11b10Float | .Depth32 => 4
+        .Rgba16Float | .Rg32Float | .Bc1Srgb | .Bc4 => 8
+        .Rgba32Float | .Bc3Srgb | .Bc5 | .Bc7 | .Bc7Srgb | .Bc6h => 16
+    }
+}
+
+/// Texels along a block's side.
+pub fn Format.block_side(f: Format) -> u64 {
+    match f { .Bc1Srgb | .Bc3Srgb | .Bc4 | .Bc5 | .Bc7 | .Bc7Srgb | .Bc6h => 4, _ => 1 }
+}
+
+/// Bytes of a whole level.
+pub fn Format.level_bytes(f: Format, width: u32, height: u32) -> u64 {
+    let side = f.block_side()
+    (width.to_u64() + side - 1) / side * ((height.to_u64() + side - 1) / side) * f.block_bytes()
+}
+
+fn Format.word(f: Format) -> u32 {
+    match f {
+        .Screen => 0, .R8 => 1, .Rg8 => 2, .Rgba8 => 3, .Rgba8Srgb => 4, .Rgb10a2 => 5, .R16Float => 6, .Rg16Float => 7, .Rgba16Float => 8
+        .R32Float => 9, .Rg32Float => 10, .Rgba32Float => 11, .R32Uint => 12, .Rg11b10Float => 13, .Depth32 => 14, .Bc1Srgb => 15
+        .Bc3Srgb => 16, .Bc4 => 17, .Bc5 => 18, .Bc7 => 19, .Bc7Srgb => 20, .Bc6h => 21
+    }
+}
+
+/// How shaders see a texture. A cube has six layers, +X -X +Y -Y +Z -Z, and a volume's layers are
+/// its depth.
+@derive(Copy, Eq) pub enum Shape { Flat, Array, Cube, CubeArray, Volume }
+
+fn Shape.word(s: Shape) -> u32 { match s { .Flat => 0, .Array => 1, .Cube => 2, .CubeArray => 3, .Volume => 4 } }
 
 @derive(Copy) pub struct TextureSpec {
     pub format: Format
@@ -68,31 +125,103 @@ pub fn Format.texel_bytes(f: Format) -> u64 {
     pub shape: Shape = .Flat
     /// Whether passes draw into it.
     pub target: bool = false
+    /// Whether compute shaders write it.
+    pub storage: bool = false
 }
 
-@derive(Copy, Eq) pub enum Wrap { Clamp, Repeat }
+/// Part of a texture, to bind on its own.
+@derive(Copy) pub struct ViewSpec {
+    pub shape: Shape = .Flat
+    pub first_mip: u32 = 0
+    pub mips: u32 = 1
+    pub first_layer: u32 = 0
+    pub layers: u32 = 1
+}
+
+@derive(Copy, Eq) pub enum Wrap { Clamp, Repeat, Mirror }
 
 @derive(Copy) pub struct SamplerSpec {
     pub wrap: Wrap = .Clamp
     pub smooth: bool = true
     pub anisotropy: u32 = 1
-    /// Compares against depth, passing where the reference is no further.
-    pub compare: bool = false
+    /// For depth: gives the share of texels the reference passes against.
+    pub compare: Option<Compare> = .None
 }
 
-@derive(Copy, Eq) pub enum Kind { Uniform, Storage, Image, ImageArray, Depth, DepthArray, Filter, Compare }
+/// What goes in a place of a bind group. `Raw` is a float texture that cannot be filtered, such as
+/// `R32Float`; `Numbers` is an integer one; the `Many` kinds are multisampled.
+@derive(Copy, Eq) pub enum Kind {
+    Uniform, Storage, StorageWrite
+    /// A uniform buffer whose offset `set_bind_group_at` gives.
+    UniformAt
+    Image, ImageArray, ImageCube, ImageCubeArray, ImageVolume, ImageMany
+    Raw, RawArray, Numbers
+    Depth, DepthArray, DepthCube, DepthCubeArray, DepthMany
+    Filter, Plain, Compare
+    /// Textures that compute shaders write.
+    Write { format: Format }, WriteArray { format: Format }, WriteVolume { format: Format }
+}
 
-/// A place in a bind group and the shader stages that see it.
-@derive(Copy, Eq) pub struct Slot { pub kind: Kind, pub vertex: bool = false, pub fragment: bool = false }
+fn Kind.word(k: Kind) -> u32 {
+    match k {
+        .Uniform => 0, .Storage => 1, .StorageWrite => 2, .UniformAt => 3, .Image => 4, .ImageArray => 5, .ImageCube => 6
+        .ImageCubeArray => 7, .ImageVolume => 8, .ImageMany => 9, .Raw => 10, .RawArray => 11, .Numbers => 12, .Depth => 13
+        .DepthArray => 14, .DepthCube => 15, .DepthCubeArray => 16, .DepthMany => 17, .Filter => 18, .Plain => 19, .Compare => 20
+        .Write { .. } => 21, .WriteArray { .. } => 22, .WriteVolume { .. } => 23
+    }
+}
 
-@derive(Copy, Eq) pub enum Bound { Buffer { it: Buffer }, Texture { it: Texture }, Sampler { it: Sampler } }
+/// The stages that see a place, as bits.
+pub const VERTEX: u32 = 1
+pub const FRAGMENT: u32 = 2
+pub const COMPUTE: u32 = 4
 
-@derive(Copy, Eq) pub enum Attribute { Float2, Float3, Float4 }
+/// A place in a bind group.
+@derive(Copy, Eq) pub struct Slot { pub kind: Kind, pub stages: u32 }
 
-pub fn Attribute.bytes(a: Attribute) -> u32 { match a { .Float2 => 8, .Float3 => 12, .Float4 => 16 } }
+@derive(Copy, Eq) pub enum Bound {
+    Buffer { it: Buffer }
+    /// `bytes` of a buffer from byte `at`, which must be a multiple of 256.
+    Part { it: Buffer, at: u32, bytes: u32 }
+    Texture { it: Texture }
+    Sampler { it: Sampler }
+}
 
-@derive(Copy, Eq) pub enum Compare { Always, Less, LessEqual, Greater, GreaterEqual }
+/// One part of a vertex, as the shader sees it.
+@derive(Copy, Eq) pub enum Attribute {
+    Float, Float2, Float3, Float4, Uint, Uint2, Uint4
+    /// Four bytes as 0 to 1, four as whole numbers, and four signed as -1 to 1.
+    Unorm8x4, Uint8x4, Snorm8x4
+    Unorm16x2, Uint16x4, Half2, Half4
+}
+
+pub fn Attribute.bytes(a: Attribute) -> u32 {
+    match a {
+        .Float | .Uint | .Unorm8x4 | .Uint8x4 | .Snorm8x4 | .Unorm16x2 | .Half2 => 4
+        .Float2 | .Uint2 | .Uint16x4 | .Half4 => 8, .Float3 => 12, .Float4 | .Uint4 => 16
+    }
+}
+
+fn Attribute.word(a: Attribute) -> u32 {
+    match a {
+        .Float => 0, .Float2 => 1, .Float3 => 2, .Float4 => 3, .Uint => 4, .Uint2 => 5, .Uint4 => 6, .Unorm8x4 => 7, .Uint8x4 => 8
+        .Snorm8x4 => 9, .Unorm16x2 => 10, .Uint16x4 => 11, .Half2 => 12, .Half4 => 13
+    }
+}
+
+/// A buffer of vertices, its parts packed in order. Locations run on from one buffer to the next.
+@derive(Eq) pub struct VertexBuffer { pub parts: Vec<Attribute>, pub per_instance: bool = false }
+
+@derive(Copy, Eq) pub enum Compare { Always, Less, LessEqual, Greater, GreaterEqual, Equal }
 @derive(Copy, Eq) pub enum Cull { None, Back, Front }
+@derive(Copy, Eq) pub enum Topology { Triangles, Strip, Lines }
+
+fn Compare.word(c: Compare) -> u32 { match c { .Always => 0, .Less => 1, .LessEqual => 2, .Greater => 3, .GreaterEqual => 4, .Equal => 5 } }
+
+/// How a colour joins what is there. `Over` takes colours multiplied by their alpha.
+@derive(Copy, Eq) pub enum Blend { Replace, Over, Add, Multiply }
+
+@derive(Copy, Eq) pub struct ColorSpec { pub format: Format, pub blend: Blend = .Replace }
 
 @derive(Copy, Eq) pub struct DepthSpec {
     pub format: Format = .Depth32
@@ -102,56 +231,78 @@ pub fn Attribute.bytes(a: Attribute) -> u32 { match a { .Float2 => 8, .Float3 =>
     pub slope_bias: f32 = 0.0
 }
 
-/// A shader's vertices come from `vs` and its colours from `fs`. One without `color` has no `fs`.
+/// A shader's vertices come from `vs` and its colours from `fs`.
 pub struct PipelineSpec {
     pub shader: Shader
     pub layouts: Vec<Layout>
-    /// The parts of one vertex, packed in order, at locations from 0. Empty when the shader makes
-    /// its own.
-    pub vertex: Vec<Attribute>
-    pub color: Option<Format>
+    /// Empty when the shader makes its own vertices.
+    pub vertices: Vec<VertexBuffer>
+    pub colors: Vec<ColorSpec>
     pub depth: Option<DepthSpec>
+    /// Whether `fs` runs. One without colours can still discard.
+    pub fragment: bool = true
     pub cull: Cull = .Back
+    pub topology: Topology = .Triangles
     pub samples: u32 = 1
 }
 
 @derive(Copy) pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
 
-/// What a pass draws into. It clears its targets.
-@derive(Copy) pub struct PassSpec {
-    pub color: Option<Texture>
-    /// Where a multisampled `color` ends up.
-    pub resolve: Option<Texture>
-    pub clear: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-    pub depth: Option<Texture>
-    pub depth_layer: u32 = 0
-    pub clear_depth: f32 = 1.0
-    /// Whether the depth is read after the pass.
-    pub keep_depth: bool = false
+/// What a target holds as a pass begins.
+@derive(Copy) pub enum Load { Clear { to: Color }, Keep }
+
+@derive(Copy) pub struct ColorTarget {
+    pub texture: Texture
+    pub mip: u32 = 0
+    pub layer: u32 = 0
+    /// Where a multisampled texture ends up.
+    pub resolve: Option<Texture> = .None
+    pub load: Load = .Clear { to: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+    /// Whether the texture itself is read after the pass.
+    pub keep: bool = true
 }
 
+@derive(Copy) pub struct DepthTarget {
+    pub texture: Texture
+    pub layer: u32 = 0
+    /// The depth to start from, or what is there.
+    pub clear: Option<f32>
+    pub keep: bool = true
+}
+
+/// What a pass draws into. Hosts time passes by `label`.
+pub struct PassSpec { pub label: str, pub colors: Vec<ColorTarget>, pub depth: Option<DepthTarget> }
+
 pub struct Stream {
-    pub words: Vec<u32>
+    pub making: Vec<u32>
+    pub drawing: Vec<u32>
+    pub freeing: Vec<u32>
     priv next: u32
     priv unused: Vec<u32>
+    /// Ids that can be used again once this frame is over.
+    priv freed: Vec<u32>
 }
 
 pub fn Stream.new() -> Stream {
-    let s = Stream { words: [], next: 1, unused: [] }
+    let s = Stream { making: [], drawing: [], freeing: [], next: 1, unused: [], freed: [] }
     s.begin()
     s
 }
 
 /// Empties the stream for the next frame, keeping its memory and ids.
 pub fn Stream.begin(mut s: Stream) {
-    s.words.clear()
-    s.op(OP_VERSION, 1)
-    s.words.push(VERSION)
+    s.making.clear()
+    s.drawing.clear()
+    s.freeing.clear()
+    for id in s.freed { s.unused.push(id) }
+    s.freed.clear()
+    put(mut s.making, OP_VERSION, [VERSION])
 }
 
-fn Stream.op(mut s: Stream, op: u32, words: u64) {
-    s.words.push(op)
-    s.words.push(words.to_u32())
+fn put(mut out: Vec<u32>, op: u32, words: [u32]) {
+    out.push(op)
+    out.push(words.len.to_u32())
+    for w in words { out.push(w) }
 }
 
 fn Stream.id(mut s: Stream) -> u32 {
@@ -163,182 +314,248 @@ fn Stream.id(mut s: Stream) -> u32 {
 fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
 fn words_of(bytes: u64) -> u64 { (bytes + 3) / 4 }
 
-fn Stream.bytes(mut s: Stream, data: [u8]) {
+/// Packs bytes four to a word, the last filled up with zeros.
+pub fn push_bytes(mut out: Vec<u32>, data: [u8]) {
     let at: u64 = 0
-    while at + 4 <= data.len() {
-        s.words.push(data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16 | data[at + 3].to_u32() << 24)
+    while at + 4 <= data.len {
+        out.push(data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16 | data[at + 3].to_u32() << 24)
         at += 4
     }
-    if at < data.len() {
+    if at < data.len {
         let last: u32 = 0
-        for i in 0..data.len() - at { last = last | data[at + i].to_u32() << (i * 8).to_u32() }
-        s.words.push(last)
+        for i in 0..data.len - at { last = last | data[at + i].to_u32() << (i * 8).to_u32() }
+        out.push(last)
     }
 }
 
-pub fn Stream.buffer(mut s: Stream, use: BufferUse, bytes: u64) -> Buffer requires bytes > 0 && bytes % 4 == 0 {
+/// Makes a buffer for `uses`, such as `STORAGE | VERTICES`. It starts as zeros.
+pub fn Stream.buffer(mut s: Stream, uses: u32, bytes: u64) -> Buffer requires bytes > 0 && bytes % 4 == 0 && uses > 0 && uses < 32 {
     let id = s.id()
-    s.op(OP_BUFFER, 3)
-    s.words.push(id)
-    s.words.push(match use { .Vertices => 0, .Indices => 1, .Uniform => 2, .Storage => 3 })
-    s.words.push(bytes.to_u32())
+    put(mut s.making, OP_BUFFER, [id, uses, bytes.to_u32()])
     Buffer { id: id }
 }
 
-/// Replaces a buffer's words from byte `at` on.
+/// Replaces a buffer's words from byte `at` on, before anything of this frame is drawn.
 pub fn Stream.write(mut s: Stream, buffer: Buffer, at: u64, words: [u32]) requires at % 4 == 0 {
-    s.op(OP_WRITE_BUFFER, words.len() + 2)
-    s.words.push(buffer.id)
-    s.words.push(at.to_u32())
-    for w in words { s.words.push(w) }
+    if words.len == 0 { return }
+    s.making.push(OP_WRITE_BUFFER)
+    s.making.push((words.len + 2).to_u32())
+    s.making.push(buffer.id)
+    s.making.push(at.to_u32())
+    for w in words { s.making.push(w) }
 }
 
 pub fn Stream.write_floats(mut s: Stream, buffer: Buffer, at: u64, floats: [f32]) requires at % 4 == 0 {
-    s.op(OP_WRITE_BUFFER, floats.len() + 2)
-    s.words.push(buffer.id)
-    s.words.push(at.to_u32())
-    for f in floats { s.words.push(f.to_bits()) }
+    if floats.len == 0 { return }
+    s.making.push(OP_WRITE_BUFFER)
+    s.making.push((floats.len + 2).to_u32())
+    s.making.push(buffer.id)
+    s.making.push(at.to_u32())
+    for f in floats { s.making.push(f.to_bits()) }
 }
 
 pub fn Stream.texture(mut s: Stream, spec: TextureSpec) -> Texture
     requires spec.width > 0 && spec.height > 0 && spec.layers > 0 && spec.mips > 0 && !(spec.format is .Screen)
 {
     let id = s.id()
-    s.op(OP_TEXTURE, 9)
-    for w in [id, format_word(spec.format), spec.width, spec.height, spec.layers, spec.mips, spec.samples,
-        if spec.shape is .Array { 1u32 } else { 0u32 }, flag(spec.target)] { s.words.push(w) }
+    put(mut s.making, OP_TEXTURE, [id, spec.format.word(), spec.width, spec.height, spec.layers, spec.mips, spec.samples, spec.shape.word(),
+        flag(spec.target) | flag(spec.storage) << 1])
     Texture { id: id }
 }
 
-/// Fills one whole level of one layer.
+/// Fills one whole level of one layer, or of one slice of a volume.
 pub fn Stream.write_texture(mut s: Stream, texture: Texture, format: Format, mip: u32, layer: u32, width: u32, height: u32, texels: [u8])
-    requires texels.len() == width.to_u64() * height.to_u64() * format.texel_bytes()
+    requires texels.len == format.level_bytes(width, height)
 {
-    s.op(OP_WRITE_TEXTURE, words_of(texels.len()) + 6)
-    for w in [texture.id, mip, layer, width, height, width * format.texel_bytes().to_u32()] { s.words.push(w) }
-    s.bytes(texels)
+    let side = format.block_side().to_u32()
+    s.making.push(OP_WRITE_TEXTURE)
+    s.making.push((words_of(texels.len) + 7).to_u32())
+    for w in [texture.id, mip, layer, width, height, (width + side - 1) / side * format.block_bytes().to_u32(), (height + side - 1) / side] {
+        s.making.push(w)
+    }
+    push_bytes(mut s.making, texels)
 }
 
-pub fn Stream.sampler(mut s: Stream, spec: SamplerSpec) -> Sampler {
+/// Part of a texture as one of its own. Free it before or with the texture.
+pub fn Stream.view(mut s: Stream, texture: Texture, spec: ViewSpec) -> Texture {
     let id = s.id()
-    s.op(OP_SAMPLER, 5)
-    for w in [id, if spec.wrap is .Repeat { 1u32 } else { 0u32 }, flag(spec.smooth), spec.anisotropy, flag(spec.compare)] { s.words.push(w) }
+    put(mut s.making, OP_VIEW, [id, texture.id, spec.shape.word(), spec.first_mip, spec.mips, spec.first_layer, spec.layers])
+    Texture { id: id }
+}
+
+pub fn Stream.sampler(mut s: Stream, spec: SamplerSpec) -> Sampler requires spec.anisotropy > 0 {
+    let id = s.id()
+    put(mut s.making, OP_SAMPLER, [id, match spec.wrap { .Clamp => 0, .Repeat => 1, .Mirror => 2 }, flag(spec.smooth), spec.anisotropy,
+        match spec.compare { .Some(c) => c.word(), .None => NONE }])
     Sampler { id: id }
 }
 
 pub fn Stream.shader(mut s: Stream, wgsl: str) -> Shader {
     let id = s.id()
     let text: [u8] = wgsl
-    s.op(OP_SHADER, words_of(text.len()) + 2)
-    s.words.push(id)
-    s.words.push(text.len().to_u32())
-    s.bytes(text)
+    s.making.push(OP_SHADER)
+    s.making.push((words_of(text.len) + 2).to_u32())
+    s.making.push(id)
+    s.making.push(text.len.to_u32())
+    push_bytes(mut s.making, text)
     Shader { id: id }
 }
 
 /// The kinds of things a bind group holds, at bindings from 0.
 pub fn Stream.layout(mut s: Stream, slots: [Slot]) -> Layout {
     let id = s.id()
-    s.op(OP_LAYOUT, slots.len() * 2 + 1)
-    s.words.push(id)
+    let words: Vec<u32> = [id]
     for slot in slots {
-        s.words.push(match slot.kind {
-            .Uniform => 0, .Storage => 1, .Image => 2, .ImageArray => 3, .Depth => 4, .DepthArray => 5, .Filter => 6, .Compare => 7
+        words.push(slot.kind.word())
+        words.push(slot.stages)
+        words.push(match slot.kind {
+            .Write { format } => format.word(), .WriteArray { format } => format.word(), .WriteVolume { format } => format.word(), _ => 0
         })
-        s.words.push(flag(slot.vertex) | flag(slot.fragment) << 1)
     }
+    put(mut s.making, OP_LAYOUT, words)
     Layout { id: id }
 }
 
 pub fn Stream.bind_group(mut s: Stream, layout: Layout, things: [Bound]) -> BindGroup {
     let id = s.id()
-    s.op(OP_BIND_GROUP, things.len() + 2)
-    s.words.push(id)
-    s.words.push(layout.id)
-    for thing in things { s.words.push(match thing { .Buffer { it } => it.id, .Texture { it } => it.id, .Sampler { it } => it.id }) }
+    let words: Vec<u32> = [id, layout.id]
+    for thing in things {
+        let (it, at, bytes): (u32, u32, u32) = match thing {
+            .Buffer { it } => (it.id, 0, 0), .Part { it, at, bytes } => (it.id, at, bytes)
+            .Texture { it } => (it.id, 0, 0), .Sampler { it } => (it.id, 0, 0)
+        }
+        for w in [it, at, bytes] { words.push(w) }
+    }
+    put(mut s.making, OP_BIND_GROUP, words)
     BindGroup { id: id }
 }
 
-fn format_word(f: Format) -> u32 { match f { .Screen => 0, .Rgba8 => 1, .Rgba8Srgb => 2, .Rgba16Float => 3, .Depth32 => 4 } }
-
 pub fn Stream.pipeline(mut s: Stream, spec: PipelineSpec) -> Pipeline {
     let id = s.id()
-    s.op(OP_PIPELINE, 12 + spec.layouts.len() + spec.vertex.len())
-    s.words.push(id)
-    s.words.push(spec.shader.id)
-    s.words.push(match spec.cull { .None => 0, .Back => 1, .Front => 2 })
-    s.words.push(spec.samples)
-    s.words.push(match spec.color { .Some(f) => format_word(f), .None => NONE })
+    let words: Vec<u32> = [id, spec.shader.id, match spec.cull { .None => 0, .Back => 1, .Front => 2 },
+        match spec.topology { .Triangles => 0, .Strip => 1, .Lines => 2 }, spec.samples, flag(spec.fragment)]
     if spec.depth is .Some(d) {
-        s.words.push(format_word(d.format))
-        s.words.push(flag(d.write))
-        s.words.push(match d.compare { .Always => 0, .Less => 1, .LessEqual => 2, .Greater => 3, .GreaterEqual => 4 })
-        s.words.push((d.bias.to_i64() & 0xFFFFFFFF).to_u32())
-        s.words.push(d.slope_bias.to_bits())
+        for w in [d.format.word(), flag(d.write), d.compare.word(), (d.bias.to_i64() & 0xFFFFFFFF).to_u32(), d.slope_bias.to_bits()] { words.push(w) }
     } else {
-        for w in [NONE, 0, 0, 0, 0] { s.words.push(w) }
+        for w in [NONE, 0, 0, 0, 0] { words.push(w) }
     }
-    s.words.push(spec.layouts.len().to_u32())
-    for l in spec.layouts { s.words.push(l.id) }
-    s.words.push(spec.vertex.len().to_u32())
-    for a in spec.vertex { s.words.push(match a { .Float2 => 0, .Float3 => 1, .Float4 => 2 }) }
+    words.push(spec.colors.len().to_u32())
+    for c in spec.colors {
+        words.push(c.format.word())
+        words.push(match c.blend { .Replace => 0, .Over => 1, .Add => 2, .Multiply => 3 })
+    }
+    words.push(spec.layouts.len().to_u32())
+    for l in spec.layouts { words.push(l.id) }
+    words.push(spec.vertices.len().to_u32())
+    for v in spec.vertices {
+        words.push(flag(v.per_instance))
+        words.push(v.parts.len().to_u32())
+        for a in v.parts { words.push(a.word()) }
+    }
+    put(mut s.making, OP_PIPELINE, words)
     Pipeline { id: id }
 }
 
-fn Stream.free(mut s: Stream, id: u32) {
-    s.op(OP_FREE, 1)
-    s.words.push(id)
-    s.unused.push(id)
+/// A shader's compute entry point is `cs`.
+pub fn Stream.compute_pipeline(mut s: Stream, shader: Shader, layouts: [Layout]) -> ComputePipeline {
+    let id = s.id()
+    let words: Vec<u32> = [id, shader.id]
+    for l in layouts { words.push(l.id) }
+    put(mut s.making, OP_COMPUTE_PIPELINE, words)
+    ComputePipeline { id: id }
 }
 
-/// Frees a resource once the work before this has finished with it. Its id is used again.
-pub fn Stream.free_buffer(mut s: Stream, buffer: Buffer) { s.free(buffer.id) }
-pub fn Stream.free_texture(mut s: Stream, texture: Texture) { s.free(texture.id) }
-pub fn Stream.free_bind_group(mut s: Stream, group: BindGroup) { s.free(group.id) }
+fn Stream.free(mut s: Stream, id: u32) {
+    put(mut s.freeing, OP_FREE, [id])
+    s.freed.push(id)
+}
+
+/// Frees a thing once this frame is over. Its id is used again after that.
+pub fn Stream.free_buffer(mut s: Stream, it: Buffer) { s.free(it.id) }
+pub fn Stream.free_texture(mut s: Stream, it: Texture) { s.free(it.id) }
+pub fn Stream.free_sampler(mut s: Stream, it: Sampler) { s.free(it.id) }
+pub fn Stream.free_shader(mut s: Stream, it: Shader) { s.free(it.id) }
+pub fn Stream.free_bind_group(mut s: Stream, it: BindGroup) { s.free(it.id) }
+pub fn Stream.free_pipeline(mut s: Stream, it: Pipeline) { s.free(it.id) }
+
+/// Copies between passes.
+pub fn Stream.copy_buffer(mut s: Stream, from: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) {
+    put(mut s.drawing, OP_COPY_BUFFER, [from.id, from_at, to.id, to_at, bytes])
+}
+
+/// Copies level 0 of one layer between two textures of a format, from the top left.
+pub fn Stream.copy_texture(mut s: Stream, from: Texture, from_layer: u32, to: Texture, to_layer: u32, width: u32, height: u32) {
+    put(mut s.drawing, OP_COPY_TEXTURE, [from.id, from_layer, to.id, to_layer, width, height])
+}
+
+fn Stream.label(mut s: Stream, text: str) {
+    let bytes: [u8] = text
+    s.drawing.push(OP_LABEL)
+    s.drawing.push((words_of(bytes.len) + 1).to_u32())
+    s.drawing.push(bytes.len.to_u32())
+    push_bytes(mut s.drawing, bytes)
+}
 
 pub fn Stream.begin_pass(mut s: Stream, spec: PassSpec) {
-    s.op(OP_BEGIN_PASS, 10)
-    s.words.push(match spec.color { .Some(t) => t.id, .None => NONE })
-    s.words.push(match spec.resolve { .Some(t) => t.id, .None => NONE })
-    for f in [spec.clear.r, spec.clear.g, spec.clear.b, spec.clear.a] { s.words.push(f.to_bits()) }
-    s.words.push(match spec.depth { .Some(t) => t.id, .None => NONE })
-    s.words.push(spec.depth_layer)
-    s.words.push(spec.clear_depth.to_bits())
-    s.words.push(flag(spec.keep_depth))
+    s.label(spec.label)
+    let words: Vec<u32> = []
+    if spec.depth is .Some(d) {
+        for w in [d.texture.id, d.layer, match d.clear { .Some(_) => 0u32, .None => 1u32 }, (d.clear ?? 0.0).to_bits(), flag(d.keep)] { words.push(w) }
+    } else {
+        for w in [NONE, 0, 0, 0, 0] { words.push(w) }
+    }
+    words.push(spec.colors.len().to_u32())
+    for c in spec.colors {
+        let (load, to): (u32, Color) = match c.load { .Clear { to } => (0, to), .Keep => (1, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+        for w in [c.texture.id, c.mip, c.layer, match c.resolve { .Some(t) => t.id, .None => NONE }, load, to.r.to_bits(), to.g.to_bits(),
+            to.b.to_bits(), to.a.to_bits(), flag(c.keep)] { words.push(w) }
+    }
+    put(mut s.drawing, OP_BEGIN_PASS, words)
 }
 
-pub fn Stream.end_pass(mut s: Stream) { s.op(OP_END_PASS, 0) }
+pub fn Stream.end_pass(mut s: Stream) { put(mut s.drawing, OP_END_PASS, []) }
 
-pub fn Stream.set_pipeline(mut s: Stream, pipeline: Pipeline) {
-    s.op(OP_SET_PIPELINE, 1)
-    s.words.push(pipeline.id)
+pub fn Stream.set_pipeline(mut s: Stream, it: Pipeline) { put(mut s.drawing, OP_SET_PIPELINE, [it.id]) }
+pub fn Stream.set_bind_group(mut s: Stream, at: u32, group: BindGroup) { put(mut s.drawing, OP_SET_BIND_GROUP, [at, group.id]) }
+
+/// Binds a group with one `UniformAt`, whose buffer is read from byte `offset`, a multiple of 256.
+pub fn Stream.set_bind_group_at(mut s: Stream, at: u32, group: BindGroup, offset: u32) requires offset % 256 == 0 {
+    put(mut s.drawing, OP_SET_BIND_GROUP, [at, group.id, offset])
 }
 
-pub fn Stream.set_bind_group(mut s: Stream, at: u32, group: BindGroup) {
-    s.op(OP_SET_BIND_GROUP, 2)
-    s.words.push(at)
-    s.words.push(group.id)
+pub fn Stream.set_vertices(mut s: Stream, slot: u32, buffer: Buffer, at: u32) { put(mut s.drawing, OP_SET_VERTICES, [slot, buffer.id, at]) }
+
+/// Indices are 32 bits each, from byte `at`.
+pub fn Stream.set_indices(mut s: Stream, buffer: Buffer, at: u32) { put(mut s.drawing, OP_SET_INDICES, [buffer.id, at]) }
+
+pub fn Stream.draw(mut s: Stream, vertices: u32, first_instance: u32, instances: u32) {
+    put(mut s.drawing, OP_DRAW, [vertices, first_instance, instances])
 }
 
-pub fn Stream.set_vertices(mut s: Stream, buffer: Buffer) {
-    s.op(OP_SET_VERTICES, 1)
-    s.words.push(buffer.id)
+pub fn Stream.draw_indexed(mut s: Stream, first_index: u32, indices: u32, first_instance: u32, instances: u32) {
+    put(mut s.drawing, OP_DRAW_INDEXED, [indices, instances, first_index, first_instance])
 }
 
-/// Indices are 32 bits each.
-pub fn Stream.set_indices(mut s: Stream, buffer: Buffer) {
-    s.op(OP_SET_INDICES, 1)
-    s.words.push(buffer.id)
+/// Draws by four words from byte `at`: vertices, instances, first vertex and first instance, 0.
+pub fn Stream.draw_indirect(mut s: Stream, buffer: Buffer, at: u32) { put(mut s.drawing, OP_DRAW_INDIRECT, [buffer.id, at]) }
+
+/// Draws by five words from byte `at`: indices, instances, first index, base vertex and first instance, 0.
+pub fn Stream.draw_indexed_indirect(mut s: Stream, buffer: Buffer, at: u32) { put(mut s.drawing, OP_DRAW_INDEXED_INDIRECT, [buffer.id, at]) }
+
+/// Keeps drawing inside a box of pixels that lies within the target.
+pub fn Stream.scissor(mut s: Stream, x: u32, y: u32, width: u32, height: u32) { put(mut s.drawing, OP_SCISSOR, [x, y, width, height]) }
+
+pub fn Stream.viewport(mut s: Stream, x: f32, y: f32, width: f32, height: f32) {
+    put(mut s.drawing, OP_VIEWPORT, [x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits()])
 }
 
-pub fn Stream.draw(mut s: Stream, vertices: u32) {
-    s.op(OP_DRAW, 1)
-    s.words.push(vertices)
+/// Begins a compute pass, which takes `set_compute_pipeline`, `set_bind_group` and `dispatch`.
+pub fn Stream.begin_compute(mut s: Stream, label: str) {
+    s.label(label)
+    put(mut s.drawing, OP_BEGIN_COMPUTE, [])
 }
 
-pub fn Stream.draw_indexed(mut s: Stream, indices: u32, first_instance: u32, instances: u32) {
-    s.op(OP_DRAW_INDEXED, 3)
-    s.words.push(indices)
-    s.words.push(first_instance)
-    s.words.push(instances)
-}
+pub fn Stream.set_compute_pipeline(mut s: Stream, it: ComputePipeline) { put(mut s.drawing, OP_SET_PIPELINE, [it.id]) }
+pub fn Stream.dispatch(mut s: Stream, x: u32, y: u32, z: u32) { put(mut s.drawing, OP_DISPATCH, [x, y, z]) }
+pub fn Stream.dispatch_indirect(mut s: Stream, buffer: Buffer, at: u32) { put(mut s.drawing, OP_DISPATCH_INDIRECT, [buffer.id, at]) }
+pub fn Stream.end_compute(mut s: Stream) { put(mut s.drawing, OP_END_COMPUTE, []) }

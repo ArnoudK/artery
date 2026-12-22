@@ -1,10 +1,25 @@
 /// The renderer's shaders. The structures at the top match what `renderer.blood` writes.
 namespace artery.render
 
-/// What every scene shader sees.
+/// What every scene shader sees, before the code of its surface.
+///
+/// A surface is written as two functions, and the renderer builds from them the shaders for every
+/// pass it needs, such as shadows:
+///
+/// ```wgsl
+/// struct Vertex { @location(0) position: vec3f, @location(1) uv: vec2f }
+/// fn place(v: Vertex, instance: u32) -> Placed { var p = new_placed(); p.world = v.position; return p; }
+/// fn surface(p: Placed, front: bool) -> Surface { var s = new_surface(p, front); s.color = vec3f(1.0, 0.0, 0.0); return s; }
+/// ```
+///
+/// Both start from `new_placed` and `new_surface`, so a surface sets only what it cares about and
+/// goes on working when more can be set. Group 0 is the renderer's; a surface has 1 for its
+/// material, 2 for its objects and 3 for anything else.
 const SHARED_WGSL: str = r"
 struct Frame {
     view_proj: mat4x4f,
+    // The camera of the last picture, for motion.
+    before: mat4x4f,
     shadow: array<mat4x4f, 3>,
     // World metres a shadow texel covers in each cascade.
     texel: vec4f,
@@ -20,27 +35,93 @@ struct Frame {
     ground: vec4f,
     // Fog per metre.
     haze: vec4f,
+    // Seconds the program has run, seconds since the last picture, and the picture's size.
+    time: vec4f,
 }
-struct Placed { x: vec4f, y: vec4f, z: vec4f }
+@group(0) @binding(0) var<uniform> frame: Frame;
+// Repeats and filters between mips.
+@group(0) @binding(1) var texels: sampler;
+// Holds still at the edges.
+@group(0) @binding(2) var texels_clamped: sampler;
 
-fn place(p: Placed, at: vec3f) -> vec3f {
-    let v = vec4f(at, 1.0);
-    return vec3f(dot(p.x, v), dot(p.y, v), dot(p.z, v));
+// Where a vertex ends up, and what the surface is told between vertices.
+struct Placed {
+    world: vec3f,
+    // The same point in the last picture.
+    before: vec3f,
+    normal: vec3f,
+    // Along U, with the side V grows on in `w`.
+    tangent: vec4f,
+    uv: vec2f,
+    uv2: vec2f,
+    color: vec4f,
+    // Whatever the surface likes.
+    data: vec4f,
+    instance: u32,
+}
+
+fn new_placed() -> Placed {
+    return Placed(vec3f(0.0), vec3f(1e30), vec3f(0.0, 1.0, 0.0), vec4f(1.0, 0.0, 0.0, 1.0), vec2f(0.0), vec2f(0.0), vec4f(1.0), vec4f(0.0), 0u);
+}
+
+// What light meets.
+struct Surface {
+    color: vec3f,
+    alpha: f32,
+    normal: vec3f,
+    // The normal of the shape itself, without relief.
+    shape_normal: vec3f,
+    roughness: f32,
+    metal: f32,
+    occlusion: f32,
+    emission: vec3f,
+}
+
+fn new_surface(p: Placed, front: bool) -> Surface {
+    let n = normalize(p.normal) * select(-1.0, 1.0, front);
+    return Surface(p.color.rgb, p.color.a, n, n, 0.6, 0.0, 1.0, vec3f(0.0));
+}
+
+// A normal from a texture, as -1 to 1 with X along U and Y along V, in the world.
+fn relief(p: Placed, shape_normal: vec3f, n: vec3f) -> vec3f {
+    let t = normalize(p.tangent.xyz - shape_normal * dot(p.tangent.xyz, shape_normal));
+    let b = cross(shape_normal, t) * p.tangent.w;
+    return normalize(t * n.x + b * n.y + shape_normal * max(n.z, 0.05));
 }
 "
 
-const SHADOW_WGSL: str = r"
-@group(0) @binding(0) var<uniform> light: mat4x4f;
-@group(0) @binding(1) var<storage, read> placed: array<Placed>;
+const BETWEEN_WGSL: str = r"
+struct Between {
+    @builtin(position) at: vec4f,
+    @location(0) world: vec3f,
+    @location(1) before: vec3f,
+    @location(2) normal: vec3f,
+    @location(3) tangent: vec4f,
+    @location(4) uv: vec4f,
+    @location(5) color: vec4f,
+    @location(6) data: vec4f,
+    @location(7) @interpolate(flat) instance: u32,
+}
 
-@vertex fn vs(@location(0) position: vec3f, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
-    return light * vec4f(place(placed[i], position), 1.0);
+@vertex fn vs(v: Vertex, @builtin(instance_index) i: u32) -> Between {
+    var p = place(v, i);
+    if (p.before.x > 1e29) { p.before = p.world; }
+    return Between(frame.view_proj * vec4f(p.world, 1.0), p.world, p.before, p.normal, p.tangent, vec4f(p.uv, p.uv2), p.color, p.data, i);
+}
+
+fn placed_from(b: Between) -> Placed {
+    return Placed(b.world, b.before, b.normal, b.tangent, b.uv.xy, b.uv.zw, b.color, b.data, b.instance);
+}
+"
+
+/// Depth alone, where a surface has holes.
+const HOLES_WGSL: str = r"
+@fragment fn fs(b: Between, @builtin(front_facing) front: bool) {
+    if (surface(placed_from(b), front).alpha < 0.5) { discard; }
 }
 "
 
 const SKY_WGSL: str = r"
-@group(0) @binding(0) var<uniform> frame: Frame;
-
 // Light from the sky without the sun's disc. `blur` is 0 for a sharp view and 1 for a rough
 // surface's: the horizon and the glow round the sun spread out with it.
 fn sky(dir: vec3f, blur: f32) -> vec3f {
@@ -69,43 +150,10 @@ struct Corner { @builtin(position) at: vec4f, @location(0) dir: vec3f }
 }
 "
 
-const SURFACE_WGSL: str = r"
-@group(0) @binding(1) var<storage, read> placed: array<Placed>;
-@group(0) @binding(2) var shadows: texture_depth_2d_array;
-@group(0) @binding(3) var shadow_test: sampler_comparison;
-@group(0) @binding(4) var texels: sampler;
-
-struct Material {
-    tint: vec4f,
-    // Repeats per metre, then the strength of the relief.
-    scale: vec4f,
-}
-@group(1) @binding(0) var<uniform> material: Material;
-@group(1) @binding(1) var color_map: texture_2d<f32>;
-@group(1) @binding(2) var normal_map: texture_2d<f32>;
-// Occlusion, roughness and metalness.
-@group(1) @binding(3) var surface_map: texture_2d<f32>;
-
-struct Corner {
-    @builtin(position) at: vec4f,
-    @location(0) world: vec3f,
-    @location(1) normal: vec3f,
-    @location(2) tangent: vec4f,
-    @location(3) uv: vec2f,
-}
-
-@vertex fn vs(
-    @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) tangent: vec4f, @location(3) uv: vec2f,
-    @builtin(instance_index) i: u32,
-) -> Corner {
-    let p = placed[i];
-    let world = place(p, position);
-    // Normals turn by the cofactors, which hold for uneven scales too.
-    let turned = vec3f(
-        dot(cross(p.y.xyz, p.z.xyz), normal), dot(cross(p.z.xyz, p.x.xyz), normal), dot(cross(p.x.xyz, p.y.xyz), normal));
-    let along = vec3f(dot(p.x.xyz, tangent.xyz), dot(p.y.xyz, tangent.xyz), dot(p.z.xyz, tangent.xyz));
-    return Corner(frame.view_proj * vec4f(world, 1.0), world, turned, vec4f(along, tangent.w), uv * material.scale.xy);
-}
+/// Lights a surface: `shade` gives the light that leaves it towards the eye.
+const LIGHT_WGSL: str = r"
+@group(0) @binding(3) var shadows: texture_depth_2d_array;
+@group(0) @binding(4) var shadow_test: sampler_comparison;
 
 // A 5x5 tent over nine bilinear taps, after Ignacio Castano's shadow mapping for The Witness.
 fn soft_shadow(uv: vec2f, layer: i32, depth: f32) -> f32 {
@@ -149,25 +197,14 @@ fn sunlight(world: vec3f, normal: vec3f) -> f32 {
     return lit + left;
 }
 
-@fragment fn fs(in: Corner, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let base = textureSample(color_map, texels, in.uv).rgb * material.tint.rgb;
-    let relief = textureSample(normal_map, texels, in.uv).xyz * 2.0 - 1.0;
-    let surface = textureSample(surface_map, texels, in.uv).rgb;
-
-    let flat_normal = normalize(in.normal) * select(-1.0, 1.0, front);
-    let t = normalize(in.tangent.xyz - flat_normal * dot(in.tangent.xyz, flat_normal));
-    let b = cross(flat_normal, t) * in.tangent.w;
-    let bump = relief.xy * material.scale.z;
-    let n = normalize(t * bump.x + b * bump.y + flat_normal * max(relief.z, 0.05));
-
+fn shade(s: Surface, world: vec3f) -> vec3f {
+    let n = s.normal;
     // Relief too fine to see widens the highlight, so it neither sparkles nor goes mirror smooth.
     let turn = dot(dpdx(n), dpdx(n)) + dot(dpdy(n), dpdy(n));
-    let lost = 1.0 - saturate(length(relief));
-    let rough = clamp(surface.g, 0.045, 1.0);
-    let alpha2 = saturate(pow(rough, 4.0) + min(0.25 * turn, 0.18) + lost * 0.5);
+    let alpha2 = saturate(pow(clamp(s.roughness, 0.045, 1.0), 4.0) + min(0.25 * turn, 0.18));
     let alpha = sqrt(alpha2);
 
-    let to_eye = frame.eye.xyz - in.world;
+    let to_eye = frame.eye.xyz - world;
     let away = length(to_eye);
     let v = to_eye / away;
     let l = frame.to_sun.xyz;
@@ -177,9 +214,8 @@ fn sunlight(world: vec3f, normal: vec3f) -> f32 {
     let nh = saturate(dot(n, h));
     let vh = saturate(dot(v, h));
 
-    let metal = surface.b;
-    let f0 = mix(vec3f(0.04), base, metal);
-    let diffuse = base * (1.0 - metal);
+    let f0 = mix(vec3f(0.04), s.color, s.metal);
+    let diffuse = s.color * (1.0 - s.metal);
 
     // What a surface reflects of light from all round, after Karis' fit.
     let r = sqrt(alpha) * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
@@ -189,27 +225,78 @@ fn sunlight(world: vec3f, normal: vec3f) -> f32 {
     // Light that bounces more than once between the facets, which rough metal would lose.
     let bounce = 1.0 + f0 * (1.0 / max(env.x + env.y, 0.1) - 1.0);
 
-    var light = vec3f(0.0);
-    let facing = dot(flat_normal, l);
-    if (nl > 0.0 && facing > 0.0) {
+    var light = s.emission;
+    if (nl > 0.0 && dot(s.shape_normal, l) > 0.0) {
         let d = nh * nh * (alpha2 - 1.0) + 1.0;
         let spread = alpha2 / (3.14159265 * d * d);
         let mask = 0.5 / (nl * sqrt(nv * nv * (1.0 - alpha2) + alpha2) + nv * sqrt(nl * nl * (1.0 - alpha2) + alpha2));
         let fresnel = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
         let gloss = min(spread * mask, 60.0) * fresnel * bounce;
-        light += (diffuse * (1.0 - fresnel) / 3.14159265 + gloss) * frame.sun.rgb * nl * sunlight(in.world, flat_normal);
+        light += (diffuse * (1.0 - fresnel) / 3.14159265 + gloss) * frame.sun.rgb * nl * sunlight(world, s.shape_normal);
     }
 
-    let ao = surface.r;
-    let around = sky(n, 1.0);
     let mirror = reflect(-v, n);
-    let shine_ao = saturate(pow(nv + ao, exp2(-16.0 * alpha - 1.0)) - 1.0 + ao);
-    light += diffuse * around * ao * (1.0 - reflected);
+    let shine_ao = saturate(pow(nv + s.occlusion, exp2(-16.0 * alpha - 1.0)) - 1.0 + s.occlusion);
+    light += diffuse * sky(n, 1.0) * s.occlusion * (1.0 - reflected);
     light += sky(normalize(mix(mirror, n, alpha2)), sqrt(alpha)) * reflected * bounce * shine_ao;
 
-    let fog = 1.0 - exp(-away * frame.haze.x);
     // Far off, everything fades into the sky just above the horizon.
-    return vec4f(mix(light, sky(normalize(vec3f(-v.x, max(-v.y, 0.005), -v.z)), 0.0), fog), 1.0);
+    let fog = 1.0 - exp(-away * frame.haze.x);
+    return mix(light, sky(normalize(vec3f(-v.x, max(-v.y, 0.005), -v.z)), 0.0), fog);
+}
+"
+
+const COLOR_WGSL: str = r"
+@fragment fn fs(b: Between, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let s = surface(placed_from(b), front);
+    if (HOLES && s.alpha < 0.5) { discard; }
+    let alpha = select(1.0, s.alpha, SEE_THROUGH);
+    return vec4f(shade(s, b.world) * alpha, alpha);
+}
+"
+
+/// The surface of `Material`: colour, relief, and occlusion, roughness and metalness from textures.
+const STANDARD_WGSL: str = r"
+struct Row { x: vec4f, y: vec4f, z: vec4f }
+@group(2) @binding(0) var<storage, read> rows: array<Row>;
+
+struct Material {
+    tint: vec4f,
+    // Repeats per metre, then the strength of the relief.
+    scale: vec4f,
+}
+@group(1) @binding(0) var<uniform> material: Material;
+@group(1) @binding(1) var color_map: texture_2d<f32>;
+@group(1) @binding(2) var normal_map: texture_2d<f32>;
+@group(1) @binding(3) var surface_map: texture_2d<f32>;
+
+struct Vertex { @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) tangent: vec4f, @location(3) uv: vec2f }
+
+fn place(v: Vertex, i: u32) -> Placed {
+    let r = rows[i];
+    var p = new_placed();
+    let at = vec4f(v.position, 1.0);
+    p.world = vec3f(dot(r.x, at), dot(r.y, at), dot(r.z, at));
+    // Normals turn by the cofactors, which hold for uneven scales too.
+    p.normal = vec3f(dot(cross(r.y.xyz, r.z.xyz), v.normal), dot(cross(r.z.xyz, r.x.xyz), v.normal), dot(cross(r.x.xyz, r.y.xyz), v.normal));
+    p.tangent = vec4f(dot(r.x.xyz, v.tangent.xyz), dot(r.y.xyz, v.tangent.xyz), dot(r.z.xyz, v.tangent.xyz), v.tangent.w);
+    p.uv = v.uv * material.scale.xy;
+    return p;
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let base = textureSample(color_map, texels, p.uv);
+    let bump = textureSample(normal_map, texels, p.uv).xyz * 2.0 - 1.0;
+    let orm = textureSample(surface_map, texels, p.uv).rgb;
+    s.color = base.rgb * material.tint.rgb;
+    s.alpha = base.a * material.tint.a;
+    s.normal = relief(p, s.shape_normal, vec3f(bump.xy * material.scale.z, bump.z));
+    s.occlusion = orm.r;
+    // Mips shorten normals that disagree, which stands for roughness.
+    s.roughness = pow(pow(orm.g, 4.0) + (1.0 - saturate(length(bump))) * 0.5, 0.25);
+    s.metal = orm.b;
+    return s;
 }
 "
 

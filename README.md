@@ -30,13 +30,17 @@ Then serve `web/` with any static file server that sends `.wasm` as `application
 
 | Folder | What it does |
 | --- | --- |
-| `gpu` | The stream of numbers that all GPU work is written as, and a checker that reads one without a GPU |
+| `world` | Entities and their data, places and what hangs from them, fixed steps, seeded chance |
+| `model` | 3D models as plain data |
+| `gpu` | The streams of numbers that all GPU work is written as, and a checker that reads them without a GPU |
 | `texture` | Mip chains |
-| `render` | Meshes, materials, cascaded sun shadows, physically based shading, sky and tone mapping |
-| `app` | What a program is to its host, and the input it gets |
+| `render` | Meshes, materials, surfaces with shaders of one's own, cascaded sun shadows, physically based shading, sky and tone mapping |
+| `app` | What a program is to its host: the input it gets, and what it can ask for |
 | `desktop` | Plays streams with wgpu, in a window or to a picture |
 | `web` | Plays streams with the browser's WebGPU |
 | `first_light` | The scene, and its two thin programs |
+
+[docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 
 The engine never calls a graphics API. Each frame it fills an `artery.gpu.Stream`, and the host plays it: `desktop/play.c` or `web/play.js`. Those two are the only code that differs between desktop and browser. `gpu/stream.blood` defines every command; change it, both players and `VERSION` together.
 
