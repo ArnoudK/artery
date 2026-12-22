@@ -30,7 +30,7 @@ A game writes its own world: a structure with `Entities`, `Places` and a `Table`
 
 Everything goes through the streams of `artery.gpu`. Writes count for the whole frame, since hosts play them before any pass.
 
-What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups, 8 storage buffers a stage, and the other limits that every WebGPU browser has.
+What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. A see-through surface can read the depth and colours of the solid scene behind it, and a surface can sink below its shape or say itself what light does to it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups, 8 storage buffers a stage, and the other limits that every WebGPU browser has.
 
 ## Programs
 

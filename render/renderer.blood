@@ -1,5 +1,5 @@
-/// Draws a scene: shadows of the sun in three cascades, lit surfaces and sky into a multisampled
-/// high-range picture, and that onto the screen.
+/// Draws a scene: shadows of the sun in three cascades, the depth of what is solid, lit surfaces and
+/// sky into a multisampled high-range picture, then what light shines through, and that onto the screen.
 ///
 /// Depth in the picture runs from 1 at the near plane to 0 at infinity, which keeps it precise far
 /// away. Things out of sight are left out of each pass, and the rest are drawn in batches that
@@ -59,7 +59,31 @@ pub struct Light {
 @derive(Copy) struct MeshOnGpu { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32, center: math.Vec3, radius: f32 }
 
 /// What the passes draw into, which follows the screen's size.
-@derive(Copy) struct Targets { width: u32, height: u32, color: artery.gpu.Texture, depth: artery.gpu.Texture, light: artery.gpu.Texture, screen: artery.gpu.BindGroup }
+@derive(Copy) struct Targets {
+    width: u32
+    height: u32
+    color: artery.gpu.Texture
+    depth: artery.gpu.Texture
+    light: artery.gpu.Texture
+    /// The solid scene's depth, and a copy of its light, for what is seen through.
+    solid_depth: artery.gpu.Texture
+    solid_color: artery.gpu.Texture
+    scene: artery.gpu.BindGroup
+    through: artery.gpu.BindGroup
+    screen: artery.gpu.BindGroup
+}
+
+/// What the scene's bind groups hold besides the targets.
+@derive(Copy) struct SceneParts {
+    layout: artery.gpu.Layout
+    frame: artery.gpu.Buffer
+    texels: artery.gpu.Sampler
+    clamped: artery.gpu.Sampler
+    shadow_map: artery.gpu.Texture
+    shadow_test: artery.gpu.Sampler
+    /// Stands in for the solid scene's light while that is being drawn.
+    dark: artery.gpu.Texture
+}
 
 /// Where things are, which grows with their number. Each pass keeps its own list.
 @derive(Copy) struct Room { things: u64, rows: artery.gpu.Buffer, group: artery.gpu.BindGroup }
@@ -72,8 +96,8 @@ pub struct Renderer {
     priv frame: artery.gpu.Buffer
     priv cascades: [artery.gpu.Buffer; 3]
     priv look: artery.gpu.Buffer
-    priv shadow_map: artery.gpu.Texture
-    priv scene_group: artery.gpu.BindGroup
+    priv parts: SceneParts
+    priv depth_group: artery.gpu.BindGroup
     priv shadow_groups: [artery.gpu.BindGroup; 3]
     priv scene_layout: artery.gpu.Layout
     priv depth_layout: artery.gpu.Layout
@@ -100,6 +124,7 @@ pub fn Renderer.new(mut gpu: artery.gpu.Stream) -> Renderer {
     let scene_layout = gpu.layout([
         artery.gpu.Slot { kind: .Uniform, stages: BOTH }, artery.gpu.Slot { kind: .Filter, stages: BOTH }, artery.gpu.Slot { kind: .Filter, stages: BOTH }
         artery.gpu.Slot { kind: .DepthArray, stages: artery.gpu.FRAGMENT }, artery.gpu.Slot { kind: .Compare, stages: artery.gpu.FRAGMENT }
+        artery.gpu.Slot { kind: .Depth, stages: artery.gpu.FRAGMENT }, artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }
     ])
     let image = artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }
     let material_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: BOTH }, image, image, image])
@@ -126,19 +151,19 @@ pub fn Renderer.new(mut gpu: artery.gpu.Stream) -> Renderer {
     let shadow_test = gpu.sampler(artery.gpu.SamplerSpec { compare: .Some(.LessEqual) })
     let texels = gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat, anisotropy: 8 })
     let clamped = gpu.sampler(artery.gpu.SamplerSpec {})
-    let scene_group = gpu.bind_group(scene_layout, [
-        .Buffer { it: frame }, .Sampler { it: texels }, .Sampler { it: clamped }, .Texture { it: shadow_map }, .Sampler { it: shadow_test }
-    ])
+    let dark = gpu.texture(artery.gpu.TextureSpec { format: .Rgba16Float, width: 1, height: 1 })
+    let parts = SceneParts { layout: scene_layout, frame: frame, texels: texels, clamped: clamped, shadow_map: shadow_map, shadow_test: shadow_test, dark: dark }
+    let depth_group = gpu.bind_group(depth_layout, [.Buffer { it: frame }, .Sampler { it: texels }, .Sampler { it: clamped }])
     let shadow_groups = [
         gpu.bind_group(depth_layout, [.Buffer { it: cascades[0] }, .Sampler { it: texels }, .Sampler { it: clamped }])
         gpu.bind_group(depth_layout, [.Buffer { it: cascades[1] }, .Sampler { it: texels }, .Sampler { it: clamped }])
         gpu.bind_group(depth_layout, [.Buffer { it: cascades[2] }, .Sampler { it: texels }, .Sampler { it: clamped }])
     ]
-    let targets = Targets.new(mut gpu, 1, 1, screen_layout, look)
+    let targets = Targets.new(mut gpu, 1, 1, parts, screen_layout, look)
     let room = Room.new(mut gpu, 64, rows_layout)
     let r = Renderer {
         meshes: [], materials: [], surfaces: [], standard: SurfaceId { at: 0 }, frame: frame, cascades: cascades, look: look
-        shadow_map: shadow_map, scene_group: scene_group, shadow_groups: shadow_groups, scene_layout: scene_layout, depth_layout: depth_layout
+        parts: parts, depth_group: depth_group, shadow_groups: shadow_groups, scene_layout: scene_layout, depth_layout: depth_layout
         material_layout: material_layout, rows_layout: rows_layout, screen_layout: screen_layout, sky_pipeline: sky_pipeline
         screen_pipeline: screen_pipeline, targets: targets, room: room, order: [], rows: [], numbers: [], before: .None, seconds: 0.0
     }
@@ -233,23 +258,41 @@ pub fn Renderer.draw(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, he
 
     for i in 0..CASCADES {
         gpu.begin_pass(artery.gpu.PassSpec {
-            label: "sun shadows $i", colors: [], depth: .Some(artery.gpu.DepthTarget { texture: r.shadow_map, layer: i.to_u32(), clear: .Some(1.0) })
+            label: "sun shadows $i", colors: [], depth: .Some(artery.gpu.DepthTarget { texture: r.parts.shadow_map, layer: i.to_u32(), clear: .Some(1.0) })
         })
         gpu.set_bind_group(0, r.shadow_groups[i])
         r.record(mut gpu, shadowed[i], .Shadows)
         gpu.end_pass()
     }
 
+    let t = r.targets
+    gpu.begin_pass(artery.gpu.PassSpec { label: "depth", colors: [], depth: .Some(artery.gpu.DepthTarget { texture: t.solid_depth, clear: .Some(0.0) }) })
+    gpu.set_bind_group(0, r.depth_group)
+    r.record(mut gpu, seen, .Depth)
+    gpu.end_pass()
+
+    let see_through = false
+    for d in seen { if r.surfaces[d.surface.at].see is .Through { see_through = true } }
     gpu.begin_pass(artery.gpu.PassSpec {
-        label: "scene", colors: [artery.gpu.ColorTarget { texture: r.targets.color, resolve: .Some(r.targets.light), keep: false }]
-        depth: .Some(artery.gpu.DepthTarget { texture: r.targets.depth, clear: .Some(0.0), keep: false })
+        label: "solid", colors: [artery.gpu.ColorTarget { texture: t.color, resolve: .Some(t.light), keep: see_through }]
+        depth: .Some(artery.gpu.DepthTarget { texture: t.depth, clear: .Some(0.0), keep: see_through })
     })
-    gpu.set_bind_group(0, r.scene_group)
+    gpu.set_bind_group(0, t.scene)
     r.record(mut gpu, seen, .Solid)
     gpu.set_pipeline(r.sky_pipeline)
     gpu.draw(3, 0, 1)
-    r.record(mut gpu, seen, .Through)
     gpu.end_pass()
+
+    if see_through {
+        gpu.copy_texture(t.light, 0, t.solid_color, 0, width, height)
+        gpu.begin_pass(artery.gpu.PassSpec {
+            label: "see through", colors: [artery.gpu.ColorTarget { texture: t.color, resolve: .Some(t.light), load: .Keep, keep: false }]
+            depth: .Some(artery.gpu.DepthTarget { texture: t.depth, clear: .None, keep: false })
+        })
+        gpu.set_bind_group(0, t.through)
+        r.record(mut gpu, seen, .Through)
+        gpu.end_pass()
+    }
 
     gpu.begin_pass(artery.gpu.PassSpec { label: "screen", colors: [artery.gpu.ColorTarget { texture: artery.gpu.SCREEN }], depth: .None })
     gpu.set_pipeline(r.screen_pipeline)
@@ -290,9 +333,10 @@ fn Renderer.gather(mut r: Renderer, things: [Thing], draws: [Draw], sees: (math.
 /// Makes room for the picture and the things, when either has changed.
 fn Renderer.fit(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, things: u64) {
     if r.targets.width != width || r.targets.height != height {
-        gpu.free_bind_group(r.targets.screen)
-        for t in [r.targets.color, r.targets.depth, r.targets.light] { gpu.free_texture(t) }
-        r.targets = Targets.new(mut gpu, width, height, r.screen_layout, r.look)
+        let t = r.targets
+        for g in [t.scene, t.through, t.screen] { gpu.free_bind_group(g) }
+        for it in [t.color, t.depth, t.light, t.solid_depth, t.solid_color] { gpu.free_texture(it) }
+        r.targets = Targets.new(mut gpu, width, height, r.parts, r.screen_layout, r.look)
     }
     if r.room.things < things {
         gpu.free_bind_group(r.room.group)
@@ -303,12 +347,27 @@ fn Renderer.fit(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height:
     }
 }
 
-fn Targets.new(mut gpu: artery.gpu.Stream, width: u32, height: u32, layout: artery.gpu.Layout, look: artery.gpu.Buffer) -> Targets {
-    let color = gpu.texture(artery.gpu.TextureSpec { format: .Rgba16Float, width: width, height: height, samples: SAMPLES, target: true })
-    let depth = gpu.texture(artery.gpu.TextureSpec { format: .Depth32, width: width, height: height, samples: SAMPLES, target: true })
-    let light = gpu.texture(artery.gpu.TextureSpec { format: .Rgba16Float, width: width, height: height, target: true })
+fn target(mut gpu: artery.gpu.Stream, format: artery.gpu.Format, width: u32, height: u32, samples: u32) -> artery.gpu.Texture {
+    gpu.texture(artery.gpu.TextureSpec { format: format, width: width, height: height, samples: samples, target: true })
+}
+
+fn Targets.new(mut gpu: artery.gpu.Stream, width: u32, height: u32, parts: SceneParts, layout: artery.gpu.Layout, look: artery.gpu.Buffer) -> Targets {
+    let (color, depth) = (target(mut gpu, .Rgba16Float, width, height, SAMPLES), target(mut gpu, .Depth32, width, height, SAMPLES))
+    let (light, solid_color) = (target(mut gpu, .Rgba16Float, width, height, 1), target(mut gpu, .Rgba16Float, width, height, 1))
+    let solid_depth = target(mut gpu, .Depth32, width, height, 1)
+    let (scene, through) = (parts.group(mut gpu, solid_depth, parts.dark), parts.group(mut gpu, solid_depth, solid_color))
     let screen = gpu.bind_group(layout, [.Buffer { it: look }, .Texture { it: light }])
-    Targets { width: width, height: height, color: color, depth: depth, light: light, screen: screen }
+    Targets {
+        width: width, height: height, color: color, depth: depth, light: light, solid_depth: solid_depth, solid_color: solid_color
+        scene: scene, through: through, screen: screen
+    }
+}
+
+fn SceneParts.group(p: SceneParts, mut gpu: artery.gpu.Stream, depth: artery.gpu.Texture, color: artery.gpu.Texture) -> artery.gpu.BindGroup {
+    gpu.bind_group(p.layout, [
+        .Buffer { it: p.frame }, .Sampler { it: p.texels }, .Sampler { it: p.clamped }, .Texture { it: p.shadow_map }, .Sampler { it: p.shadow_test }
+        .Texture { it: depth }, .Texture { it: color }
+    ])
 }
 
 fn Room.new(mut gpu: artery.gpu.Stream, things: u64, layout: artery.gpu.Layout) -> Room {

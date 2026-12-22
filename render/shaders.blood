@@ -15,6 +15,18 @@ namespace artery.render
 /// Both start from `new_placed` and `new_surface`, so a surface sets only what it cares about and
 /// goes on working when more can be set. Group 0 is the renderer's; a surface has 1 for its
 /// material, 2 for its objects and 3 for anything else.
+///
+/// A `Through` surface can also ask what lies behind it: `scene_depth(p.at)`, `scene_place(p.at)`
+/// and `scene_color(uv)`. With `sinks` a surface may lie deeper than its shape, by `s.sink`. With
+/// `lit: .Own` it says itself what light does to it, in two more functions:
+///
+/// ```wgsl
+/// fn light(s: Surface, p: Placed, b: Beam) -> vec3f { return s.color * b.color * b.open * step(0.3, dot(s.normal, b.to)); }
+/// fn ambient(s: Surface, p: Placed, a: Around) -> vec3f { return s.color * a.diffuse; }
+/// ```
+///
+/// `light` is called for the sun and each lamp that reaches the point, and gives what leaves it
+/// towards the eye. `standard_light` and `standard_ambient` take the same and do what other surfaces do.
 const SHARED_WGSL: str = r"
 struct Frame {
     view_proj: mat4x4f,
@@ -37,6 +49,8 @@ struct Frame {
     haze: vec4f,
     // Seconds the program has run, seconds since the last picture, and the picture's size.
     time: vec4f,
+    // Metres in front of the eye are `w / (depth - dot(xy, across the picture) - z)`.
+    depth_row: vec4f,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 // Repeats and filters between mips.
@@ -58,10 +72,12 @@ struct Placed {
     // Whatever the surface likes.
     data: vec4f,
     instance: u32,
+    // The pixel being drawn, for `surface` alone.
+    at: vec2f,
 }
 
 fn new_placed() -> Placed {
-    return Placed(vec3f(0.0), vec3f(1e30), vec3f(0.0, 1.0, 0.0), vec4f(1.0, 0.0, 0.0, 1.0), vec2f(0.0), vec2f(0.0), vec4f(1.0), vec4f(0.0), 0u);
+    return Placed(vec3f(0.0), vec3f(1e30), vec3f(0.0, 1.0, 0.0), vec4f(1.0, 0.0, 0.0, 1.0), vec2f(0.0), vec2f(0.0), vec4f(1.0), vec4f(0.0), 0u, vec2f(0.0));
 }
 
 // What light meets.
@@ -75,11 +91,38 @@ struct Surface {
     metal: f32,
     occlusion: f32,
     emission: vec3f,
+    // Metres it lies behind its shape, seen from the eye. Counts only for surfaces that say they sink.
+    sink: f32,
 }
+
+// Light from the sun or a lamp as it reaches a point.
+struct Beam {
+    // Towards where it comes from.
+    to: vec3f,
+    // What falls on a surface that faces it, with no shadow in between.
+    color: vec3f,
+    // The share of it that no shadow takes.
+    open: f32,
+}
+
+// Light from all round a point: spread out before its normal, and from where it mirrors.
+struct Around { diffuse: vec3f, mirror: vec3f }
+
+// The place `depth` metres in front of the eye that is seen `across` the picture, from -1 to 1, right and up.
+fn place_at(across: vec2f, depth: f32) -> vec3f {
+    return frame.eye.xyz + (frame.forward.xyz + frame.right.xyz * across.x + frame.up.xyz * across.y) * depth;
+}
+
+// Metres in front of the eye for what a depth texture holds.
+fn metres(across: vec2f, depth: f32) -> f32 {
+    return frame.depth_row.w / max(depth - dot(frame.depth_row.xy, across) - frame.depth_row.z, 1e-9);
+}
+
+fn across_at(at: vec2f) -> vec2f { return at / frame.time.zw * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0); }
 
 fn new_surface(p: Placed, front: bool) -> Surface {
     let n = normalize(p.normal) * select(-1.0, 1.0, front);
-    return Surface(p.color.rgb, p.color.a, n, n, 0.6, 0.0, 1.0, vec3f(0.0));
+    return Surface(p.color.rgb, p.color.a, n, n, 0.6, 0.0, 1.0, vec3f(0.0), 0.0);
 }
 
 // A normal from a texture, as -1 to 1 with X along U and Y along V, in the world.
@@ -92,7 +135,7 @@ fn relief(p: Placed, shape_normal: vec3f, n: vec3f) -> vec3f {
 
 const BETWEEN_WGSL: str = r"
 struct Between {
-    @builtin(position) at: vec4f,
+    @invariant @builtin(position) at: vec4f,
     @location(0) world: vec3f,
     @location(1) before: vec3f,
     @location(2) normal: vec3f,
@@ -110,14 +153,27 @@ struct Between {
 }
 
 fn placed_from(b: Between) -> Placed {
-    return Placed(b.world, b.before, b.normal, b.tangent, b.uv.xy, b.uv.zw, b.color, b.data, b.instance);
+    return Placed(b.world, b.before, b.normal, b.tangent, b.uv.xy, b.uv.zw, b.color, b.data, b.instance, b.at.xy);
+}
+
+// The depth of a point that has sunk away from the eye.
+fn sunk(b: Between, sink: f32) -> f32 {
+    let p = frame.view_proj * vec4f(b.world + normalize(b.world - frame.eye.xyz) * sink, 1.0);
+    return p.z / p.w;
 }
 "
 
-/// Depth alone, where a surface has holes.
-const HOLES_WGSL: str = r"
+/// Depth alone, where a surface has holes or sinks.
+const DEPTH_WGSL: str = r"
 @fragment fn fs(b: Between, @builtin(front_facing) front: bool) {
     if (surface(placed_from(b), front).alpha < 0.5) { discard; }
+}
+"
+const SUNK_DEPTH_WGSL: str = r"
+@fragment fn fs(b: Between, @builtin(front_facing) front: bool) -> @builtin(frag_depth) f32 {
+    let s = surface(placed_from(b), front);
+    if (HOLES && s.alpha < 0.5) { discard; }
+    return sunk(b, s.sink);
 }
 "
 
@@ -154,6 +210,20 @@ struct Corner { @builtin(position) at: vec4f, @location(0) dir: vec3f }
 const LIGHT_WGSL: str = r"
 @group(0) @binding(3) var shadows: texture_depth_2d_array;
 @group(0) @binding(4) var shadow_test: sampler_comparison;
+@group(0) @binding(5) var solid_depth: texture_depth_2d;
+@group(0) @binding(6) var solid_color: texture_2d<f32>;
+
+// Metres in front of the eye of the solid scene at a pixel, for surfaces that let it shine through.
+fn scene_depth(at: vec2f) -> f32 {
+    let size = vec2f(textureDimensions(solid_depth));
+    return metres(across_at(at), textureLoad(solid_depth, vec2i(clamp(at, vec2f(0.0), size - 1.0)), 0));
+}
+
+// Where in the world that is.
+fn scene_place(at: vec2f) -> vec3f { return place_at(across_at(at), scene_depth(at)); }
+
+// The solid scene's light, from 0 to 1 across the picture and down it.
+fn scene_color(uv: vec2f) -> vec3f { return textureSampleLevel(solid_color, texels_clamped, uv, 0.0).rgb; }
 
 // A 5x5 tent over nine bilinear taps, after Ignacio Castano's shadow mapping for The Witness.
 fn soft_shadow(uv: vec2f, layer: i32, depth: f32) -> f32 {
@@ -197,61 +267,95 @@ fn sunlight(world: vec3f, normal: vec3f) -> f32 {
     return lit + left;
 }
 
-fn shade(s: Surface, world: vec3f) -> vec3f {
-    let n = s.normal;
+// What the eye's side of a surface comes to, which all its light shares.
+struct Facing { v: vec3f, nv: f32, alpha2: f32, f0: vec3f, diffuse: vec3f, reflected: vec3f, bounce: vec3f }
+
+fn facing(s: Surface, p: Placed) -> Facing {
     // Relief too fine to see widens the highlight, so it neither sparkles nor goes mirror smooth.
-    let turn = dot(dpdx(n), dpdx(n)) + dot(dpdy(n), dpdy(n));
+    let turn = turning;
     let alpha2 = saturate(pow(clamp(s.roughness, 0.045, 1.0), 4.0) + min(0.25 * turn, 0.18));
-    let alpha = sqrt(alpha2);
-
-    let to_eye = frame.eye.xyz - world;
-    let away = length(to_eye);
-    let v = to_eye / away;
-    let l = frame.to_sun.xyz;
-    let h = normalize(v + l);
-    let nv = max(dot(n, v), 0.0001);
-    let nl = saturate(dot(n, l));
-    let nh = saturate(dot(n, h));
-    let vh = saturate(dot(v, h));
-
+    let v = normalize(frame.eye.xyz - p.world);
+    let nv = max(dot(s.normal, v), 0.0001);
     let f0 = mix(vec3f(0.04), s.color, s.metal);
-    let diffuse = s.color * (1.0 - s.metal);
-
     // What a surface reflects of light from all round, after Karis' fit.
-    let r = sqrt(alpha) * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+    let r = sqrt(sqrt(alpha2)) * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
     let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
     let env = vec2f(-1.04, 1.04) * a004 + r.zw;
-    let reflected = f0 * env.x + env.y;
     // Light that bounces more than once between the facets, which rough metal would lose.
     let bounce = 1.0 + f0 * (1.0 / max(env.x + env.y, 0.1) - 1.0);
-
-    var light = s.emission;
-    if (nl > 0.0 && dot(s.shape_normal, l) > 0.0) {
-        let d = nh * nh * (alpha2 - 1.0) + 1.0;
-        let spread = alpha2 / (3.14159265 * d * d);
-        let mask = 0.5 / (nl * sqrt(nv * nv * (1.0 - alpha2) + alpha2) + nv * sqrt(nl * nl * (1.0 - alpha2) + alpha2));
-        let fresnel = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-        let gloss = min(spread * mask, 60.0) * fresnel * bounce;
-        light += (diffuse * (1.0 - fresnel) / 3.14159265 + gloss) * frame.sun.rgb * nl * sunlight(world, s.shape_normal);
-    }
-
-    let mirror = reflect(-v, n);
-    let shine_ao = saturate(pow(nv + s.occlusion, exp2(-16.0 * alpha - 1.0)) - 1.0 + s.occlusion);
-    light += diffuse * sky(n, 1.0) * s.occlusion * (1.0 - reflected);
-    light += sky(normalize(mix(mirror, n, alpha2)), sqrt(alpha)) * reflected * bounce * shine_ao;
-
-    // Far off, everything fades into the sky just above the horizon.
-    let fog = 1.0 - exp(-away * frame.haze.x);
-    return mix(light, sky(normalize(vec3f(-v.x, max(-v.y, 0.005), -v.z)), 0.0), fog);
+    return Facing(v, nv, alpha2, f0, s.color * (1.0 - s.metal), f0 * env.x + env.y, bounce);
 }
+
+// How fast the normal turns from pixel to pixel, squared.
+var<private> turning: f32;
+
+fn standard_light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    let f = facing(s, p);
+    let h = normalize(f.v + b.to);
+    let nl = saturate(dot(s.normal, b.to));
+    if (nl <= 0.0 || dot(s.shape_normal, b.to) <= 0.0) { return vec3f(0.0); }
+    let nh = saturate(dot(s.normal, h));
+    let d = nh * nh * (f.alpha2 - 1.0) + 1.0;
+    let spread = f.alpha2 / (3.14159265 * d * d);
+    let mask = 0.5 / (nl * sqrt(f.nv * f.nv * (1.0 - f.alpha2) + f.alpha2) + f.nv * sqrt(nl * nl * (1.0 - f.alpha2) + f.alpha2));
+    let fresnel = f.f0 + (1.0 - f.f0) * pow(1.0 - saturate(dot(f.v, h)), 5.0);
+    let gloss = min(spread * mask, 60.0) * fresnel * f.bounce;
+    return (f.diffuse * (1.0 - fresnel) / 3.14159265 + gloss) * b.color * nl * b.open;
+}
+
+fn standard_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    let f = facing(s, p);
+    let shine = saturate(pow(f.nv + s.occlusion, exp2(-16.0 * sqrt(f.alpha2) - 1.0)) - 1.0 + s.occlusion);
+    return f.diffuse * a.diffuse * s.occlusion * (1.0 - f.reflected) + a.mirror * f.reflected * f.bounce * shine;
+}
+"
+
+const SHADE_WGSL: str = r"
+// The light that leaves a surface towards the eye.
+fn shade(s: Surface, p: Placed) -> vec3f {
+    turning = dot(dpdx(s.normal), dpdx(s.normal)) + dot(dpdy(s.normal), dpdy(s.normal));
+    var out = s.emission;
+    if (FLAT) {
+        out += s.color;
+    } else {
+        let f = facing(s, p);
+        out += light(s, p, Beam(frame.to_sun.xyz, frame.sun.rgb, sunlight(p.world, s.shape_normal)));
+        let around = Around(sky(s.normal, 1.0), sky(normalize(mix(reflect(-f.v, s.normal), s.normal, f.alpha2)), sqrt(sqrt(f.alpha2))));
+        out += ambient(s, p, around);
+    }
+    // Far off, everything fades into the sky just above the horizon.
+    let v = frame.eye.xyz - p.world;
+    let away = length(v);
+    let fog = 1.0 - exp(-away * frame.haze.x);
+    return mix(out, sky(normalize(vec3f(-v.x, max(-v.y, 0.005 * away), -v.z)), 0.0), fog);
+}
+"
+
+/// What light does to a surface that does not say so itself.
+const STANDARD_LIGHT_WGSL: str = r"
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f { return standard_light(s, p, b); }
+fn ambient(s: Surface, p: Placed, a: Around) -> vec3f { return standard_ambient(s, p, a); }
 "
 
 const COLOR_WGSL: str = r"
 @fragment fn fs(b: Between, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let s = surface(placed_from(b), front);
+    let p = placed_from(b);
+    let s = surface(p, front);
     if (HOLES && s.alpha < 0.5) { discard; }
     let alpha = select(1.0, s.alpha, SEE_THROUGH);
-    return vec4f(shade(s, b.world) * alpha, alpha);
+    return vec4f(shade(s, p) * alpha, alpha);
+}
+"
+const SUNK_COLOR_WGSL: str = r"
+struct Shown { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }
+
+@fragment fn fs(b: Between, @builtin(front_facing) front: bool) -> Shown {
+    var p = placed_from(b);
+    let s = surface(p, front);
+    if (HOLES && s.alpha < 0.5) { discard; }
+    p.world += normalize(p.world - frame.eye.xyz) * s.sink;
+    let alpha = select(1.0, s.alpha, SEE_THROUGH);
+    return Shown(vec4f(shade(s, p) * alpha, alpha), sunk(b, s.sink));
 }
 "
 

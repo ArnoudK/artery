@@ -12,6 +12,16 @@ namespace artery.render
     Through
 }
 
+/// What light does to a surface.
+@derive(Copy, Eq) pub enum Lit {
+    /// What it does to real things.
+    Standard
+    /// What `light` and `ambient` in its code say.
+    Own
+    /// Nothing: it shows its colour as it is.
+    Flat
+}
+
 /// A surface in WGSL. See `SHARED_WGSL` for what `code` holds.
 pub struct SurfaceSpec {
     pub code: str
@@ -20,6 +30,9 @@ pub struct SurfaceSpec {
     pub vertices: Vec<artery.gpu.VertexBuffer>
     pub see: See = .Solid
     pub cull: artery.gpu.Cull = .Back
+    pub lit: Lit = .Standard
+    /// Whether `sink` counts. The GPU then finds out late what is hidden, so it costs more.
+    pub sinks: bool = false
 }
 
 /// Something to draw with a surface of one's own. The caller keeps its buffers; the renderer
@@ -40,7 +53,7 @@ pub struct Draw {
     pub shadows: bool = true
 }
 
-@derive(Copy) struct SurfacePipelines { see: See, color: artery.gpu.Pipeline, shadow: artery.gpu.Pipeline }
+@derive(Copy) struct SurfacePipelines { see: See, color: artery.gpu.Pipeline, depth: Option<artery.gpu.Pipeline>, shadow: Option<artery.gpu.Pipeline> }
 
 fn vertex_buffers(vs: [artery.gpu.VertexBuffer]) -> Vec<artery.gpu.VertexBuffer> {
     let out: Vec<artery.gpu.VertexBuffer> = []
@@ -50,44 +63,60 @@ fn vertex_buffers(vs: [artery.gpu.VertexBuffer]) -> Vec<artery.gpu.VertexBuffer>
 
 /// Adds a surface. Its shaders are built at once, so do this while loading.
 pub fn Renderer.add_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, spec: SurfaceSpec) -> SurfaceId {
-    let switches = "const HOLES = ${spec.see is .Holes};\nconst SEE_THROUGH = ${spec.see is .Through};\n"
-    let code = spec.code.clone()
-    let color = gpu.shader("$SHARED_WGSL$SKY_WGSL$LIGHT_WGSL$switches$code$BETWEEN_WGSL$COLOR_WGSL")
-    let holes = if spec.see is .Holes { HOLES_WGSL } else { "" }
-    let shadow = gpu.shader("$SHARED_WGSL$code$BETWEEN_WGSL$holes")
-    let (color_layouts, shadow_layouts): (Vec<artery.gpu.Layout>, Vec<artery.gpu.Layout>) = ([r.scene_layout], [r.depth_layout])
-    for l in spec.layouts {
-        color_layouts.push(l)
-        shadow_layouts.push(l)
-    }
     let through = spec.see is .Through
+    let switches = "const HOLES = ${spec.see is .Holes};\nconst SEE_THROUGH = $through;\nconst FLAT = ${spec.lit is .Flat};\n"
+    let code = spec.code.clone()
+    let light = if spec.lit is .Own { "" } else { STANDARD_LIGHT_WGSL }
+    let paint = if spec.sinks { SUNK_COLOR_WGSL } else { COLOR_WGSL }
+    let color = gpu.shader("$SHARED_WGSL$SKY_WGSL$LIGHT_WGSL$switches$code$light$BETWEEN_WGSL$SHADE_WGSL$paint")
     let color_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
-        shader: color, layouts: color_layouts, vertices: vertex_buffers(spec.vertices), cull: spec.cull, samples: SAMPLES
+        shader: color, layouts: layouts_after(r.scene_layout, spec.layouts), vertices: vertex_buffers(spec.vertices), cull: spec.cull, samples: SAMPLES
         colors: [artery.gpu.ColorSpec { format: .Rgba16Float, blend: if through { .Over } else { .Replace } }]
         depth: .Some(artery.gpu.DepthSpec { compare: .Greater, write: !through })
     })
-    let shadow_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
-        shader: shadow, layouts: shadow_layouts, vertices: vertex_buffers(spec.vertices), cull: spec.cull, colors: []
-        fragment: spec.see is .Holes, depth: .Some(artery.gpu.DepthSpec { compare: .Less, bias: 1, slope_bias: 1.5 })
-    })
     gpu.free_shader(color)
-    gpu.free_shader(shadow)
-    r.surfaces.push(SurfacePipelines { see: spec.see, color: color_pipeline, shadow: shadow_pipeline })
+    let made = SurfacePipelines { see: spec.see, color: color_pipeline, depth: .None, shadow: .None }
+    if !through {
+        // Whatever hides what is behind it is also drawn as depth alone, for the eye and for the sun.
+        let ending = if spec.sinks { SUNK_DEPTH_WGSL } else if spec.see is .Holes { DEPTH_WGSL } else { "" }
+        let depth = gpu.shader("$SHARED_WGSL$switches$code$BETWEEN_WGSL$ending")
+        made.depth = .Some(depth_pipeline(mut gpu, r.depth_layout, spec, depth, artery.gpu.DepthSpec { compare: .Greater }))
+        made.shadow = .Some(depth_pipeline(mut gpu, r.depth_layout, spec, depth, artery.gpu.DepthSpec { compare: .Less, bias: 1, slope_bias: 1.5 }))
+        gpu.free_shader(depth)
+    }
+    r.surfaces.push(made)
     SurfaceId { at: r.surfaces.len() - 1 }
 }
 
+fn layouts_after(first: artery.gpu.Layout, rest: [artery.gpu.Layout]) -> Vec<artery.gpu.Layout> {
+    let out: Vec<artery.gpu.Layout> = [first]
+    for l in rest { out.push(l) }
+    out
+}
+
+fn depth_pipeline(mut gpu: artery.gpu.Stream, frame: artery.gpu.Layout, spec: SurfaceSpec, shader: artery.gpu.Shader, depth: artery.gpu.DepthSpec) -> artery.gpu.Pipeline {
+    gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: shader, layouts: layouts_after(frame, spec.layouts), vertices: vertex_buffers(spec.vertices), cull: spec.cull, colors: []
+        fragment: spec.sinks || spec.see is .Holes, depth: .Some(depth)
+    })
+}
+
 /// Which of the draws a pass takes.
-@derive(Copy, Eq) enum Pick { Shadows, Solid, Through }
+@derive(Copy, Eq) enum Pick { Shadows, Depth, Solid, Through }
 
 /// Draws those of `draws` that the pass takes, binding only what changes from one to the next.
 fn Renderer.record(r: Renderer, mut gpu: artery.gpu.Stream, draws: [Draw], pick: Pick) {
     let (surface, groups, vertices, indices) = (NO_SURFACE, NO_GROUPS, NO_BUFFERS, artery.gpu.NONE)
     for d in draws {
         let s = r.surfaces[d.surface.at]
-        let taken = match pick { .Shadows => d.shadows && !(s.see is .Through), .Solid => !(s.see is .Through), .Through => s.see is .Through }
-        if !taken { continue }
+        if pick is .Shadows && !d.shadows { continue }
+        let with: Option<artery.gpu.Pipeline> = match pick {
+            .Shadows => s.shadow, .Depth => s.depth, .Solid => if s.see is .Through { .None } else { .Some(s.color) }
+            .Through => if s.see is .Through { .Some(s.color) } else { .None }
+        }
+        let .Some(pipeline) = with else { continue }
         if d.surface.at != surface {
-            gpu.set_pipeline(if pick is .Shadows { s.shadow } else { s.color })
+            gpu.set_pipeline(pipeline)
             surface = d.surface.at
         }
         for i in 0..3u64 {
