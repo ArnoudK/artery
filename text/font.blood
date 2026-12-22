@@ -1,0 +1,352 @@
+/// Reads TrueType and OpenType fonts: what glyph a character has, how wide it is, and its outline.
+///
+/// Reads past the end of a table give zeros, so a damaged font shows odd glyphs and never stops
+/// the program. `Font.open` refuses what is no font at all.
+namespace artery.text
+
+@derive(Eq, Show) pub struct BadFont { pub why: str }
+
+@derive(Copy) struct Table { at: u64, len: u64 }
+
+pub struct Font {
+    data: Vec<u8>
+    /// Font units to the em.
+    pub units: f32
+    /// Above and below the baseline, and the gap that lines leave, in ems. `descent` counts down.
+    pub ascent: f32
+    pub descent: f32
+    pub gap: f32
+    pub x_height: f32
+    pub cap_height: f32
+    /// The middle of the underline below the baseline, and its thickness, in ems.
+    pub underline: f32
+    pub underline_thickness: f32
+    pub glyphs: u32
+    cmap: u64
+    /// Whether `cmap` is in format 12 rather than 4.
+    long_cmap: bool
+    hmtx: Table
+    wide_metrics: u32
+    glyf: Table
+    loca: Table
+    long_loca: bool
+    cff: Option<Cff>
+    gsub: Table
+    gpos: Table
+    gdef: Table
+    kern: Table
+    colr: Table
+    cpal: Table
+}
+
+fn be8(d: [u8], at: u64) -> u32 { if at < d.len { d[at].to_u32() } else { 0 } }
+fn be16(d: [u8], at: u64) -> u32 { if at + 2 <= d.len { d[at].to_u32() << 8 | d[at + 1].to_u32() } else { 0 } }
+fn be32(d: [u8], at: u64) -> u32 { be16(d, at) << 16 | be16(d, at + 2) }
+fn signed(v: u32) -> i32 { if v >= 0x8000 { v.to_i32() - 0x10000 } else { v.to_i32() } }
+fn be_signed(d: [u8], at: u64) -> f32 { signed(be16(d, at)).to_f32() }
+
+const NO_TABLE: Table = Table { at: 0, len: 0 }
+
+fn find_table(d: [u8], font: u64, name: str) -> Table {
+    for i in 0..be16(d, font + 4).to_u64() {
+        let at = font + 12 + i * 16
+        if be32(d, at) == tag(name) {
+            let t = Table { at: be32(d, at + 8).to_u64(), len: be32(d, at + 12).to_u64() }
+            return if t.at + t.len <= d.len { t } else { NO_TABLE }
+        }
+    }
+    NO_TABLE
+}
+
+/// Reads a font from the bytes of a `.ttf`, `.otf` or `.ttc` file; of a collection, the first.
+/// Of a variable font it takes the shapes as they are by default.
+pub fn Font.open(move data: Vec<u8>) -> Font fails { BadFont } {
+    let at: u64 = if be32(data, 0) == tag("ttcf") { be32(data, 12).to_u64() } else { 0 }
+    let kind = be32(data, at)
+    if kind != 0x00010000 && kind != tag("OTTO") && kind != tag("true") { fail BadFont { why: "this is no TrueType or OpenType font" } }
+    let (head, hhea, maxp) = (find_table(data, at, "head"), find_table(data, at, "hhea"), find_table(data, at, "maxp"))
+    let (hmtx, cmap, os2, post) = (find_table(data, at, "hmtx"), find_table(data, at, "cmap"), find_table(data, at, "OS/2"), find_table(data, at, "post"))
+    if head.len == 0 || hhea.len == 0 || maxp.len == 0 || hmtx.len == 0 || cmap.len == 0 { fail BadFont { why: "the font lacks a table that every font has" } }
+    let units = be16(data, head.at + 18).to_f32()
+    if units < 16.0 { fail BadFont { why: "the font has no size" } }
+    let (best, long): (Option<u64>, bool) = (.None, false)
+    for i in 0..be16(data, cmap.at + 2).to_u64() {
+        let (platform, encoding) = (be16(data, cmap.at + 4 + i * 8), be16(data, cmap.at + 6 + i * 8))
+        let sub = cmap.at + be32(data, cmap.at + 8 + i * 8).to_u64()
+        let format = be16(data, sub)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        if format == 12 || format == 4 && !long {
+            best = .Some(sub)
+            long = format == 12
+        }
+    }
+    let .Some(cmap_at) = best else { fail BadFont { why: "the font has no Unicode character map" } }
+    let cff_table = find_table(data, at, "CFF ")
+    let cff: Option<Cff> = if cff_table.len > 0 { .Some(Cff.open(data, cff_table)?) } else { .None }
+    let glyf = find_table(data, at, "glyf")
+    if glyf.len == 0 && cff is .None { fail BadFont { why: "the font has no outlines that can be read" } }
+    // The typographic measures where the font asks for them, and those of `hhea` elsewhere.
+    let typographic = os2.len >= 78 && (be16(data, os2.at + 62) & 128 != 0 || be_signed(data, hhea.at + 4) == 0.0)
+    let measures = if typographic { os2.at + 68 } else { hhea.at + 4 }
+    let ascent = be_signed(data, measures) / units
+    let new_os2 = os2.len >= 90 && be16(data, os2.at) >= 2
+    Font {
+        units: units, ascent: ascent, descent: -be_signed(data, measures + 2) / units, gap: be_signed(data, measures + 4) / units
+        x_height: if new_os2 { be_signed(data, os2.at + 86) / units } else { ascent * 0.5 }
+        cap_height: if new_os2 { be_signed(data, os2.at + 88) / units } else { ascent * 0.75 }
+        underline: if post.len >= 12 { -be_signed(data, post.at + 8) / units } else { 0.1 }
+        underline_thickness: if post.len >= 12 { be_signed(data, post.at + 10) / units } else { 0.05 }
+        glyphs: be16(data, maxp.at + 4), cmap: cmap_at, long_cmap: long, hmtx: hmtx, wide_metrics: be16(data, hhea.at + 34)
+        glyf: glyf, loca: find_table(data, at, "loca"), long_loca: be16(data, head.at + 50) != 0, cff: move cff
+        gsub: find_table(data, at, "GSUB"), gpos: find_table(data, at, "GPOS"), gdef: find_table(data, at, "GDEF"), kern: find_table(data, at, "kern")
+        colr: find_table(data, at, "COLR"), cpal: find_table(data, at, "CPAL"), data: move data
+    }
+}
+
+/// The glyph for a character, or 0 when the font has none.
+pub fn Font.glyph(f: Font, char: u32) -> u32 {
+    let d: [u8] = f.data
+    if f.long_cmap {
+        let (low, high): (u64, u64) = (0, be32(d, f.cmap + 12).to_u64())
+        while low < high {
+            let middle = (low + high) / 2
+            let at = f.cmap + 16 + middle * 12
+            if char > be32(d, at + 4) { low = middle + 1 } else if char < be32(d, at) { high = middle } else { return be32(d, at + 8) + char - be32(d, at) }
+        }
+        return 0
+    }
+    if char > 0xFFFF { return 0 }
+    let segments = (be16(d, f.cmap + 6) / 2).to_u64()
+    let (low, high): (u64, u64) = (0, segments)
+    while low < high {
+        let middle = (low + high) / 2
+        if be16(d, f.cmap + 14 + middle * 2) < char { low = middle + 1 } else { high = middle }
+    }
+    if low == segments { return 0 }
+    let starts = f.cmap + 16 + segments * 2
+    let start = be16(d, starts + low * 2)
+    if char < start { return 0 }
+    let delta = be16(d, starts + (segments + low) * 2)
+    let offset_at = starts + (segments * 2 + low) * 2
+    let offset = be16(d, offset_at)
+    if offset == 0 { return (char + delta) & 0xFFFF }
+    let g = be16(d, offset_at + offset.to_u64() + (char - start).to_u64() * 2)
+    if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+}
+
+/// How far a glyph moves the pen, in font units.
+pub fn Font.advance(f: Font, glyph: u32) -> f32 {
+    if f.wide_metrics == 0 { return 0.0 }
+    be16(f.data, f.hmtx.at + std.num.min(glyph, f.wide_metrics - 1).to_u64() * 4).to_f32()
+}
+
+/// A shape's edges as quadratic curves, six numbers each: start, control, end. Every contour is
+/// closed and Y points up. What contours go round is inside, whichever way they turn, but where
+/// they overlap they must agree.
+pub struct Outline { pub curves: Vec<f32> }
+
+pub fn Outline.new() -> Outline { Outline { curves: [] } }
+
+pub fn Outline.curve(mut o: Outline, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
+    if x0 == x1 && y0 == y1 && cx == x0 && cy == y0 { return }
+    for v in [x0, y0, cx, cy, x1, y1] { o.curves.push(v) }
+}
+
+pub fn Outline.line(mut o: Outline, x0: f32, y0: f32, x1: f32, y1: f32) { o.curve(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5, x1, y1) }
+
+/// A cubic curve as quadratic ones that keep within `tolerance` of it.
+pub fn Outline.cubic(mut o: Outline, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, tolerance: f32) requires tolerance > 0.0 {
+    let (dx, dy): (f32, f32) = (x3 - 3.0 * x2 + 3.0 * x1 - x0, y3 - 3.0 * y2 + 3.0 * y1 - y0)
+    // The most that one quadratic strays from a cubic, over the count of pieces cubed.
+    let stray: f32 = (dx * dx + dy * dy).sqrt() * 0.0481
+    let pieces = (stray / tolerance).cbrt().ceil().max(1.0).min(16.0).to_u32()
+    let (px, py): (f32, f32) = (x0, y0)
+    for i in 1..=pieces {
+        let (a, b): (f32, f32) = ((i - 1).to_f32() / pieces.to_f32(), i.to_f32() / pieces.to_f32())
+        let (qx, qy): (f32, f32) = if i == pieces { (x3, y3) } else { (cubic_at(x0, x1, x2, x3, b), cubic_at(y0, y1, y2, y3, b)) }
+        let h: f32 = (b - a) * 0.25
+        o.curve(px, py, (px + qx) * 0.5 + h * (cubic_slope(x0, x1, x2, x3, a) - cubic_slope(x0, x1, x2, x3, b)),
+            (py + qy) * 0.5 + h * (cubic_slope(y0, y1, y2, y3, a) - cubic_slope(y0, y1, y2, y3, b)), qx, qy)
+        px = qx
+        py = qy
+    }
+}
+
+fn cubic_at(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let u: f32 = 1.0 - t
+    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+}
+
+fn cubic_slope(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let u: f32 = 1.0 - t
+    3.0 * (u * u * (b - a) + 2.0 * u * t * (c - b) + t * t * (d - c))
+}
+
+/// How a part of a glyph is turned and moved: x to (a, b), y to (c, d), then by (e, f).
+@derive(Copy) struct Fit { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+
+const AS_IS: Fit = Fit { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+fn Fit.of(m: Fit, x: f32, y: f32) -> (f32, f32) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+
+/// `inner` first, then `m`.
+fn Fit.after(m: Fit, inner: Fit) -> Fit {
+    let (e, f) = m.of(inner.e, inner.f)
+    Fit {
+        a: m.a * inner.a + m.c * inner.b, b: m.b * inner.a + m.d * inner.b
+        c: m.a * inner.c + m.c * inner.d, d: m.b * inner.c + m.d * inner.d, e: e, f: f
+    }
+}
+
+/// Adds a glyph's outline to `out`, in font units.
+pub fn Font.outline(f: Font, glyph: u32, mut out: Outline) {
+    if f.cff is .Some(cff) { cff.outline(f.data, glyph, mut out) } else { f.simple_or_not(glyph, AS_IS, 0, mut out) }
+}
+
+fn Font.simple_or_not(f: Font, glyph: u32, fit: Fit, deep: u32, mut out: Outline) {
+    if glyph >= f.glyphs || deep > 6 { return }
+    let d: [u8] = f.data
+    let g = glyph.to_u64()
+    let (from, to) = if f.long_loca { (be32(d, f.loca.at + g * 4), be32(d, f.loca.at + g * 4 + 4)) } else {
+        (be16(d, f.loca.at + g * 2) * 2, be16(d, f.loca.at + g * 2 + 2) * 2)
+    }
+    if to <= from || to.to_u64() > f.glyf.len { return }
+    let at = f.glyf.at + from.to_u64()
+    let contours = signed(be16(d, at))
+    if contours >= 0 { simple_glyph(d, at + 10, contours.to_u64(), fit, mut out) } else { f.composite_glyph(at + 10, fit, deep, mut out) }
+}
+
+fn Font.composite_glyph(f: Font, start: u64, fit: Fit, deep: u32, mut out: Outline) {
+    let d: [u8] = f.data
+    let at = start
+    for _ in 0..64u32 {
+        let (flags, part) = (be16(d, at), be16(d, at + 2))
+        at += 4
+        let m = AS_IS
+        if flags & 1 != 0 {
+            m.e = be_signed(d, at)
+            m.f = be_signed(d, at + 2)
+            at += 4
+        } else {
+            m.e = signed_byte(be8(d, at))
+            m.f = signed_byte(be8(d, at + 1))
+            at += 2
+        }
+        // Points of the parts that must meet are left where they are: fonts stopped using them.
+        if flags & 2 == 0 {
+            m.e = 0.0
+            m.f = 0.0
+        }
+        if flags & 8 != 0 {
+            m.a = be_signed(d, at) / 16384.0
+            m.d = m.a
+            at += 2
+        } else if flags & 64 != 0 {
+            m.a = be_signed(d, at) / 16384.0
+            m.d = be_signed(d, at + 2) / 16384.0
+            at += 4
+        } else if flags & 128 != 0 {
+            m.a = be_signed(d, at) / 16384.0
+            m.b = be_signed(d, at + 2) / 16384.0
+            m.c = be_signed(d, at + 4) / 16384.0
+            m.d = be_signed(d, at + 6) / 16384.0
+            at += 8
+        }
+        f.simple_or_not(part, fit.after(m), deep + 1, mut out)
+        if flags & 32 == 0 { break }
+    }
+}
+
+fn signed_byte(v: u32) -> f32 { if v >= 128 { v.to_f32() - 256.0 } else { v.to_f32() } }
+
+/// Reads the points of a glyph and joins them: between two controls lies a point halfway.
+fn simple_glyph(d: [u8], start: u64, contours: u64, fit: Fit, mut out: Outline) {
+    if contours == 0 { return }
+    let points = be16(d, start + (contours - 1) * 2).to_u64() + 1
+    let at = start + contours * 2
+    at += 2 + be16(d, at).to_u64()
+    let flags: Vec<u8> = Vec.with_capacity(points)
+    while flags.len() < points {
+        let flag = be8(d, at).to_u8()
+        at += 1
+        let more: u32 = 0
+        if flag & 8 != 0 {
+            more = be8(d, at)
+            at += 1
+        }
+        for _ in 0..=more { flags.push(flag) }
+    }
+    let (xs, ys): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(points), Vec.with_capacity(points))
+    for axis in 0..2u32 {
+        let (short, same): (u8, u8) = if axis == 0 { (2, 16) } else { (4, 32) }
+        let v: f32 = 0.0
+        for i in 0..points {
+            if flags[i] & short != 0 {
+                let step = be8(d, at).to_f32()
+                at += 1
+                v += if flags[i] & same != 0 { step } else { -step }
+            } else if flags[i] & same == 0 {
+                v += be_signed(d, at)
+                at += 2
+            }
+            if axis == 0 { xs.push(v) } else { ys.push(v) }
+        }
+    }
+    let first: u64 = 0
+    for c in 0..contours {
+        let end = be16(d, start + c * 2).to_u64() + 1
+        if end > points || end < first { return }
+        let n = end - first
+        if n >= 2 {
+            // Begin at a point on the curve, or halfway between two controls.
+            let on = 0u64
+            while on < n && flags[first + on] & 1 == 0 { on += 1 }
+            let (sx, sy): (f32, f32) = if on < n { (xs[first + on], ys[first + on]) } else {
+                on = 0
+                ((xs[first] + xs[first + n - 1]) * 0.5, (ys[first] + ys[first + n - 1]) * 0.5)
+            }
+            let from_control = flags[first + on] & 1 == 0
+            let (x0, y0) = fit.of(sx, sy)
+            let (px, py) = (x0, y0)
+            let held: Option<(f32, f32)> = .None
+            for k in 0..n {
+                let i = first + (on + k + (if from_control { 0u64 } else { 1 })) % n
+                let (x, y) = fit.of(xs[i], ys[i])
+                let is_on = flags[i] & 1 != 0
+                if held is .Some(h) {
+                    let (qx, qy): (f32, f32) = if is_on { (x, y) } else { ((h.0 + x) * 0.5, (h.1 + y) * 0.5) }
+                    out.curve(px, py, h.0, h.1, qx, qy)
+                    px = qx
+                    py = qy
+                    held = if is_on { .None } else { .Some((x, y)) }
+                } else if is_on {
+                    out.line(px, py, x, y)
+                    px = x
+                    py = y
+                } else { held = .Some((x, y)) }
+            }
+            if held is .Some(h) { out.curve(px, py, h.0, h.1, x0, y0) } else if px != x0 || py != y0 { out.line(px, py, x0, y0) }
+        }
+        first = end
+    }
+}
+
+/// The coloured parts of a glyph, bottom first: each a glyph, and a colour as red, green, blue and
+/// alpha in a number's bytes from the lowest, or nothing for the text's own. Empty for most.
+pub fn Font.layers(f: Font, glyph: u32) -> Vec<(u32, Option<u32>)> {
+    let out: Vec<(u32, Option<u32>)> = []
+    if f.colr.len == 0 || f.cpal.len == 0 { return out }
+    let d: [u8] = f.data
+    let bases = f.colr.at + be32(d, f.colr.at + 4).to_u64()
+    let found = seek(be16(d, f.colr.at + 2).to_u64(), glyph) { i => be16(d, bases + i * 6) }
+    let .Some(b) = found else { return out }
+    let (first, count) = (be16(d, bases + b * 6 + 2).to_u64(), be16(d, bases + b * 6 + 4).to_u64())
+    for i in first..first + count {
+        let at = f.colr.at + be32(d, f.colr.at + 8).to_u64() + i * 4
+        let entry = be16(d, at + 2)
+        // Colours are stored blue first.
+        let c = f.cpal.at + be32(d, f.cpal.at + 8).to_u64() + (be16(d, f.cpal.at + 12) + entry).to_u64() * 4
+        out.push((be16(d, at), if entry == 0xFFFF { .None } else { .Some(be8(d, c + 2) | be8(d, c + 1) << 8 | be8(d, c) << 16 | be8(d, c + 3) << 24) }))
+    }
+    out
+}

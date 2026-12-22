@@ -1,0 +1,165 @@
+/// OpenType substitution: ligatures, letters that join, and other forms.
+namespace artery.text
+
+const DEEPEST_LOOKUP: u32 = 8
+
+/// Uses one lookup on all of a run.
+fn Shaping.substitute(mut s: Shaping, f: Font, step: Step) {
+    let l = Lookup.read(f, f.gsub, step.lookup, 7)
+    if l.kind == 8 {
+        for back in 0..s.glyphs.len() {
+            let i = s.glyphs.len() - 1 - back
+            if s.glyphs[i].mask & step.mask != 0 && !l.skips(f.data, s.glyphs[i]) { s.substitute_back(f, l, i) }
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < s.glyphs.len() {
+        let g = s.glyphs[i]
+        let next: Option<u64> = if g.mask & step.mask != 0 && !l.skips(f.data, g) { s.substitute_at(f, l, i, 0) } else { .None }
+        i = next ?? i + 1
+    }
+}
+
+fn Shaping.replace(mut s: Shaping, f: Font, i: u64, id: u32) {
+    let was_mark = s.glyphs[i].class == 3
+    s.glyphs[i].id = id
+    let g = s.glyphs[i]
+    f.classify(mut g, was_mark)
+    s.glyphs[i] = g
+}
+
+/// Tries a lookup at one glyph, and gives where to go on when it changed something.
+fn Shaping.substitute_at(mut s: Shaping, f: Font, l: Lookup, i: u64, deep: u32) -> Option<u64> {
+    let d: [u8] = f.data
+    for p in 0..l.count {
+        let t = l.part(d, p, 7)
+        if l.kind == 5 || l.kind == 6 {
+            let found = l.context(d, s.glyphs, i, t, l.kind == 6)
+            if found is .Some(m) { return .Some(s.use_records(f, m, deep)) }
+            continue
+        }
+        let id = s.glyphs[i].id
+        let .Some(c) = coverage(d, t + be16(d, t + 2).to_u64(), id) else { continue }
+        let row = c.to_u64()
+        if l.kind == 1 {
+            s.replace(f, i, if be16(d, t) == 1 { (id + be16(d, t + 4)) & 0xFFFF } else { be16(d, t + 6 + row * 2) })
+            return .Some(i + 1)
+        }
+        let set = t + be16(d, t + 6 + row * 2).to_u64()
+        if l.kind == 2 {
+            let n = be16(d, set).to_u64()
+            let g = s.glyphs[i]
+            if n == 0 {
+                let _ = s.glyphs.try_remove(i)
+                return .Some(i)
+            }
+            for k in 0..n {
+                if k > 0 { insert_at(mut s.glyphs, i + k, g) }
+                s.replace(f, i + k, be16(d, set + 2 + k * 2))
+            }
+            return .Some(i + n)
+        }
+        if l.kind == 3 && be16(d, set) > 0 {
+            s.replace(f, i, be16(d, set + 2))
+            return .Some(i + 1)
+        }
+        if l.kind == 4 {
+            for k in 0..be16(d, set).to_u64() {
+                let r = set + be16(d, set + 2 + k * 2).to_u64()
+                let at: Vec<u64> = [i]
+                if be16(d, r + 2) > 0 && l.follow(d, s.glyphs, i, false, .Glyph, 0, r + 4, be16(d, r + 2) - 1, mut at) {
+                    s.join(f, at, be16(d, r))
+                    return .Some(i + 1)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Makes the glyphs at `at` one. The marks between them stay, and know which part they sat on.
+fn Shaping.join(mut s: Shaping, f: Font, at: [u64], id: u32) {
+    let n = at.len
+    let all_marks = true
+    for i in at { if s.glyphs[i].class != 3 { all_marks = false } }
+    s.ligatures += 1
+    let part: u32 = 0
+    for k in 0..n {
+        let g = s.glyphs[at[k]]
+        let own = if g.class == 2 && g.ligature != 0 { g.parts } else { 1 }
+        let old = if g.class == 2 { g.ligature } else { 0 }
+        let end = if k + 1 < n { at[k + 1] } else { s.glyphs.len() }
+        let j = at[k] + 1
+        while j < end && s.glyphs[j].class == 3 {
+            // A mark on a part of a ligature that is now part of a larger one counts from there.
+            let inner = if old != 0 && s.glyphs[j].ligature == old && s.glyphs[j].part > 0 { std.num.min(s.glyphs[j].part, own) } else { own }
+            if !all_marks {
+                s.glyphs[j].ligature = s.ligatures
+                s.glyphs[j].part = part + inner
+            }
+            j += 1
+        }
+        part += own
+    }
+    if all_marks {
+        // Marks that become one mark stay on the part they were on.
+        s.replace(f, at[0], id)
+    } else {
+        s.replace(f, at[0], id)
+        s.glyphs[at[0]].ligature = s.ligatures
+        s.glyphs[at[0]].part = 0
+        s.glyphs[at[0]].parts = part
+        if s.glyphs[at[0]].class == 1 || s.glyphs[at[0]].class == 0 { s.glyphs[at[0]].class = 2 }
+    }
+    for k in 1..n { let _ = s.glyphs.try_remove(at[n - k]) }
+}
+
+/// Uses the lookups that a matched context asks for, each on its glyph, and gives where the match ends.
+fn Shaping.use_records(mut s: Shaping, f: Font, m: Match, deep: u32) -> u64 {
+    let d: [u8] = f.data
+    let at = m.at.clone()
+    let end = at[at.len() - 1] + 1
+    if deep >= DEEPEST_LOOKUP { return end }
+    for r in 0..m.count.to_u64() {
+        let which = be16(d, m.records + r * 4).to_u64()
+        if which >= at.len() { continue }
+        let l = Lookup.read(f, f.gsub, be16(d, m.records + r * 4 + 2), 7)
+        let before = s.glyphs.len()
+        if s.glyphs.len() <= at[which] || s.substitute_at(f, l, at[which], deep + 1) is .None { continue }
+        let after = s.glyphs.len()
+        if after == before { continue }
+        // What came or went moves the rest of the match.
+        if after > before {
+            let more = after - before
+            for k in which + 1..at.len() { at[k] += more }
+            for k in 1..=more { insert_at(mut at, which + k, at[which] + k) }
+            end += more
+        } else {
+            let fewer = before - after
+            for _ in 0..fewer { if which + 1 < at.len() { let _ = at.try_remove(which + 1) } }
+            for k in which + 1..at.len() { at[k] = if at[k] > fewer { at[k] - fewer } else { 0 } }
+            end = if end > fewer { end - fewer } else { 0 }
+        }
+        end = std.num.min(std.num.max(end, at[which] + 1), s.glyphs.len())
+    }
+    end
+}
+
+/// One glyph for another by its context, for lookups that run from the end.
+fn Shaping.substitute_back(mut s: Shaping, f: Font, l: Lookup, i: u64) {
+    let d: [u8] = f.data
+    for p in 0..l.count {
+        let t = l.part(d, p, 7)
+        let .Some(row) = coverage(d, t + be16(d, t + 2).to_u64(), s.glyphs[i].id) else { continue }
+        let (others, at): (Vec<u64>, u64) = ([], t + 4)
+        let n = be16(d, at)
+        if !l.follow(d, s.glyphs, i, true, .Set, t, at + 2, n, mut others) { continue }
+        at += 2 + n.to_u64() * 2
+        let m = be16(d, at)
+        if !l.follow(d, s.glyphs, i, false, .Set, t, at + 2, m, mut others) { continue }
+        at += 2 + m.to_u64() * 2
+        s.replace(f, i, be16(d, at + 2 + row.to_u64() * 2))
+        return
+    }
+}

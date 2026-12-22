@@ -1,0 +1,416 @@
+/// Lays text out in lines.
+namespace artery.text
+
+/// Where lines stand. `Start` is where reading starts: left in English, right in Arabic.
+@derive(Copy, Eq) pub enum Align { Start, Center, End, Justify, Left, Right }
+
+@derive(Copy) pub struct Layout {
+    /// How wide lines may be.
+    pub width: f32 = std.f32.INFINITY
+    pub align: Align = .Start
+    /// Whether to go on in a new line where the width ends, or only where the text says so.
+    pub wrap: bool = true
+    /// The most lines to show, or 0 for all. The last ends in "…" when there is more.
+    pub lines: u32 = 0
+    /// Makes lines about as long as each other, for titles.
+    pub balance: bool = false
+    /// Whether the text as a whole runs from right to left, or nothing to go by its first letter.
+    pub right_to_left: Option<bool> = .None
+    /// The language's tag in OpenType, such as `tag("SRB ")`, for fonts that write some letters its way.
+    pub language: u32 = 0
+}
+
+/// A glyph where it goes: `x` along, and `y` the baseline, down from the top.
+@derive(Copy) pub struct Placed { pub font: FontId, pub glyph: u32, pub x: f32, pub y: f32, pub size: f32, pub ink: u32 }
+
+@derive(Copy) pub struct PlacedIcon { pub id: u32, pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub ink: u32 }
+
+/// A line under or through text.
+@derive(Copy) pub struct Rule { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub ink: u32 }
+
+/// A line: its bytes, and where it stands.
+pub struct Line {
+    pub from: u64, pub to: u64, pub x: f32, pub width: f32, pub top: f32, pub height: f32, pub baseline: f32
+    glyphs: u64 = 0, icons: u64 = 0, rules: u64 = 0, spots: u64 = 0, right_to_left: bool = false
+}
+
+/// What a reader takes for one character: its bytes, and where it stands.
+@derive(Copy) struct Spot { from: u64, to: u64, x: f32, width: f32, line: u64, right_to_left: bool }
+
+pub struct Paragraph {
+    pub glyphs: Vec<Placed>
+    pub icons: Vec<PlacedIcon>
+    pub rules: Vec<Rule>
+    pub lines: Vec<Line>
+    spots: Vec<Spot>
+    /// As wide as its widest line.
+    pub width: f32
+    pub height: f32
+    /// Whether some of the text did not fit.
+    pub cut: bool
+    bytes: u64
+    right_to_left: bool
+}
+
+/// A stretch of one font, style, script and direction, with its glyphs.
+@derive(Copy) struct Item { from: u64, to: u64, span: u64, level: u8, face: u64, script: Script, first: u64, last: u64 }
+
+/// Everything known of the text of one paragraph before it is put in lines.
+struct Material { chars: Vec<u32>, at: Vec<u64>, spans: Vec<u64>, levels: Vec<u8>, breaks: Vec<Break>, starts: Vec<bool>, items: Vec<Item>, glyphs: Vec<Glyph>, widths: Vec<f32>, base: u8 }
+
+pub fn Fonts.lay_out(mut f: Fonts, text: Text, how: Layout) -> Paragraph {
+    let p = Paragraph { glyphs: [], icons: [], rules: [], lines: [], spots: [], width: 0.0, height: 0.0, cut: false, bytes: text.bytes.len(), right_to_left: false }
+    if text.spans.len() == 0 { return p }
+    let (chars, at, spans): (Vec<u32>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let (i, span): (u64, u64) = (0, 0)
+    while i < text.bytes.len() {
+        while i >= text.spans[span].to { span += 1 }
+        let c = std.text.decode_char(text.bytes, i)
+        chars.push(scalar(c.c))
+        at.push(i)
+        spans.push(span)
+        i += c.len
+    }
+    let from: u64 = 0
+    while from < chars.len() {
+        let to = from
+        while to < chars.len() && !ends_line(f.unicode.line.of(chars[to])) { to += 1 }
+        let end = std.num.min(to + 1, chars.len())
+        if to + 1 < chars.len() && chars[to] == 13 && chars[to + 1] == 10 { end += 1 }
+        let m = f.analyse(text, chars[from..end], at[from..end], spans[from..end], how)
+        if from == 0 { p.right_to_left = m.base == 1 }
+        if !f.put_lines(text, m, how, end < chars.len(), mut p) { break }
+        from = end
+    }
+    // Text that ends in a line break has an empty line after it.
+    let last = chars[chars.len() - 1]
+    if !p.cut && last != 13 && ends_line(f.unicode.line.of(last)) || !p.cut && last == 13 {
+        if how.lines == 0 || p.lines.len().to_u32() < how.lines {
+            let s = text.spans[text.spans.len() - 1].style
+            let (above, below) = f.reach(s.font.at.to_u64(), s)
+            p.lines.push(Line { from: text.bytes.len(), to: text.bytes.len(), x: 0.0, width: 0.0, top: p.height, height: above + below, baseline: p.height + above })
+            p.height += above + below
+        }
+    }
+    p.align(how)
+    p
+}
+
+/// How far a style reaches above and below its baseline.
+fn Fonts.reach(f: Fonts, face: u64, s: Style) -> (f32, f32) {
+    let font = f.faces[face].font
+    let own: f32 = font.ascent + font.descent
+    let gap: f32 = (if s.line > 0.0 { s.line - own } else { font.gap }) * 0.5
+    ((font.ascent + gap + s.rise) * s.size, (font.descent + gap - s.rise) * s.size)
+}
+
+/// Finds the directions, breaks and glyphs of a paragraph.
+fn Fonts.analyse(mut f: Fonts, text: Text, chars: [u32], at: [u64], spans: [u64], how: Layout) -> Material {
+    let m = Material { chars: chars.to_vec(), at: at.to_vec(), spans: spans.to_vec(), levels: [], breaks: [], starts: [], items: [], glyphs: [], widths: [], base: 0 }
+    let wanted: Option<u8> = match how.right_to_left { .Some(right) => .Some(if right { 1u8 } else { 0u8 }), .None => .None }
+    m.base = f.unicode.levels(chars, wanted, mut m.levels)
+    f.unicode.line_breaks(chars, mut m.breaks)
+    f.unicode.clusters(chars, mut m.starts)
+    m.widths = Vec.filled(chars.len, 0.0)
+    // Signs and spaces are written as the letters before them are, or those after at the start.
+    let script = Script.Common
+    for c in chars {
+        let s = f.unicode.script(c)
+        if script is .Common && !(s is .Common | .Inherited) { script = s }
+    }
+    let face: u64 = 0
+    for i in 0..chars.len {
+        let (c, style) = (chars[i], text.spans[spans[i]].style)
+        let s = f.unicode.script(c)
+        if !(s is .Common | .Inherited) { script = s }
+        let wanted = style.font.at.to_u64()
+        let fresh = i == 0 || spans[i] != spans[i - 1]
+        let follows = !m.starts[i] || f.unicode.word_kind(c) == 0 || is_unseen(c)
+        if fresh || !follows { face = if follows { wanted } else { f.face_for(wanted, c) } }
+        let n = m.items.len()
+        let icon = text.spans[spans[i]].icon is .Some(_)
+        if n > 0 && !fresh && !icon && m.items[n - 1].level == m.levels[i] && m.items[n - 1].face == face && m.items[n - 1].script == script { m.items[n - 1].to = i + 1 } else {
+            m.items.push(Item { from: i, to: i + 1, span: spans[i], level: m.levels[i], face: face, script: script, first: 0, last: 0 })
+        }
+    }
+    for i in 0..m.items.len() {
+        // Its place in the list of glyphs is only known now.
+        let item = m.items[i]
+        let (style, icon) = (text.spans[item.span].style, text.spans[item.span].icon)
+        m.items[i].first = m.glyphs.len()
+        if icon is .Some(it) { m.widths[item.from] = it.width } else {
+            let features = if style.tracking != 0.0 { style.features | NO_LIGATURES } else { style.features }
+            let scale: f32 = style.size / f.faces[item.face].font.units
+            for g in f.unicode.shape(mut f.faces[item.face], chars, item.from, item.to, item.script, how.language, features, item.level % 2 == 1) {
+                let placed = g
+                placed.advance = g.advance * scale + (if g.class != 3 && !is_unseen(chars[g.char.to_u64()]) { style.tracking * style.size } else { 0.0 })
+                placed.x = g.x * scale
+                placed.y = g.y * scale
+                m.widths[g.char.to_u64()] += placed.advance
+                m.glyphs.push(placed)
+            }
+        }
+        m.items[i].last = m.glyphs.len()
+    }
+    m
+}
+
+fn Fonts.is_space(f: Fonts, c: u32) -> bool { c == 9 || f.unicode.word_kind(c) == 0 && c != 0xA0 && c != 0x202F }
+
+/// Where a line that begins at `from` ends, and how wide what shows of it is.
+fn Fonts.line_end(f: Fonts, m: Material, from: u64, width: f32) -> (u64, f32) {
+    let (w, shown, best, best_width): (f32, f32, u64, f32) = (0.0, 0.0, from, 0.0)
+    for i in from..m.chars.len() {
+        if i > from && m.breaks[i] != .Never {
+            best = i
+            best_width = shown
+        }
+        w += m.widths[i]
+        if f.is_space(m.chars[i]) || ends_line(f.unicode.line.of(m.chars[i])) { continue }
+        // Room for rounding, so that text fits in a box of its own width.
+        if w > width + 0.01 && i > from {
+            if best > from { return (best, best_width) }
+            // One long word is cut between characters.
+            let j = i
+            while j > from + 1 && !m.starts[j] { j -= 1 }
+            if m.starts[j] { return (j, shown) }
+        }
+        shown = w
+    }
+    (m.chars.len(), shown)
+}
+
+/// Puts a paragraph into lines, and gives whether there may be more after it.
+fn Fonts.put_lines(mut f: Fonts, text: Text, m: Material, how: Layout, more: bool, mut p: Paragraph) -> bool {
+    let width: f32 = if how.wrap { how.width } else { std.f32.INFINITY }
+    if how.balance && how.wrap && how.width < std.f32.INFINITY { width = f.balanced(m, width) }
+    let from: u64 = 0
+    while from < m.chars.len() {
+        let (to, shown) = f.line_end(m, from, width)
+        let last = how.lines > 0 && p.lines.len().to_u32() + 1 == how.lines
+        // The last line that may show takes as much as fits, and three dots.
+        let cut = last && (to < m.chars.len() || more) || !how.wrap && shown > how.width + 0.01
+        f.put_line(text, m, from, if cut && last { m.chars.len() } else { to }, cut, how, mut p)
+        if cut { p.cut = true }
+        if last { return false }
+        from = to
+    }
+    true
+}
+
+fn Fonts.count_lines(f: Fonts, m: Material, width: f32) -> u64 {
+    let (from, count): (u64, u64) = (0, 0)
+    while from < m.chars.len() {
+        from = f.line_end(m, from, width).0
+        count += 1
+    }
+    count
+}
+
+/// The least width that needs no more lines than `width` does.
+fn Fonts.balanced(f: Fonts, m: Material, width: f32) -> f32 {
+    let lines = f.count_lines(m, width)
+    if lines < 2 { return width }
+    let (low, high): (f32, f32) = (width * 0.3, width)
+    for _ in 0..8u32 {
+        let middle: f32 = (low + high) * 0.5
+        if f.count_lines(m, middle) <= lines { high = middle } else { low = middle }
+    }
+    high
+}
+
+/// A part of an item on one line.
+@derive(Copy) struct Piece { item: u64, from: u64, to: u64, level: u8, dots: bool }
+
+/// Three dots in the style of what they stand for.
+fn Fonts.dots(mut f: Fonts, face: u64, style: Style) -> (Vec<Glyph>, f32) {
+    let chars: Vec<u32> = if f.has(face, 0x2026) { [0x2026] } else { [0x2E, 0x2E, 0x2E] }
+    let scale: f32 = style.size / f.faces[face].font.units
+    let glyphs = f.unicode.shape(mut f.faces[face], chars, 0, chars.len(), .Latin, 0, 0, false)
+    let width: f32 = 0.0
+    for g in mut glyphs {
+        g.advance = g.advance * scale
+        width += g.advance
+    }
+    (move glyphs, width)
+}
+
+fn Fonts.put_line(mut f: Fonts, text: Text, m: Material, from: u64, to: u64, cut: bool, how: Layout, mut p: Paragraph) {
+    let end = to
+    while end > from && (f.is_space(m.chars[end - 1]) || ends_line(f.unicode.line.of(m.chars[end - 1]))) { end -= 1 }
+    let shown: f32 = 0.0
+    for i in from..end { shown += m.widths[i] }
+    let (dots, dots_width): (Vec<Glyph>, f32) = ([], 0.0)
+    let dots_item: u64 = 0
+    if cut {
+        let i = std.num.min(end, m.chars.len() - 1)
+        for k in 0..m.items.len() { if m.items[k].from <= i { dots_item = k } }
+        let made = f.dots(m.items[dots_item].face, text.spans[m.items[dots_item].span].style)
+        dots_width = made.1
+        dots = move made.0
+        while end > from && shown + dots_width > how.width {
+            end -= 1
+            shown -= m.widths[end]
+            while end > from && !m.starts[end] {
+                end -= 1
+                shown -= m.widths[end]
+            }
+        }
+        while end > from && f.is_space(m.chars[end - 1]) {
+            end -= 1
+            shown -= m.widths[end]
+        }
+        shown += dots_width
+    }
+    let (pieces, levels): (Vec<Piece>, Vec<u8>) = ([], [])
+    let (above, below, spaces): (f32, f32, u64) = (0.0, 0.0, 0)
+    for k in 0..m.items.len() {
+        let item = m.items[k]
+        if item.to <= from || item.from >= to { continue }
+        let style = text.spans[item.span].style
+        let (a, b) = f.reach(item.face, style)
+        above = above.max(a)
+        below = below.max(b)
+        if text.spans[item.span].icon is .Some(it) {
+            above = above.max(it.height - it.sinks + style.rise * style.size)
+            below = below.max(it.sinks - style.rise * style.size)
+        }
+        for (x, y, level) in [(std.num.max(item.from, from), std.num.min(item.to, end), item.level), (std.num.max(item.from, end), std.num.min(item.to, to), m.base)] {
+            if x >= y { continue }
+            // What was cut away leaves nothing behind.
+            if cut && x >= end { continue }
+            pieces.push(Piece { item: k, from: x, to: y, level: level, dots: false })
+            levels.push(level)
+        }
+    }
+    if cut {
+        pieces.push(Piece { item: dots_item, from: 0, to: 0, level: m.base, dots: true })
+        levels.push(m.base)
+    }
+    let must_end = to == m.chars.len()
+    if how.align is .Justify && !must_end && how.width < std.f32.INFINITY { for i in from..end { if m.chars[i] == 32 { spaces += 1 } } }
+    let stretch: f32 = if spaces > 0 && how.width > shown { (how.width - shown) / spaces.to_f32() } else { 0.0 }
+    let line = Line {
+        from: m.at[from], to: if to < m.at.len() { m.at[to] } else { p.end_of(text, m) }, x: 0.0, width: if stretch > 0.0 { how.width } else { shown }
+        top: p.height, height: above + below, baseline: p.height + above, glyphs: p.glyphs.len(), icons: p.icons.len(), rules: p.rules.len(), spots: p.spots.len()
+        right_to_left: m.base == 1
+    }
+    let order: Vec<u64> = []
+    visual_order(levels, mut order)
+    let lefts: Vec<f32> = Vec.filled(to - from, std.f32.NAN)
+    let wides: Vec<f32> = Vec.filled(to - from, 0.0)
+    // In a line that reads from the right, trailing spaces stand left of it.
+    let pen: f32 = 0.0
+    if m.base == 1 { for i in end..to { if !cut { pen -= m.widths[i] } } }
+    for o in order {
+        let piece = pieces[o]
+        let item = m.items[piece.item]
+        let style = text.spans[item.span].style
+        let base: f32 = line.baseline - style.rise * style.size
+        let start = pen
+        if piece.dots {
+            for g in dots {
+                p.glyphs.push(Placed { font: FontId { at: item.face.to_u32() }, glyph: g.id, x: pen + g.x, y: base, size: style.size, ink: style.ink })
+                pen += g.advance
+            }
+        } else if text.spans[item.span].icon is .Some(it) {
+            p.icons.push(PlacedIcon { id: it.id, x: pen, y: base - it.height + it.sinks, width: it.width, height: it.height, ink: style.ink })
+            lefts[piece.from - from] = pen
+            wides[piece.from - from] = it.width
+            pen += it.width
+        } else {
+            for gi in item.first..item.last {
+                let g = m.glyphs[gi]
+                let c = g.char.to_u64()
+                if c < piece.from || c >= piece.to { continue }
+                let char = m.chars[c]
+                let wide: f32 = g.advance + (if char == 32 && c < end && g.class != 3 { stretch } else { 0.0 })
+                if !f.is_space(char) && !is_unseen(char) {
+                    p.glyphs.push(Placed { font: FontId { at: item.face.to_u32() }, glyph: g.id, x: pen + g.x, y: base - g.y, size: style.size, ink: style.ink })
+                }
+                if lefts[c - from].is_nan() { lefts[c - from] = pen }
+                wides[c - from] += wide
+                pen += wide
+            }
+        }
+        if (style.underlined || style.struck) && pen > start && piece.from < end || piece.dots && style.underlined {
+            let font = f.faces[item.face].font
+            let thick: f32 = (font.underline_thickness * style.size).max(0.5)
+            let middle: f32 = if style.underlined { base + font.underline * style.size } else { base - font.x_height * 0.5 * style.size }
+            p.rules.push(Rule { x: start, y: middle - thick * 0.5, width: pen - start, height: thick, ink: style.ink })
+        }
+    }
+    p.add_spots(m, from, if cut { std.num.max(end, from) } else { to }, lefts, wides, p.lines.len(), line.to)
+    p.height += line.height
+    p.width = p.width.max(line.width)
+    p.lines.push(line)
+}
+
+/// The byte after a paragraph.
+fn Paragraph.end_of(p: Paragraph, text: Text, m: Material) -> u64 {
+    let last = m.at.len() - 1
+    std.text.decode_char(text.bytes, m.at[last]).len + m.at[last]
+}
+
+/// Notes where each character of a line stands. Those that share a glyph share its width.
+fn Paragraph.add_spots(mut p: Paragraph, m: Material, from: u64, to: u64, lefts: [f32], wides: [f32], line: u64, end: u64) {
+    let i = from
+    while i < to {
+        let next = i + 1
+        while next < to && lefts[next - from].is_nan() { next += 1 }
+        let count: u64 = 0
+        for k in i..next { if m.starts[k] { count += 1 } }
+        let (left, wide, back) = (lefts[i - from], wides[i - from], m.levels[i] % 2 == 1)
+        if left.is_nan() {
+            // Its glyph is on the line before, or it was cut away.
+            left = if next < to { lefts[next - from] } else { 0.0 }
+        }
+        if count == 0 {
+            let n = p.spots.len()
+            if n > 0 {
+                let s = p.spots[n - 1]
+                // Text that runs the other way may have come between.
+                if left <= s.x + s.width + 0.01 && left + wide >= s.x - 0.01 {
+                    p.spots[n - 1].x = s.x.min(left)
+                    p.spots[n - 1].width = (s.x + s.width).max(left + wide) - s.x.min(left)
+                }
+                p.spots[n - 1].to = if next < m.at.len() { m.at[next] } else { end }
+            }
+            i = next
+            continue
+        }
+        let (share, k): (f32, u64) = (wide / count.to_f32(), 0)
+        for j in i..next {
+            if !m.starts[j] { continue }
+            let after = j + 1
+            while after < next && !m.starts[after] { after += 1 }
+            let place = if back { count - 1 - k } else { k }
+            p.spots.push(Spot {
+                from: m.at[j], to: if after < to { m.at[after] } else { end }, x: left + share * place.to_f32(), width: share, line: line, right_to_left: back
+            })
+            k += 1
+        }
+        i = next
+    }
+}
+
+/// Moves every line to where `how` wants it.
+fn Paragraph.align(mut p: Paragraph, how: Layout) {
+    let room: f32 = if how.width < std.f32.INFINITY { how.width } else { p.width }
+    for i in 0..p.lines.len() {
+        let line = p.lines[i]
+        let left: f32 = room - line.width
+        let part: f32 = match how.align {
+            .Center => 0.5, .Left => 0.0, .Right => 1.0, .Start | .Justify => if line.right_to_left { 1.0 } else { 0.0 }, .End => if line.right_to_left { 0.0 } else { 1.0 }
+        }
+        let shift: f32 = left * part
+        if shift == 0.0 { continue }
+        let (glyphs, icons, rules, spots) = (line.glyphs, line.icons, line.rules, line.spots)
+        let ends = if i + 1 < p.lines.len() { (p.lines[i + 1].glyphs, p.lines[i + 1].icons, p.lines[i + 1].rules, p.lines[i + 1].spots) } else { (p.glyphs.len(), p.icons.len(), p.rules.len(), p.spots.len()) }
+        p.lines[i].x += shift
+        for k in glyphs..ends.0 { p.glyphs[k].x += shift }
+        for k in icons..ends.1 { p.icons[k].x += shift }
+        for k in rules..ends.2 { p.rules[k].x += shift }
+        for k in spots..ends.3 { p.spots[k].x += shift }
+    }
+}

@@ -1,0 +1,190 @@
+/// Turns characters into placed glyphs, for one run of one font, script and direction.
+///
+/// Latin, Greek, Cyrillic, Hebrew, Arabic and what else is written letter by letter come out as
+/// their fonts intend. Scripts that move letters about before they are drawn, such as Devanagari,
+/// show their letters in the order they are stored.
+namespace artery.text
+
+/// Forms of letters to ask a font for, as bits. A font without them shows its usual ones.
+pub const NO_LIGATURES: u32 = 1
+/// Digits of one width, for numbers that change or stand in columns.
+pub const TABULAR: u32 = 2
+pub const SMALL_CAPITALS: u32 = 4
+/// Small capitals for capitals too.
+pub const ALL_SMALL_CAPITALS: u32 = 8
+/// Digits as high as capitals, or with parts above and below.
+pub const LINING: u32 = 16
+pub const OLD_STYLE: u32 = 32
+pub const RARE_LIGATURES: u32 = 64
+pub const SLASHED_ZERO: u32 = 128
+pub const FRACTIONS: u32 = 256
+/// Marks shaped for text all in capitals.
+pub const FOR_CAPITALS: u32 = 512
+
+/// What a font does for a script and a choice of forms.
+struct Plan { script: Script, language: u32, features: u32, substitute: Vec<Step>, position: Vec<Step>, kerns: bool }
+
+/// A font and what goes with it.
+struct Face { font: Font, others: Vec<u64>, plans: Vec<Plan>, space: f32 }
+
+/// The forms of joining letters go before ligatures of them.
+fn substitution_stage(name: u32, script: Script, features: u32) -> Option<(u32, u32)> {
+    if name == tag("ccmp") || name == tag("locl") { return .Some((0, EVERY)) }
+    if script is .Arabic {
+        for (n, form) in [(tag("isol"), ISOLATED), (tag("fina"), FINAL), (tag("medi"), MEDIAL), (tag("init"), INITIAL)] {
+            if name == n { return .Some((1, form)) }
+        }
+        if name == tag("rlig") { return .Some((2, EVERY)) }
+        if name == tag("calt") { return .Some((3, EVERY)) }
+    }
+    if name == tag("rlig") || name == tag("calt") || name == tag("rclt") { return .Some((LAST_STAGE, EVERY)) }
+    let on = if name == tag("liga") || name == tag("clig") { features & NO_LIGATURES == 0 } else if name == tag("tnum") { features & TABULAR != 0 }
+        else if name == tag("smcp") { features & (SMALL_CAPITALS | ALL_SMALL_CAPITALS) != 0 } else if name == tag("c2sc") { features & ALL_SMALL_CAPITALS != 0 }
+        else if name == tag("lnum") { features & LINING != 0 } else if name == tag("onum") { features & OLD_STYLE != 0 }
+        else if name == tag("dlig") { features & RARE_LIGATURES != 0 } else if name == tag("zero") { features & SLASHED_ZERO != 0 }
+        else if name == tag("frac") { features & FRACTIONS != 0 } else { name == tag("case") && features & FOR_CAPITALS != 0 }
+    if on { .Some((LAST_STAGE, EVERY)) } else { .None }
+}
+
+fn position_stage(name: u32) -> Option<(u32, u32)> {
+    for n in ["kern", "mark", "mkmk", "curs", "dist", "abvm", "blwm"] { if name == tag(n) { return .Some((0, EVERY)) } }
+    .None
+}
+
+/// The place of the plan in the face's list, made when it is new.
+fn Face.plan(mut f: Face, script: Script, language: u32, features: u32) -> u64 {
+    let found = f.plans.find_index { p => p.script == script && p.language == language && p.features == features }
+    if found is .Some(i) { return i }
+    let sub = lookup_plan(f.font.data, f.font.gsub, script.font_tag(), language) { name => substitution_stage(name, script, features) }
+    let pos = lookup_plan(f.font.data, f.font.gpos, script.font_tag(), language) { name => position_stage(name) }
+    let kerning = lookup_plan(f.font.data, f.font.gpos, script.font_tag(), language) { name => if name == tag("kern") { position_stage(name) } else { .None } }
+    f.plans.push(Plan { script: script, language: language, features: features, substitute: move sub, position: move pos, kerns: kerning.len() > 0 })
+    f.plans.len() - 1
+}
+
+/// What a letter joins, from its neighbours in the whole text.
+fn Unicode.joining_form(u: Unicode, chars: [u32], i: u64) -> u32 {
+    let own = u.joining.of(chars[i])
+    if own == JT_NONE || own == JT_SKIPPED { return 0 }
+    let (before, after) = (JT_NONE, JT_NONE)
+    let j = i
+    while j > 0 {
+        j -= 1
+        before = u.joining.of(chars[j])
+        if before != JT_SKIPPED { break }
+    }
+    j = i + 1
+    while j < chars.len {
+        after = u.joining.of(chars[j])
+        if after != JT_SKIPPED { break }
+        j += 1
+    }
+    let back = (own == JT_BOTH || own == JT_RIGHT || own == JT_ALWAYS) && (before == JT_BOTH || before == JT_LEFT || before == JT_ALWAYS)
+    let on = (own == JT_BOTH || own == JT_LEFT || own == JT_ALWAYS) && (after == JT_BOTH || after == JT_RIGHT || after == JT_ALWAYS)
+    if back && on { MEDIAL } else if back { FINAL } else if on { INITIAL } else { ISOLATED }
+}
+
+/// The order that marks are put on a letter in: Unicode's, but for points in Hebrew and Arabic, where
+/// fonts expect those inside a letter before those round it.
+fn Unicode.mark_order(u: Unicode, char: u32) -> u8 {
+    let c = u.mark_class(char)
+    if c < 10 || c > 33 { return c }
+    MARK_ORDERS[(c - 10).to_u64()]
+}
+
+const MARK_ORDERS: [u8; 24] = [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26, 28, 29, 30, 31, 32, 33, 27]
+
+/// How wide a space is that the font does not have, in ems, or nothing for what is no space.
+fn space_width(char: u32) -> Option<f32> {
+    match char {
+        0x2000 | 0x2002 => .Some(0.5), 0x2001 | 0x2003 => .Some(1.0), 0x2004 => .Some(0.3333), 0x2005 => .Some(0.25), 0x2006 => .Some(0.1667)
+        0x2009 | 0x202F => .Some(0.2), 0x200A => .Some(0.1), 0x205F => .Some(0.2222), 0x3000 => .Some(1.0)
+        _ => .None
+    }
+}
+
+/// The characters to look up in the font, each with its place: whole ones where the font has them,
+/// and in parts where it has only those.
+fn Unicode.prepare(u: Unicode, f: Font, chars: [u32], from: u64, to: u64, right_to_left: bool, mut out: Vec<(u32, u32)>) {
+    for i in from..to {
+        let c = if right_to_left { u.mirrored(chars[i]) } else { chars[i] }
+        if f.glyph(c) == 0 {
+            if chars[i] != c && f.glyph(chars[i]) != 0 { c = chars[i] } else if c == 0xA0 || space_width(c) is .Some(_) { c = 0x20 } else if c == 0x2011 { c = 0x2010 }
+        }
+        let parts: Vec<u32> = [c]
+        for _ in 0..4u32 {
+            if f.glyph(parts[0]) != 0 { break }
+            let .Some(p) = u.decompose(parts[0]) else { break }
+            parts[0] = p.0
+            if p.1 != 0 { insert_at(mut parts, 1, p.1) }
+        }
+        // Whole and strange is better than in parts that are missing too.
+        if (parts.any { p => f.glyph(p) == 0 }) { parts = [c] }
+        for p in parts { out.push((p, i.to_u32())) }
+    }
+    // Marks in canonical order, then joined with their letter where the font has them as one.
+    let i: u64 = 0
+    while i < out.len() {
+        if u.mark_class(out[i].0) == 0 {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < out.len() && u.mark_class(out[i].0) != 0 { i += 1 }
+        for a in start + 1..i {
+            let b = a
+            while b > start && u.mark_order(out[b - 1].0) > u.mark_order(out[b].0) {
+                out.swap(b - 1, b)
+                b -= 1
+                // What changed places counts as written at once.
+                let first = std.num.min(out[b].1, out[b + 1].1)
+                out[b].1 = first
+                out[b + 1].1 = first
+            }
+        }
+    }
+    let k: u64 = 1
+    let starter: Option<u64> = if out.len() > 0 && u.mark_class(out[0].0) == 0 { .Some(0) } else { .None }
+    while k < out.len() {
+        let class = u.mark_class(out[k].0)
+        if starter is .Some(s) && class != 0 && (k == s + 1 || u.mark_order(out[k - 1].0) < u.mark_order(out[k].0)) {
+            if u.compose(out[s].0, out[k].0) is .Some(whole) && f.glyph(whole) != 0 {
+                out[s].0 = whole
+                let _ = out.try_remove(k)
+                continue
+            }
+        }
+        if class == 0 { starter = .Some(k) }
+        k += 1
+    }
+}
+
+/// Shapes `chars[from..to]`. The glyphs come in the order they show, from left to right.
+fn Unicode.shape(u: Unicode, mut face: Face, chars: [u32], from: u64, to: u64, script: Script, language: u32, features: u32, right_to_left: bool) -> Vec<Glyph> {
+    let at = face.plan(script, language, features)
+    let codes: Vec<(u32, u32)> = Vec.with_capacity(to - from)
+    u.prepare(face.font, chars, from, to, right_to_left, mut codes)
+    let s = Shaping { glyphs: Vec.with_capacity(codes.len()), right_to_left: right_to_left, ligatures: 0 }
+    let joins = script is .Arabic
+    for (code, i) in codes {
+        let g = Glyph { id: face.font.glyph(code), char: i }
+        if joins { g.mask = EVERY | u.joining_form(chars, i.to_u64()) }
+        face.font.classify(mut g, u.mark_class(code) != 0)
+        s.glyphs.push(g)
+    }
+    for step in face.plans[at].substitute { s.substitute(face.font, step) }
+    for g in mut s.glyphs { g.advance = face.font.advance(g.id) }
+    for step in face.plans[at].position { s.position(face.font, step) }
+    if !face.plans[at].kerns { s.old_kerning(face.font) }
+    for g in mut s.glyphs { if g.class == 3 { g.advance = 0.0 } }
+    for i in 0..s.glyphs.len() { s.settle(i, 0) }
+    for g in mut s.glyphs {
+        let c = chars[g.char.to_u64()]
+        if c == 9 { g.advance = face.space * 4.0 } else if is_unseen(c) && face.font.glyph(c) == g.id { g.advance = 0.0 } else if face.font.glyph(c) == 0 {
+            if space_width(c) is .Some(w) { g.advance = w * face.font.units }
+        }
+    }
+    let glyphs = std.mem.take(mut s.glyphs)
+    if right_to_left { glyphs.reverse() }
+    glyphs
+}

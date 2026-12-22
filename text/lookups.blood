@@ -1,0 +1,257 @@
+/// What the substitution and positioning tables of OpenType share: sets and classes of glyphs,
+/// which lookups a script and its features ask for, and matching in context.
+namespace artery.text
+
+/// A glyph on its way through a font's rules. Places are in font units.
+@derive(Copy) struct Glyph {
+    id: u32
+    /// The first character it stands for, as a place in the run's text.
+    char: u32
+    /// Which features apply: `EVERY` and the forms of joining letters.
+    mask: u32 = 1
+    /// 1 for a letter, 2 for a ligature, 3 for a mark, 4 for part of one.
+    class: u8 = 1
+    /// The kind of mark, for rules that see only one kind.
+    mark: u8 = 0
+    /// The ligature it is, or whose part it sits on, and which part, from 1.
+    ligature: u32 = 0
+    part: u32 = 0
+    parts: u32 = 1
+    advance: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// How many glyphs away the one is that it hangs on, and whether as a mark.
+    hangs: i32 = 0
+    as_mark: bool = false
+}
+
+const EVERY: u32 = 1
+const ISOLATED: u32 = 2
+const FINAL: u32 = 4
+const MEDIAL: u32 = 8
+const INITIAL: u32 = 16
+
+/// A run on its way through a font's rules, in the order it is read.
+struct Shaping { glyphs: Vec<Glyph>, right_to_left: bool, ligatures: u32 }
+
+/// Where in a list of glyphs one is, by the font's packed form of such lists.
+fn coverage(d: [u8], at: u64, glyph: u32) -> Option<u32> {
+    let n = be16(d, at + 2).to_u64()
+    let (low, high): (u64, u64) = (0, n)
+    if be16(d, at) == 1 {
+        while low < high {
+            let middle = (low + high) / 2
+            if be16(d, at + 4 + middle * 2) < glyph { low = middle + 1 } else { high = middle }
+        }
+        return if low < n && be16(d, at + 4 + low * 2) == glyph { .Some(low.to_u32()) } else { .None }
+    }
+    while low < high {
+        let middle = (low + high) / 2
+        if be16(d, at + 6 + middle * 6) < glyph { low = middle + 1 } else { high = middle }
+    }
+    let r = at + 4 + low * 6
+    if low < n && be16(d, r) <= glyph { .Some(be16(d, r + 4) + glyph - be16(d, r)) } else { .None }
+}
+
+/// The class a font puts a glyph in, 0 when it says none.
+fn class_of(d: [u8], at: u64, glyph: u32) -> u32 {
+    if be16(d, at) == 1 {
+        let first = be16(d, at + 2)
+        return if glyph >= first && glyph - first < be16(d, at + 4) { be16(d, at + 6 + (glyph - first).to_u64() * 2) } else { 0 }
+    }
+    let n = be16(d, at + 2).to_u64()
+    let (low, high): (u64, u64) = (0, n)
+    while low < high {
+        let middle = (low + high) / 2
+        if be16(d, at + 6 + middle * 6) < glyph { low = middle + 1 } else { high = middle }
+    }
+    let r = at + 4 + low * 6
+    if low < n && be16(d, r) <= glyph { be16(d, r + 4) } else { 0 }
+}
+
+/// Gives a glyph its classes, by the font's list, or as `mark` says when the font has none.
+fn Font.classify(f: Font, mut g: Glyph, mark: bool) {
+    let d: [u8] = f.data
+    let (classes, marks) = (be16(d, f.gdef.at + 4).to_u64(), be16(d, f.gdef.at + 10).to_u64())
+    if f.gdef.len == 0 || classes == 0 {
+        g.class = if mark { 3 } else { 1 }
+        return
+    }
+    g.class = class_of(d, f.gdef.at + classes, g.id).to_u8()
+    g.mark = if marks == 0 { 0 } else { class_of(d, f.gdef.at + marks, g.id).to_u8() }
+}
+
+/// A list of rules, with whom it does not see.
+@derive(Copy) struct Lookup { at: u64, kind: u32, flags: u32, sees_set: u64, count: u32 }
+
+/// `extension` is the kind that only says where the real rules are.
+fn Lookup.read(f: Font, table: Table, index: u32, extension: u32) -> Lookup {
+    let d: [u8] = f.data
+    let list = table.at + be16(d, table.at + 8).to_u64()
+    let at = list + be16(d, list + 2 + index.to_u64() * 2).to_u64()
+    let l = Lookup { at: at, kind: be16(d, at), flags: be16(d, at + 2), sees_set: 0, count: be16(d, at + 4) }
+    if index >= be16(d, list) { l.count = 0 }
+    if l.flags & 16 != 0 {
+        let sets = f.gdef.at + be16(d, f.gdef.at + 12).to_u64()
+        l.sees_set = sets + be32(d, sets + 4 + be16(d, at + 6 + l.count.to_u64() * 2).to_u64() * 4).to_u64()
+    }
+    if l.kind == extension && l.count > 0 { l.kind = be16(d, at + be16(d, at + 6).to_u64() + 2) }
+    l
+}
+
+fn Lookup.part(l: Lookup, d: [u8], i: u32, extension: u32) -> u64 {
+    let at = l.at + be16(d, l.at + 6 + i.to_u64() * 2).to_u64()
+    if be16(d, l.at) == extension { at + be32(d, at + 4).to_u64() } else { at }
+}
+
+fn Lookup.skips(l: Lookup, d: [u8], g: Glyph) -> bool {
+    let f = l.flags
+    if g.class == 1 { return f & 2 != 0 }
+    if g.class == 2 { return f & 4 != 0 }
+    if g.class != 3 { return false }
+    if f & 8 != 0 { return true }
+    if f & 16 != 0 { return coverage(d, l.sees_set, g.id) is .None }
+    f >> 8 != 0 && g.mark.to_u32() != f >> 8
+}
+
+fn Lookup.next(l: Lookup, d: [u8], glyphs: [Glyph], i: u64) -> Option<u64> {
+    let j = i + 1
+    while j < glyphs.len {
+        if !l.skips(d, glyphs[j]) { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+fn Lookup.last(l: Lookup, d: [u8], glyphs: [Glyph], i: u64) -> Option<u64> {
+    let j = i
+    while j > 0 {
+        j -= 1
+        if !l.skips(d, glyphs[j]) { return .Some(j) }
+    }
+    .None
+}
+
+/// How a rule names a glyph: itself, by a class of the list at `base`, or by a set, `base` onwards.
+@derive(Copy, Eq) enum By { Glyph, Class, Set }
+
+fn is_named(d: [u8], by: By, base: u64, name: u32, glyph: u32) -> bool {
+    match by { .Glyph => glyph == name, .Class => class_of(d, base, glyph) == name, .Set => coverage(d, base + name.to_u64(), glyph) is .Some(_) }
+}
+
+/// Finds the glyphs that `count` names from `names` on ask for, onwards from `i` or back from it.
+fn Lookup.follow(l: Lookup, d: [u8], glyphs: [Glyph], i: u64, back: bool, by: By, base: u64, names: u64, count: u32, mut found: Vec<u64>) -> bool {
+    let at = i
+    for k in 0..count.to_u64() {
+        let step = if back { l.last(d, glyphs, at) } else { l.next(d, glyphs, at) }
+        let .Some(j) = step else { return false }
+        if !is_named(d, by, base, be16(d, names + k * 2), glyphs[j].id) { return false }
+        found.push(j)
+        at = j
+    }
+    true
+}
+
+/// A rule of context that matched: which glyphs, and the lookups to use on them.
+struct Match { at: Vec<u64>, records: u64, count: u32 }
+
+/// Matches one rule. `r` is where it begins and `chained` whether it also names what is before and after.
+fn Lookup.rule(l: Lookup, d: [u8], glyphs: [Glyph], i: u64, by: By, bases: [u64; 3], r: u64, chained: bool) -> Option<Match> {
+    let (found, others, at): (Vec<u64>, Vec<u64>, u64) = ([i], [], r)
+    let sets = by is .Set
+    if chained {
+        let n = be16(d, at)
+        if !l.follow(d, glyphs, i, true, by, bases[0], at + 2, n, mut others) { return .None }
+        at += 2 + n.to_u64() * 2
+    }
+    let n = be16(d, at)
+    if n == 0 { return .None }
+    // Without `chained`, the count of lookups stands before the names.
+    let (records, count): (u64, u32) = if chained { (0, 0) } else { (at + 4 + (n - (if sets { 0u32 } else { 1 })).to_u64() * 2, be16(d, at + 2)) }
+    let names = at + (if chained { 2u64 } else { 4 }) + (if sets { 2u64 } else { 0 })
+    if !l.follow(d, glyphs, i, false, by, bases[1], names, n - 1, mut found) { return .None }
+    if !chained { return .Some(Match { at: move found, records: records, count: count }) }
+    at += 2 + (n - (if sets { 0u32 } else { 1 })).to_u64() * 2
+    let after = be16(d, at)
+    if !l.follow(d, glyphs, found[found.len() - 1], false, by, bases[2], at + 2, after, mut others) { return .None }
+    at += 2 + after.to_u64() * 2
+    .Some(Match { at: move found, records: at + 2, count: be16(d, at) })
+}
+
+/// Finds the first rule of a table of context, of either kind, that matches at `i`.
+fn Lookup.context(l: Lookup, d: [u8], glyphs: [Glyph], i: u64, t: u64, chained: bool) -> Option<Match> {
+    let format = be16(d, t)
+    let id = glyphs[i].id
+    if format == 3 {
+        // Where the first glyph of the match is named.
+        let first = if chained { t + 2 + 2 + be16(d, t + 2).to_u64() * 2 + 2 } else { t + 6 }
+        if coverage(d, t + be16(d, first).to_u64(), id) is .None { return .None }
+        return l.rule(d, glyphs, i, .Set, [t, t, t], t + 2, chained)
+    }
+    let .Some(covered) = coverage(d, t + be16(d, t + 2).to_u64(), id) else { return .None }
+    let (by, bases, sets, row): (By, [u64; 3], u64, u32) = if format == 1 { (.Glyph, [t, t, t], t + 4, covered) } else if chained {
+        let (a, b, c) = (t + be16(d, t + 4).to_u64(), t + be16(d, t + 6).to_u64(), t + be16(d, t + 8).to_u64())
+        (.Class, [a, b, c], t + 10, class_of(d, b, id))
+    } else {
+        let c = t + be16(d, t + 4).to_u64()
+        (.Class, [c, c, c], t + 6, class_of(d, c, id))
+    }
+    if row >= be16(d, sets) { return .None }
+    let offset = be16(d, sets + 2 + row.to_u64() * 2).to_u64()
+    if offset == 0 { return .None }
+    for k in 0..be16(d, t + offset).to_u64() {
+        let r = t + offset + be16(d, t + offset + 2 + k * 2).to_u64()
+        let m = l.rule(d, glyphs, i, by, bases, r, chained)
+        if m is .Some(_) { return m }
+    }
+    .None
+}
+
+/// A lookup to use, and the glyphs it is for.
+@derive(Copy) struct Step { lookup: u32, mask: u32, stage: u32 }
+
+/// The lookups that a script's features ask for, in the order to use them. `stage_of` gives a
+/// feature's stage and mask, or nothing for one that is off.
+fn lookup_plan(d: [u8], table: Table, script: u32, language: u32, stage_of: (u32) -> Option<(u32, u32)>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    if table.len == 0 { return steps }
+    let (scripts, features) = (table.at + be16(d, table.at + 4).to_u64(), table.at + be16(d, table.at + 6).to_u64())
+    let found: Option<u64> = .None
+    // The script, or else what the font has for all, or Latin.
+    for wanted in [script, name_tag_default(), LATIN_TAG] {
+        for i in 0..be16(d, scripts).to_u64() {
+            if found is .None && be32(d, scripts + 2 + i * 6) == wanted { found = .Some(scripts + be16(d, scripts + 6 + i * 6).to_u64()) }
+        }
+    }
+    let .Some(s) = found else { return steps }
+    let system = s + be16(d, s).to_u64()
+    for i in 0..be16(d, s + 2).to_u64() {
+        if language != 0 && be32(d, s + 4 + i * 6) == language { system = s + be16(d, s + 8 + i * 6).to_u64() }
+    }
+    if system == s { return steps }
+    let list: Vec<u32> = []
+    if be16(d, system + 2) != 0xFFFF { list.push(be16(d, system + 2)) }
+    for i in 0..be16(d, system + 4).to_u64() { list.push(be16(d, system + 6 + i * 2)) }
+    for k in 0..list.len() {
+        let record = features + 2 + list[k].to_u64() * 6
+        // A feature that the language always needs has no say in it.
+        let how = stage_of(be32(d, record))
+        if how is .None && k == 0 && be16(d, system + 2) != 0xFFFF { how = .Some((LAST_STAGE, EVERY)) }
+        let .Some(w) = how else { continue }
+        let feature = features + be16(d, record + 4).to_u64()
+        for i in 0..be16(d, feature + 2).to_u64() { steps.push(Step { lookup: be16(d, feature + 4 + i * 2), mask: w.1, stage: w.0 }) }
+    }
+    steps.sort_by_key { s => (s.stage.to_u64() << 32) | s.lookup.to_u64() }
+    // One lookup asked for twice is used once, for both.
+    let out: Vec<Step> = []
+    for s in steps {
+        let n = out.len()
+        if n > 0 && out[n - 1].lookup == s.lookup && out[n - 1].stage == s.stage { out[n - 1].mask = out[n - 1].mask | s.mask } else { out.push(s) }
+    }
+    out
+}
+
+const LATIN_TAG: u32 = 0x6C61746E
+const LAST_STAGE: u32 = 9
+
+fn name_tag_default() -> u32 { tag("DFLT") }

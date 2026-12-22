@@ -1,0 +1,190 @@
+/// OpenType positioning: kerning, marks on letters, and letters that join at any height.
+namespace artery.text
+
+/// Uses one lookup on all of a run.
+fn Shaping.position(mut s: Shaping, f: Font, step: Step) {
+    let l = Lookup.read(f, f.gpos, step.lookup, 9)
+    let i: u64 = 0
+    while i < s.glyphs.len() {
+        let next: Option<u64> = if s.glyphs[i].mask & step.mask != 0 && !l.skips(f.data, s.glyphs[i]) { s.position_at(f, l, i, 0) } else { .None }
+        i = next ?? i + 1
+    }
+}
+
+/// Moves a glyph by the parts of a value that `format` says are there.
+fn Shaping.adjust(mut s: Shaping, d: [u8], i: u64, format: u32, at: u64) {
+    let p = at
+    for bit in [1u32, 2, 4, 8] {
+        if format & bit == 0 { continue }
+        let v = be_signed(d, p)
+        p += 2
+        if bit == 1 { s.glyphs[i].x += v } else if bit == 2 { s.glyphs[i].y += v } else if bit == 4 { s.glyphs[i].advance += v }
+    }
+}
+
+fn value_size(format: u32) -> u64 {
+    let n: u64 = 0
+    for bit in 0..8u32 { if format >> bit & 1 != 0 { n += 2 } }
+    n
+}
+
+fn anchor(d: [u8], at: u64) -> (f32, f32) { (be_signed(d, at + 2), be_signed(d, at + 4)) }
+
+fn Shaping.position_at(mut s: Shaping, f: Font, l: Lookup, i: u64, deep: u32) -> Option<u64> {
+    let d: [u8] = f.data
+    for p in 0..l.count {
+        let t = l.part(d, p, 9)
+        if l.kind == 7 || l.kind == 8 {
+            let found = l.context(d, s.glyphs, i, t, l.kind == 8)
+            let .Some(m) = found else { continue }
+            if deep < DEEPEST_LOOKUP {
+                for r in 0..m.count.to_u64() {
+                    let which = be16(d, m.records + r * 4).to_u64()
+                    if which < m.at.len() { let _ = s.position_at(f, Lookup.read(f, f.gpos, be16(d, m.records + r * 4 + 2), 9), m.at[which], deep + 1) }
+                }
+            }
+            return .Some(m.at[m.at.len() - 1] + 1)
+        }
+        let .Some(c) = coverage(d, t + be16(d, t + 2).to_u64(), s.glyphs[i].id) else { continue }
+        let row = c.to_u64()
+        if l.kind == 1 {
+            let format = be16(d, t + 4)
+            s.adjust(d, i, format, if be16(d, t) == 1 { t + 6 } else { t + 8 + row * value_size(format) })
+            return .Some(i + 1)
+        }
+        if l.kind == 2 {
+            let next = s.pair(d, l, t, row, i)
+            if next is .Some(_) { return next }
+        } else if l.kind == 3 {
+            if s.joins(d, l, t, row, i) { return .Some(i + 1) }
+        } else if l.kind == 4 || l.kind == 5 || l.kind == 6 {
+            if s.mark(d, l, t, row, i) { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+fn Shaping.pair(mut s: Shaping, d: [u8], l: Lookup, t: u64, row: u64, i: u64) -> Option<u64> {
+    let .Some(j) = l.next(d, s.glyphs, i) else { return .None }
+    let (first, second) = (be16(d, t + 4), be16(d, t + 6))
+    let (size, other) = (value_size(first), s.glyphs[j].id)
+    let values: u64 = 0
+    if be16(d, t) == 1 {
+        let set = t + be16(d, t + 10 + row * 2).to_u64()
+        let wide = 2 + size + value_size(second)
+        let found = seek(be16(d, set).to_u64(), other) { k => be16(d, set + 2 + k * wide) }
+        let .Some(k) = found else { return .None }
+        values = set + 4 + k * wide
+    } else {
+        let (a, b) = (class_of(d, t + be16(d, t + 8).to_u64(), s.glyphs[i].id), class_of(d, t + be16(d, t + 10).to_u64(), other))
+        if a >= be16(d, t + 12) || b >= be16(d, t + 14) { return .None }
+        values = t + 16 + (a * be16(d, t + 14) + b).to_u64() * (size + value_size(second))
+    }
+    s.adjust(d, i, first, values)
+    s.adjust(d, j, second, values + size)
+    // The second glyph may begin another pair, unless this one moved it too.
+    .Some(if second != 0 { j + 1 } else { j })
+}
+
+/// Joins a letter's beginning to the end of the one before it.
+fn Shaping.joins(mut s: Shaping, d: [u8], l: Lookup, t: u64, row: u64, i: u64) -> bool {
+    let entry = be16(d, t + 6 + row * 4).to_u64()
+    if entry == 0 { return false }
+    let .Some(j) = l.last(d, s.glyphs, i) else { return false }
+    let .Some(c) = coverage(d, t + be16(d, t + 2).to_u64(), s.glyphs[j].id) else { return false }
+    let exit = be16(d, t + 8 + c.to_u64() * 4).to_u64()
+    if exit == 0 { return false }
+    let ((ex, ey), (nx, ny)) = (anchor(d, t + exit), anchor(d, t + entry))
+    if s.right_to_left {
+        let gone: f32 = ex + s.glyphs[j].x
+        s.glyphs[j].advance -= gone
+        s.glyphs[j].x -= gone
+        s.glyphs[i].advance = nx + s.glyphs[i].x
+    } else {
+        s.glyphs[j].advance = ex + s.glyphs[j].x
+        let gone: f32 = nx + s.glyphs[i].x
+        s.glyphs[i].advance -= gone
+        s.glyphs[i].x -= gone
+    }
+    let (child, parent, rise): (u64, u64, f32) = if l.flags & 1 != 0 { (j, i, ny - ey) } else { (i, j, ey - ny) }
+    s.glyphs[child].hangs = parent.to_i32() - child.to_i32()
+    s.glyphs[child].as_mark = false
+    s.glyphs[child].y = rise
+    if s.glyphs[parent].hangs == child.to_i32() - parent.to_i32() { s.glyphs[parent].hangs = 0 }
+    true
+}
+
+/// Puts a mark on the letter, the part of a ligature, or the mark that it belongs to.
+fn Shaping.mark(mut s: Shaping, d: [u8], l: Lookup, t: u64, row: u64, i: u64) -> bool {
+    if s.glyphs[i].class != 3 { return false }
+    let base: Option<u64> = .None
+    if l.kind == 6 {
+        base = l.last(d, s.glyphs, i)
+        if base is .Some(j) {
+            let (a, b) = (s.glyphs[i], s.glyphs[j])
+            if b.class != 3 || !(a.ligature == b.ligature && (a.ligature == 0 || a.part == b.part) || a.ligature != 0 && a.part == 0 || b.ligature != 0 && b.part == 0) {
+                return false
+            }
+        }
+    } else {
+        // The rule's own flags may skip marks; the letter is the nearest that is none.
+        let j = i
+        while j > 0 && base is .None {
+            j -= 1
+            if s.glyphs[j].class != 3 { base = .Some(j) }
+        }
+    }
+    let .Some(j) = base else { return false }
+    let .Some(c) = coverage(d, t + be16(d, t + 4).to_u64(), s.glyphs[j].id) else { return false }
+    let (classes, marks, bases) = (be16(d, t + 6).to_u64(), t + be16(d, t + 8).to_u64(), t + be16(d, t + 10).to_u64())
+    let class = be16(d, marks + 2 + row * 4).to_u64()
+    if class >= classes { return false }
+    let mark_at = marks + be16(d, marks + 4 + row * 4).to_u64()
+    let (from, offset): (u64, u64) = if l.kind == 5 {
+        let whole = bases + be16(d, bases + 2 + c.to_u64() * 2).to_u64()
+        let parts = be16(d, whole)
+        if parts == 0 { return false }
+        let (g, b) = (s.glyphs[i], s.glyphs[j])
+        let part = if g.ligature != 0 && g.ligature == b.ligature && g.part > 0 { std.num.min(g.part, parts) } else { parts }
+        (whole, be16(d, whole + 2 + ((part - 1).to_u64() * classes + class) * 2).to_u64())
+    } else { (bases, be16(d, bases + 2 + (c.to_u64() * classes + class) * 2).to_u64()) }
+    if offset == 0 { return false }
+    let ((mx, my), (bx, by)) = (anchor(d, mark_at), anchor(d, from + offset))
+    s.glyphs[i].x = bx - mx
+    s.glyphs[i].y = by - my
+    s.glyphs[i].hangs = j.to_i32() - i.to_i32()
+    s.glyphs[i].as_mark = true
+    true
+}
+
+/// Turns places given from the glyph that one hangs on into places from its own pen.
+fn Shaping.settle(mut s: Shaping, i: u64, deep: u32) {
+    let hangs = s.glyphs[i].hangs
+    if hangs == 0 || deep > 64 { return }
+    s.glyphs[i].hangs = 0
+    let j = (i.to_i32() + hangs).to_u64()
+    s.settle(j, deep + 1)
+    s.glyphs[i].y += s.glyphs[j].y
+    if !s.glyphs[i].as_mark { return }
+    s.glyphs[i].x += s.glyphs[j].x
+    if s.right_to_left { for k in j + 1..=i { s.glyphs[i].x += s.glyphs[k].advance } } else { for k in j..i { s.glyphs[i].x -= s.glyphs[k].advance } }
+}
+
+/// Kerning from the old `kern` table, for fonts that have no other.
+fn Shaping.old_kerning(mut s: Shaping, f: Font) {
+    let d: [u8] = f.data
+    if f.kern.len == 0 || be16(d, f.kern.at) != 0 { return }
+    let at = f.kern.at + 4
+    for _ in 0..be16(d, f.kern.at + 2) {
+        let coverage_bits = be16(d, at + 4)
+        if coverage_bits >> 8 == 0 && coverage_bits & 7 == 1 && s.glyphs.len() > 1 {
+            let n = be16(d, at + 6).to_u64()
+            for i in 0..s.glyphs.len() - 1 {
+                let key = s.glyphs[i].id << 16 | s.glyphs[i + 1].id
+                let found = seek(n, key) { k => be32(d, at + 14 + k * 6) }
+                if found is .Some(k) { s.glyphs[i].advance += be_signed(d, at + 18 + k * 6) }
+            }
+        }
+        at += be16(d, at + 2).to_u64()
+    }
+}

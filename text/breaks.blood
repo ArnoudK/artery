@@ -1,0 +1,158 @@
+/// Where text may be cut: between lines, by UAX #14, and between what readers see as characters,
+/// by UAX #29.
+///
+/// Thai, Lao, Khmer and Burmese put no spaces between words. Without a dictionary they break only
+/// where a space or a zero-width space is.
+namespace artery.text
+
+/// What may happen before a character.
+@derive(Copy, Eq) pub enum Break { Never, May, Must }
+
+fn is_letter(c: u8) -> bool { c == LB_AL || c == LB_HL || c == LB_DC }
+fn is_hangul(c: u8) -> bool { c >= LB_JL && c <= LB_H3 }
+fn is_syllable(c: u8) -> bool { c == LB_AK || c == LB_AS || c == LB_DC }
+fn is_picture(c: u8) -> bool { c == LB_ID || c == LB_IDP || c == LB_EB || c == LB_EM }
+fn is_quote(c: u8) -> bool { c == LB_QU || c == LB_QUI || c == LB_QUF }
+fn is_open(c: u8) -> bool { c == LB_OP || c == LB_OPW }
+fn is_close(c: u8) -> bool { c == LB_CL || c == LB_CP || c == LB_CPW }
+fn ends_line(c: u8) -> bool { c <= LB_NL }
+
+/// Characters as wide as an ideograph.
+fn is_wide(char: u32, class: u8) -> bool {
+    class == LB_CPW || class == LB_OPW || class == LB_ID || class == LB_IDP || class == LB_EB || class == LB_EM || class == LB_JL || class == LB_H2 || class == LB_H3
+        || char >= 0x2E80 && char <= 0xA4CF || char >= 0xFE30 && char <= 0xFE6F || char >= 0xFF01 && char <= 0xFFEE || char == 0x20A9
+}
+
+/// Fills `out` with what may happen before each character, and after the last.
+pub fn Unicode.line_breaks(u: Unicode, chars: [u32], mut out: Vec<Break>) {
+    out.clear()
+    let n = chars.len
+    if n == 0 { return }
+    // Marks count as what they are on. `at` is where each thing begins, with its class.
+    let (classes, at): (Vec<u8>, Vec<u64>) = (Vec.with_capacity(n), Vec.with_capacity(n))
+    for i in 0..n {
+        out.push(.Never)
+        let c = u.line.of(chars[i])
+        if c == LB_CM || c == LB_ZWJ {
+            if classes.len() > 0 {
+                let last = classes[classes.len() - 1]
+                if !ends_line(last) && last != LB_SP && last != LB_ZW { continue }
+            }
+            c = LB_AL
+        }
+        classes.push(c)
+        at.push(i)
+    }
+    out.push(.Must)
+    let regions: u64 = if classes[0] == LB_RI { 1 } else { 0 }
+    for i in 1..classes.len() {
+        // After a zero-width joiner nothing breaks.
+        let joined = u.line.of(chars[at[i] - 1]) == LB_ZWJ
+        out[at[i]] = if joined && !ends_line(classes[i - 1]) { .Never } else { between(chars, classes, at, i, regions) }
+        regions = if classes[i] == LB_RI { regions + 1 } else { 0 }
+    }
+}
+
+/// Whether the things before `i` are digits with commas and points among them.
+fn after_number(c: [u8], i: u64) -> bool {
+    let j = i
+    while j > 0 && (c[j - 1] == LB_SY || c[j - 1] == LB_IS) { j -= 1 }
+    j > 0 && c[j - 1] == LB_NU
+}
+
+/// The rules in their order, between the things `i - 1` and `i`.
+fn between(chars: [u32], c: [u8], at: [u64], i: u64, regions: u64) -> Break {
+    let (a, b) = (c[i - 1], c[i])
+    let next = if i + 1 < c.len { c[i + 1] } else { LB_NL }
+    if a == LB_CR && b == LB_LF { return .Never }
+    if ends_line(a) { return .Must }
+    if ends_line(b) || b == LB_SP || b == LB_ZW { return .Never }
+    // What comes before the spaces, if there are any.
+    let s = i
+    while s > 0 && c[s - 1] == LB_SP { s -= 1 }
+    let spaced = s < i
+    let before = if s > 0 { c[s - 1] } else { LB_NL }
+    if before == LB_ZW { return .May }
+    if a == LB_WJ || b == LB_WJ || a == LB_GL { return .Never }
+    if b == LB_GL && !spaced && a != LB_BA && a != LB_HY && a != LB_HH { return .Never }
+    if is_close(b) || b == LB_EX || b == LB_SY { return .Never }
+    if is_open(before) { return .Never }
+    if before == LB_QUI && s > 0 {
+        let p = if s > 1 { c[s - 2] } else { LB_NL }
+        if ends_line(p) || is_open(p) || is_quote(p) || p == LB_GL || p == LB_SP || p == LB_ZW { return .Never }
+    }
+    if b == LB_QUF && (i + 1 == c.len || ends_line(next) || next == LB_SP || next == LB_GL || next == LB_WJ || is_close(next) || is_quote(next)
+        || next == LB_EX || next == LB_IS || next == LB_SY || next == LB_ZW) { return .Never }
+    if spaced && b == LB_IS && next == LB_NU && i + 1 < c.len { return .May }
+    if b == LB_IS { return .Never }
+    if is_close(before) && b == LB_NS || before == LB_B2 && b == LB_B2 { return .Never }
+    if spaced { return .May }
+    if b == LB_QU || b == LB_QUF || a == LB_QU || a == LB_QUI { return .Never }
+    if b == LB_QUI && (!is_wide(chars[at[i - 1]], a) || i + 1 == c.len || !is_wide(chars[at[i + 1]], next)) { return .Never }
+    if a == LB_QUF && (!is_wide(chars[at[i]], b) || i < 2 || !is_wide(chars[at[i - 2]], c[i - 2])) { return .Never }
+    if a == LB_CB || b == LB_CB { return .May }
+    if (a == LB_HY || a == LB_HH) && is_letter(b) {
+        let p = if i > 1 { c[i - 2] } else { LB_NL }
+        if ends_line(p) || p == LB_SP || p == LB_ZW || p == LB_CB || p == LB_GL { return .Never }
+    }
+    if b == LB_BA || b == LB_HH || b == LB_HY || b == LB_NS || a == LB_BB { return .Never }
+    if (a == LB_HY || a == LB_HH) && i > 1 && c[i - 2] == LB_HL && b != LB_HL { return .Never }
+    if a == LB_SY && b == LB_HL || b == LB_IN { return .Never }
+    if is_letter(a) && b == LB_NU || a == LB_NU && is_letter(b) { return .Never }
+    if a == LB_PR && is_picture(b) || is_picture(a) && b == LB_PO { return .Never }
+    let (sign_a, sign_b) = (a == LB_PR || a == LB_PO, b == LB_PR || b == LB_PO)
+    if sign_a && is_letter(b) || is_letter(a) && sign_b { return .Never }
+    if sign_b && (after_number(c, i) || (a == LB_CL || a == LB_CP || a == LB_CPW) && after_number(c, i - 1)) { return .Never }
+    if sign_a && is_open(b) && (next == LB_NU || next == LB_IS && i + 2 < c.len && c[i + 2] == LB_NU) { return .Never }
+    if b == LB_NU && (sign_a || a == LB_HY || a == LB_IS || after_number(c, i)) { return .Never }
+    if a == LB_JL && (b == LB_JL || b == LB_JV || b == LB_H2 || b == LB_H3) { return .Never }
+    if (a == LB_JV || a == LB_H2) && (b == LB_JV || b == LB_JT) || (a == LB_JT || a == LB_H3) && b == LB_JT { return .Never }
+    if is_hangul(a) && b == LB_PO || a == LB_PR && is_hangul(b) { return .Never }
+    if is_letter(a) && is_letter(b) { return .Never }
+    if a == LB_AP && is_syllable(b) || is_syllable(a) && (b == LB_VF || b == LB_VI) { return .Never }
+    if a == LB_VI && i > 1 && is_syllable(c[i - 2]) && (b == LB_AK || b == LB_DC) { return .Never }
+    if is_syllable(a) && is_syllable(b) && next == LB_VF { return .Never }
+    if a == LB_IS && is_letter(b) { return .Never }
+    if (is_letter(a) || a == LB_NU) && b == LB_OP || a == LB_CP && (is_letter(b) || b == LB_NU) { return .Never }
+    if a == LB_RI && b == LB_RI && regions % 2 == 1 { return .Never }
+    // The last are unassigned, and kept for pictographs.
+    let base = chars[at[i - 1]]
+    if (a == LB_EB || a == LB_IDP || base >= 0x1F8D9 && base <= 0x1F8FF) && b == LB_EM { return .Never }
+    .May
+}
+
+/// Fills `out` with whether a new character, as readers count them, begins at each scalar.
+pub fn Unicode.clusters(u: Unicode, chars: [u32], mut out: Vec<bool>) {
+    out.clear()
+    let regions: u64 = 0
+    // Whether a pictograph, or an Indic consonant, comes before with only extenders since.
+    let (picture, consonant, linked) = (false, false, false)
+    let a = GB_CONTROL
+    for char in chars {
+        let b = u.grapheme.of(char)
+        let extends = b == GB_EXTEND || b == GB_LINKER || b == GB_JOINED || b == GB_ZWJ
+        out.push(if a == GB_CR && b == GB_LF { false }
+            else if a == GB_CONTROL || a == GB_CR || a == GB_LF || b == GB_CONTROL || b == GB_CR || b == GB_LF { true }
+            else if a == GB_L && (b == GB_L || b == GB_V || b == GB_LV || b == GB_LVT) { false }
+            else if (a == GB_LV || a == GB_V) && (b == GB_V || b == GB_T) || (a == GB_LVT || a == GB_T) && b == GB_T { false }
+            else if extends || b == GB_SPACING || a == GB_PREPEND { false }
+            else if consonant && linked && b == GB_CONSONANT { false }
+            else if a == GB_ZWJ && picture && b == GB_PICTOGRAPH { false }
+            else { !(a == GB_RI && b == GB_RI && regions % 2 == 1) })
+        regions = if b == GB_RI { regions + 1 } else { 0 }
+        picture = b == GB_PICTOGRAPH || picture && extends
+        if b == GB_CONSONANT {
+            consonant = true
+            linked = false
+        } else if b == GB_LINKER { linked = consonant } else if b != GB_JOINED && b != GB_ZWJ { consonant = false }
+        a = b
+    }
+}
+
+/// What a word is made of: 0 for spaces, 1 for letters and digits, 2 for signs, 3 for ideographs.
+fn Unicode.word_kind(u: Unicode, char: u32) -> u8 {
+    let c = u.line.of(char)
+    if c == LB_SP || c == LB_ZW || c <= LB_NL || c == LB_GL { return 0 }
+    if is_letter(c) || c == LB_NU || c == LB_CM || c == LB_ZWJ || char == 0x5F || char == 0x27 || char == 0x2019 || is_hangul(c) { return 1 }
+    if c == LB_ID || c == LB_NS { 3 } else { 2 }
+}

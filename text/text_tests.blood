@@ -1,0 +1,235 @@
+namespace artery.text
+
+const FONTS: str = "demos/interface/assets/fonts"
+const SAMPLES: str = "text/samples"
+
+/// Fonts to test with: one for reading and one with character, which falls back on the first.
+struct Loaded { fonts: Fonts, plain: FontId, fancy: FontId }
+
+fn load() -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, BadFont } {
+    let f = Fonts.new()
+    let a = f.add(std.sys.Fs.read("$FONTS/AlegreyaSans-Regular.ttf")?)?
+    let b = f.add(std.sys.Fs.read("$FONTS/Almendra-Bold.ttf")?)?
+    f.fall_back(b, a)
+    Loaded { fonts: move f, plain: a, fancy: b }
+}
+
+fn hex(t: str) -> u32 {
+    let v: u32 = 0
+    let b: [u8] = t
+    for c in b { v = v * 16 + (if c >= 97 { c.to_u32() - 87 } else if c >= 65 { c.to_u32() - 55 } else { c.to_u32() - 48 }) }
+    v
+}
+
+/// The characters of a sample, and whether something may come between each and the one before.
+fn sample(line: str) -> (Vec<u32>, Vec<bool>) {
+    let (chars, cuts): (Vec<u32>, Vec<bool>) = ([], [])
+    for word in line.split(" ") { if word == "÷" { cuts.push(true) } else if word == "×" { cuts.push(false) } else { chars.push(hex(word)) } }
+    (move chars, move cuts)
+}
+
+test "lines and characters break as Unicode says" {
+    provide { std.sys.Host } {
+        let (u, breaks, starts) = (Unicode.new(), Vec.new<Break>(), Vec.new<bool>())
+        for line in std.sys.Fs.read_text("$SAMPLES/line_breaks.txt")?.lines() {
+            if line.starts_with("#") { continue }
+            let (chars, cuts) = sample(line)
+            u.line_breaks(chars, mut breaks)
+            for i in 1..chars.len() { assert (breaks[i] is .Never) != cuts[i] }
+        }
+        for line in std.sys.Fs.read_text("$SAMPLES/clusters.txt")?.lines() {
+            if line.starts_with("#") { continue }
+            let (chars, cuts) = sample(line)
+            u.clusters(chars, mut starts)
+            for i in 0..chars.len() { assert starts[i] == cuts[i] }
+        }
+    }
+}
+
+test "directions are as Unicode says" {
+    provide { std.sys.Host } {
+        let (u, levels, order) = (Unicode.new(), Vec.new<u8>(), Vec.new<u64>())
+        for line in std.sys.Fs.read_text("$SAMPLES/directions.txt")?.lines() {
+            if line.starts_with("#") { continue }
+            let f = line.split(";")
+            let (chars, _) = sample(f[0])
+            let base = u.levels(chars, if f[1] == "2" { .None } else { .Some(if f[1] == "1" { 1u8 } else { 0u8 }) }, mut levels)
+            assert base.to_u64() == std.num.parse_u64(f[2])?
+            let (want, kept, at): (Vec<str>, Vec<u8>, Vec<u64>) = (f[3].split(" "), [], [])
+            for i in 0..chars.len() {
+                if want[i] == "x" { continue }
+                assert levels[i].to_u64() == std.num.parse_u64(want[i])?
+                kept.push(levels[i])
+                at.push(i)
+            }
+            visual_order(kept, mut order)
+            let shown = f[4].trim()
+            let i: u64 = 0
+            if shown != "" {
+                for word in shown.split(" ") {
+                    assert at[order[i]] == std.num.parse_u64(word)?
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+test "shapes text as HarfBuzz does" {
+    provide { std.sys.Host } {
+        let (u, name, faces) = (Unicode.new(), "", Vec.new<Face>())
+        for line in std.sys.Fs.read_text("$SAMPLES/shapes.txt")?.lines() {
+            if line.starts_with("#") { continue }
+            let p = line.split("|")
+            if p[0] != name {
+                name = p[0].clone()
+                faces.clear()
+                faces.push(Face { font: Font.open(std.sys.Fs.read("$FONTS/$name")?)?, others: [], plans: [], space: 0.25 })
+            }
+            let script: Script = match p[1].byte(0) { 'L' => .Latin, 'G' => .Greek, _ => .Cyrillic }
+            let (chars, _) = sample(p[4])
+            let say = ""
+            for g in u.shape(mut faces[0], chars, 0, chars.len(), script, 0, if p[3] == "" { 0 } else { SMALL_CAPITALS }, false) {
+                say = "$say ${g.id},${g.char},${g.advance.to_i32()},${g.x.to_i32()},${g.y.to_i32()}"
+            }
+            assert say == " ${p[5]}"
+        }
+    }
+}
+
+/// Text of pieces that nobody would put together.
+fn odd_text(mut dice: std.rand.Rng, words: u64) -> str {
+    let parts = ["office ", "a", " ", "  ", "\n", "שלום ", "e\u{301}", "\u{301}", "👩‍👩‍👧", "🇩🇪🇫🇷", "(", ")", "12.5%", "\t", "漢字かな", "Съешь ", "\r\n", "-", "\u{AD}", "\u{200D}", "\u{202E}abc\u{202C}",
+        "supercalifragilistic", "\u{A0}", "مرحبا ", "\"", "…", "\u{2067}", "\u{2069}", "ﬁ"]
+    let t = ""
+    for _ in 0..words { t.push(parts[dice.below(parts.len)]) }
+    t
+}
+
+test "whatever the text, every character has one place and every place a character" (seed: u64) {
+    provide { std.sys.Host } {
+        let l = load()?
+        let dice = std.rand.seeded(seed)
+        for round in 0..30u64 {
+            let t = Text.new()
+            for _ in 0..1 + dice.below(4) {
+                let size: f32 = 8.0 + dice.below(40).to_f32()
+                let words = dice.below(9)
+                t.add(odd_text(mut dice, words), Style { font: if dice.below(2) == 0 { l.plain } else { l.fancy }, size: size, tracking: dice.below(3).to_f32() * 0.1 })
+                if dice.below(4) == 0 { t.add_icon(Icon { id: 7, width: size, height: size }, Style { font: l.plain }) }
+            }
+            let width: f32 = 20.0 + dice.below(400).to_f32()
+            let align: Align = match dice.below(6) { 0 => .Start, 1 => .Center, 2 => .End, 3 => .Justify, 4 => .Left, _ => .Right }
+            let p = l.fonts.lay_out(t, Layout { width: width, align: align, balance: round % 3 == 0 })
+            // Lines follow each other in the text and down the page.
+            let (at, y): (u64, f32) = (0, 0.0)
+            for line in p.lines {
+                assert line.from == at && (line.top - y).abs() < 0.01 && line.height > 0.0
+                at = line.to
+                y += line.height
+            }
+            assert at == t.bytes().len() && (y - p.height).abs() < 0.1
+            // So do the characters.
+            at = 0
+            for s in p.spots {
+                assert s.from == at && s.to > s.from && s.width >= 0.0
+                at = s.to
+            }
+            assert at == t.bytes().len()
+            // Going on and back by characters gets everywhere.
+            let (here, steps) = (0u64, 0u64)
+            while here < t.bytes().len() {
+                let next = p.next(here)
+                assert next > here && p.previous(next) == here
+                here = next
+                steps += 1
+            }
+            assert steps == p.spots.len()
+            // Pointing at a character's own middle finds it.
+            for s in p.spots {
+                if s.width < 0.5 { continue }
+                let found = p.nearest(s.x + s.width * 0.5, p.lines[s.line].top + 1.0)
+                assert found == s.from || found == s.to
+            }
+        }
+    }
+}
+
+test "text cut short ends in dots and fits" (seed: u64) {
+    provide { std.sys.Host } {
+        let l = load()?
+        let dice = std.rand.seeded(seed)
+        for _ in 0..30u64 {
+            let t = Text.of(odd_text(mut dice, 12), Style { font: l.plain, size: 18.0 })
+            if t.bytes().len() == 0 { continue }
+            let width: f32 = 60.0 + dice.below(300).to_f32()
+            let whole = l.fonts.lay_out(t, Layout { width: width })
+            let lines = (1 + dice.below(3)).to_u32()
+            let p = l.fonts.lay_out(t, Layout { width: width, lines: lines })
+            assert p.lines.len() <= lines.to_u64()
+            // An empty line after the last break is nothing to miss.
+            let (n, last) = (whole.lines.len(), whole.lines[whole.lines.len() - 1])
+            assert p.cut == ((if last.from == last.to { n - 1 } else { n }) > lines.to_u64())
+            for line in p.lines { assert line.width <= width + 0.02 }
+        }
+    }
+}
+
+test "text that runs from the right mirrors text that runs from the left" {
+    provide { std.sys.Host } {
+        let l = load()?
+        let t = Text.of("One two, three (four) five six", Style { font: l.plain, size: 20.0 })
+        let p = l.fonts.lay_out(t, Layout { width: 300.0, right_to_left: .Some(true) })
+        assert p.lines[0].x + p.lines[0].width == 300.0
+        // Letters keep their order within it.
+        assert p.caret(0).x < p.caret(3).x
+    }
+}
+
+test "a glyph's outline closes and holds its area" {
+    provide { std.sys.Host } {
+        let l = load()?
+        for id in [l.plain, l.fancy] {
+            let font = l.fonts.font(id)
+            for glyph in 0..font.glyphs {
+                let o = Outline.new()
+                font.outline(glyph, mut o)
+                // What enters every point leaves it.
+                let (x, y): (f32, f32) = (0.0, 0.0)
+                for i in 0..o.curves.len() / 6 {
+                    x += o.curves[i * 6 + 4] - o.curves[i * 6]
+                    y += o.curves[i * 6 + 5] - o.curves[i * 6 + 1]
+                }
+                assert x.abs() < 0.01 && y.abs() < 0.01
+            }
+        }
+        let o = Outline.new()
+        // A square of 100 with a cubic circle of radius 50: areas are known.
+        o.cubic(50.0, 0.0, 50.0, 27.614237, 27.614237, 50.0, 0.0, 50.0, 0.05)
+        for i in 0..o.curves.len() / 6 {
+            let (cx, cy) = (o.curves[i * 6 + 4], o.curves[i * 6 + 5])
+            assert ((cx * cx + cy * cy).sqrt() - 50.0).abs() < 0.1
+        }
+    }
+}
+test "bytes that are no font are refused, and broken fonts do no harm" (seed: u64) {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read("$FONTS/Almendra-Bold.ttf")?
+        let dice = std.rand.seeded(seed)
+        for _ in 0..20u64 {
+            let bytes = whole.clone()
+            for _ in 0..1 + dice.below(60) {
+                let at = dice.below(bytes.len())
+                bytes[at] = dice.below(256).to_u8()
+            }
+            if dice.below(3) == 0 { bytes.truncate(dice.below(bytes.len())) }
+            let f = Fonts.new()
+            let id: Option<FontId> = try { .Some(f.add(move bytes)?) } catch { BadFont { .. } => .None }
+            let .Some(font) = id else { continue }
+            let o = Outline.new()
+            for g in 0..60u32 { f.font(font).outline(dice.below(400).to_u32() + g, mut o) }
+            let p = f.lay_out(Text.of("The office affluent fjord flies AVATAR", Style { font: font }), Layout { width: 100.0 })
+            assert p.lines.len() > 0
+        }
+    }
+}
