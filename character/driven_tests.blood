@@ -1,0 +1,256 @@
+/// Tests for the bone extras that drive helper joints.
+namespace artery.character
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn some_turn(mut d: artery.world.Dice, most: f32) -> math.Quat {
+    let v = v3(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0))
+    let axis = v.normalize_or_zero()
+    if axis.length() < 0.3 { return math.Quat.IDENTITY }
+    math.Quat.from_axis_angle(axis, d.between(-most, most))
+}
+
+/// A chain of joints with a rest pose for each, and a skin with their inverse rests.
+fn rested(name: Vec<str>, parent: Vec<u32>, rest: Vec<artery.world.Pose>) -> (artery.model.Model, Vec<math.Transform>) {
+    let m = artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] }
+    let worlds: Vec<math.Transform> = []
+    for i in 0..name.len() {
+        let p = parent[i]
+        let local = rest[i].transform()
+        let w = if p == artery.animate.NO_JOINT { local } else { worlds[p.to_u64()].mul(local) }
+        worlds.push(w)
+        m.nodes.push(artery.model.Node { name: name[i].clone(), parent: if p == artery.animate.NO_JOINT { .None } else { .Some(p) }, children: [], rest: rest[i], mesh: .None, skin: .None, lamp: .None, camera: .None, extras: .None })
+    }
+    for i in 0..name.len() {
+        let p = parent[i]
+        if p != artery.animate.NO_JOINT { m.nodes[p.to_u64()].children.push(i.to_u32()) } else { m.roots.push(i.to_u32()) }
+    }
+    let inv: Vec<math.Transform> = []
+    for w in worlds { inv.push(w.inverse()) }
+    (m, inv)
+}
+
+fn with_skin(m: artery.model.Model, inv: Vec<math.Transform>) -> artery.model.Model {
+    let out = m.clone()
+    let joints: Vec<u32> = []
+    for i in 0..out.nodes.len() { joints.push(i.to_u32()) }
+    out.skins.push(artery.model.Skin { name: "skin", joints: joints, inverse_rest: inv.clone(), root: .None })
+    out
+}
+
+fn kinds() -> (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = ([], [], [])
+    for (n, p, at) in [("root", artery.animate.NO_JOINT, v3(0.0, 0.0, 0.0)), ("chest", 0u32, v3(0.0, 1.0, 0.0)), ("arm", 1u32, v3(0.0, 0.2, 0.0)),
+        ("fore", 2u32, v3(0.0, 0.3, 0.0)), ("twist", 2u32, v3(0.05, 0.15, 0.0)), ("fold", 1u32, v3(0.1, 0.05, 0.02)), ("leaf", 5u32, v3(0.0, 0.1, 0.0))] {
+        names.push(n.clone())
+        parents.push(p)
+        rest.push(artery.world.Pose { at: at })
+    }
+    (names, parents, rest)
+}
+
+const TWIST: str = r#"{"driven":{"twists":[{"bone":"fore","from":"arm","share":0.5}]}}"#
+const FOLD: str = r#"{"driven":{"poses":[{"bone":"fore","from":"arm","samples":[
+    {"direction":[1,0,0],"rotation":[0,0,0.70710678,0.70710678],"translation":[0.2,0,0]},
+    {"direction":[0,0,1],"rotation":[0.70710678,0,0,0.70710678],"translation":[0,0.1,0.2]},
+    {"direction":[0,-1,0],"rotation":[0,0.70710678,0,0.70710678],"translation":[0,0,-0.1]}]}]}}"#
+
+fn driven_model(twist: str, fold: str) -> artery.model.Model {
+    let (names, parents, rest) = kinds()
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[4].extras = .Some(twist.clone())
+    m.nodes[5].extras = .Some(fold.clone())
+    with_skin(m, inv)
+}
+
+/// The rotation a bone has in the world, worked out from the root down, the slow way.
+fn world_turn(m: artery.model.Model, poses: [artery.world.Pose], node: u32) -> math.Quat {
+    let p = poses[node.to_u64()].turn
+    if m.nodes[node.to_u64()].parent is .Some(up) { world_turn(m, poses, up).mul(p).normalize_or_identity() } else { p }
+}
+
+fn index_name(m: artery.model.Model, name: str) -> u32 {
+    for i in 0..m.nodes.len() { if m.nodes[i].name == name { return i.to_u32() } }
+    artery.animate.NO_JOINT
+}
+
+/// The slow obvious answer for a twist: world orientations from the root down.
+fn slow_twist(m: artery.model.Model, helper: u32, share: f32, mut poses: [artery.world.Pose]) {
+    let bind: Vec<artery.world.Pose> = []
+    for n in m.nodes { bind.push(n.rest) }
+    let (bi, fi) = (index_name(m, "fore"), index_name(m, "arm"))
+    let rb = world_turn(m, bind.view_of(), bi)
+    let rf = world_turn(m, bind.view_of(), fi)
+    let nb = world_turn(m, poses, bi)
+    let nf = world_turn(m, poses, fi)
+    let q = rb.conjugate().mul(rf).mul(nf.conjugate()).mul(nb).normalize_or_identity()
+    let c = if q.w < 0.0 { q.neg() } else { q }
+    let angle = if c.w * c.w + c.y * c.y >= 0.000000000001 { share * 2.0 * c.y.atan2(c.w) } else { 0.0 }
+    let k = helper.to_u64()
+    let base = m.nodes[k].rest
+    poses[k] = artery.world.Pose { at: base.at, turn: base.turn.mul(math.Quat.from_rotation_y(angle)).normalize_or_identity(), scale: base.scale }
+}
+
+/// Turns all joints of a pose by chance, the root included.
+fn shaken(mut d: artery.world.Dice, rest: [artery.world.Pose], wild: f32) -> Vec<artery.world.Pose> {
+    let out: Vec<artery.world.Pose> = []
+    for i in 0..rest.len() {
+        let p = rest[i]
+        out.push(artery.world.Pose { at: p.at, turn: p.turn.mul(some_turn(mut d, wild)).normalize_or_identity(), scale: p.scale })
+    }
+    out
+}
+
+/// The angle between two turns, in radians.
+fn turn_between(a: math.Quat, b: math.Quat) -> f32 {
+    let dot = a.dot(b).abs().min(1.0)
+    2.0 * dot.acos()
+}
+
+test "helper bones match the slow answer and never jump"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let m = driven_model(TWIST, FOLD)
+    let c = Character.new(m.clone())?
+    let rest = c.skeleton().rest.clone()
+    let weights: Vec<f32> = []
+    for step in 0..60u64 {
+        let poses = shaken(mut d, rest.view_of(), 3.5)
+        let want = poses.clone()
+        slow_twist(m, 4, 0.5, mut want)
+        let had = poses.clone()
+        Character.pose(c, mut had, mut weights)
+        assert turn_between(had[4].turn, want[4].turn) < 0.002
+        assert had[4].at.distance(want[4].at) < 0.00001
+        assert had[5].turn.is_finite() && had[5].at.is_finite()
+        if step > 0 {
+            assert turn_between(had[5].turn, poses[5].turn) < 4.0
+        }
+    }
+}
+
+test "a turn past half a turn keeps the shortest twist and its motion is smooth"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (names, parents, rest) = kinds()
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[4].extras = .Some(TWIST.clone())
+    let c = Character.new(with_skin(m, inv))?
+    let weights: Vec<f32> = []
+    let before = c.skeleton().rest.clone()
+    let rounds: f32 = d.between(1.25, 2.25)
+    // A full-share twist is one rotation across the half-turn wrap.
+    let full = m.clone()
+    full.nodes[4].extras = .Some(r#"{"driven":{"twists":[{"bone":"fore","from":"arm","share":1.0}]}}"#)
+    let one = Character.new(with_skin(full, inv))?
+    let last = before[4].turn
+    for i in 0..300u64 {
+        let poses = before.clone()
+        let share: f32 = i.to_f32() / 299.0
+        poses[1].turn = math.Quat.from_rotation_y(0.7 * share + 0.2)
+        poses[3].turn = math.Quat.from_rotation_y(share * rounds * std.f32.TAU)
+        poses[2].turn = math.Quat.from_rotation_y(0.3 * share.sin())
+        Character.pose(one, mut poses, mut weights)
+        assert poses[4].turn.is_finite() && poses[4].at.is_finite()
+        if i > 0 {
+            assert turn_between(poses[4].turn, last) < 0.06
+            assert poses[4].at.distance(before[4].at) < 0.00001
+        }
+        last = poses[4].turn
+    }
+    // At three quarters of a turn the shortest twist is backwards a quarter, and this helper
+    // takes half of it.
+    let poses = before.clone()
+    poses[3].turn = math.Quat.from_rotation_y(std.f32.PI * 1.5)
+    Character.pose(c, mut poses, mut weights)
+    assert turn_between(poses[4].turn, before[4].turn.mul(math.Quat.from_rotation_y(-std.f32.PI * 0.25))) < 0.001
+}
+
+test "a posed helper is exact at its knots and continuous through the antipode"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (names, parents, rest) = kinds()
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[5].extras = .Some(FOLD.clone())
+    let c = Character.new(with_skin(m, inv))?
+    let weights: Vec<f32> = []
+    let still = c.skeleton().rest.clone()
+    // A turn that takes +Y to +X is a quarter turn backwards about Z.
+    let poses = still.clone()
+    poses[3].turn = math.Quat.from_rotation_z(-std.f32.PI * 0.5)
+    Character.pose(c, mut poses, mut weights)
+    let first = still[5]
+    assert turn_between(poses[5].turn, first.turn.mul(math.Quat.from_rotation_z(std.f32.PI * 0.5))) < 0.002
+    assert poses[5].at.distance(first.at.add(first.turn.mul_vec3(v3(0.2, 0.0, 0.0)))) < 0.001
+    // Sweep in two planes so that every sample direction, and its antipode, lies on the way.
+    for axis in [v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0)] {
+        let last = still[5].turn
+        for i in 0..720u64 {
+            let poses = still.clone()
+            let angle: f32 = (i.to_f32() / 720.0) * std.f32.TAU
+            poses[3].turn = math.Quat.from_axis_angle(axis, angle)
+            Character.pose(c, mut poses, mut weights)
+            if i > 0 { assert turn_between(poses[5].turn, last) < 0.12 }
+            assert poses[5].turn.is_finite() && poses[5].at.is_finite()
+            last = poses[5].turn
+        }
+    }
+    let poses = still.clone()
+    poses[3].turn = math.Quat.from_axis_angle(v3(0.2, -0.3, 0.1).normalize_or_zero(), d.between(-6.0, 6.0))
+    Character.pose(c, mut poses, mut weights)
+    assert poses[5].at.distance(still[5].at) < 0.15
+}
+
+fn error_of(move m: artery.model.Model) -> str {
+    try {
+        let _ = Character.new(m)?
+        ""
+    } catch { Broken { reason } => reason }
+}
+
+fn base() -> (artery.model.Model, Vec<math.Transform>) {
+    let (names, parents, rest) = kinds()
+    rested(names, parents, rest)
+}
+
+test "wrong names in driven extras say the bone and the reason" {
+    let (m, inv) = base()
+    m.nodes[4].extras = .Some(r#"{"driven":{"twists":[{"bone":"missing","from":"arm","share":0.5}]}}"#)
+    let why = error_of(with_skin(m, inv))
+    assert why.contains("twist") && why.contains("missing")
+
+    let (m, inv) = base()
+    m.nodes[4].extras = .Some(r#"{"driven":{"twists":[{"bone":"fore","from":"nope","share":0.5}]}}"#)
+    let why = error_of(with_skin(m, inv))
+    assert why.contains("twist") && why.contains("nope")
+
+    let (m, inv) = base()
+    m.nodes[4].extras = .Some(r#"{"driven":{"twists":[{"bone":"fore","from":"fore","share":0.5}]}}"#)
+    let why = error_of(with_skin(m, inv))
+    assert why.contains("twist") && why.contains("fore")
+
+    let (m, inv) = base()
+    m.nodes[4].extras = .Some(r#"{"driven":{"twists":[{"bone":"fore","from":"arm","share":0.5}]}}"#)
+    m.nodes[2].extras = .Some(r#"{"driven":{"twists":[{"bone":"fore","from":"arm","share":0.5}]}}"#)
+    let why = error_of(with_skin(m, inv))
+    assert why.contains("arm") && why.contains("depends on driven joint")
+    // A source below another driven helper is refused too.
+    let (m, inv) = base()
+    m.nodes[2].extras = .Some(r#"{"driven":{"twists":[{"bone":"leaf","from":"fold","share":0.5}]}}"#)
+    m.nodes[4].extras = .Some(TWIST.clone())
+    let why = error_of(with_skin(m, inv))
+    assert why.contains("twist") && why.contains("depends on driven joint arm")
+
+    let (m, inv) = base()
+    m.nodes[4].extras = .Some(r#"{"driven":{"poses":[{"bone":"fore","from":"arm","samples":[{"direction":[0,1,0],"rotation":[0,0,0,1],"translation":[0,0,0]}]}]}}"#)
+    let why = error_of(with_skin(m, inv))
+    assert why.contains("twist") && why.contains("duplicate direction")
+
+    let (m, inv) = base()
+    m.nodes[4].extras = .Some(r#"{"driven":{"poses":[{"bone":"fore","from":"arm","samples":[]}]}}"#)
+    let why = error_of(with_skin(m, inv))
+    assert why.contains("twist") && why.contains("samples")
+
+    let (m, inv) = base()
+    m.nodes[4].extras = .Some(TWIST.clone())
+    m.skins.push(artery.model.Skin { name: "other", joints: [0, 1, 2, 3, 5, 6], inverse_rest: inv.clone(), root: .None })
+    let why = error_of(m)
+    assert why.contains("twist") && why.contains("no skin")
+}

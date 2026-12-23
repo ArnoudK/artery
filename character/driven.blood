@@ -1,0 +1,262 @@
+/// Helper joints that follow source joints: twists and posed folds.
+namespace artery.character
+
+/// One sample of a posed helper's knots, in its rest axes.
+@derive(Copy) struct Knot { dir: math.Vec3, shift: math.Vec3, turn: math.Vec3 }
+
+/// One source joint and `from` joint, already cut to their paths below the common ancestor.
+struct TwistIn { bone: Vec<u32>, from: Vec<u32>, rest: math.Quat, share: f32 }
+struct PoseIn { bone: Vec<u32>, from: Vec<u32>, rest: math.Quat, knots: Vec<Knot> }
+
+struct Driven {
+    joint: u32
+    rest: artery.world.Pose
+    twists: Vec<TwistIn>
+    poses: Vec<PoseIn>
+}
+
+struct TwistSpec { bone: str, from: str, share: f32 }
+struct PoseSpec { bone: str, from: str, knots: Vec<Knot> }
+struct DrivenSpec { twists: Vec<TwistSpec>, poses: Vec<PoseSpec> }
+
+/// Compiles the driven extras of every node, with paths and rest turns worked out.
+fn driven_of(m: artery.model.Model) -> Vec<Driven> fails { Broken } {
+    let (specs, driven_nodes): (Vec<(u32, DrivenSpec)>, Vec<u32>) = ([], [])
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        let .Some(spec) = parse_driven(n)? else { continue }
+        specs.push((i.to_u32(), move spec))
+        driven_nodes.push(i.to_u32())
+    }
+    let out: Vec<Driven> = []
+    for entry in specs { out.push(compile_driven(m, entry.0, entry.1, driven_nodes.view_of())?) }
+    out
+}
+
+fn parse_driven(n: artery.model.Node) -> Option<DrivenSpec> fails { Broken } {
+    let .Some(text) = n.extras else { return .None }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail bad("${n.name}: extras are not JSON") }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(d) = root.get("driven") else { return .None }
+    if !d.is_object() { fail bad("${n.name}: `driven` must be an object") }
+    let spec = try { read_driven(d)? } catch { Broken { reason } => fail bad("${n.name}: $reason") }
+    .Some(spec)
+}
+
+fn read_driven(d: std.json.DocNode) -> DrivenSpec fails { Broken } {
+    let spec = DrivenSpec { twists: [], poses: [] }
+    if d.get("twists") is .Some(twists) {
+        if !twists.is_array() { fail bad("`driven` needs `twists` as a list") }
+        let it = twists.elems()
+        while it.next(twists) is .Some(item) {
+            if !item.is_object() { fail bad("a twist must be an object") }
+            let bone = text_at(item, "bone", "a twist")?.clone()
+            let from = text_at(item, "from", "a twist")?.clone()
+            if bone == "" || from == "" { fail bad("a twist needs names for `bone` and `from`") }
+            let share = number_at(item, "share", "the twist from $from")?
+            if !share.is_finite() { fail bad("the twist from $from needs a finite `share`") }
+            spec.twists.push(TwistSpec { bone: move bone, from: move from, share: share })
+        }
+    }
+    if d.get("poses") is .Some(poses) {
+        if !poses.is_array() { fail bad("`driven` needs `poses` as a list") }
+        let it = poses.elems()
+        while it.next(poses) is .Some(item) {
+            if !item.is_object() { fail bad("a pose must be an object") }
+            let bone = text_at(item, "bone", "a pose")?.clone()
+            let from = text_at(item, "from", "a pose")?.clone()
+            if bone == "" || from == "" { fail bad("a pose needs names for `bone` and `from`") }
+            let .Some(samples) = item.get("samples") else { fail bad("the pose from $from has no samples") }
+            if !samples.is_array() || samples.len() == 0 { fail bad("the pose from $from has no samples") }
+            // The implicit rest knot, then each sample.
+            let knots: Vec<Knot> = [Knot { dir: math.Vec3.Y, shift: math.Vec3.ZERO, turn: math.Vec3.ZERO }]
+            let it = samples.elems()
+            while it.next(samples) is .Some(s) {
+                if !s.is_object() { fail bad("a sample of the pose from $from must be an object") }
+                let what = "the pose from $from"
+                let r4 = vec4_at(s, "rotation", "a sample")?
+                let dir = unit_vec(vec3_at(s, "direction", "a sample")?, "direction of $what")?
+                let rotation = unit_quat(math.Quat.from_xyzw(r4.x, r4.y, r4.z, r4.w), "rotation of $what")?
+                let translation = vec3_at(s, "translation", "a sample")?
+                for k in knots {
+                    if k.dir.distance_sq(dir) < 0.000000000001 { fail bad("the pose from $from has a duplicate direction (including rest)") }
+                }
+                knots.push(Knot { dir: dir, shift: translation, turn: scaled_axis(rotation) })
+            }
+            spec.poses.push(PoseSpec { bone: move bone, from: move from, knots: move knots })
+        }
+    }
+    if spec.twists.len() == 0 && spec.poses.len() == 0 { fail bad("`driven` needs twists or poses") }
+    spec
+}
+
+/// Finds the skin that has this node as a joint, taking the one with the most joints.
+fn skin_with(m: artery.model.Model, node: u32) -> Option<u64> {
+    let at: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..m.skins.len() {
+        let s = m.skins[i]
+        let has = false
+        for j in s.joints { if j == node { has = true } }
+        if has && (at.is_none() || s.joints.len() > most) {
+            at = .Some(i)
+            most = s.joints.len()
+        }
+    }
+    at
+}
+
+/// The position of a joint in a skin by the model node's name.
+fn joint_in(m: artery.model.Model, skin: artery.model.Skin, name: str) -> Option<u64> {
+    for i in 0..skin.joints.len() {
+        let node = skin.joints[i].to_u64()
+        if node < m.nodes.len() && m.nodes[node].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The chain from a node up to a root, a node before its parent.
+fn ancestors(m: artery.model.Model, node: u32) -> Vec<u32> fails { Broken } {
+    let out: Vec<u32> = []
+    let at = node
+    let steps: u64 = 0
+    while true {
+        if at.to_u64() >= m.nodes.len() { fail bad("node $at is past the end of ${m.nodes.len()} nodes") }
+        out.push(at)
+        if steps > m.nodes.len() { fail bad("node $at hangs from itself") }
+        let .Some(up) = m.nodes[at.to_u64()].parent else { break }
+        at = up
+        steps += 1
+    }
+    out
+}
+
+fn compile_driven(m: artery.model.Model, node: u32, spec: DrivenSpec, driven_nodes: [u32]) -> Driven fails { Broken } {
+    let name = m.nodes[node.to_u64()].name.clone()
+    let .Some(skin_at) = skin_with(m, node) else { fail bad("$name: no skin uses this bone") }
+    let skin = m.skins[skin_at]
+    if skin.inverse_rest.len() != skin.joints.len() { fail bad("$name: the skin has no rest for each joint") }
+    let rest = m.nodes[node.to_u64()].rest
+    let out = Driven { joint: node, rest: rest, twists: [], poses: [] }
+
+    for t in spec.twists {
+        let (bp, fp, inv) = source_of(m, skin, name, t.bone, t.from, driven_nodes)?
+        out.twists.push(TwistIn { bone: move bp, from: move fp, rest: inv, share: t.share })
+    }
+    for p in spec.poses {
+        let (bp, fp, inv) = source_of(m, skin, name, p.bone, p.from, driven_nodes)?
+        out.poses.push(PoseIn { bone: move bp, from: move fp, rest: inv, knots: move p.knots })
+    }
+    out
+}
+
+/// Resolves one `bone` and `from` name in the skin to their cut paths and rest difference.
+fn source_of(m: artery.model.Model, skin: artery.model.Skin, owner: str, bone: str, from: str, driven_nodes: [u32]) -> (Vec<u32>, Vec<u32>, math.Quat) fails { Broken } {
+    if bone == from { fail bad("$owner: source bone and `from` are both $bone") }
+    let .Some(bi) = joint_in(m, skin, bone) else { fail bad("$owner: its skin has no joint $bone") }
+    let .Some(fi) = joint_in(m, skin, from) else { fail bad("$owner: its skin has no joint $from") }
+    let bnode = skin.joints[bi]
+    let fnode = skin.joints[fi]
+    let bp = try { ancestors(m, bnode)? } catch { Broken { reason } => fail bad("$owner: source $bone: $reason") }
+    let fp = try { ancestors(m, fnode)? } catch { Broken { reason } => fail bad("$owner: source $from: $reason") }
+    for path in [bp.view_of(), fp.view_of()] {
+        for k in 0..path.len {
+            let a = path[k]
+            for d in driven_nodes {
+                if a == d { fail bad("$owner: source depends on driven joint ${m.nodes[d.to_u64()].name}") }
+            }
+        }
+    }
+    while bp.len() > 0 && fp.len() > 0 && bp[bp.len() - 1] == fp[fp.len() - 1] {
+        bp.truncate(bp.len() - 1)
+        fp.truncate(fp.len() - 1)
+    }
+    let rb = transform_turn(skin.inverse_rest[bi], "$owner: the skin's rest for $bone is broken")?
+    let rf = transform_turn(skin.inverse_rest[fi], "$owner: the skin's rest for $from is broken")?
+    (move bp, move fp, rb.mul(rf.conjugate()).normalize_or_identity())
+}
+
+/// The rotation of a transform's axes, which are the rest columns of an inverse bind matrix.
+fn transform_turn(t: math.Transform, what: str) -> math.Quat fails { Broken } {
+    let x = axis_of(t.x_axis, what)?
+    let y = axis_of(t.y_axis, what)?
+    let z = axis_of(t.z_axis, what)?
+    if x.dot(y).abs() > 0.001 || x.dot(z).abs() > 0.001 || y.dot(z).abs() > 0.001 { fail bad(what) }
+    quat_of(x, y, z)
+}
+
+fn axis_of(v: math.Vec3, what: str) -> math.Vec3 fails { Broken } {
+    let len = v.length()
+    if !(v.is_finite() && len > 0.000001) { fail bad(what) }
+    v.scale(1.0 / len)
+}
+
+/// The turn that takes the world's axes to these, which are at right angles.
+fn quat_of(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    let q = if x.x + y.y + z.z > 0.0 {
+        math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + x.x + y.y + z.z)
+    } else if x.x > y.y && x.x > z.z {
+        math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, y.x + x.y, z.x + x.z, y.z - z.y)
+    } else if y.y > z.z {
+        math.Quat.from_xyzw(y.x + x.y, 1.0 + y.y - x.x - z.z, z.y + y.z, z.x - x.z)
+    } else {
+        math.Quat.from_xyzw(z.x + x.z, z.y + y.z, 1.0 + z.z - x.x - y.y, x.y - y.x)
+    }
+    q.normalize_or_identity()
+}
+
+/// The rotation from the space above the common ancestor to a node, by local turns.
+fn path_turn(poses: [artery.world.Pose], path: [u32]) -> math.Quat {
+    let q = math.Quat.IDENTITY
+    for i in 0..path.len { q = poses[path[i].to_u64()].turn.mul(q) }
+    q.normalize_or_identity()
+}
+
+/// The shortest signed twist about the bone's Y axis, in radians.
+fn twist_of(q: math.Quat) -> f32 {
+    if q.w * q.w + q.y * q.y < 0.000000000001 { return 0.0 }
+    let turned = if q.w < 0.0 { q.neg() } else { q }
+    2.0 * turned.y.atan2(turned.w)
+}
+
+/// The posed shift and turn of one pose source at `along`, a direction in its rest frame.
+fn interpolate(knots: [Knot], along: math.Vec3) -> (math.Vec3, math.Quat) {
+    let sum: f32 = 0.0
+    let shift = math.Vec3.ZERO
+    let turn = math.Vec3.ZERO
+    for k in knots {
+        let squared = k.dir.distance_sq(along)
+        if squared <= std.f32.MIN_POSITIVE { return (k.shift, from_scaled_axis(k.turn)) }
+        let weight = 1.0 / squared
+        sum += weight
+        shift = shift.add(k.shift.scale(weight))
+        turn = turn.add(k.turn.scale(weight))
+    }
+    (shift.scale(1.0 / sum), from_scaled_axis(turn.scale(1.0 / sum)))
+}
+
+/// Applies all driven helper bones to their poses.
+fn drive_all(driven: [Driven], mut poses: [artery.world.Pose]) {
+    for d in driven {
+        let at = d.joint.to_u64()
+        let to = d.rest
+        let angle: f32 = 0.0
+        for t in d.twists {
+            let b = path_turn(poses, t.bone.view_of())
+            let f = path_turn(poses, t.from.view_of())
+            let q = t.rest.mul(f.conjugate()).mul(b).normalize_or_identity()
+            angle += t.share * twist_of(q)
+        }
+        for p in d.poses {
+            let b = path_turn(poses, p.bone.view_of())
+            let f = path_turn(poses, p.from.view_of())
+            let q = p.rest.mul(f.conjugate()).mul(b).normalize_or_identity()
+            let (shift, turn) = interpolate(p.knots.view_of(), q.mul_vec3(math.Vec3.Y))
+            to.at = to.at.add(d.rest.turn.mul_vec3(shift))
+            to.turn = to.turn.mul(turn)
+        }
+        to.turn = to.turn.mul(math.Quat.from_rotation_y(angle)).normalize_or_identity()
+        poses[at] = to
+    }
+}
