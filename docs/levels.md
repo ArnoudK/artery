@@ -117,6 +117,13 @@ A model posed by clips and a state machine, with morph weights and clothing mode
 | `start` | number | s | seconds into the motion at which it begins |
 | `morphs` | list of groups | | `name` of the morph and its `weight` |
 | `pieces` | list of file paths | | clothing models that ride the same skeleton |
+| `soft_stacks` | list of lists of shape names | `[]` | combine overlapping creator shapes softly |
+
+For a body with character extras, each model needs its matching `.shapes` file.
+The `morphs` list can name creator shapes too. For example, `"soft_stacks": [["Heavy", "Broad"]]`
+lets the two shapes move the same vertex. Where their sum is longer than either move,
+only half the excess counts. Each stack needs at least two nonblank names. A name can
+occur only once across all stacks. The same groups apply to the body and its pieces.
 
 A rig file is a JSON object with `parameters`, `clips` and `layers`; each may be left out, and is then empty. A field that is there with the wrong type, an unknown field or an unknown value is refused with the field's name; nothing falls back to a default when a value is wrong. Fields that may be left out and what then holds:
 
@@ -444,6 +451,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `start` | number 0.0 to 100000.0 s | `0.0` | Seconds into the motion at which it begins |
 | `morphs` | list of group { name weight } | `[]` | Morph weights by morph name |
 | `pieces` | list of path ending .glb, .gltf | `[]` | Clothing models that ride on the same skeleton |
+| `soft_stacks` | list of list of text | `[]` | Groups of creator shapes that add softly |
 
 ### collider — A shape that collides or senses, in the item's space (Play)
 

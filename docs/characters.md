@@ -42,7 +42,9 @@ and unknown weights are errors. Models without these rules keep the usual figure
 
 The same weight can drive joints, baked shapes and live morphs. Clips and rigs use the
 joined skeleton. Equal outfits with the same weights share a bake even when their clips
-differ. The level format has no field for the viewer's custom soft stacks.
+differ. Give the viewer’s stacks as `soft_stacks` in the level. While a slider moves,
+the old outfit keeps playing its clip with provisional vertices and joint positions.
+The full bake replaces it once coverage, normals and the GPU upload are ready.
 
 ## Node extras
 
