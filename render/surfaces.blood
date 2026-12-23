@@ -81,6 +81,7 @@ pub struct Draw {
 const WAYS: u64 = 7
 
 struct SurfaceOnGpu {
+    alive: bool
     spec: SurfaceSpec
     made: [Option<artery.gpu.Pipeline>; 7]
     /// A replacement whose shaders and pipelines the host is checking.
@@ -178,15 +179,41 @@ fn vertex_buffers(vs: [artery.gpu.VertexBuffer]) -> Vec<artery.gpu.VertexBuffer>
 
 /// Adds a surface. Its shaders are built at once, so do this while loading.
 pub fn Renderer.add_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, spec: SurfaceSpec) -> SurfaceId {
-    r.surfaces.push(SurfaceOnGpu {
+    let made = SurfaceOnGpu {
+        alive: true
         spec: SurfaceSpec {
             code: spec.code.clone(), layouts: layouts_of(spec.layouts), vertices: vertex_buffers(spec.vertices), see: spec.see, cull: spec.cull
             lit: spec.lit, blend: spec.blend, sinks: spec.sinks, shadow_bias: spec.shadow_bias, shadow_slope: spec.shadow_slope
         }
         made: [.None, .None, .None, .None, .None, .None, .None], trying: .None, why: ""
-    })
-    r.build_surface(mut gpu, r.surfaces.len() - 1)
-    SurfaceId { at: r.surfaces.len() - 1 }
+    }
+    let at: u64 = if r.free_surfaces.len() > 0 {
+        let n = r.free_surfaces.len() - 1
+        let i = r.free_surfaces[n]
+        r.free_surfaces.truncate(n)
+        r.surfaces[i] = made
+        i
+    } else {
+        r.surfaces.push(made)
+        r.surfaces.len() - 1
+    }
+    r.build_surface(mut gpu, at)
+    SurfaceId { at: at }
+}
+
+/// Lets a surface go at once. Nothing may draw with it afterwards.
+pub fn Renderer.free_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, id: SurfaceId) {
+    assert id.at < r.surfaces.len()
+    let i = id.at
+    if !r.surfaces[i].alive { return }
+    let trial = std.mem.take(mut r.surfaces[i].trying)
+    if trial is .Some(t) { drop_trial(mut gpu, t) }
+    for w in 0..WAYS {
+        if r.surfaces[i].made[w] is .Some(p) { gpu.free_pipeline(p) }
+        r.surfaces[i].made[w] = .None
+    }
+    r.surfaces[i].alive = false
+    r.free_surfaces.push(i)
 }
 
 /// Tries to replace the shader of a surface in place. The old one stays until the host has
@@ -257,13 +284,14 @@ pub fn Renderer.surface_error(r: Renderer, id: SurfaceId) -> str { r.surfaces[id
 pub fn Renderer.problems(r: Renderer) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..r.surfaces.len() {
-        if r.surfaces[i].why != "" { out.push("shader of surface $i: ${r.surfaces[i].why}") }
+        if r.surfaces[i].alive && r.surfaces[i].why != "" { out.push("shader of surface $i: ${r.surfaces[i].why}") }
     }
     out
 }
 
 /// Makes what most pictures need of a surface.
 fn Renderer.build_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, i: u64) {
+    if !r.surfaces[i].alive { return }
     let _ = r.pipeline_for(mut gpu, i, .Light)
     if r.surfaces[i].spec.see is .Through { return }
     let _ = r.pipeline_for(mut gpu, i, .Facts)
@@ -273,6 +301,7 @@ fn Renderer.build_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, i: u64) {
 /// Forgets the shaders of all surfaces, after a change to what they depend on, and makes them anew.
 fn Renderer.rebuild_surfaces(mut r: Renderer, mut gpu: artery.gpu.Stream) {
     for i in 0..r.surfaces.len() {
+        if !r.surfaces[i].alive { continue }
         if r.surfaces[i].trying is .Some(_) {
             let old = std.mem.take(mut r.surfaces[i].trying)
             if old is .Some(trial) { drop_trial(mut gpu, trial) }
@@ -313,6 +342,7 @@ fn Renderer.pipeline_spec(r: Renderer, spec: SurfaceSpec, way: Way, shader: arte
 }
 
 fn Renderer.pipeline_for(mut r: Renderer, mut gpu: artery.gpu.Stream, i: u64, way: Way) -> artery.gpu.Pipeline {
+    assert r.surfaces[i].alive
     let w = way_at(way)
     if r.surfaces[i].made[w] is .Some(p) { return p }
     let shader = gpu.shader(r.surfaces[i].spec.shader(way, r.quality.shadow_taps))

@@ -21,7 +21,7 @@ fn add_kind_item(mut s: Set, kind: str, id: u64) {
         let _ = s.kind_index.insert(kind.clone(), i)
         i
     }
-    if !s.kind_rows[at].1.contains(id) { s.kind_rows[at].1.push(id) }
+    s.kind_rows[at].1.push(id)
 }
 
 fn remove_kind_item(mut s: Set, kind: str, id: u64) {
@@ -47,10 +47,17 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
     let id = s.records[row].id
     if s.records[row].exposed {
         for p in old.parts { if new.find(p.kind) is .None { remove_kind_item(mut s, p.kind, id) } }
-        for p in new.parts { if old.find(p.kind) is .None { add_kind_item(mut s, p.kind.clone(), id) } }
+        for k in 0..new.parts.len() {
+            let kind = new.parts[k].kind
+            if old.find(kind) is .None {
+                let dup = false
+                for j in 0..k { if new.parts[j].kind == kind { dup = true } }
+                if !dup { add_kind_item(mut s, kind.clone(), id) }
+            }
+        }
     }
     if part_changed(old, new, "tags") {
-        let tags_part: Option<TagsPart> = read_part(new, "tags")
+        let tags_part: Option<TagsPart> = read_part_checked(mut s, id, new, "tags")
         let list: Vec<str> = []
         if tags_part is .Some(tp) {
             for t in tp.tags {
@@ -66,7 +73,7 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
     let sun_changed = part_changed(old, new, "sun")
 
     if shape_changed {
-        let shape: Option<ShapePart> = read_part(new, "shape")
+        let shape: Option<ShapePart> = read_part_checked(mut s, id, new, "shape")
         if shape is .Some(sp) {
             if sp.size[0] <= 0.0 || sp.size[1] <= 0.0 || sp.size[2] <= 0.0 {
                 s.add_fault(id, "shape", "needs a positive size")
@@ -86,14 +93,16 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
         }
     }
     if paint_changed {
-        let paint: Option<PaintPart> = read_part(new, "paint")
+        let paint: Option<PaintPart> = read_part_checked(mut s, id, new, "paint")
         s.records[row].paint_picture = .None
         s.records[row].paint_picture_done = false
+        row_drop(mut s.picture_rows, row)
         if paint is .Some(p) {
             s.records[row].paint_mat = .Some(paint_material(mut s, mut stage, mut out, p))
             if p.texture != "" {
                 let pa = ensure_picture(mut s, mut stage, mut out, p.texture.clone())
                 s.records[row].paint_picture = .Some(pa)
+                row_add(mut s.picture_rows, row)
             }
         } else { s.records[row].paint_mat = .None }
     }
@@ -102,13 +111,14 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
         refresh_prop(mut s, mut stage, mut out, row)
     }
     if model_changed {
+        s.figures_dirty = true
         despawn_lods(mut s, row, mut stage)
         s.records[row].has_model_box = false
         s.records[row].model_low = math.Vec3.ZERO
         s.records[row].model_high = math.Vec3.ZERO
         s.records[row].model_fit = math.Transform.IDENTITY
         if new.find("model") is .Some(_) {
-            let model: Option<ModelPart> = read_part(new, "model")
+            let model: Option<ModelPart> = read_part_checked(mut s, id, new, "model")
             if model is .Some(mp) {
                 if mp.file == "" {
                     s.records[row].marker = true
@@ -128,11 +138,12 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
     }
     let figure_changed = part_changed(old, new, "figure")
     if figure_changed {
+        s.figures_dirty = true
         despawn_figure(mut s, row, mut stage)
         s.records[row].has_model_box = false
         s.records[row].model_low = math.Vec3.ZERO
         s.records[row].model_high = math.Vec3.ZERO
-        let fp_opt: Option<FigurePart> = read_part(new, "figure")
+        let fp_opt: Option<FigurePart> = read_part_checked(mut s, id, new, "figure")
         if fp_opt is .Some(fp) {
             if fp.file == "" {
                 s.records[row].marker = true
@@ -149,7 +160,7 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
         refresh_prop(mut s, mut stage, mut out, row)
     }
     if lamp_changed {
-        let lamp: Option<LampPart> = read_part(new, "lamp")
+        let lamp: Option<LampPart> = read_part_checked(mut s, id, new, "lamp")
         if lamp is .Some(lp) {
             match lamp_of(lp) {
                 .Some(l) => stage.lamps.put(e, l)
@@ -158,7 +169,7 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
         } else { let _ = stage.lamps.remove(e) }
     }
     if sun_changed {
-        let sun: Option<SunPart> = read_part(new, "sun")
+        let sun: Option<SunPart> = read_part_checked(mut s, id, new, "sun")
         if sun is .Some(sp) {
             let dir = v3(sp.to_sun[0], sp.to_sun[1], sp.to_sun[2])
             if dir.length_sq() < 0.000001 { s.add_fault(id, "sun", "needs a direction") }
@@ -166,16 +177,16 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
         } else if s.sun_item is .Some(sid) && sid == id {
             s.sun = .None; s.sun_item = .None
         }
-        apply_environment(s, mut stage)
+        s.env_dirty = true
     }
     let env_changed = part_changed(old, new, "surroundings")
     if env_changed {
-        let env: Option<SurroundingsPart> = read_part(new, "surroundings")
+        let env: Option<SurroundingsPart> = read_part_checked(mut s, id, new, "surroundings")
         if env is .Some(ep) {
             let hour = ep.hour; let day = ep.day
             s.env = .Some(EnvState { item: id, part: ep, hour: hour, day: day })
         } else if s.env is .Some(e) && e.item == id { s.env = .None }
-        apply_environment(s, mut stage)
+        s.env_dirty = true
     }
     let cam_changed = part_changed(old, new, "camera") || part_changed(old, new, "follow")
     if cam_changed {
@@ -280,13 +291,14 @@ fn resolve_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.ap
     refresh_model_state(mut s, stage)
     reload_models(mut s, mut stage, mut out)
     let ids = std.mem.take(mut s.pending)
+    if ids.len() == 0 { return }
     let waiting: Vec<u64> = []
     for id in ids {
         let .Some(at) = s.by_item.lookup(id) else { continue }
         let row = at
         let item = s.records[row].item.clone()
         if item.find("model") is .None { continue }
-        let model: Option<ModelPart> = read_part(item, "model")
+        let model: Option<ModelPart> = read_part_checked(mut s, id, item, "model")
         let .Some(mp) = model else { continue }
         if mp.file == "" { continue }
         let lods_wanted = model_lods_of(mp)
@@ -341,6 +353,7 @@ fn resolve_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.ap
             s.records[row].model_lods = move lods
             s.records[row].marker = false
             s.records[row].model_draw_distance = mp.draw_distance
+            row_add(mut s.lod_rows, row)
         }
         refresh_bounds(mut s, row)
         refresh_prop(mut s, mut stage, mut out, row)

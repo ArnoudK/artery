@@ -1,0 +1,230 @@
+/// Asking for the files items need, and keeping each item's faults.
+namespace artery.play
+
+fn fault_owner(s: Set, item: u64) -> u64 {
+    if s.by_item.lookup(item) is .Some(at) {
+        let r = s.records[at]
+        if !r.exposed { return r.owner }
+    }
+    item
+}
+
+fn faults_equal(a: artery.level.Fault, b: artery.level.Fault) -> bool {
+    a.item == b.item && a.part == b.part && a.why == b.why
+}
+
+fn Set.add_fault(mut s: Set, item: u64, part: str, why: str) {
+    let id = fault_owner(s, item)
+    let old = s.faults_of.remove(id)
+    let list: Vec<artery.level.Fault> = old ?? Vec.new<artery.level.Fault>()
+    for f in list {
+        if f.item == id && f.part == part && f.why == why {
+            let _ = s.faults_of.insert(id, list)
+            return
+        }
+    }
+    list.push(artery.level.Fault { item: id, part: part.clone(), why: why.clone() })
+    let _ = s.faults_of.insert(id, move list)
+    s.faults.push(artery.level.Fault { item: id, part: part.clone(), why: why.clone() })
+}
+
+fn Set.put_faults(mut s: Set, item: u64, move list: Vec<artery.level.Fault>) {
+    let id = fault_owner(s, item)
+    let had = s.faults_of.remove(id) is .Some(_)
+    if !had && list.len() == 0 { return }
+    if had {
+        let kept: Vec<artery.level.Fault> = []
+        for f in s.faults { if f.item != id { kept.push(f.clone()) } }
+        s.faults = move kept
+    }
+    let clean: Vec<artery.level.Fault> = []
+    for f in list {
+        let dup = false
+        for k in clean { if faults_equal(k, f) { dup = true } }
+        if !dup {
+            clean.push(artery.level.Fault { item: id, part: f.part.clone(), why: f.why.clone() })
+            s.faults.push(artery.level.Fault { item: id, part: f.part.clone(), why: f.why.clone() })
+        }
+    }
+    if clean.len() > 0 { let _ = s.faults_of.insert(id, move clean) }
+}
+
+fn Set.forget_faults(mut s: Set, item: u64) {
+    let id = fault_owner(s, item)
+    if s.faults_of.remove(id) is .None { return }
+    let kept: Vec<artery.level.Fault> = []
+    for f in s.faults { if f.item != id { kept.push(f.clone()) } }
+    s.faults = move kept
+}
+
+fn read_part_or<T: std.Json>(mut out: Vec<artery.level.Fault>, item_id: u64, x: artery.level.Item, kind: str) -> Option<T> {
+    let .Some(k) = x.find(kind) else { return .None }
+    try { .Some(x.parts[k].read<T>()?) } catch {
+        artery.level.Bad { why } => {
+            out.push(artery.level.Fault { item: item_id, part: kind.clone(), why: why.clone() })
+            .None
+        }
+    }
+}
+
+fn add_local(mut out: Vec<artery.level.Fault>, item: u64, part: str, why: str) {
+    out.push(artery.level.Fault { item: item, part: part.clone(), why: why.clone() })
+}
+
+fn want_item(mut s: Set, l: artery.level.Level, kinds: artery.level.Kinds, id: u64, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let .Some(row) = l.row(id) else { s.forget_faults(id); return }
+    let x = l.items()[row].clone()
+    let faults = item_faults(l, kinds, x)
+    let model_paths: Vec<str> = []
+    let figure_paths: Vec<str> = []
+    let rig_paths: Vec<str> = []
+    let picture_paths: Vec<str> = []
+    let sound_files: Vec<str> = []
+    let level_files: Vec<str> = []
+    for p in x.parts {
+        match p.kind {
+            "shape" => { let _: Option<ShapePart> = read_part_or(mut faults, id, x, "shape") }
+            "paint" => {
+                let pp: Option<PaintPart> = read_part_or(mut faults, id, x, "paint")
+                if pp is .Some(pt) && pt.texture != "" { picture_paths.push(pt.texture.clone()); let _ = ensure_picture(mut s, mut stage, mut out, pt.texture) }
+            }
+            "model" => {
+                let mp: Option<ModelPart> = read_part_or(mut faults, id, x, "model")
+                if mp is .Some(m) {
+                    if m.file == "" { add_local(mut faults, id, "model", "no model chosen") }
+                    else {
+                        for path in model_part_paths(m) {
+                            model_paths.push(path.clone())
+                            let _ = ensure_model(mut s, mut stage, mut out, path)
+                        }
+                    }
+                }
+            }
+            "figure" => {
+                let fp: Option<FigurePart> = read_part_or(mut faults, id, x, "figure")
+                if fp is .Some(f) {
+                    if f.file == "" { add_local(mut faults, id, "figure", "no model chosen") }
+                    else {
+                        figure_paths.push(f.file.clone())
+                        let _ = ensure_model(mut s, mut stage, mut out, f.file)
+                        for piece in f.pieces {
+                            figure_paths.push(piece.clone())
+                            let _ = ensure_model(mut s, mut stage, mut out, piece)
+                        }
+                    }
+                    if f.rig is .Some(r) {
+                        rig_paths.push(r.clone())
+                        let _ = ensure_text(mut s, mut stage, mut out, r)
+                    }
+                }
+            }
+            "level" => {
+                let lp: Option<LevelPart> = read_part_or(mut faults, id, x, "level")
+                if lp is .Some(lv) {
+                    if lv.file == "" { add_local(mut faults, id, "level", "no level chosen") }
+                    else { level_files.push(lv.file.clone()); let _ = ensure_text(mut s, mut stage, mut out, lv.file) }
+                }
+            }
+            "sound" => {
+                let sp: Option<SoundPart> = read_part_or(mut faults, id, x, "sound")
+                if sp is .Some(sd) {
+                    if sd.file == "" { add_local(mut faults, id, "sound", "no sound chosen") }
+                    else {
+                        sound_files.push(sd.file.clone())
+                        let _ = ensure_sound(mut s, mut stage, mut out, sd.file)
+                    }
+                }
+            }
+            "lamp" => { let _: Option<LampPart> = read_part_or(mut faults, id, x, "lamp") }
+            "sun" => { let _: Option<SunPart> = read_part_or(mut faults, id, x, "sun") }
+            "collider" => { let _: Option<ColliderPart> = read_part_or(mut faults, id, x, "collider") }
+            "body" => { let _: Option<BodyPart> = read_part_or(mut faults, id, x, "body") }
+            "surroundings" => { let _: Option<SurroundingsPart> = read_part_or(mut faults, id, x, "surroundings") }
+            "camera" => { let _: Option<CameraPart> = read_part_or(mut faults, id, x, "camera") }
+            "follow" => { let _: Option<FollowPart> = read_part_or(mut faults, id, x, "follow") }
+            "walker" => { let _: Option<WalkerPart> = read_part_or(mut faults, id, x, "walker") }
+            "path_walker" => { let _: Option<PathWalkerPart> = read_part_or(mut faults, id, x, "path_walker") }
+            "tags" => { let _: Option<TagsPart> = read_part_or(mut faults, id, x, "tags") }
+            "terrain" => { let _: Option<TerrainPart> = read_part_or(mut faults, id, x, "terrain") }
+            "plants" => { let _: Option<PlantsPart> = read_part_or(mut faults, id, x, "plants") }
+            "water" => { let _: Option<WaterPart> = read_part_or(mut faults, id, x, "water") }
+            "effect" => { let _: Option<EffectPart> = read_part_or(mut faults, id, x, "effect") }
+            "springs" => { let _: Option<SpringsPart> = read_part_or(mut faults, id, x, "springs") }
+            _ => {}
+        }
+    }
+    for path in model_paths {
+        if s.models.lookup_str(path) is .Some(mi) {
+            if s.model_assets[mi].state == 2 { add_local(mut faults, id, "model", "$path: ${s.model_assets[mi].why}") }
+        }
+    }
+    for path in figure_paths {
+        if s.models.lookup_str(path) is .Some(mi) {
+            if s.model_assets[mi].state == 2 { add_local(mut faults, id, "figure", "$path: ${s.model_assets[mi].why}") }
+        }
+    }
+    for path in rig_paths {
+        if s.texts.lookup_str(path) is .Some(ti) {
+            if s.text_assets[ti].state == 2 { add_local(mut faults, id, "figure", "$path: ${s.text_assets[ti].why}") }
+        }
+    }
+    for path in picture_paths {
+        if s.pictures.lookup_str(path) is .Some(pi) {
+            if s.picture_assets[pi].state == 2 { add_local(mut faults, id, "paint", "$path: ${s.picture_assets[pi].why}") }
+        }
+    }
+    for path in sound_files {
+        if s.sound_files.lookup_str(path) is .Some(si) {
+            match stage.assets.file_state(s.sound_assets[si].asset) {
+                .Failed { why } => add_local(mut faults, id, "sound", "$path: $why")
+                _ => {}
+            }
+        }
+    }
+    for path in level_files {
+        if s.texts.lookup_str(path) is .Some(ti) {
+            if s.text_assets[ti].state == 2 { add_local(mut faults, id, "level", "$path: ${s.text_assets[ti].why}") }
+        }
+    }
+    s.put_faults(id, move faults)
+}
+
+/// Asks for the files that these items need. `ready` says when all have come, `problems` what is
+/// wrong, by item. Give no ids for all items.
+pub fn Set.want(mut s: Set, l: artery.level.Level, kinds: artery.level.Kinds, ids: [u64], mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if s.kinds is .None { s.kinds = .Some(kinds.clone()) } else if (s.kinds ?? kinds).list.len() != kinds.list.len() { s.kinds = .Some(kinds.clone()) }
+    refresh_model_state(mut s, stage)
+    refresh_text_state(mut s, stage)
+    refresh_picture_state(mut s, stage)
+    if ids.len() == 0 {
+        for x in l.items() { want_item(mut s, l, kinds, x.id, mut stage, mut out) }
+    } else {
+        for id in ids { want_item(mut s, l, kinds, id, mut stage, mut out) }
+    }
+}
+
+/// Whether every file asked for has arrived or failed.
+pub fn Set.ready(s: Set, stage: artery.engine.Stage) -> bool {
+    for a in s.model_assets {
+        match stage.assets.model_state(a.asset) {
+            .Waiting => { return false }
+            _ => {}
+        }
+    }
+    if !texts_ready(s, stage) { return false }
+    for a in s.sound_assets {
+        match stage.assets.file_state(a.asset) {
+            .Waiting => { return false }
+            _ => {}
+        }
+    }
+    for a in s.picture_assets {
+        match stage.assets.picture_state(a.asset) {
+            .Waiting => { return false }
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn Set.problems(s: Set) -> [artery.level.Fault] { s.faults }

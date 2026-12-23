@@ -103,11 +103,13 @@ A model posed by clips and a state machine, with morph weights and clothing mode
 | `morphs` | list of groups | | `name` of the morph and its `weight` |
 | `pieces` | list of file paths | | clothing models that ride the same skeleton |
 
-A rig file is JSON with `parameters`, `clips` and `layers`:
+A rig file is a JSON object with `parameters`, `clips` and `layers`; each may be left out, and is then empty. A field that is there with the wrong type, an unknown field or an unknown value is refused with the field's name; nothing falls back to a default when a value is wrong. Fields that may be left out and what then holds:
 
-- `parameters` are `{"name": "speed", "start": 0, "ease": 0.15}`. A game sets them with `Stage.set` after finding them on the rig.
-- `clips` are `{"name": "Walk", "loops": true, "tolerance": 0.002, "marks": [{"name": "left", "at": 0.3, "beat": true}], "root": {"joint": "hips", "even": true, "turns": true}}`; `root` is `null` for a clip that stays in place.
-- `layers` are `{"name": "all", "states": { ... }, "mask": [{"joint": "spine", "weight": 1, "soft": 0}], "adds": false, "weight": null}`. A state machine has `first`, `states` and `changes`. Each state has `name`, `speed`, `speed_by` and `plays`: `null`, a clip name, `{"clip": "Walk"}`, `{"space": {"x": "speed", "y": null, "together": "beats"|"share", "points": [{"clip": "Survey", "x": 0}, {"clip": "Walk", "x": 1.4}]}}`, or `{"machine": {...}}`. Each change has `from`, `to`, `when` (`{"parameter": "speed", "is": "above"|"below"|"on"|"off"|"fired", "value": 0.5}`), `after`, `at`, `how` (`{"smooth": 0.3}` or `{"fade": 0.3}`), `start` (`"beginning"`, `"in_step"` or `{"at": 0.5}`), `priority`, `interrupt` (`always`, `by_higher`, `never`) and `again`.
+- `parameters`: each is `{"name": "speed", "start": 0, "ease": 0.15}`. `name` is required; `start` may be left out (0) and `ease` (0, not below 0), the seconds a change takes to blend. A game sets them with `Stage.set` after finding them on the rig.
+- `clips`: each is `{"name": "Walk", "loops": true, "tolerance": 0.002, "marks": [{"name": "left", "at": 0.3, "beat": true}], "root": {"joint": "hips", "even": true, "turns": true}}`. `name` is required; `loops` may be left out (`false`), `tolerance` (0.002, not below 0), `marks` (empty) and `root` (`null`, a clip that stays in place). In a root, `joint` is required and `even` and `turns` may be left out (`true`). A mark needs `name`; `at` may be left out (0) and `beat` (`false`).
+- `layers`: each is `{"name": "all", "states": { ... }, "mask": [{"joint": "spine", "weight": 1, "soft": 0}], "adds": false, "weight": null}`. `name` and `states` are required; `mask` may be left out (empty), `adds` (`false`) and `weight` (`null`, all of the layer). In a mask entry `joint` is required; `weight` may be left out (1) and `soft` (0, a whole number from 0 to 4294967295).
+- A state machine has `first` and `states`, required, and `changes`, which may be left out (empty). Each state needs `name`; `speed` may be left out (1), `speed_by` (`null`), and `plays` (`null`, which lets lower layers through): `null`, a clip name, `{"clip": "Walk"}`, `{"space": {"x": "speed", "y": null, "together": "beats"|"share", "points": [{"clip": "Survey", "x": 0}, {"clip": "Walk", "x": 1.4}]}}`, or `{"machine": {...}}`. In a space, `x` and `points` are required; `y` may be left out (`null`), `together` (`"beats"`), and a point's `y` (`0`); a point needs `clip` and `x`.
+- Each change needs `to`; `from` may be left out (`null`, from any state), `when` (empty), `after` (0), `at` (`null`), `how` (`{"smooth": 0.3}`), `start` (`"beginning"`), `priority` (0, a whole number), `interrupt` (`always`) and `again` (`false`). A condition needs `parameter` and `is` (`above`, `below`, `on`, `off` or `fired`); `value` may be left out (0). `how` is an object with exactly one of `smooth` or `fade` and a number of seconds not below 0; `start` is `"beginning"`, `"in_step"` or `{"at": 0.5}`.
 
 ## collider
 
@@ -303,7 +305,7 @@ Each change has `item` (the 16-digit id of an item in the nested level), `part` 
 
 ## Large levels
 
-`Set.follow` given the few ids an edit touched touches only those items; moving one item among 10,000 costs about 16 microseconds here and loads nothing again. A child follows its parent's move. `OnLevel` takes in at most 256 items a step (`LOAD_CHUNK`), so 10,000 items open over 40 steps, and files and GPU work are bounded by counts (`Stage.work` and `Figures.load`), not time. Changing a part changes only that part's meshes, bodies, lights or LODs.
+`Set.follow` given the few ids an edit touched touches only those items; moving one item among 10,000 costs about 1.4 microseconds here, a picture of 10,000 plain items about 62 nanoseconds, and changing one paint value with `want` and `follow` together about 100 microseconds (about 35 when that paint was made before). Removing 5,000 items at once costs about 4 milliseconds, sweeping the stage once. A child follows its parent's move. `OnLevel` takes in at most 256 items a step (`LOAD_CHUNK`), so 10,000 items open over 40 steps, and files and GPU work are bounded by counts (`Stage.work` and `Figures.load`), not time. Changing a part changes only that part's meshes, bodies, lights or LODs; faults are kept by item and only the named items are checked. Figures, water and terrain of removed or changed parts free their GPU resources.
 
 ## Files
 
@@ -312,7 +314,7 @@ Each change has `item` (the 16-digit id of an item in the nested level), `part` 
 - **Pictures** are PNG, JPEG or WebP files decoded to RGBA8 sRGB, as `artery.assets` reads them. A paint's `texture` repeats once a metre over a shape; it multiplies the surface's light and its alpha is the surface alpha.
 - **Sounds** are WAV, FLAC, Ogg Vorbis, MP3 or QOA files, read as they play; `sound` makes a voice on the matching channel bus.
 - **Terrain files** are the compact `.ground` tiles of `artery.terrain.Files`: `folder/<level>/<x>_<z>.ground`, beginning with `AGT1` and followed by zlib-compressed heights (272 by 272 samples with a 7 sample border, quantised to 0.03125 m from -512 m and stored as 16-bit differences from a neighbour predictor), one hole bit per sample, then eight bytes per sample for layers 1 to 7 and wetness. `artery.terrain.Tile.write` writes them.
-- **Rig files** are UTF-8 JSON for `figure.rig`, described under `figure`.
+- **Rig files** are UTF-8 JSON for `figure.rig`, described under `figure`. Optional fields and what they hold when left out are listed there; a field that is present with a wrong value fails with its name.
 
 ## From game2
 
@@ -529,7 +531,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `spacing` | number 0.05 to 100.0 m | `1.0` | Metres between ground samples at the finest level |
 | `levels` | whole 0 to 12 | `4` | Levels of tiles from the finest to the one covering the world |
 | `seed` | whole 0 to 4294967295 | `7` | Seed of a made-up country |
-| `nodes` | number 32.0 to 4096.0 nodes | `128.0` | Grid nodes of the country's first stage, a power of two |
+| `nodes` | whole 32 to 4096 | `128` | Grid nodes of the country's first stage, a power of two |
 | `peaks` | number 0.0 to 10000.0 m | `640.0` | Metres of the highest mountains of a country |
 | `land` | number 0.0 to 1.0 | `0.8` | Share of a country that is land |
 | `steepest` | number 0.0 to 5.0 | `0.85` | Steepest loose ground a country stands |
