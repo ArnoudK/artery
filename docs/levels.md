@@ -141,6 +141,21 @@ Makes the item and its colliders one physics body. `motion` is `fixed`, `carried
 | `velocity` | 3 numbers | m/s | initial speed |
 | `spin` | 3 numbers | rad/s | initial turn about world axes |
 
+## walker
+
+An upright capsule that walks, climbs steps, stays on slopes and pushes moving bodies. A game sets its wish, jump and crouch; without a game it stands where the item is.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `radius` | number | m | radius of the capsule |
+| `standing`, `crouched` | number | m | heights standing and crouched |
+| `stair` | number | m | tallest ledge walked up without jumping |
+| `snap` | number | m | how far down it sticks to the ground |
+| `max_slope` | 0 to 89 | deg | steepest slope it can stand on |
+| `push` | number | N | force it can push a moving body with |
+| `layers` | 32-bit mask | | layers it walks through |
+| `water` | 32-bit mask | | sensor layers that count as water |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.
