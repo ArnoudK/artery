@@ -1,0 +1,86 @@
+/// Plays a program without a window, step by step, with no clock but its own.
+namespace artery.desktop
+
+fn shot<P: artery.app.Program>(o: Options, move replay: Option<Recording>) -> u8 needs { Player, std.sys.Fs, std.sys.Stdio } {
+    if Screen.open(o.width, o.height, 0) == 0 { return failed() }
+    defer Screen.close()
+    let (input, out, width, height) = (artery.app.Input.new(), artery.app.Output.new(), o.width, o.height)
+    let host = if replay is .Some(r) { artery.app.Host.read(r.words[2], r.words[3]) } else { artery.app.Host.read(Screen.features(), SOUND_RATE) }
+    let program: P = artery.app.Program.start<P>(host, mut out)
+    let (heard, due): (Vec<f32>, f64) = ([], 0.0)
+    // What requests brought, for the next frame or for when the recording has it.
+    let (events, arrived): (Vec<u32>, Map<u32, Vec<u32>>) = ([], Map.new())
+    let (frame, last): (u64, u64) = (0, (o.seconds ?? if replay is .Some(_) { std.u32.MAX.to_u64() } else { 1 }) * 60)
+    while frame <= last {
+        if replay is .Some(mut r) {
+            let .Some(recorded) = r.next() else { break }
+            events = move recorded
+            if put_files(mut events, arrived) is .Some(id) { return complain("the recording has file $id, which the program did not ask for") }
+        } else {
+            // The first frame shows the start, before any time has passed.
+            put(mut events, artery.app.EVENT_FRAME, [width, height, (if frame == 0 { 0.0f32 } else { 1.0f32 / 60.0 }).to_bits(), 1.0f32.to_bits()])
+        }
+        input.read(events)
+        events.clear()
+        width = input.width
+        height = input.height
+        program.frame(input, mut out)
+        if Screen.play(out.gpu.making, out.gpu.drawing, out.gpu.freeing, width, height) == 0 { return failed() }
+        if o.sound != "" {
+            due += input.seconds.to_f64() * SOUND_RATE.to_f64()
+            let samples: Vec<f32> = Vec.filled(due.to_u64() * 2, 0.0)
+            due -= due.floor()
+            program.sound(mut samples)
+            for s in samples { heard.push(s) }
+        }
+        let quit = false
+        for (kind, w) in asked(out.ask.words) {
+            if kind == artery.app.ASK_READ {
+                let file = arrival(w[0], read_file("${o.assets}/${text_at(w[1..w.len()])}"))
+                if replay is .Some(_) { arrived.insert(w[0], move file) } else { for word in file { events.push(word) } }
+            }
+            if kind == artery.app.ASK_RECALL && replay is .None { for word in arrival(w[0], .None) { events.push(word) } }
+            if kind == artery.app.ASK_QUIT { quit = true }
+        }
+        out.begin()
+        if quit { break }
+        frame += 1
+    }
+    if o.sound != "" && !write_file(o.sound, wav(heard)) { return complain("${o.sound} could not be written") }
+    let texels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 0)
+    if Screen.read(mut texels) == 0 { return failed() }
+    let png = try { image.png.encode(image.Image { w: width, h: height, pixels: texels })? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { return complain("a picture of $width by $height cannot be saved as PNG") }
+    }
+    if write_file(o.shot, png) { 0 } else { complain("${o.shot} could not be written") }
+}
+
+/// Requests one by one: the kind and the words.
+fn asked(words: [u32]) -> Vec<(u32, Vec<u32>)> {
+    let (out, at): (Vec<(u32, Vec<u32>)>, u64) = ([], 0)
+    while at < words.len {
+        let end = at + 2 + words[at + 1].to_u64()
+        out.push((words[at], words[at + 2..end].to_vec()))
+        at = end
+    }
+    out
+}
+
+fn write_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Samples as a WAV file of floats, left and right in turn.
+fn wav(samples: [f32]) -> Vec<u8> {
+    let (out, size): (Vec<u8>, u32) = (b"RIFF", (samples.len * 4).to_u32())
+    out.push_u32_le(50 + size)
+    for b in b"WAVEfmt " { out.push(b) }
+    for w in [18, 2 << 16 | 3, SOUND_RATE, SOUND_RATE * 8, 32 << 16 | 8] { out.push_u32_le(w) }
+    for b in b"\0\0fact" { out.push(b) }
+    for w in [4, size / 8, 0x61746164, size] { out.push_u32_le(w) }
+    for s in samples { out.push_u32_le(s.to_bits()) }
+    out
+}

@@ -1,0 +1,332 @@
+/// A window of a Wayland compositor.
+namespace artery.desktop
+
+struct Wayland {
+    /// The names of the messages in `WAYLAND`, by their places, such as `wl_pointer.enter`.
+    names: Vec<str>
+    /// What the compositor offers: the interface, its number in the registry and its version.
+    offers: Vec<(str, u32, u32)>
+    /// The size without the frame, in units, and the pixels for each.
+    width: u32
+    height: u32
+    scale: f32 = 1.0
+    /// The size to go back to from a filled screen.
+    free: (u32, u32)
+    /// Pictures a second, or 0 when the compositor has not told.
+    refresh: f32 = 0.0
+    closed: bool = false
+    /// Whether nobody can see the window.
+    hidden: bool = false
+    /// Whether the compositor wants the next picture.
+    ready: bool = true
+    configured: bool = false
+    asked_size: (u32, u32) = (0, 0)
+    fullscreen: bool = false
+    keyboard: Keyboard = Keyboard {}
+    frame: Frame
+    outputs: Vec<(u32, f32, f32)>
+    /// The clipboard: what this program put there, what to give to whom, and what is coming in.
+    copied: Vec<u8>
+    giving: Vec<(i32, Vec<u8>, u64)>
+    taking: i32 = -1
+    taken: Vec<u8>
+    /// The kinds of what others put there, for each offer.
+    kinds: Vec<(u32, str)>
+    cursor: artery.app.Cursor = .Arrow
+    /// Whether the program wants the pointer held, and whether it is.
+    capture: bool = false
+    held: bool = false
+    serial: u32 = 0
+    pointer_serial: u32 = 0
+    over: u32 = 0
+    at: math.Vec2 = math.Vec2.ZERO
+    /// How far the wheel turned in this event: smoothly, and in notches where it has them.
+    wheel: math.Vec2 = math.Vec2.ZERO
+    notches: math.Vec2 = math.Vec2.ZERO
+    fingers: Vec<(u32, math.Vec2)>
+    /// What the input method will show and has made, until it says that it is done.
+    composing: (str, u32, u32)
+    committed: str
+    /// Where typing goes, in units, and whether the input method listens to this window.
+    typing_at: [u32; 4] = [0, 0, 0, 0]
+    method_here: bool = false
+    group: u32 = 0
+    /// Objects, 0 while there are none.
+    compositor: u32 = 0
+    shm: u32 = 0
+    seat: u32 = 0
+    surface: u32 = 0
+    shell_surface: u32 = 0
+    toplevel: u32 = 0
+    viewport: u32 = 0
+    decoration: u32 = 0
+    pointer: u32 = 0
+    keys: u32 = 0
+    touch: u32 = 0
+    waiting: u32 = 0
+    locked: u32 = 0
+    relative: u32 = 0
+    shapes: u32 = 0
+    cursor_surface: u32 = 0
+    device: u32 = 0
+    source: u32 = 0
+    offer: u32 = 0
+    method: u32 = 0
+    awake: u32 = 0
+}
+
+const REGISTRY: u32 = 2
+
+fn call(object: u32, name: str, words: [u32]) needs { Native } { let _ = Native.wayland_call(object, name, words, "", "") }
+fn say(object: u32, name: str, words: [u32], text: [u8]) needs { Native } { let _ = Native.wayland_call(object, name, words, text, "") }
+fn make(object: u32, name: str, words: [u32], made: str) -> u32 needs { Native } { Native.wayland_call(object, name, words, "", made) }
+
+/// A number in 256ths.
+fn fixed(word: u32) -> f32 { word.to_i32().to_f32() / 256.0 }
+/// Text at the start of an event's words.
+fn text_at(w: [u32]) -> str { std.text.from_utf8_lossy(artery.app.unpack_bytes(w[1..w.len], w[0].to_u64())) }
+
+/// The names of the messages in a table such as `WAYLAND`.
+fn message_names(table: str) -> Vec<str> {
+    let (names, interface): (Vec<str>, str) = ([], "")
+    for line in table.lines() {
+        let name = line.split(" ")[0]
+        if name.starts_with("<") || name.starts_with(">") {
+            names.push("$interface.${name.replace("<", "").replace(">", "").replace("!", "")}")
+        } else {
+            interface = name
+        }
+    }
+    names
+}
+
+/// The newest version of an interface in `WAYLAND`.
+fn newest(interface: str) -> u32 {
+    for line in WAYLAND.lines() {
+        let parts = line.split(" ")
+        if parts[0] == interface { return (std.num.parse_u64(parts[1]) ?? 1).to_u32() }
+    }
+    1
+}
+
+/// Takes one of what the compositor offers, or answers 0.
+fn Wayland.bind(w: Wayland, interface: str) -> u32 needs { Native } {
+    for (name, number, version) in w.offers {
+        if name == interface { return Native.wayland_call(REGISTRY, "bind", [number, std.num.min(version, newest(interface))], interface, interface) }
+    }
+    0
+}
+
+/// Opens a window, or answers nothing where there is no Wayland.
+fn Wayland.open(title: str, id: str, width: u32, height: u32) -> Option<Wayland> needs { Native, std.sys.Clock } {
+    if Native.wayland_open(WAYLAND) == 0 { return .None }
+    let w = Wayland {
+        names: message_names(WAYLAND), offers: [], width: width, height: height, free: (width, height), outputs: [], copied: [], giving: [], taken: [],
+        kinds: [], fingers: [], composing: ("", 0, 0), committed: "", frame: Frame {}
+    }
+    let events: Vec<u32> = []
+    if Native.wayland_settle() == 0 { return .None }
+    w.take(mut events)
+    w.compositor = w.bind("wl_compositor")
+    w.shm = w.bind("wl_shm")
+    let shell = w.bind("xdg_wm_base")
+    if w.compositor == 0 || w.shm == 0 || shell == 0 { return .None }
+    w.seat = w.bind("wl_seat")
+    w.surface = make(w.compositor, "create_surface", [], "wl_surface")
+    w.shell_surface = make(shell, "get_xdg_surface", [w.surface], "xdg_surface")
+    w.toplevel = make(w.shell_surface, "get_toplevel", [], "xdg_toplevel")
+    say(w.toplevel, "set_title", [], title)
+    say(w.toplevel, "set_app_id", [], id)
+    let viewporter = w.bind("wp_viewporter")
+    if viewporter != 0 { w.viewport = make(viewporter, "get_viewport", [w.surface], "wp_viewport") }
+    let scales = w.bind("wp_fractional_scale_manager_v1")
+    if scales != 0 && w.viewport != 0 { let _ = make(scales, "get_fractional_scale", [w.surface], "wp_fractional_scale_v1") }
+    let decorations = w.bind("zxdg_decoration_manager_v1")
+    if decorations != 0 {
+        w.decoration = make(decorations, "get_toplevel_decoration", [w.toplevel], "zxdg_toplevel_decoration_v1")
+        call(w.decoration, "set_mode", [2])
+    } else {
+        w.frame.wanted = true
+    }
+    if w.seat != 0 {
+        let devices = w.bind("wl_data_device_manager")
+        if devices != 0 { w.device = make(devices, "get_data_device", [w.seat], "wl_data_device") }
+        let methods = w.bind("zwp_text_input_manager_v3")
+        if methods != 0 { w.method = make(methods, "get_text_input", [w.seat], "zwp_text_input_v3") }
+    }
+    call(w.surface, "commit", [])
+    for _ in 0..4 {
+        if Native.wayland_settle() == 0 { return .None }
+        w.take(mut events)
+        if w.configured { break }
+    }
+    Native.wayland_show(w.surface)
+    .Some(w)
+}
+
+/// The size of the picture in pixels.
+fn Wayland.pixels(w: Wayland) -> (u32, u32) { (pixels_of(w.width, w.scale), pixels_of(w.height, w.scale)) }
+fn pixels_of(units: u32, scale: f32) -> u32 { std.num.max(1, (units.to_f32() * scale + 0.5).to_u32()) }
+
+/// Waits so long for something to happen, or less.
+fn Wayland.wait(mut w: Wayland, microseconds: u32) needs { Native } {
+    if Native.wayland_wait(microseconds) == 0 { w.closed = true }
+}
+
+/// Adds what happened to `events`.
+fn Wayland.take(mut w: Wayland, mut events: Vec<u32>) needs { Native, std.sys.Clock } {
+    let words: Vec<u32> = Vec.filled(4096, 0)
+    let now = std.sys.Clock.now()
+    loop {
+        let n = Native.wayland_events(mut words).to_u64()
+        if n == 0 { break }
+        let at: u64 = 0
+        while at < n {
+            let end = at + 3 + words[at + 2].to_u64()
+            let name = w.names[words[at].to_u64()].clone()
+            w.event(name, words[at + 1], words.view_of()[at + 3..end], now, mut events)
+            at = end
+        }
+    }
+    w.keyboard.tick(now, mut events)
+    w.give()
+    w.receive(mut events)
+}
+
+fn Wayland.event(mut w: Wayland, name: str, object: u32, e: [u32], now: u64, mut events: Vec<u32>) needs { Native } {
+    match name {
+        "wl_registry.global" => {
+            let words = 1 + (e[1].to_u64() + 3) / 4
+            let (what, version) = (text_at(e[1..1 + words]), e[1 + words])
+            if what == "wl_output" { w.outputs.push((Native.wayland_call(REGISTRY, "bind", [e[0], std.num.min(version, 4)], what, what), 1.0, 0.0)) }
+            w.offers.push((what, e[0], version))
+        }
+        "wl_callback.done" => {
+            if object == w.waiting {
+                w.waiting = 0
+                w.ready = true
+            }
+        }
+        "xdg_wm_base.ping" => { call(object, "pong", [e[0]]) }
+        "wl_seat.capabilities" => { w.devices(e[0]) }
+        "wl_output.mode" => { if e[0] & 1 != 0 { for o in mut w.outputs { if o.0 == object { o.2 = e[3].to_f32() / 1000.0 } } } }
+        "wl_output.scale" => { for o in mut w.outputs { if o.0 == object { o.1 = e[0].to_f32() } } }
+        "wl_surface.enter" => {
+            if object == w.surface {
+                for o in w.outputs {
+                    if o.0 != e[0] { continue }
+                    w.refresh = o.2
+                    // Compositors that know no finer scale give only this one.
+                    if w.scale == 1.0 && w.viewport == 0 { w.resize(w.width, w.height, o.1) }
+                }
+            }
+        }
+        "wl_surface.preferred_buffer_scale" => { if object == w.surface && w.viewport == 0 { w.resize(w.width, w.height, e[0].to_f32()) } }
+        "wp_fractional_scale_v1.preferred_scale" => { w.resize(w.width, w.height, e[0].to_f32() / 120.0) }
+        "xdg_toplevel.configure" => {
+            w.asked_size = (e[0], e[1])
+            let (full, hidden, active, grown) = (false, false, false, false)
+            for state in e[3..e.len] {
+                if state == 1 { grown = true }
+                if state == 2 { full = true }
+                if state == 4 { active = true }
+                if state == 9 { hidden = true }
+            }
+            // A window that was hidden gets no answer to its last picture before it draws the next.
+            if w.hidden && !hidden { w.ready = true }
+            w.hidden = hidden
+            if full != w.fullscreen {
+                w.fullscreen = full
+                put(mut events, artery.app.EVENT_FULLSCREEN, [if full { 1u32 } else { 0u32 }])
+                w.stay_awake()
+            }
+            w.frame.active = active
+            w.frame.grown = grown
+        }
+        "xdg_toplevel.close" => { w.closed = true }
+        "xdg_surface.configure" => {
+            call(object, "ack_configure", [e[0]])
+            w.configured = true
+            let bar = w.bar()
+            let (width, height) = w.asked_size
+            if width > 0 && height > bar { w.resize(width, height - bar, w.scale) } else { w.resize(w.free.0, w.free.1, w.scale) }
+            if !w.fullscreen && !w.frame.grown { w.free = (w.width, w.height) }
+        }
+        "zxdg_toplevel_decoration_v1.configure" => { w.frame.wanted = e[0] == 1 }
+        _ => {
+            if name.starts_with("wl_pointer.") || name.starts_with("zwp_") && !name.starts_with("zwp_text") {
+                w.pointer_event(name, e, mut events)
+            } else if name.starts_with("wl_touch.") {
+                w.touch_event(name, e, mut events)
+            } else if name.starts_with("wl_data_") {
+                w.clipboard_event(name, object, e)
+            } else {
+                w.key_event(name, e, now, mut events)
+            }
+        }
+    }
+}
+
+/// The height of a title bar of this window's own.
+fn Wayland.bar(w: Wayland) -> u32 { if w.frame.wanted && !w.fullscreen { BAR } else { 0 } }
+
+/// Gives the picture its size from the next one on.
+fn Wayland.resize(mut w: Wayland, width: u32, height: u32, scale: f32) needs { Native } {
+    w.width = width
+    w.height = height
+    w.scale = scale
+    if w.viewport != 0 { call(w.viewport, "set_destination", [width, height]) } else { call(w.surface, "set_buffer_scale", [scale.to_u32()]) }
+    let bar = w.bar()
+    if w.frame.wanted { call(w.shell_surface, "set_window_geometry", [0, (0 - bar.to_i32()).to_u32(), width, height + bar]) }
+    w.draw_frame()
+}
+
+/// Asks to be told when the compositor wants a picture after the next. Call it before each.
+fn Wayland.expect(mut w: Wayland) needs { Native } {
+    if w.waiting == 0 { w.waiting = make(w.surface, "frame", [], "wl_callback") }
+    w.ready = false
+}
+
+/// Takes the seat's devices as they come and go.
+fn Wayland.devices(mut w: Wayland, has: u32) needs { Native } {
+    if has & 1 != 0 && w.pointer == 0 {
+        w.pointer = make(w.seat, "get_pointer", [], "wl_pointer")
+        let shapes = w.bind("wp_cursor_shape_manager_v1")
+        if shapes != 0 { w.shapes = make(shapes, "get_pointer", [w.pointer], "wp_cursor_shape_device_v1") }
+        let relatives = w.bind("zwp_relative_pointer_manager_v1")
+        if relatives != 0 { w.relative = make(relatives, "get_relative_pointer", [w.pointer], "zwp_relative_pointer_v1") }
+    }
+    if has & 1 == 0 && w.pointer != 0 {
+        if w.shapes != 0 { call(w.shapes, "destroy", []) }
+        if w.relative != 0 { call(w.relative, "destroy", []) }
+        call(w.pointer, "release", [])
+        w.pointer = 0
+        w.shapes = 0
+        w.relative = 0
+    }
+    if has & 2 != 0 && w.keys == 0 { w.keys = make(w.seat, "get_keyboard", [], "wl_keyboard") }
+    if has & 2 == 0 && w.keys != 0 {
+        call(w.keys, "release", [])
+        w.keys = 0
+    }
+    if has & 4 != 0 && w.touch == 0 { w.touch = make(w.seat, "get_touch", [], "wl_touch") }
+    if has & 4 == 0 && w.touch != 0 {
+        call(w.touch, "release", [])
+        w.touch = 0
+    }
+}
+
+fn Wayland.set_fullscreen(w: Wayland, on: bool) needs { Native } {
+    if on { call(w.toplevel, "set_fullscreen", [0]) } else { call(w.toplevel, "unset_fullscreen", []) }
+}
+
+/// Keeps the screen from going dark while the picture fills it.
+fn Wayland.stay_awake(mut w: Wayland) needs { Native } {
+    if w.fullscreen && w.awake == 0 {
+        let manager = w.bind("zwp_idle_inhibit_manager_v1")
+        if manager != 0 { w.awake = make(manager, "create_inhibitor", [w.surface], "zwp_idle_inhibitor_v1") }
+    } else if !w.fullscreen && w.awake != 0 {
+        call(w.awake, "destroy", [])
+        w.awake = 0
+    }
+}

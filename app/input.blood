@@ -16,13 +16,20 @@ pub const EVENT_FILE: u32 = 12
 pub const EVENT_MESSAGE: u32 = 13
 pub const EVENT_CONNECTION: u32 = 14
 pub const EVENT_PASTE: u32 = 15
-pub const EVENT_GPU_WORDS: u32 = 16
-pub const EVENT_GPU_TIME: u32 = 17
+pub const EVENT_COMPOSING: u32 = 16
+pub const EVENT_TIMES: u32 = 17
+pub const EVENT_PRINTED: u32 = 18
+pub const EVENT_PAD_KIND: u32 = 19
+pub const EVENT_UNSAVED: u32 = 20
+pub const EVENT_FULLSCREEN: u32 = 21
 
 @derive(Copy, Eq) pub enum Button { Left, Middle, Right, Back, Forward }
 
 /// A gamepad's buttons by their place, whatever is printed on them.
 @derive(Copy, Eq) pub enum PadButton { South, East, West, North, L1, R1, L2, R2, Select, Start, L3, R3, Up, Down, Left, Right, Home }
+
+/// What a gamepad looks like, for the pictures of its buttons.
+@derive(Copy, Eq) pub enum PadKind { Xbox, PlayStation, Nintendo, Other }
 
 /// A gamepad. Sticks run from -1 to 1, right and up, and triggers from 0 to 1.
 @derive(Copy) pub struct Pad {
@@ -30,8 +37,11 @@ pub const EVENT_GPU_TIME: u32 = 17
     pub left: math.Vec2 = math.Vec2.ZERO
     pub right: math.Vec2 = math.Vec2.ZERO
     pub triggers: math.Vec2 = math.Vec2.ZERO
+    pub kind: PadKind = .Other
     priv held: u32 = 0
     priv before: u32 = 0
+    /// Went down and up again within a frame.
+    priv tapped: u32 = 0
 }
 
 @derive(Copy) pub struct Finger { pub id: u32, pub at: math.Vec2, pub began: math.Vec2, pub down: bool, pub fresh: bool }
@@ -42,11 +52,25 @@ pub struct Arrival { pub request: u32, pub bytes: Option<Vec<u8>> }
 /// Something from the other end of a connection.
 pub struct Message { pub connection: u32, pub bytes: Vec<u8> }
 
-/// What `artery.gpu.Stream.read_buffer` asked for.
-pub struct GpuWords { pub request: u32, pub words: Vec<u32> }
+/// Text that an input method is still making of what was typed, to show at the caret, and the part of
+/// it that the method points at, in bytes.
+pub struct Composing { pub text: str, pub from: u32, pub to: u32 }
 
-/// How long the GPU took over a pass.
-pub struct GpuTime { pub label: str, pub seconds: f32 }
+/// Where the time of the last frame went, in seconds. A replay gives those of the recording, and
+/// `--shot` none.
+@derive(Copy) pub struct Times {
+    /// The program's own `frame`, and the playing of its streams.
+    pub program: f32 = 0.0
+    pub play: f32 = 0.0
+    /// Waiting for the screen or for the frame limit.
+    pub wait: f32 = 0.0
+    /// Pictures a second that the screen shows, or 0 when that is not known.
+    pub refresh: f32 = 0.0
+    /// From `Program.sound` to the speakers, or 0 when there is no sound.
+    pub sound: f32 = 0.0
+    /// How often sound came too late to be played, since the start.
+    pub dry_spells: u32 = 0
+}
 
 /// The state of the player's devices, and what changed since the last frame.
 pub struct Input {
@@ -65,28 +89,36 @@ pub struct Input {
     pub fingers: Vec<Finger>
     /// What was typed, after the layout and any input method.
     pub text: str
+    pub composing: Option<Composing> = .None
     pub pasted: Option<str> = .None
     pub focused: bool = true
     pub captured: bool = false
+    pub fullscreen: bool = false
+    pub times: Times = Times {}
     pub files: Vec<Arrival>
+    /// The names of what `Requests.store` could not keep, as on a full disk.
+    pub unsaved: Vec<str>
     pub messages: Vec<Message>
     /// Connections that opened, true, or closed, false.
     pub connections: Vec<(u32, bool)>
-    pub gpu_words: Vec<GpuWords>
-    /// The passes of one earlier frame in order, when `artery.gpu.Stream.time_passes` asked for them.
-    pub gpu_times: Vec<GpuTime>
     priv buttons: u32 = 0
     priv buttons_before: u32 = 0
     priv keys: [u32; 8]
     priv keys_before: [u32; 8]
     /// Went down and up again within a frame.
     priv tapped: [u32; 8]
+    /// Repeats because it is held.
+    priv repeated: [u32; 8]
+    priv printed: Map<u32, str>
     priv clicked: u32 = 0
 }
 
 pub fn Input.new() -> Input {
     let none = [0u32, 0, 0, 0, 0, 0, 0, 0]
-    Input { pads: [], fingers: [], text: "", files: [], messages: [], connections: [], gpu_words: [], gpu_times: [], keys: none, keys_before: none, tapped: none }
+    Input {
+        pads: [], fingers: [], text: "", files: [], unsaved: [], messages: [], connections: [], keys: none, keys_before: none, tapped: none,
+        repeated: none, printed: Map.new()
+    }
 }
 
 /// Whether a key is down, by its place on the keyboard as a USB HID usage: `KEY_A` is where A is
@@ -104,6 +136,22 @@ pub fn Input.key_up(i: Input, usage: u32) -> bool requires usage < 256 {
     (~i.keys[word] & i.keys_before[word] | i.tapped[word]) & bit != 0
 }
 
+/// Whether a key went down, or repeats because it is held, as moving a caret wants.
+pub fn Input.key_typed(i: Input, usage: u32) -> bool requires usage < 256 {
+    i.key_down(usage) || i.repeated[(usage / 32).to_u64()] >> (usage % 32) & 1 != 0
+}
+
+/// What the player's layout prints on a key, in capitals, or nothing for keys without a letter or
+/// a sign. `KEY_NAMES` in `artery.controls` has names for those.
+pub fn Input.printed(i: Input, usage: u32) -> Option<str> { i.printed.get_cloned(usage) }
+
+/// The key that prints this, for shortcuts such as undo that go by the letter. It is `otherwise`
+/// where the layout has none.
+pub fn Input.key_that_prints(i: Input, text: str, otherwise: u32) -> u32 {
+    for usage in i.printed.keys_view() { if (i.printed.get_cloned(usage) ?? "") == text { return usage } }
+    otherwise
+}
+
 fn Button.bit(b: Button) -> u32 { match b { .Left => 1, .Middle => 2, .Right => 4, .Back => 8, .Forward => 16 } }
 
 pub fn Input.button(i: Input, b: Button) -> bool { i.buttons & b.bit() != 0 }
@@ -118,8 +166,8 @@ fn PadButton.bit(b: PadButton) -> u32 {
 }
 
 pub fn Pad.button(p: Pad, b: PadButton) -> bool { p.held & b.bit() != 0 }
-pub fn Pad.button_down(p: Pad, b: PadButton) -> bool { p.held & ~p.before & b.bit() != 0 }
-pub fn Pad.button_up(p: Pad, b: PadButton) -> bool { ~p.held & p.before & b.bit() != 0 }
+pub fn Pad.button_down(p: Pad, b: PadButton) -> bool { (p.held & ~p.before | p.tapped) & b.bit() != 0 }
+pub fn Pad.button_up(p: Pad, b: PadButton) -> bool { (~p.held & p.before | p.tapped) & b.bit() != 0 }
 
 fn real(word: u32) -> f32 { std.f32.from_bits(word) }
 fn point(x: u32, y: u32) -> math.Vec2 { math.Vec2.new(real(x), real(y)) }
@@ -131,23 +179,29 @@ pub fn unpack_bytes(words: [u32], len: u64) -> Vec<u8> requires len <= words.len
     out
 }
 
+/// Text as its length in bytes and its bytes.
+fn text_of(words: [u32]) -> str { std.text.from_utf8_lossy(unpack_bytes(words[1..words.len], words[0].to_u64())) }
+
 /// Takes in a frame's events: each its kind, the count of words that follow, and those words, with
 /// floats by their bits and bytes packed. What each holds is written beside its case.
 pub fn Input.read(mut i: Input, events: [u32]) {
     i.keys_before = i.keys
     i.buttons_before = i.buttons
     i.tapped = [0, 0, 0, 0, 0, 0, 0, 0]
+    i.repeated = [0, 0, 0, 0, 0, 0, 0, 0]
     i.clicked = 0
     i.moved = math.Vec2.ZERO
     i.wheel = math.Vec2.ZERO
     i.text = ""
     i.pasted = .None
     i.files.clear()
+    i.unsaved.clear()
     i.messages.clear()
-    i.gpu_words.clear()
-    i.gpu_times.clear()
     i.connections.clear()
-    for p in mut i.pads { p.before = p.held }
+    for p in mut i.pads {
+        p.before = p.held
+        p.tapped = 0
+    }
     i.fingers.retain { f => f.down }
     for f in mut i.fingers { f.fresh = false }
     let at: u64 = 0
@@ -168,10 +222,10 @@ fn Input.event(mut i: Input, kind: u32, w: [u32]) {
             i.seconds = real(w[2])
             i.density = real(w[3])
         }
-        // Usage, whether it is down.
+        // Usage, 0 up 1 down 2 held on.
         2 => {
             let (word, bit) = ((w[0] / 32).to_u64(), 1u32 << (w[0] % 32))
-            if w[1] != 0 { i.keys[word] = i.keys[word] | bit } else {
+            if w[1] == 2 { i.repeated[word] = i.repeated[word] | bit } else if w[1] != 0 { i.keys[word] = i.keys[word] | bit } else {
                 if i.keys_before[word] & bit == 0 { i.tapped[word] = i.tapped[word] | bit }
                 i.keys[word] = i.keys[word] & ~bit
             }
@@ -199,6 +253,7 @@ fn Input.event(mut i: Input, kind: u32, w: [u32]) {
             for p in mut i.pads {
                 if p.id != w[0] { continue }
                 found = true
+                p.tapped = p.tapped | p.held & ~p.before & ~w[1]
                 p.held = w[1]
                 p.left = point(w[2], w[3])
                 p.right = point(w[4], w[5])
@@ -211,11 +266,12 @@ fn Input.event(mut i: Input, kind: u32, w: [u32]) {
         // Pad.
         8 => { i.pads.retain { p => p.id != w[0] } }
         // Length, UTF-8.
-        9 => { i.text.push(std.text.from_utf8_lossy(unpack_bytes(w[1..w.len], w[0].to_u64()))) }
+        9 => { i.text.push(text_of(w)) }
         // Whether the window has the keys. Nobody tells of a key let go while it does not.
         10 => {
             i.focused = w[0] != 0
             if w[0] == 0 {
+                i.composing = .None
                 i.keys = [0, 0, 0, 0, 0, 0, 0, 0]
                 i.buttons = 0
                 i.fingers.clear()
@@ -232,20 +288,32 @@ fn Input.event(mut i: Input, kind: u32, w: [u32]) {
         // Connection, whether it is open.
         14 => { i.connections.push((w[0], w[1] != 0)) }
         // Length, UTF-8.
-        15 => { i.pasted = .Some(std.text.from_utf8_lossy(unpack_bytes(w[1..w.len], w[0].to_u64()))) }
-        // Request, words.
-        16 => { i.gpu_words.push(GpuWords { request: w[0], words: w[1..w.len].to_vec() }) }
-        // For each pass: seconds, the length of its label, UTF-8.
-        17 => {
-            i.gpu_times.clear()
-            let at: u64 = 0
-            while at < w.len {
-                let long = w[at + 1].to_u64()
-                let end = at + 2 + (long + 3) / 4
-                i.gpu_times.push(GpuTime { label: std.text.from_utf8_lossy(unpack_bytes(w[at + 2..end], long)), seconds: real(w[at]) })
-                at = end
+        15 => { i.pasted = .Some(text_of(w)) }
+        // Caret from, caret to, length, UTF-8. No text ends the composing.
+        16 => {
+            i.composing = if w[2] == 0 { .None } else {
+                .Some(Composing { from: std.num.min(w[0], w[2]), to: std.num.min(w[1], w[2]), text: text_of(w[2..w.len]) })
             }
         }
+        // Program, play, wait, refresh, sound, dry spells.
+        17 => { i.times = Times { program: real(w[0]), play: real(w[1]), wait: real(w[2]), refresh: real(w[3]), sound: real(w[4]), dry_spells: w[5] } }
+        // Usage, length, UTF-8.
+        18 => { i.printed.insert(w[0], text_of(w[1..w.len])) }
+        // Pad, 0 Xbox 1 PlayStation 2 Nintendo 3 another.
+        19 => {
+            let kind = match w[1] { 0 => PadKind.Xbox, 1 => PadKind.PlayStation, 2 => PadKind.Nintendo, _ => PadKind.Other }
+            let known = false
+            for p in mut i.pads {
+                if p.id != w[0] { continue }
+                known = true
+                p.kind = kind
+            }
+            if !known { i.pads.push(Pad { id: w[0], kind: kind }) }
+        }
+        // Length, name in UTF-8.
+        20 => { i.unsaved.push(text_of(w)) }
+        // Whether the picture fills the screen.
+        21 => { i.fullscreen = w[0] != 0 }
         _ => { assert false }
     }
 }
@@ -259,50 +327,3 @@ fn Input.touch(mut i: Input, id: u32, phase: u32, at: math.Vec2) {
         }
     }
 }
-
-pub const KEY_A: u32 = 4
-pub const KEY_B: u32 = 5
-pub const KEY_C: u32 = 6
-pub const KEY_D: u32 = 7
-pub const KEY_E: u32 = 8
-pub const KEY_F: u32 = 9
-pub const KEY_G: u32 = 10
-pub const KEY_H: u32 = 11
-pub const KEY_I: u32 = 12
-pub const KEY_J: u32 = 13
-pub const KEY_K: u32 = 14
-pub const KEY_L: u32 = 15
-pub const KEY_M: u32 = 16
-pub const KEY_N: u32 = 17
-pub const KEY_O: u32 = 18
-pub const KEY_P: u32 = 19
-pub const KEY_Q: u32 = 20
-pub const KEY_R: u32 = 21
-pub const KEY_S: u32 = 22
-pub const KEY_T: u32 = 23
-pub const KEY_U: u32 = 24
-pub const KEY_V: u32 = 25
-pub const KEY_W: u32 = 26
-pub const KEY_X: u32 = 27
-pub const KEY_Y: u32 = 28
-pub const KEY_Z: u32 = 29
-/// The digits run from 1 up, with 0 after 9.
-pub const KEY_1: u32 = 30
-pub const KEY_0: u32 = 39
-pub const KEY_ENTER: u32 = 40
-pub const KEY_ESCAPE: u32 = 41
-pub const KEY_BACKSPACE: u32 = 42
-pub const KEY_TAB: u32 = 43
-pub const KEY_SPACE: u32 = 44
-/// The function keys run up from here.
-pub const KEY_F1: u32 = 58
-pub const KEY_HOME: u32 = 74
-pub const KEY_DELETE: u32 = 76
-pub const KEY_END: u32 = 77
-pub const KEY_RIGHT: u32 = 79
-pub const KEY_LEFT: u32 = 80
-pub const KEY_DOWN: u32 = 81
-pub const KEY_UP: u32 = 82
-pub const KEY_LEFT_CONTROL: u32 = 224
-pub const KEY_LEFT_SHIFT: u32 = 225
-pub const KEY_LEFT_ALT: u32 = 226

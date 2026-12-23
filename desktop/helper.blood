@@ -1,0 +1,105 @@
+/// What programs ask for that takes time: files, saves and connections, each away from the frames.
+namespace artery.desktop
+
+/// Something for the thread that reads files, or the one that keeps saves.
+enum Job { Read { id: u32, path: str }, Recall { id: u32, name: str }, Store { name: str, bytes: Vec<u8> }, Forget { name: str } }
+
+/// A connection as the frames see it: what is still to be sent, and whether to end it.
+struct Line { id: u32, sending: Vec<Vec<u8>>, over: bool = false }
+
+/// The event that brings a file, or tells that there is none.
+fn arrival(id: u32, found: Option<Vec<u8>>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match found {
+        .Some(bytes) => put_bytes(mut out, artery.app.EVENT_FILE, [id, 1], bytes)
+        .None => put(mut out, artery.app.EVENT_FILE, [id, 0, 0])
+    }
+    out
+}
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
+
+/// Does jobs until there will be no more, and puts what they bring in `done`.
+fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: str, saves: str) needs { std.sys.Fs } {
+    loop {
+        let job = jobs.recv() ?? return
+        match move job {
+            .Read { id, path } => { let _ = done.send(arrival(id, read_file("$assets/$path"))) }
+            .Recall { id, name } => { let _ = done.send(arrival(id, read_file("$saves/$name"))) }
+            .Store { name, bytes } => {
+                let kept = try {
+                    std.sys.Fs.make_dir_all(saves)?
+                    std.sys.Fs.write_durable("$saves/$name", bytes, .File)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if !kept {
+                    let told: Vec<u32> = []
+                    put_bytes(mut told, artery.app.EVENT_UNSAVED, [], name)
+                    let _ = done.send(move told)
+                }
+            }
+            .Forget { name } => { try { std.sys.Fs.remove("$saves/$name")? } catch { std.sys.IoError { .. } => {} } }
+        }
+    }
+}
+
+/// How long a connection listens before it looks for something to send, in nanoseconds.
+const LISTEN: u64 = 3_000_000
+
+/// Holds the connection `id` until either side ends it.
+fn converse(id: u32, url: str, lines: std.sync.Mutex<Vec<Line>>, done: std.sync.Channel<Vec<u32>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: 1 << 28, max_message_bytes: 1 << 28 }
+    }
+    let connection: Option<http.WsConn> = try { .Some(http.WsConn.connect(url, [], .None, config)?) } catch { http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => .None }
+    if move connection is .Some(c) {
+        let _ = done.send([artery.app.EVENT_CONNECTION, 2, id, 1])
+        let ended = false
+        while !ended {
+            let line = take_line(id, lines)
+            ended = line.over
+            for bytes in line.sending {
+                let sent = try {
+                    c.send_binary(bytes, std.sys.Clock.now() + 10_000_000_000)?
+                    true
+                } catch { http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => false }
+                if !sent { ended = true }
+            }
+            if !ended && !listen(mut c, id, done) { ended = true }
+        }
+        http.WsConn.close(move c, .NoStatus, 300)
+    }
+    let _ = done.send([artery.app.EVENT_CONNECTION, 2, id, 0])
+}
+
+/// Takes what is to be sent, leaving an empty line. One that is gone is over.
+fn take_line(id: u32, lines: std.sync.Mutex<Vec<Line>>) -> Line {
+    lines.with { mut all =>
+        for l in mut all { if l.id == id { return Line { id: id, sending: std.mem.take(mut l.sending), over: l.over } } }
+        Line { id: id, sending: [], over: true }
+    }
+}
+
+/// Hands on what comes in a short while. Answers whether the connection still stands.
+fn listen(mut c: http.WsConn, id: u32, done: std.sync.Channel<Vec<u32>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let event: Option<http.WsEvent> = try { c.next_event(std.sys.Clock.now() + LISTEN)? } catch {
+        http.WsConnError.Transport(e) => return e is .Timeout {}
+        http.WsConnError.Protocol(_) => return false
+    }
+    let .Some(e) = event else { return false }
+    let out: Vec<u32> = []
+    match e {
+        .Message(m) => {
+            match m {
+                .Text(text) => put_bytes(mut out, artery.app.EVENT_MESSAGE, [id], text)
+                .Binary(bytes) => put_bytes(mut out, artery.app.EVENT_MESSAGE, [id], bytes)
+            }
+            let _ = done.send(move out)
+        }
+        .Closed(_) => { return false }
+        _ => {}
+    }
+    true
+}

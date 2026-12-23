@@ -1,149 +1,137 @@
 /// Runs a program on this machine.
 namespace artery.desktop
 
-pub extern service Player {
-    fn open(title: [u8], width: u32, height: u32, window: u32) -> u32 = "artery_open";
-    fn features() -> u32 = "artery_features";
-    fn poll(mut events: [u32]) -> u32 = "artery_poll";
-    fn play(making: [u32], drawing: [u32], freeing: [u32], width: u32, height: u32) -> u32 = "artery_play";
-    fn read(mut texels: [u8]) -> u32 = "artery_read";
-    fn told(mut events: [u32]) -> u32 = "artery_told";
-    fn error(mut text: [u8]) -> u32 = "artery_error";
-    fn close() = "artery_close";
+const USAGE: str = "usage: [--assets FOLDER] [--shot FILE [SECONDS [WIDTH HEIGHT]]] [--record FILE] [--replay FILE] [--sound FILE]"
+
+/// What the command line asks for, with empty text for what it does not.
+struct Options {
+    assets: str = "assets"
+    shot: str = ""
+    seconds: Option<u64> = .None
+    width: u32 = 1280
+    height: u32 = 720
+    record: str = ""
+    replay: str = ""
+    sound: str = ""
 }
 
-/// Words of events a frame can bring.
-const EVENT_ROOM: u64 = 16384
-
-/// Runs `P` in a window until the player closes it or it quits. With `--shot FILE [SECONDS [WIDTH
-/// HEIGHT]]` it instead plays that long without a window, 60 steps a second, and saves the last
-/// picture as PNG. Its files are those in the folder `assets`, or in the one after `--assets`,
-/// which comes first.
-pub fn run<P: artery.app.Program>(title: str) -> u8 needs { Player, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let (at, assets) = (0u64, "assets")
-    if (std.sys.Env.arg(0) ?? "") == "--assets" {
-        assets = std.sys.Env.arg(1) ?? return usage()
-        at = 2
-    }
-    let how = std.sys.Env.arg(at) ?? ""
-    if how == "--shot" {
-        let .Some(path) = std.sys.Env.arg(at + 1) else { return usage() }
-        let seconds: u64 = number(at + 2, 1) ?? return usage()
-        let width: u64 = number(at + 3, 1280) ?? return usage()
-        let height: u64 = number(at + 4, 720) ?? return usage()
-        return shot<P>(assets, path, seconds * 60 + 1, width.to_u32(), height.to_u32())
-    }
-    if how != "" { return usage() }
-    if Player.open(title, 1280, 720, 1) == 0 { return failed() }
-    defer Player.close()
-    let (input, out, waiting) = (artery.app.Input.new(), artery.app.Output.new(), Waiting { events: [], quit: false })
-    let program: P = artery.app.Program.start<P>(artery.app.Host.read(Player.features(), 48000), mut out)
-    let room: Vec<u32> = Vec.filled(EVENT_ROOM, 0)
-    while !waiting.quit {
-        let n = Player.poll(mut room).to_u64()
-        if n == 0 { break }
-        for w in room.view_of()[0..n] { waiting.events.push(w) }
-        input.read(waiting.events)
-        waiting.events.clear()
-        if !step(mut program, input, mut out, assets, mut waiting) { return failed() }
-    }
-    0
-}
-
-/// What answers requests in the next frame.
-struct Waiting { events: Vec<u32>, quit: bool }
-
-/// Runs one frame, plays it, and does what it asks for.
-fn step<P: artery.app.Program>(mut program: P, input: artery.app.Input, mut out: artery.app.Output, assets: str, mut waiting: Waiting) -> bool
-    needs { Player, std.sys.Fs }
+/// Runs `P` in a window until the player closes it or it quits.
+///
+/// `--assets` names the folder of its files, which is `assets` otherwise. `--shot` plays without a
+/// window instead, 60 steps a second, and saves the last picture as PNG; nothing is recalled or
+/// stored. `--record` keeps all that happens in a file. `--replay` plays such a file again, and with
+/// `--shot` draws exactly what was drawn then. `--sound` puts what is heard in a WAV file, and the
+/// speakers stay silent.
+///
+/// What the program stores is kept in `$XDG_DATA_HOME`, in a folder by its title in small letters.
+/// When it stops by a fault, the reason is kept below `$XDG_STATE_HOME`.
+pub fn run<P: artery.app.Program>(title: str) -> u8
+    needs { Player, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
-    program.frame(input, mut out)
-    if Player.play(out.gpu.making, out.gpu.drawing, out.gpu.freeing, input.width, input.height) == 0 { return false }
-    answer(out.ask.words, assets, mut waiting)
-    // What the GPU has to say goes straight to the next frame.
-    let told: Vec<u32> = Vec.filled(1024, 0)
-    let words = Player.told(mut told).to_u64()
-    if words > told.len() {
-        told = Vec.filled(words, 0)
-        words = Player.told(mut told).to_u64()
+    let .Some(o) = options() else { return complain(USAGE) }
+    let replay: Option<Recording> = .None
+    if o.replay != "" {
+        let .Some(bytes) = read_file(o.replay) else { return complain("${o.replay} could not be read") }
+        replay = Recording.read(bytes)
+        if replay is .None { return complain("${o.replay} is no recording of this version") }
     }
-    for w in told.view_of()[0..words] { waiting.events.push(w) }
-    out.begin()
-    true
+    if o.shot != "" { return shot<P>(o, move replay) }
+    let id = folder_name(title)
+    let (.Some(saves), .Some(reports)) = (home("XDG_DATA_HOME", ".local/share", id), home("XDG_STATE_HOME", ".local/state", id)) else {
+        return complain("there is no \$HOME to keep things in")
+    }
+    try { std.sys.Fs.make_dir_all(reports)? } catch { std.sys.IoError { .. } => {} }
+    let _ = Native.watch(reports, title)
+    defer Native.unwatch()
+    if move replay is .Some(r) { return watch_replay<P>(title, id, o, saves, move r) }
+    open<P>(title, id, o, saves, .None)
 }
 
-fn answer(asked: [u32], assets: str, mut waiting: Waiting) needs { std.sys.Fs } {
-    let at: u64 = 0
-    while at < asked.len {
-        let w = asked[at + 2..at + 2 + asked[at + 1].to_u64()]
-        at += 2 + w.len
-        if asked[at - w.len - 2] == artery.app.ASK_READ {
-            let path = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[2..w.len], w[1].to_u64()))
-            let found: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("$assets/$path")?) } catch { std.sys.IoError { .. } => .None }
-            waiting.events.push(artery.app.EVENT_FILE)
-            let size = waiting.events.len()
-            for word in [0u32, w[0]] { waiting.events.push(word) }
-            if found is .Some(bytes) {
-                waiting.events.push(1)
-                waiting.events.push(bytes.len().to_u32())
-                artery.gpu.push_bytes(mut waiting.events, bytes)
-            } else {
-                waiting.events.push(0)
-                waiting.events.push(0)
+fn watch_replay<P: artery.app.Program>(title: str, id: str, move o: Options, saves: str, move r: Recording) -> u8
+    needs { Player, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    // The window begins at the recording's size.
+    if r.words.len() > 10 && r.words[5] == artery.app.EVENT_FRAME {
+        let density = std.f32.from_bits(r.words[10])
+        o.width = (r.words[7].to_f32() / density).to_u32()
+        o.height = (r.words[8].to_f32() / density).to_u32()
+    }
+    open<P>(title, id, o, saves, .Some(move r))
+}
+
+fn open<P: artery.app.Program>(title: str, id: str, o: Options, saves: str, move replay: Option<Recording>) -> u8
+    needs { Player, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    if Wayland.open(title, id, o.width, o.height) is .Some(w) { return live<P, Wayland>(move w, title, o, saves, move replay) }
+    if X11.open(title, id, o.width, o.height) is .Some(w) { return live<P, X11>(move w, title, o, saves, move replay) }
+    let why = window_error()
+    complain(if why == "" { "there is no Wayland compositor and no X server that a window could open on" } else { why })
+}
+
+/// Reads the command line, or answers nothing when it is wrong.
+fn options() -> Option<Options> needs { std.sys.Env } {
+    let (o, i): (Options, u64) = (Options {}, 0)
+    loop {
+        let flag = std.sys.Env.arg(i) ?? return .Some(o)
+        let file = std.sys.Env.arg(i + 1) ?? return .None
+        i += 2
+        match flag {
+            "--assets" => { o.assets = file }
+            "--record" => { o.record = file }
+            "--replay" => { o.replay = file }
+            "--sound" => { o.sound = file }
+            "--shot" => {
+                o.shot = file
+                let numbers: Vec<u32> = []
+                while numbers.len() < 3 {
+                    let text = std.sys.Env.arg(i) ?? ""
+                    if text == "" || text.starts_with("--") { break }
+                    let n: u64 = std.num.parse_u64(text) ?? return .None
+                    if n > 16384 { return .None }
+                    numbers.push(n.to_u32())
+                    i += 1
+                }
+                if numbers.len() == 2 { return .None }
+                if numbers.len() > 0 { o.seconds = .Some(numbers[0].to_u64()) }
+                if numbers.len() == 3 {
+                    o.width = numbers[1]
+                    o.height = numbers[2]
+                    if o.width == 0 || o.height == 0 { return .None }
+                }
             }
-            waiting.events[size] = (waiting.events.len() - size - 1).to_u32()
-        } else if asked[at - w.len - 2] == artery.app.ASK_QUIT {
-            waiting.quit = true
+            _ => { return .None }
         }
     }
 }
 
-fn shot<P: artery.app.Program>(assets: str, path: str, frames: u64, width: u32, height: u32) -> u8 needs { Player, std.sys.Fs, std.sys.Stdio } {
-    if Player.open("", width, height, 0) == 0 { return failed() }
-    defer Player.close()
-    let (input, out, waiting) = (artery.app.Input.new(), artery.app.Output.new(), Waiting { events: [], quit: false })
-    let program: P = artery.app.Program.start<P>(artery.app.Host.read(Player.features(), 48000), mut out)
-    for i in 0..frames {
-        // The first frame shows the start, before any time has passed.
-        for w in [artery.app.EVENT_FRAME, 4, width, height, (if i == 0 { 0.0f32 } else { 1.0f32 / 60.0 }).to_bits(), 1.0f32.to_bits()] {
-            waiting.events.push(w)
-        }
-        input.read(waiting.events)
-        waiting.events.clear()
-        if !step(mut program, input, mut out, assets, mut waiting) { return failed() }
+/// A title as the name of a folder: small letters and digits, with `-` between them.
+fn folder_name(title: str) -> str {
+    let out = ""
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { out.push(std.text.from_utf8_lossy([c])) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
     }
-    let texels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 0)
-    if Player.read(mut texels) == 0 { return failed() }
-    try {
-        let png = image.png.encode(image.Image { w: width, h: height, pixels: texels })?
-        std.sys.Fs.write_atomic(path, png)?
-        0
-    } catch {
-        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
-            std.sys.Stdio.eprintln("a picture of $width by $height cannot be saved as PNG")
-            1
-        }
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("$path could not be written")
-            1
-        }
-    }
+    if out.ends_with("-") { out = out[0..out.len() - 1] }
+    if out.is_empty() { "game" } else { out }
 }
 
-/// The whole number at argument `i`, `otherwise` when there is none, or nothing when it is no number.
-fn number(i: u64, otherwise: u64) -> Option<u64> needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.arg(i) else { return .Some(otherwise) }
-    try { std.num.parse_u64(text)? }
+/// A folder of the program's own below the one that `variable` names, or below `other` at home.
+fn home(variable: str, other: str, id: str) -> Option<str> needs { std.sys.Env } {
+    let set = std.sys.Env.var(variable) ?? ""
+    if set.starts_with("/") { return .Some("$set/$id") }
+    let own = std.sys.Env.var("HOME") ?? return .None
+    .Some("$own/$other/$id")
 }
 
-fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: [--assets FOLDER] [--shot FILE [SECONDS [WIDTH HEIGHT]]]")
-    2
+fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
 }
 
+/// Tells why pictures cannot go on.
 fn failed() -> u8 needs { Player, std.sys.Stdio } {
     let text: Vec<u8> = Vec.filled(2048, 0)
-    let len = Player.error(mut text).to_u64()
-    std.sys.Stdio.eprintln(std.text.from_utf8_lossy(text[0..len]))
-    1
+    let len = Screen.error(mut text).to_u64()
+    complain(std.text.from_utf8_lossy(text[0..len]))
 }

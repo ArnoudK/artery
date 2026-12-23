@@ -1,0 +1,325 @@
+/// The devices and the clipboard of a Wayland window.
+namespace artery.desktop
+
+/// How far a touchpad moves, in units, for what a wheel calls a notch.
+const NOTCH: f32 = 15.0
+
+/// Where a pointer is on the picture, in pixels.
+fn Wayland.place(w: Wayland, x: u32, y: u32) -> math.Vec2 { math.Vec2.new(fixed(x) * w.scale, fixed(y) * w.scale) }
+
+fn put_move(mut events: Vec<u32>, at: math.Vec2, moved: math.Vec2) {
+    put(mut events, artery.app.EVENT_MOVE, [at.x.to_bits(), at.y.to_bits(), moved.x.to_bits(), moved.y.to_bits()])
+}
+
+/// The engine's number of a mouse button by the kernel's, or nothing for those it has no name for.
+fn button_of(code: u32) -> Option<u32> {
+    match code { 0x110 => .Some(0), 0x112 => .Some(1), 0x111 => .Some(2), 0x113 => .Some(3), 0x114 => .Some(4), _ => .None }
+}
+
+fn Wayland.pointer_event(mut w: Wayland, name: str, e: [u32], mut events: Vec<u32>) needs { Native } {
+    match name {
+        "wl_pointer.enter" => {
+            w.pointer_serial = e[0]
+            w.over = e[1]
+            if w.over == w.surface {
+                w.at = w.place(e[2], e[3])
+                put_move(mut events, w.at, math.Vec2.ZERO)
+                w.show_cursor()
+                w.hold_pointer()
+            } else {
+                w.frame.at = (fixed(e[2]), fixed(e[3]))
+                w.point_at_frame()
+            }
+        }
+        "wl_pointer.leave" => {
+            w.over = 0
+            w.light(0)
+        }
+        "wl_pointer.motion" => {
+            if w.over == w.surface {
+                let to = w.place(e[1], e[2])
+                if !w.captured() { put_move(mut events, to, to.sub(w.at)) }
+                w.at = to
+            } else {
+                w.frame.at = (fixed(e[1]), fixed(e[2]))
+                w.point_at_frame()
+            }
+        }
+        "wl_pointer.button" => {
+            w.serial = e[0]
+            if w.over != w.surface { if e[2] == 0x110 && e[3] == 1 { w.press_frame() } }
+            // A button that went down on the picture comes up wherever the pointer is by then.
+            if w.over == w.surface || e[3] == 0 {
+                if button_of(e[2]) is .Some(b) { put(mut events, artery.app.EVENT_BUTTON, [b, e[3]]) }
+            }
+        }
+        "wl_pointer.axis" => { w.wheel = w.wheel.add(if e[1] == 0 { math.Vec2.new(0.0, -fixed(e[2])) } else { math.Vec2.new(fixed(e[2]), 0.0) }) }
+        "wl_pointer.axis_value120" => { w.turn_wheel(e[0], e[1].to_i32().to_f32() / 120.0) }
+        "wl_pointer.axis_discrete" => { w.turn_wheel(e[0], e[1].to_i32().to_f32()) }
+        "wl_pointer.frame" => {
+            let turned = if w.notches == math.Vec2.ZERO { w.wheel.scale(1.0 / NOTCH) } else { w.notches }
+            if turned != math.Vec2.ZERO && w.over == w.surface { put(mut events, artery.app.EVENT_WHEEL, [turned.x.to_bits(), turned.y.to_bits()]) }
+            w.wheel = math.Vec2.ZERO
+            w.notches = math.Vec2.ZERO
+        }
+        "zwp_relative_pointer_v1.relative_motion" => {
+            if w.captured() { put_move(mut events, w.at, math.Vec2.new(fixed(e[4]), fixed(e[5]))) }
+        }
+        "zwp_locked_pointer_v1.locked" => {
+            w.held = true
+            put(mut events, artery.app.EVENT_CAPTURE, [1])
+        }
+        "zwp_locked_pointer_v1.unlocked" => {
+            w.held = false
+            put(mut events, artery.app.EVENT_CAPTURE, [0])
+        }
+        _ => {}
+    }
+}
+
+fn Wayland.turn_wheel(mut w: Wayland, axis: u32, by: f32) {
+    w.notches = w.notches.add(if axis == 0 { math.Vec2.new(0.0, -by) } else { math.Vec2.new(by, 0.0) })
+}
+
+fn Wayland.captured(w: Wayland) -> bool { w.locked != 0 && w.held }
+
+/// Holds the pointer still and hidden, or lets it go.
+fn Wayland.set_capture(mut w: Wayland, on: bool, mut events: Vec<u32>) needs { Native } {
+    w.capture = on
+    if on {
+        w.hold_pointer()
+    } else if w.locked != 0 {
+        call(w.locked, "destroy", [])
+        w.locked = 0
+        if w.held { put(mut events, artery.app.EVENT_CAPTURE, [0]) }
+        w.held = false
+    }
+    w.show_cursor()
+}
+
+fn Wayland.hold_pointer(mut w: Wayland) needs { Native } {
+    if !w.capture || w.locked != 0 || w.pointer == 0 { return }
+    let holders = w.bind("zwp_pointer_constraints_v1")
+    // For good, so that it holds again whenever the player comes back to the window.
+    if holders != 0 { w.locked = make(holders, "lock_pointer", [w.surface, w.pointer, 0, 2], "zwp_locked_pointer_v1") }
+}
+
+/// The number of a cursor in `wp_cursor_shape_device_v1`, and its names in themes.
+fn shape_of(c: artery.app.Cursor) -> (u32, str, str) {
+    match c {
+        .Arrow | .Hidden => (1, "default", "left_ptr")
+        .Hand => (4, "pointer", "hand2")
+        .Text => (9, "text", "xterm")
+        .Cross => (8, "crosshair", "cross")
+        .Move => (13, "move", "fleur")
+        .SizeAcross => (26, "ew-resize", "sb_h_double_arrow")
+        .SizeDown => (27, "ns-resize", "sb_v_double_arrow")
+        .Wait => (6, "wait", "watch")
+        .Forbidden => (15, "not-allowed", "crossed_circle")
+    }
+}
+
+fn Wayland.show_cursor(mut w: Wayland) needs { Native } {
+    if w.pointer == 0 || w.over != w.surface { return }
+    if w.capture || w.cursor == .Hidden {
+        call(w.pointer, "set_cursor", [w.pointer_serial, 0, 0, 0])
+    } else {
+        let (shape, name, old) = shape_of(w.cursor)
+        w.show_shape(shape, name, old)
+    }
+}
+
+/// Shows a cursor by the compositor's own hand, or else as a picture from the player's theme.
+fn Wayland.show_shape(mut w: Wayland, shape: u32, name: str, old: str) needs { Native } {
+    if w.shapes != 0 {
+        call(w.shapes, "set_shape", [w.pointer_serial, shape])
+        return
+    }
+    let about = [0u32, 0, 0, 0]
+    let picture = Native.wayland_cursor(w.shm, name, 24, mut about)
+    if picture == 0 { picture = Native.wayland_cursor(w.shm, old, 24, mut about) }
+    if picture == 0 { return }
+    if w.cursor_surface == 0 { w.cursor_surface = make(w.compositor, "create_surface", [], "wl_surface") }
+    call(w.cursor_surface, "attach", [picture, 0, 0])
+    call(w.cursor_surface, "damage", [0, 0, about[0], about[1]])
+    call(w.cursor_surface, "commit", [])
+    call(w.pointer, "set_cursor", [w.pointer_serial, w.cursor_surface, about[2], about[3]])
+}
+
+fn Wayland.touch_event(mut w: Wayland, name: str, e: [u32], mut events: Vec<u32>) {
+    let (finger, phase, at) = match name {
+        "wl_touch.down" => {
+            if e[2] != w.surface { return }
+            w.serial = e[0]
+            (e[3], 0u32, w.place(e[4], e[5]))
+        }
+        "wl_touch.motion" => (e[1], 1, w.place(e[2], e[3]))
+        "wl_touch.up" => (e[2], 2, math.Vec2.ZERO)
+        "wl_touch.cancel" => {
+            for (id, last) in w.fingers { put(mut events, artery.app.EVENT_TOUCH, [id, 2, last.x.to_bits(), last.y.to_bits()]) }
+            w.fingers.clear()
+            return
+        }
+        _ => return
+    }
+    if phase == 0 { w.fingers.push((finger, at)) }
+    // A finger that goes up is where it last was.
+    let last: Option<math.Vec2> = .None
+    for f in mut w.fingers {
+        if f.0 != finger { continue }
+        if phase == 1 { f.1 = at }
+        last = .Some(f.1)
+    }
+    if phase == 2 { w.fingers.retain { f => f.0 != finger } }
+    if last is .Some(p) { put(mut events, artery.app.EVENT_TOUCH, [finger, phase, p.x.to_bits(), p.y.to_bits()]) }
+}
+
+fn Wayland.key_event(mut w: Wayland, name: str, e: [u32], now: u64, mut events: Vec<u32>) needs { Native } {
+    match name {
+        "wl_keyboard.keymap" => { if e[0] == 1 && Native.keys_from_file(e[1].to_i32(), e[2]) != 0 { put_labels(mut events) } }
+        "wl_keyboard.enter" => {
+            w.serial = e[0]
+            put(mut events, artery.app.EVENT_FOCUS, [1])
+        }
+        "wl_keyboard.leave" => {
+            w.keyboard.leave()
+            put(mut events, artery.app.EVENT_FOCUS, [0])
+        }
+        "wl_keyboard.key" => {
+            w.serial = e[0]
+            if e[3] < 2 && w.keyboard.press(e[2], e[3] == 1, now, mut events) { w.paste(mut events) }
+        }
+        "wl_keyboard.modifiers" => {
+            Native.keys_modifiers(e[1], e[2], e[3], e[4])
+            if e[4] != w.group { put_labels(mut events) }
+            w.group = e[4]
+        }
+        "wl_keyboard.repeat_info" => {
+            w.keyboard.pace = if e[0] == 0 { 0 } else { 1_000_000_000 / e[0].to_u64() }
+            w.keyboard.delay = e[1].to_u64() * 1_000_000
+        }
+        "zwp_text_input_v3.enter" => {
+            w.method_here = true
+            w.start_method()
+        }
+        "zwp_text_input_v3.leave" => {
+            w.method_here = false
+            w.composing = ("", 0, 0)
+            put_bytes(mut events, artery.app.EVENT_COMPOSING, [0, 0], "")
+        }
+        "zwp_text_input_v3.preedit_string" => {
+            let words = 1 + (e[0].to_u64() + 3) / 4
+            w.composing = (text_at(e), e[words], e[words + 1])
+        }
+        "zwp_text_input_v3.commit_string" => { w.committed = text_at(e) }
+        "zwp_text_input_v3.done" => {
+            if w.keyboard.typing {
+                if w.committed.len() > 0 { put_bytes(mut events, artery.app.EVENT_TEXT, [], w.committed) }
+                put_bytes(mut events, artery.app.EVENT_COMPOSING, [w.composing.1, w.composing.2], w.composing.0)
+            }
+            w.committed = ""
+            w.composing = ("", 0, 0)
+        }
+        _ => {}
+    }
+}
+
+/// Begins or ends typing at a box of the picture, in pixels.
+fn Wayland.set_typing(mut w: Wayland, on: bool, x: f32, y: f32, width: f32, height: f32) needs { Native } {
+    let ended = w.keyboard.typing && !on
+    w.keyboard.typing = on
+    for (i, side) in [x, y, width, height].enumerate() { w.typing_at[i] = (side / w.scale).to_i32().to_u32() }
+    if on { w.start_method() } else if ended && w.method_here {
+        call(w.method, "disable", [])
+        call(w.method, "commit", [])
+    }
+}
+
+fn Wayland.start_method(w: Wayland) needs { Native } {
+    if !w.keyboard.typing || !w.method_here { return }
+    call(w.method, "enable", [])
+    call(w.method, "set_content_type", [0, 0])
+    call(w.method, "set_cursor_rectangle", w.typing_at)
+    call(w.method, "commit", [])
+}
+
+const TEXT_KINDS: [str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+
+fn Wayland.clipboard_event(mut w: Wayland, name: str, object: u32, e: [u32]) needs { Native } {
+    match name {
+        "wl_data_offer.offer" => { w.kinds.push((object, text_at(e))) }
+        "wl_data_device.selection" => {
+            if w.offer != 0 {
+                call(w.offer, "destroy", [])
+                let old = w.offer
+                w.kinds.retain { k => k.0 != old }
+            }
+            w.offer = e[0]
+        }
+        "wl_data_source.send" => {
+            let words = 1 + (e[0].to_u64() + 3) / 4
+            w.giving.push((e[words].to_i32(), w.copied.clone(), 0))
+        }
+        "wl_data_source.cancelled" => {
+            call(object, "destroy", [])
+            if object == w.source { w.source = 0 }
+        }
+        _ => {}
+    }
+}
+
+fn Wayland.copy(mut w: Wayland, bytes: [u8]) needs { Native } {
+    if w.device == 0 { return }
+    w.copied = bytes.to_vec()
+    let old = w.source
+    w.source = make(w.bind("wl_data_device_manager"), "create_data_source", [], "wl_data_source")
+    for kind in TEXT_KINDS { say(w.source, "offer", [], kind) }
+    call(w.device, "set_selection", [w.source, w.serial])
+    if old != 0 { call(old, "destroy", []) }
+}
+
+/// Hands the clipboard to those who asked, as fast as they take it.
+fn Wayland.give(mut w: Wayland) needs { Native } {
+    let all = std.mem.take(mut w.giving)
+    for (fd, bytes, done) in move all {
+        let went = Native.fd_write(fd, bytes[done..bytes.len()])
+        if went > 0 { done += went.to_u64() }
+        if went == -2 || done == bytes.len() { Native.fd_close(fd) } else { w.giving.push((fd, move bytes, done)) }
+    }
+}
+
+/// Asks for what is on the clipboard. It comes when its owner gives it.
+fn Wayland.paste(mut w: Wayland, mut events: Vec<u32>) needs { Native } {
+    if w.source != 0 {
+        put_bytes(mut events, artery.app.EVENT_PASTE, [], w.copied)
+        return
+    }
+    if w.offer == 0 || w.taking >= 0 { return }
+    for kind in TEXT_KINDS {
+        let offer = w.offer
+        if !w.kinds.any({ k => k.0 == offer && k.1 == kind }) { continue }
+        let end = [0u32]
+        w.taking = Native.pipe(mut end)
+        if w.taking < 0 { return }
+        say(w.offer, "receive", [end[0]], kind)
+        Native.fd_close(end[0].to_i32())
+        return
+    }
+}
+
+fn Wayland.receive(mut w: Wayland, mut events: Vec<u32>) needs { Native } {
+    let part: Vec<u8> = Vec.new()
+    while w.taking >= 0 {
+        part.resize(65536, 0)
+        let n = Native.fd_read(w.taking, mut part)
+        if n == -1 { return }
+        if n > 0 {
+            for b in part.view_of()[0..n.to_u64()] { w.taken.push(b) }
+            continue
+        }
+        Native.fd_close(w.taking)
+        w.taking = -1
+        if n == 0 { put_bytes(mut events, artery.app.EVENT_PASTE, [], w.taken) }
+        w.taken.clear()
+    }
+}

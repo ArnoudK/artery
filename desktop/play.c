@@ -40,6 +40,7 @@ static uint32_t screen_width, screen_height;
 // What stands in for the window when there is none, or none to be had this frame.
 static WGPUTexture picture;
 static bool windowed, packed_textures, can_time;
+static WGPUPresentMode present_mode = WGPUPresentMode_Fifo, unsynced_mode = WGPUPresentMode_Fifo;
 static Thing *things;
 static uint32_t things_len;
 static char error[2048];
@@ -123,19 +124,13 @@ static bool size_screen(uint32_t width, uint32_t height) {
     c.usage = WGPUTextureUsage_RenderAttachment;
     c.width = width;
     c.height = height;
-    c.presentMode = WGPUPresentMode_Fifo;
+    c.presentMode = present_mode;
     wgpuSurfaceConfigure(surface, &c);
     return !error[0];
 }
 
-uint32_t artery_open(const uint8_t *title, size_t n, uint32_t width, uint32_t height, uint32_t with_window) {
+uint32_t artery_open(uint32_t width, uint32_t height, uint32_t with_window) {
     windowed = with_window != 0;
-    if (windowed) {
-        char name[256];
-        const char *why = "";
-        snprintf(name, sizeof name, "%.*s", (int)n, (const char *)title);
-        if (!window_open(name, width, height, &why)) return fail(why);
-    }
     instance = wgpuCreateInstance(NULL);
     if (!instance) return fail("wgpu would not start");
     if (windowed && !(surface = window_surface(instance))) return fail("the window has no surface to draw on");
@@ -176,6 +171,11 @@ uint32_t artery_open(const uint8_t *title, size_t n, uint32_t width, uint32_t he
             if (can.formats[i] == WGPUTextureFormat_BGRA8Unorm || can.formats[i] == WGPUTextureFormat_RGBA8Unorm)
                 screen_format = can.formats[i];
         }
+        // The newest picture that is whole, or else the newest at once, torn or not.
+        for (size_t i = 0; i < can.presentModeCount; i++) {
+            if (can.presentModes[i] == WGPUPresentMode_Mailbox) unsynced_mode = WGPUPresentMode_Mailbox;
+            if (can.presentModes[i] == WGPUPresentMode_Immediate && unsynced_mode == WGPUPresentMode_Fifo) unsynced_mode = WGPUPresentMode_Immediate;
+        }
         wgpuSurfaceCapabilitiesFreeMembers(can);
         if (!screen_format) return fail("the window takes no plain 8-bit colours");
         return 1;
@@ -185,10 +185,6 @@ uint32_t artery_open(const uint8_t *title, size_t n, uint32_t width, uint32_t he
 
 // The bits of `artery.app.Host`.
 uint32_t artery_features(void) { return packed_textures ? 1 : 0; }
-
-// Writes the events since the last call, and answers how many words they are, or 0 once the
-// player closes the window.
-uint32_t artery_poll(uint32_t *words, size_t n) { return (uint32_t)window_poll(words, n); }
 
 static void let_go(Thing *t) {
     switch (t->kind) {
@@ -912,6 +908,14 @@ uint32_t artery_read(uint8_t *out, size_t n) {
     return texels != NULL || fail("the picture could not be read");
 }
 
+// Whether to wait for the screen, from the next picture on.
+void artery_vsync(uint32_t on) {
+    WGPUPresentMode mode = on ? WGPUPresentMode_Fifo : unsynced_mode;
+    // The next picture sizes the screen anew.
+    if (mode != present_mode) screen_width = 0;
+    present_mode = mode;
+}
+
 void artery_close(void) {
     for (uint32_t i = 0; i < things_len; i++) let_go(&things[i]);
     free(things);
@@ -932,5 +936,4 @@ void artery_close(void) {
     if (device) wgpuDeviceRelease(device);
     if (adapter) wgpuAdapterRelease(adapter);
     if (instance) wgpuInstanceRelease(instance);
-    if (windowed) window_close();
 }

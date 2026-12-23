@@ -1,0 +1,443 @@
+/// A window of an X server, for desktops without Wayland.
+namespace artery.desktop
+
+struct X11 {
+    window: u32
+    root: u32
+    width: u32
+    height: u32
+    /// Pixels for each unit.
+    scale: f32
+    refresh: f32
+    closed: bool = false
+    hidden: bool = false
+    fullscreen: bool = false
+    keyboard: Keyboard = Keyboard {}
+    atoms: X11Atoms
+    /// The first byte of requests to XInput.
+    input: u32
+    cursor: artery.app.Cursor = .Arrow
+    /// A cursor that nobody sees.
+    nothing: u32
+    capture: bool = false
+    held: bool = false
+    over: bool = false
+    focused: bool = false
+    at: math.Vec2 = math.Vec2.ZERO
+    /// The axes that scroll: which, whether across, how much a notch is, and where it was.
+    wheels: Vec<(u32, bool, f64, Option<f64>)>
+    fingers: Vec<(u32, u32)>
+    copied: Vec<u8>
+    owns: bool = false
+    /// Text that comes in parts, and whether there are more.
+    taken: Vec<u8>
+    parts: bool = false
+    time: u32 = 0
+    group: u32 = 0
+}
+
+@derive(Copy) struct X11Atoms {
+    protocols: u32, delete: u32, ping: u32, state: u32, state_full: u32, state_hidden: u32, clipboard: u32, targets: u32, text: u32, incoming: u32, incr: u32
+}
+
+/// Bytes of a request, with room for its length, which libxcb fills in.
+fn request(opcode: u32, detail: u32, words: [u32]) -> Vec<u8> {
+    let r: Vec<u8> = [opcode.to_u8(), detail.to_u8(), 0, 0]
+    for word in words { r.push_u32_le(word) }
+    r
+}
+
+/// Two halves of a word.
+fn halves(low: u32, high: u32) -> u32 { low & 0xFFFF | high << 16 }
+
+fn push_padded(mut r: Vec<u8>, bytes: [u8]) {
+    for b in bytes { r.push(b) }
+    while r.len() % 4 != 0 { r.push(0) }
+}
+
+fn send(opcode: u32, detail: u32, words: [u32]) needs { Native } { Native.x11_send(request(opcode, detail, words)) }
+
+/// Sends a request and gives its answer, empty when the server refuses.
+fn ask(bytes: [u8]) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(65536 + 32, 0)
+    let n = Native.x11_ask(bytes, mut out).to_u64()
+    out.truncate(if n <= out.len() { n } else { 0 })
+    out
+}
+
+fn u16_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 }
+fn u32_at(b: [u8], at: u64) -> u32 { u16_at(b, at) | u16_at(b, at + 2) << 16 }
+fn fixed16_at(b: [u8], at: u64) -> f32 { (u32_at(b, at).to_i32().to_f64() / 65536.0).to_f32() }
+fn fixed32_at(b: [u8], at: u64) -> f64 { u32_at(b, at).to_i32().to_f64() + u32_at(b, at + 4).to_f64() / 4294967296.0 }
+
+fn atom(name: str) -> u32 needs { Native } {
+    let r = request(16, 0, [name.len().to_u32()])
+    push_padded(mut r, name)
+    let answer = ask(r)
+    if answer.len() < 12 { 0 } else { u32_at(answer, 8) }
+}
+
+/// The number that requests to an extension begin with, and of its first event, or nothing.
+fn extension(name: str) -> Option<u32> needs { Native } {
+    let r = request(98, 0, [name.len().to_u32()])
+    push_padded(mut r, name)
+    let answer = ask(r)
+    if answer.len() < 12 || answer[8] == 0 { .None } else { .Some(answer[9].to_u32()) }
+}
+
+fn set_property(window: u32, property: u32, kind: u32, format: u32, bytes: [u8]) needs { Native } {
+    let r = request(18, 0, [window, property, kind, format, (bytes.len / (format / 8).to_u64()).to_u32()])
+    push_padded(mut r, bytes)
+    Native.x11_send(r)
+}
+
+/// A property's kind and bytes, however many.
+fn property(window: u32, name: u32) -> (u32, Vec<u8>) needs { Native } {
+    let (kind, all): (u32, Vec<u8>) = (0, [])
+    loop {
+        let answer = ask(request(20, 0, [window, name, 0, (all.len() / 4).to_u32(), 16384]))
+        if answer.len() < 32 { return (kind, all) }
+        kind = u32_at(answer, 8)
+        let n = u32_at(answer, 16).to_u64() * (answer[1] / 8).to_u64()
+        for b in answer.view_of()[32..32 + n] { all.push(b) }
+        if u32_at(answer, 12) == 0 { return (kind, all) }
+    }
+}
+
+fn words_of(bytes: [u8]) -> Vec<u32> { [u32_at(bytes, i * 4) for i in 0..bytes.len / 4] }
+
+fn bytes_of(words: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in words { out.push_u32_le(word) }
+    out
+}
+
+/// The root window of a screen, from the server's description of itself.
+fn root_of(setup: [u8], screen: u32) -> u32 {
+    let at = 40 + (u16_at(setup, 24).to_u64() + 3) / 4 * 4 + setup[29].to_u64() * 8
+    for _ in 0..screen {
+        let depths = setup[at + 39]
+        at += 40
+        for _ in 0..depths { at += 8 + u16_at(setup, at + 2).to_u64() * 24 }
+    }
+    u32_at(setup, at)
+}
+
+/// Pixels for each unit, as desktops tell it: `Xft.dpi` over 96.
+fn scale_of(resources: str) -> f32 {
+    for line in resources.lines() {
+        if !line.starts_with("Xft.dpi:") { continue }
+        let dpi = std.num.parse_f64(line[8..line.len()].trim()) ?? 96.0
+        return (dpi / 96.0).max(0.5).min(8.0).to_f32()
+    }
+    1.0
+}
+
+/// Opens a window, or answers nothing where there is no X server that can.
+fn X11.open(title: str, id: str, width: u32, height: u32) -> Option<X11> needs { Native } {
+    let screen = Native.x11_open()
+    if screen == 0 { return .None }
+    let setup: Vec<u8> = Vec.filled(65536, 0)
+    let _ = Native.x11_setup(mut setup)
+    let root = root_of(setup, screen - 1)
+    let .Some(input) = extension("XInputExtension") else { return .None }
+    // Version 2.2, the first with touch.
+    if ask(request(input, 47, [halves(2, 2)])).len() < 12 { return .None }
+    let scale = scale_of(std.text.from_utf8_lossy(property(root, 23).1))
+    let window = Native.x11_id()
+    let (w, h) = ((width.to_f32() * scale).to_u32(), (height.to_f32() * scale).to_u32())
+    // Told of its place and size, of focus and of properties; black until the first picture.
+    send(1, 0, [window, root, 0, halves(w, h), halves(0, 1), 0, 0x802, 0, 0x620000])
+    let atoms = X11Atoms {
+        protocols: atom("WM_PROTOCOLS"), delete: atom("WM_DELETE_WINDOW"), ping: atom("_NET_WM_PING"), state: atom("_NET_WM_STATE")
+        state_full: atom("_NET_WM_STATE_FULLSCREEN"), state_hidden: atom("_NET_WM_STATE_HIDDEN")
+        clipboard: atom("CLIPBOARD"), targets: atom("TARGETS"), text: atom("UTF8_STRING"), incoming: atom("ARTERY_CLIPBOARD"), incr: atom("INCR")
+    }
+    set_property(window, 39, 31, 8, title)
+    set_property(window, atom("_NET_WM_NAME"), atoms.text, 8, title)
+    set_property(window, 67, 31, 8, "$id\0$id\0")
+    set_property(window, atoms.protocols, 4, 32, bytes_of([atoms.delete, atoms.ping]))
+    // Keys, buttons, motion, leaving, entering and touch in the window, and raw motion everywhere.
+    let mask: u32 = 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 18 | 1 << 19 | 1 << 20
+    send(input, 46, [window, 1, halves(1, 1), mask])
+    send(input, 46, [root, 1, halves(1, 1), 1 << 17])
+    let (pixel, nothing) = (Native.x11_id(), Native.x11_id())
+    send(53, 1, [pixel, window, halves(1, 1)])
+    let ink = Native.x11_id()
+    send(55, 0, [ink, pixel, 0])
+    let clear = request(70, 0, [pixel, ink, 0, halves(1, 1)])
+    Native.x11_send(clear)
+    send(93, 0, [nothing, pixel, pixel, 0, 0, 0, 0])
+    if Native.keys_from_x11() == 0 { return .None }
+    send(8, 0, [window])
+    Native.x11_show(window)
+    let rate: f32 = if extension("RANDR") is .Some(randr) {
+        let answer = ask(request(randr, 5, [root]))
+        if answer.len() < 28 { 0.0 } else { u16_at(answer, 26).to_f32() }
+    } else { 0.0 }
+    let x = X11 {
+        window: window, root: root, width: w, height: h, scale: scale, refresh: rate, atoms: atoms, input: input, nothing: nothing, wheels: [], fingers: []
+        copied: [], taken: []
+    }
+    x.find_wheels()
+    .Some(x)
+}
+
+/// Learns which axes of the pointer scroll.
+fn X11.find_wheels(mut x: X11) needs { Native } {
+    x.wheels.clear()
+    let a = ask(request(x.input, 48, [1]))
+    if a.len() < 32 { return }
+    let at: u64 = 32
+    for _ in 0..u16_at(a, 8) {
+        let (classes, name) = (u16_at(a, at + 6), u16_at(a, at + 8).to_u64())
+        at += 12 + (name + 3) / 4 * 4
+        for _ in 0..classes {
+            if u16_at(a, at) == 3 { x.wheels.push((u16_at(a, at + 6), u16_at(a, at + 8) == 2, fixed32_at(a, at + 16), .None)) }
+            at += u16_at(a, at + 2).to_u64() * 4
+        }
+    }
+}
+
+fn X11.wait(mut x: X11, microseconds: u32) needs { Native } { if Native.x11_wait(microseconds) == 0 { x.closed = true } }
+
+fn X11.take(mut x: X11, mut events: Vec<u32>) needs { Native, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let bytes: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n = Native.x11_event(mut bytes).to_u64()
+        if n == 0 { break }
+        if n <= bytes.len() { x.event(bytes.view_of()[0..n], now, mut events) }
+    }
+    x.keyboard.tick(now, mut events)
+}
+
+fn X11.event(mut x: X11, e: [u8], now: u64, mut events: Vec<u32>) needs { Native } {
+    match (e[0] & 127).to_u32() {
+        // Focus, unless a grab only borrows it.
+        9 | 10 => {
+            let on = e[0] & 127 == 9
+            if e[8] == 1 || e[8] == 2 || on == x.focused { return }
+            x.focused = on
+            if !on { x.keyboard.leave() }
+            put(mut events, artery.app.EVENT_FOCUS, [if on { 1u32 } else { 0u32 }])
+            if x.capture { x.grab(on, mut events) }
+        }
+        22 => {
+            x.width = std.num.max(1, u16_at(e, 20))
+            x.height = std.num.max(1, u16_at(e, 22))
+        }
+        28 => { if u32_at(e, 8) == x.atoms.state { x.read_state(mut events) } else if x.parts && u32_at(e, 8) == x.atoms.incoming && e[16] == 0 { x.receive(mut events) } }
+        29 => { x.owns = false }
+        30 => { x.give(e) }
+        31 => { if u32_at(e, 20) != 0 { x.receive(mut events) } }
+        33 => {
+            if u32_at(e, 8) != x.atoms.protocols { return }
+            if u32_at(e, 12) == x.atoms.delete { x.closed = true }
+            if u32_at(e, 12) == x.atoms.ping {
+                let back = e.to_vec()
+                back.put_u32_le(4, x.root)
+                x.send_event(x.root, 0x180000, back)
+            }
+        }
+        34 => { if Native.keys_from_x11() != 0 { put_labels(mut events) } }
+        35 => { if e[1].to_u32() == x.input { x.input_event(e, now, mut events) } }
+        _ => {}
+    }
+}
+
+fn X11.send_event(x: X11, to: u32, mask: u32, event: [u8]) needs { Native } {
+    let r = request(25, 0, [to, mask])
+    push_padded(mut r, event[0..32])
+    Native.x11_send(r)
+}
+
+fn X11.read_state(mut x: X11, mut events: Vec<u32>) needs { Native } {
+    let (full, hidden) = (false, false)
+    for a in words_of(property(x.window, x.atoms.state).1) {
+        if a == x.atoms.state_full { full = true }
+        if a == x.atoms.state_hidden { hidden = true }
+    }
+    x.hidden = hidden
+    if full != x.fullscreen { put(mut events, artery.app.EVENT_FULLSCREEN, [if full { 1u32 } else { 0u32 }]) }
+    x.fullscreen = full
+}
+
+/// Asks the window manager to fill the screen or to go back.
+fn X11.set_fullscreen(x: X11, on: bool) needs { Native } {
+    let e = request(33, 32, [x.window, x.atoms.state, if on { 1u32 } else { 0u32 }, x.atoms.state_full, 0, 1, 0])
+    x.send_event(x.root, 0x180000, e)
+}
+
+fn X11.input_event(mut x: X11, e: [u8], now: u64, mut events: Vec<u32>) needs { Native } {
+    let (kind, detail) = (u16_at(e, 8), u32_at(e, 16))
+    x.time = u32_at(e, 12)
+    if kind == 1 { x.find_wheels() }
+    if kind == 17 {
+        if x.held { x.raw_motion(e, mut events) }
+        return
+    }
+    if e.len < 80 { return }
+    let (at, flags) = (math.Vec2.new(fixed16_at(e, 40), fixed16_at(e, 44)), u32_at(e, 56))
+    match kind {
+        2 | 3 => {
+            let group = e[79].to_u32()
+            Native.keys_modifiers(u32_at(e, 60), u32_at(e, 64), u32_at(e, 68), group)
+            if group != x.group { put_labels(mut events) }
+            x.group = group
+            // The host repeats keys itself, the same on every desktop.
+            if flags & 1 << 16 != 0 || detail < 8 { return }
+            if x.keyboard.press(detail - 8, kind == 2, now, mut events) { x.paste(mut events) }
+        }
+        4 | 5 => { x.button(detail, kind == 4, flags & 1 << 16 != 0, mut events) }
+        6 => {
+            if !x.held && at != x.at { put_move(mut events, at, at.sub(x.at)) }
+            x.at = at
+            x.scroll(e, mut events)
+        }
+        7 => {
+            x.at = at
+            for w in mut x.wheels { w.3 = .None }
+            if !x.held { put_move(mut events, at, math.Vec2.ZERO) }
+        }
+        18 | 19 | 20 => {
+            // Touches are numbered from 1 up for ever, fingers from 0.
+            if kind == 18 {
+                let free: u32 = 0
+                while x.fingers.any({ f => f.1 == free }) { free += 1 }
+                x.fingers.push((detail, free))
+            }
+            for f in x.fingers {
+                if f.0 == detail { put(mut events, artery.app.EVENT_TOUCH, [f.1, match kind { 18 => 0u32, 19 => 1, _ => 2 }, at.x.to_bits(), at.y.to_bits()]) }
+            }
+            if kind == 20 { x.fingers.retain { f => f.0 != detail } }
+        }
+        _ => {}
+    }
+}
+
+fn X11.button(x: X11, number: u32, down: bool, made_up: bool, mut events: Vec<u32>) {
+    if number >= 4 && number <= 7 {
+        // Wheels that turn smoothly press these buttons too.
+        if !down || made_up { return }
+        let turn: (f32, f32) = match number { 4 => (0.0, 1.0), 5 => (0.0, -1.0), 6 => (-1.0, 0.0), _ => (1.0, 0.0) }
+        put(mut events, artery.app.EVENT_WHEEL, [turn.0.to_bits(), turn.1.to_bits()])
+        return
+    }
+    let b: u32 = match number { 1 => 0, 2 => 1, 3 => 2, 8 => 3, 9 => 4, _ => return }
+    put(mut events, artery.app.EVENT_BUTTON, [b, if down { 1u32 } else { 0u32 }])
+}
+
+/// The values that an event brings, by their axes. `mask` is where their bits begin.
+fn axes_of(e: [u8], mask: u64, words: u64) -> Vec<(u32, u64)> {
+    let (out, at): (Vec<(u32, u64)>, u64) = ([], mask + words * 4)
+    for axis in 0..(words * 32).to_u32() {
+        if e[mask + (axis / 8).to_u64()] >> (axis % 8).to_u8() & 1 == 0 { continue }
+        out.push((axis, at))
+        at += 8
+    }
+    out
+}
+
+fn X11.scroll(mut x: X11, e: [u8], mut events: Vec<u32>) {
+    let turned = math.Vec2.ZERO
+    for (axis, at) in axes_of(e, 80 + u16_at(e, 48).to_u64() * 4, u16_at(e, 50).to_u64()) {
+        for w in mut x.wheels {
+            if w.0 != axis || w.2 == 0.0 { continue }
+            let now = fixed32_at(e, at)
+            if w.3 is .Some(before) {
+                let notches = ((now - before) / w.2).to_f32()
+                turned = turned.add(if w.1 { math.Vec2.new(notches, 0.0) } else { math.Vec2.new(0.0, -notches) })
+            }
+            w.3 = .Some(now)
+        }
+    }
+    if turned != math.Vec2.ZERO { put(mut events, artery.app.EVENT_WHEEL, [turned.x.to_bits(), turned.y.to_bits()]) }
+}
+
+/// Movement as the mouse counts it, and the pointer kept in the middle.
+fn X11.raw_motion(x: X11, e: [u8], mut events: Vec<u32>) needs { Native } {
+    let (moved, axes) = (math.Vec2.ZERO, axes_of(e, 32, u16_at(e, 22).to_u64()))
+    for (axis, at) in axes {
+        // The raw values come after all the others.
+        let by = fixed32_at(e, at + axes.len() * 8).to_f32()
+        if axis == 0 { moved.x += by }
+        if axis == 1 { moved.y += by }
+    }
+    if moved == math.Vec2.ZERO { return }
+    put_move(mut events, x.at, moved)
+    x.center()
+}
+
+fn X11.center(x: X11) needs { Native } { send(41, 0, [0, x.window, 0, 0, halves(x.width / 2, x.height / 2)]) }
+
+fn X11.set_capture(mut x: X11, on: bool, mut events: Vec<u32>) needs { Native } {
+    x.capture = on
+    x.grab(on && x.focused, mut events)
+}
+
+fn X11.grab(mut x: X11, on: bool, mut events: Vec<u32>) needs { Native } {
+    if on == x.held { return }
+    if on {
+        let answer = ask(request(26, 1, [x.window, halves(0x4C, 0x0101), x.window, x.nothing, 0]))
+        if answer.len() < 2 || answer[1] != 0 { return }
+        x.center()
+    } else {
+        send(27, 0, [0])
+    }
+    x.held = on
+    x.show_cursor()
+    put(mut events, artery.app.EVENT_CAPTURE, [if on { 1u32 } else { 0u32 }])
+}
+
+fn X11.show_cursor(x: X11) needs { Native } {
+    let cursor = x.nothing
+    if x.cursor != .Hidden && !x.held {
+        let (_, name, old) = shape_of(x.cursor)
+        cursor = Native.x11_cursor(name)
+        if cursor == 0 { cursor = Native.x11_cursor(old) }
+    }
+    send(2, 0, [x.window, 0x4000, cursor])
+}
+
+fn X11.copy(mut x: X11, bytes: [u8]) needs { Native } {
+    x.copied = bytes.to_vec()
+    x.owns = true
+    send(22, 0, [x.window, x.atoms.clipboard, x.time])
+}
+
+/// Answers another program that wants the clipboard.
+fn X11.give(x: X11, e: [u8]) needs { Native } {
+    let (to, target, place) = (u32_at(e, 12), u32_at(e, 20), u32_at(e, 24))
+    // Programs older than the rule name no place.
+    if place == 0 { place = target }
+    if target == x.atoms.targets {
+        set_property(to, place, 4, 32, bytes_of([x.atoms.targets, x.atoms.text]))
+    } else if target == x.atoms.text {
+        set_property(to, place, target, 8, x.copied)
+    } else {
+        place = 0
+    }
+    x.send_event(to, 0, request(31, 0, [u32_at(e, 4), to, u32_at(e, 16), target, place, 0, 0]))
+}
+
+fn X11.paste(x: X11, mut events: Vec<u32>) needs { Native } {
+    if x.owns { put_bytes(mut events, artery.app.EVENT_PASTE, [], x.copied) } else {
+        send(24, 0, [x.window, x.atoms.clipboard, x.atoms.text, x.atoms.incoming, x.time])
+    }
+}
+
+fn X11.receive(mut x: X11, mut events: Vec<u32>) needs { Native } {
+    let (kind, bytes) = property(x.window, x.atoms.incoming)
+    // Taking it away asks for the next part.
+    send(19, 0, [x.window, x.atoms.incoming])
+    if kind == x.atoms.incr {
+        x.parts = true
+        return
+    }
+    for b in bytes { x.taken.push(b) }
+    if x.parts && bytes.len() > 0 { return }
+    x.parts = false
+    put_bytes(mut events, artery.app.EVENT_PASTE, [], x.taken)
+    x.taken.clear()
+}

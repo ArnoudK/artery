@@ -1,0 +1,91 @@
+/// The keyboard, the same for Wayland and X11.
+namespace artery.desktop
+
+/// USB HID usages of the kernel's key codes from 1 on, with 0 for keys that have none here.
+const USAGES: [u8; 127] = [
+    41, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 42, 43, 20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 40, 224, 4, 22, 7, 9, 10
+    11, 13, 14, 15, 51, 52, 53, 225, 49, 29, 27, 6, 25, 5, 17, 16, 54, 55, 56, 229, 85, 226, 44, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67
+    83, 71, 95, 96, 97, 86, 92, 93, 94, 87, 89, 90, 91, 98, 99, 0, 0, 100, 68, 69, 135, 0, 0, 138, 136, 139, 140, 88, 228, 84, 70, 230
+    0, 74, 82, 75, 80, 79, 77, 81, 78, 73, 76, 0, 127, 129, 128, 102, 103, 0, 72, 0, 133, 144, 145, 137, 227, 231, 101
+]
+
+/// The usage of a kernel key code, if it has one here.
+fn usage_of(code: u32) -> Option<u32> {
+    if code == 0 || code > USAGES.len() { return .None }
+    let usage = USAGES[code.to_u64() - 1]
+    if usage == 0 { .None } else { .Some(usage.to_u32()) }
+}
+
+const CODE_INSERT: u32 = 110
+
+struct Keyboard {
+    /// The key that repeats, and when it does next.
+    repeats: u32 = 0
+    next: u64 = 0
+    /// Nanoseconds before the first repeat, and between them; 0 for no repeats.
+    delay: u64 = 500_000_000
+    pace: u64 = 33_000_000
+    /// Whether the program asked for text.
+    typing: bool = false
+    shift: bool = false
+}
+
+/// Takes in a key by its kernel code. Answers whether it asks for the clipboard.
+fn Keyboard.press(mut k: Keyboard, code: u32, down: bool, now: u64, mut events: Vec<u32>) -> bool needs { Native } {
+    let .Some(usage) = usage_of(code) else { return false }
+    put(mut events, artery.app.EVENT_KEY, [usage, if down { 1u32 } else { 0u32 }])
+    if usage == artery.app.KEY_LEFT_SHIFT || usage == artery.app.KEY_RIGHT_SHIFT { k.shift = down }
+    if !down {
+        if k.repeats == code { k.repeats = 0 }
+        return false
+    }
+    if k.pace > 0 && Native.keys_repeats(code) != 0 {
+        k.repeats = code
+        k.next = now + k.delay
+    }
+    if k.type_key(code, mut events) { return false }
+    label_of(code) == "V" && Native.keys_shortcut() != 0 || code == CODE_INSERT && k.shift
+}
+
+/// What the layout prints on a key, in capitals.
+fn label_of(code: u32) -> str needs { Native } {
+    let text: [u8; 16] = [0; 16]
+    let n = Native.keys_label(code, mut text).to_u64()
+    std.text.from_utf8_lossy(text[0..n]).to_upper()
+}
+
+/// Adds what a key types, if the program wants text. Answers whether there was any.
+fn Keyboard.type_key(k: Keyboard, code: u32, mut events: Vec<u32>) -> bool needs { Native } {
+    if !k.typing || Native.keys_shortcut() != 0 { return false }
+    let text: [u8; 64] = [0; 64]
+    let n = Native.keys_text(code, mut text).to_u64()
+    if n > 0 { put_bytes(mut events, artery.app.EVENT_TEXT, [], text[0..n]) }
+    n > 0
+}
+
+/// Adds the repeats that are due.
+fn Keyboard.tick(mut k: Keyboard, now: u64, mut events: Vec<u32>) needs { Native } {
+    if k.repeats == 0 || k.pace == 0 { return }
+    // After a stall a key does not catch up on what it missed.
+    if now > k.next + 250_000_000 { k.next = now }
+    while k.next <= now {
+        if usage_of(k.repeats) is .Some(usage) { put(mut events, artery.app.EVENT_KEY, [usage, 2]) }
+        let _ = k.type_key(k.repeats, mut events)
+        k.next += k.pace
+    }
+}
+
+/// Lets everything go, as when the window loses the keys.
+fn Keyboard.leave(mut k: Keyboard) needs { Native } {
+    k.repeats = 0
+    k.shift = false
+    Native.keys_forget_composing()
+}
+
+/// Tells the program what the layout prints on each key.
+fn put_labels(mut events: Vec<u32>) needs { Native } {
+    for code in 1..USAGES.len().to_u32() + 1 {
+        let .Some(usage) = usage_of(code) else { continue }
+        put_bytes(mut events, artery.app.EVENT_PRINTED, [usage], label_of(code))
+    }
+}

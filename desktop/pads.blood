@@ -1,0 +1,282 @@
+/// Gamepads: what the buttons and axes of each mean.
+namespace artery.desktop
+
+const PAD_KEY_WORDS: u64 = 24
+const PAD_ABOUT_WORDS: u64 = 288
+/// Where the axes begin in the words of `artery_pad_about`.
+const PAD_AXES: u64 = 32
+const HAT0X: u32 = 16
+const HAT3Y: u32 = 23
+
+/// What moves: a button, or an axis from one of its values to another, each from -1 to 1.
+@derive(Copy) enum PadPart { Key { code: u32 }, Axis { code: u32, from: f32, to: f32 } }
+
+/// What a part does: a button of the engine's by its number, or, from 100 up, left x, left y, right
+/// x, right y, left trigger and right trigger. `sign` is the half of a stick it moves, or 0 for all.
+@derive(Copy) struct PadUse { does: u32, part: PadPart, sign: f32 = 0.0 }
+
+struct PadDevice {
+    id: u32
+    fd: i32
+    path: str
+    about: Vec<u32>
+    uses: Vec<PadUse>
+    keys: Vec<u32>
+    /// What was last told.
+    told: [u32; 7] = [0, 0, 0, 0, 0, 0, 0]
+    effect: i32 = -1
+    /// The kernel dropped events, so what is held must be asked anew.
+    lost: bool = false
+}
+
+struct Pads { all: Vec<PadDevice>, retry: u64 = 0 }
+
+fn has(bits: [u32], at: u32) -> bool { bits[(at / 32).to_u64()] >> (at % 32) & 1 != 0 }
+fn has_key(about: [u32], code: u32) -> bool { has(about[4..28], code) }
+fn has_axis(about: [u32], code: u32) -> bool { has(about[28..30], code) }
+
+/// SDL's identifier of a device, by which `pads_known.h` finds it.
+fn guid(about: [u32]) -> str {
+    let out = ""
+    for word in about[0..4] {
+        for byte in [word & 0xFF, word >> 8 & 0xFF, 0, 0] {
+            for digit in [byte >> 4, byte & 15] { out.push("0123456789abcdef"[digit.to_u64()..digit.to_u64() + 1]) }
+        }
+    }
+    out
+}
+
+/// The code of the button that SDL calls number `n`: those for joysticks first, then the others.
+fn button_code(about: [u32], n: u32) -> Option<u32> {
+    for (from, to) in [(0x120u32, 0x2FFu32), (0, 0x120)] {
+        for code in from..to {
+            if !has_key(about, code) { continue }
+            if n == 0 { return .Some(code) }
+            n -= 1
+        }
+    }
+    .None
+}
+
+/// The code of axis number `n`, or with `hats` of the first axis of hat number `n`.
+fn axis_code(about: [u32], n: u32, hats: bool) -> Option<u32> {
+    if hats {
+        for hat in 0..4u32 {
+            let code = HAT0X + hat * 2
+            if !has_axis(about, code) && !has_axis(about, code + 1) { continue }
+            if n == 0 { return .Some(code) }
+            n -= 1
+        }
+        return .None
+    }
+    for code in 0..63u32 {
+        if code >= HAT0X && code <= HAT3Y || !has_axis(about, code) { continue }
+        if n == 0 { return .Some(code) }
+        n -= 1
+    }
+    .None
+}
+
+const PAD_NAMES: [str; 21] = ["a", "b", "x", "y", "leftshoulder", "rightshoulder", "lefttrigger", "righttrigger", "back", "start", "leftstick", "rightstick"
+    "dpup", "dpdown", "dpleft", "dpright", "guide", "leftx", "lefty", "rightx", "righty"]
+
+/// What the parts of a device do, from a line of `pads_known.h`. Leaves out what the device does not have.
+fn read_known(line: str, about: [u32]) -> Vec<PadUse> {
+    let uses: Vec<PadUse> = []
+    for field in line.split(",") {
+        let sides = field.split(":")
+        if sides.len() != 2 || sides[0].is_empty() || sides[1].is_empty() { continue }
+        let (name, sign): (str, f32) = if sides[0].starts_with("+") { (sides[0][1..sides[0].len()], 1.0) }
+            else if sides[0].starts_with("-") { (sides[0][1..sides[0].len()], -1.0) } else { (sides[0].clone(), 0.0) }
+        let does: Option<u32> = .None
+        for i in 0..PAD_NAMES.len { if PAD_NAMES[i] == name { does = .Some(if i == 6 || i == 7 { i.to_u32() + 98 } else if i > 16 { i.to_u32() + 83 } else { i.to_u32() }) } }
+        if does is .Some(d) { if read_part(sides[1], about) is .Some(part) { uses.push(PadUse { does: d, part: part, sign: sign }) } }
+    }
+    uses
+}
+
+/// A part such as `b3`, `a2`, `+a2`, `a2~` or `h0.4`.
+fn read_part(text: str, about: [u32]) -> Option<PadPart> {
+    let (from, to): (f32, f32) = if text.starts_with("+") { (0.0, 1.0) } else if text.starts_with("-") { (0.0, -1.0) } else { (-1.0, 1.0) }
+    if text.starts_with("+") || text.starts_with("-") { text = text[1..text.len()] }
+    if text.ends_with("~") {
+        (from, to) = (-from, -to)
+        text = text[0..text.len() - 1]
+    }
+    if text.len() < 2 { return .None }
+    let numbers = text[1..text.len()].split(".")
+    let n: u64 = std.num.parse_u64(numbers[0]) ?? return .None
+    if n > 767 { return .None }
+    match text.byte(0) {
+        'b' => { if button_code(about, n.to_u32()) is .Some(code) { .Some(.Key { code: code }) } else { .None } }
+        'a' => { if axis_code(about, n.to_u32(), false) is .Some(code) { .Some(.Axis { code: code, from: from, to: to }) } else { .None } }
+        'h' => {
+            if numbers.len() != 2 { return .None }
+            let .Some(code) = axis_code(about, n.to_u32(), true) else { return .None }
+            match numbers[1] {
+                "1" => .Some(.Axis { code: code + 1, from: 0.0, to: -1.0 })
+                "2" => .Some(.Axis { code: code, from: 0.0, to: 1.0 })
+                "4" => .Some(.Axis { code: code + 1, from: 0.0, to: 1.0 })
+                "8" => .Some(.Axis { code: code, from: 0.0, to: -1.0 })
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+const SONY: u32 = 0x054C
+const NINTENDO: u32 = 0x057E
+
+/// What the parts of a device do by the kernel's own rules, for those that nobody has described.
+fn kernel_uses(about: [u32]) -> Vec<PadUse> {
+    let uses: Vec<PadUse> = []
+    // The kernel names these two by their place for some makers, and by Xbox's letters for the rest.
+    let (north, west): (u32, u32) = if about[1] == SONY || about[1] == NINTENDO { (0x133, 0x134) } else { (0x134, 0x133) }
+    for (does, code) in [(0u32, 0x130u32), (1, 0x131), (2, west), (3, north), (4, 0x136), (5, 0x137), (8, 0x13A), (9, 0x13B), (16, 0x13C), (10, 0x13D), (11, 0x13E),
+        (12, 0x220), (13, 0x221), (14, 0x222), (15, 0x223)] {
+        if has_key(about, code) { uses.push(PadUse { does: does, part: .Key { code: code } }) }
+    }
+    for (does, code) in [(100u32, 0u32), (101, 1), (102, 3), (103, 4)] { if has_axis(about, code) { uses.push(PadUse { does: does, part: .Axis { code: code, from: -1.0, to: 1.0 } }) } }
+    for (does, axis, other, key) in [(104u32, 2u32, 10u32, 0x138u32), (105, 5, 9, 0x139)] {
+        let code = if has_axis(about, other) { other } else { axis }
+        if has_axis(about, code) { uses.push(PadUse { does: does, part: .Axis { code: code, from: -1.0, to: 1.0 } }) } else if has_key(about, key) {
+            uses.push(PadUse { does: does, part: .Key { code: key } })
+        }
+    }
+    for (does, code, to) in [(12u32, 17u32, -1.0f32), (13, 17, 1.0), (14, 16, -1.0), (15, 16, 1.0)] {
+        if has_axis(about, code) { uses.push(PadUse { does: does, part: .Axis { code: code, from: 0.0, to: to } }) }
+    }
+    uses
+}
+
+/// Whether a device is a gamepad or a joystick, and not a keyboard, a mouse or a pen.
+fn is_pad(about: [u32]) -> bool {
+    let buttons = has_key(about, 0x130) || has_key(about, 0x120) || has_key(about, 0x121)
+    about[30] == 0 && buttons && has_axis(about, 0) && has_axis(about, 1) && !has_key(about, 0x140) && !has_key(about, 0x14A)
+}
+
+/// How far a part is, from 0 to 1.
+fn part_value(part: PadPart, about: [u32], keys: [u32]) -> f32 {
+    match part {
+        .Key { code } => if has(keys, code) { 1.0 } else { 0.0 }
+        .Axis { code, from, to } => {
+            let at = PAD_AXES + code.to_u64() * 4
+            let (least, most, now) = (about[at].to_i32().to_f64(), about[at + 1].to_i32().to_f64(), about[at + 3].to_i32().to_f64())
+            if most <= least { return 0.0 }
+            let v = ((now - least) / (most - least) * 2.0 - 1.0).to_f32()
+            ((v - from) / (to - from)).max(0.0).min(1.0)
+        }
+    }
+}
+
+/// The words of `EVENT_PAD` but its number: buttons, sticks and triggers.
+fn pad_words(uses: [PadUse], about: [u32], keys: [u32]) -> [u32; 7] {
+    let (held, axes): (u32, [f32; 6]) = (0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    for u in uses {
+        let v = part_value(u.part, about, keys)
+        if u.does < 32 {
+            if v > 0.5 { held = held | 1 << u.does }
+            continue
+        }
+        let i = (u.does - 100).to_u64()
+        let whole = if i < 4 && u.sign == 0.0 { v * 2.0 - 1.0 } else if i < 4 { v * u.sign } else { v }
+        if whole.abs() > axes[i].abs() { axes[i] = whole }
+    }
+    // Pads count down as more, the engine up.
+    if axes[4] > 0.5 { held = held | 1 << 6 }
+    if axes[5] > 0.5 { held = held | 1 << 7 }
+    [held, axes[0].to_bits(), (0.0 - axes[1]).to_bits(), axes[2].to_bits(), (0.0 - axes[3]).to_bits(), axes[4].to_bits(), axes[5].to_bits()]
+}
+
+/// The kind of `EVENT_PAD_KIND`.
+fn kind_of(about: [u32], name: str) -> u32 {
+    if about[1] == 0x045E || name.contains("Xbox") || name.contains("X-Box") { 0 } else if about[1] == SONY { 1 } else if about[1] == NINTENDO { 2 } else { 3 }
+}
+
+/// Takes in pads that come and go, and what is done with them.
+fn Pads.take(mut p: Pads, now: u64, mut events: Vec<u32>) needs { Native, std.sys.Fs } {
+    let changed = Native.pads_changed() != 0
+    // Whoever may read a new device is settled a moment after it appears.
+    if changed { p.retry = now + 500_000_000 }
+    if changed || p.retry != 0 && now > p.retry {
+        if !changed { p.retry = 0 }
+        p.find(mut events)
+    }
+    let gone: Vec<u32> = []
+    for d in mut p.all { if !d.read(mut events) { gone.push(d.id) } }
+    for id in gone {
+        put(mut events, artery.app.EVENT_PAD_GONE, [id])
+        for d in p.all { if d.id == id { Native.fd_close(d.fd) } }
+        p.all.retain { d => d.id != id }
+    }
+}
+
+fn Pads.find(mut p: Pads, mut events: Vec<u32>) needs { Native, std.sys.Fs } {
+    let entries = std.sys.Fs.list("/dev/input") ?? return
+    for entry in entries {
+        let path = "/dev/input/${entry.name}"
+        if !entry.name.starts_with("event") || p.all.any({ d => d.path == path }) { continue }
+        let fd = Native.pad_open(path)
+        if fd < 0 { continue }
+        let about: Vec<u32> = Vec.filled(PAD_ABOUT_WORDS, 0)
+        if Native.pad_about(fd, mut about) == 0 || !is_pad(about) {
+            Native.fd_close(fd)
+            continue
+        }
+        let (line, name): (Vec<u8>, Vec<u8>) = (Vec.filled(1024, 0), Vec.filled(256, 0))
+        let n = Native.pad_known(guid(about), mut line).to_u64()
+        let uses = if n > 0 { read_known(std.text.from_utf8_lossy(line[0..n]), about) } else { kernel_uses(about) }
+        let named = Native.pad_name(fd, mut name).to_u64()
+        let id: u32 = 0
+        while p.all.any({ d => d.id == id }) { id += 1 }
+        put(mut events, artery.app.EVENT_PAD_KIND, [id, kind_of(about, std.text.from_utf8_lossy(name[0..named]))])
+        let d = PadDevice { id: id, fd: fd, path: path, about: move about, uses: move uses, keys: Vec.filled(PAD_KEY_WORDS, 0) }
+        let _ = Native.pad_keys(fd, mut d.keys)
+        d.tell(mut events)
+        p.all.push(move d)
+    }
+}
+
+/// Adds the pad's state, if it changed.
+fn PadDevice.tell(mut d: PadDevice, mut events: Vec<u32>) {
+    let now = pad_words(d.uses, d.about, d.keys)
+    if now == d.told { return }
+    d.told = now
+    put(mut events, artery.app.EVENT_PAD, [d.id, now[0], now[1], now[2], now[3], now[4], now[5], now[6]])
+}
+
+/// Answers whether the pad is still there.
+fn PadDevice.read(mut d: PadDevice, mut events: Vec<u32>) -> bool needs { Native } {
+    let words: Vec<u32> = Vec.filled(3 * 256, 0)
+    let n = Native.pad_read(d.fd, mut words)
+    if n < 0 { return false }
+    for i in 0..n.to_u64() / 3 { d.event(words[i * 3], words[i * 3 + 1], words[i * 3 + 2], mut events) }
+    true
+}
+
+fn PadDevice.event(mut d: PadDevice, kind: u32, code: u32, value: u32, mut events: Vec<u32>) needs { Native } {
+    match kind {
+        0 => {
+            if code == 3 { d.lost = true } else if code == 0 && d.lost {
+                d.lost = false
+                let _ = Native.pad_about(d.fd, mut d.about)
+                let _ = Native.pad_keys(d.fd, mut d.keys)
+            }
+            if code == 0 { d.tell(mut events) }
+        }
+        1 => {
+            if code >= 768 || d.lost { return }
+            let (word, bit) = ((code / 32).to_u64(), 1u32 << (code % 32))
+            d.keys[word] = if value != 0 { d.keys[word] | bit } else { d.keys[word] & ~bit }
+        }
+        3 => { if code < 64 && !d.lost { d.about[PAD_AXES + code.to_u64() * 4 + 3] = value } }
+        _ => {}
+    }
+}
+
+fn Pads.rumble(mut p: Pads, id: u32, heavy: f32, light: f32, seconds: f32) needs { Native } {
+    for d in mut p.all { if d.id == id && d.about[31] != 0 { d.effect = Native.pad_rumble(d.fd, d.effect, strength(heavy), strength(light), (seconds.max(0.0) * 1000.0).to_u32()) } }
+}
+
+fn strength(f: f32) -> u32 { (f.max(0.0).min(1.0) * 65535.0).to_u32() }
