@@ -1,0 +1,313 @@
+/// Six figures on uneven ground. They pose for each picture; their steps, prints and ways belong
+/// to the world. Drag to look round, scroll to come closer, and press 1 to 6 to go with a figure.
+namespace artery.motion_demo
+
+/// How high the ground is.
+fn ground_at(x: f32, z: f32) -> f32 {
+    0.16 * (x * 0.9 + 0.4).sin() * (z * 0.8).cos() + 0.1 * (x * 1.9 - z * 1.3).sin() + 0.05 * (z * 3.1 + x * 0.7).sin()
+}
+
+fn slope_at(x: f32, z: f32) -> math.Vec3 {
+    let e: f32 = 0.01
+    v3(ground_at(x - e, z) - ground_at(x + e, z), 2.0 * e, ground_at(x, z - e) - ground_at(x, z + e)).normalize_or_zero()
+}
+
+/// What a figure does all day.
+@derive(Copy, Eq) enum Role { Runner, Stroller, Speaker, Sidler, Hopper, Pacer }
+
+struct Figure {
+    role: Role
+    motion: artery.animate.Motion
+    feet: artery.animate.Feet
+    springs: artery.animate.Springs
+    look: artery.animate.Look
+    talk: artery.animate.Talk
+    coat: u64
+    before: artery.world.Pose
+    now: artery.world.Pose
+}
+
+/// Where a foot came down.
+@derive(Copy) struct Print { place: math.Transform }
+const PRINTS: u64 = 160
+
+/// The numbers the demo steers its figures by.
+struct Wheel { left: artery.animate.ParameterId, ahead: artery.animate.ParameterId, hop: artery.animate.ParameterId, talk: artery.animate.ParameterId, wave: artery.animate.ParameterId }
+
+struct Cast {
+    rig: artery.animate.Rig
+    poser: artery.animate.Poser
+    gaze: artery.animate.Gaze
+    mouth: artery.animate.Mouth
+    speech: artery.animate.Speech
+    wheel: Wheel
+    figures: Vec<Figure>
+    feet: [u32; 2]
+    steps: [artery.animate.EventId; 2]
+}
+
+/// The mesh and cover of a part of the body.
+@derive(Copy) struct Piece { joint: u32, mesh: artery.render.MeshId, look: Look, place: math.Transform }
+
+pub struct Demo {
+    renderer: artery.render.Renderer
+    light: artery.render.Light
+    cast: Cast
+    pieces: Vec<Piece>
+    covers: Vec<artery.render.MaterialId>
+    coats: Vec<artery.render.MaterialId>
+    field: artery.render.Thing
+    ball: artery.render.Thing
+    print: artery.render.Thing
+    prints: Vec<Print>
+    next_print: u64
+    things: Vec<artery.render.Thing>
+    clock: artery.world.Clock
+    time: f32
+    poses: Vec<artery.world.Pose>
+    model: Vec<artery.world.Pose>
+    weights: Vec<f32>
+    turn: f32
+    rise: f32
+    away: f32
+    follow: Option<u64>
+}
+
+/// Loudness of made-up sentences: words of a few beats with rests between.
+fn babble() -> Vec<f32> {
+    let (d, out) = (artery.world.Dice { state: 5 }, Vec.new<f32>())
+    for _ in 0..14 {
+        for _ in 0..2 + d.below(5) {
+            let (long, loud) = (12 + d.below(10), d.between(0.45, 1.0))
+            for i in 0..long { out.push(loud * (std.f32.PI * i.to_f32() / long.to_f32()).sin().pow(0.7)) }
+        }
+        for _ in 0..10 + d.below(45) { out.push(0.0) }
+    }
+    out
+}
+
+fn cast(s: artery.animate.Skeleton) -> Cast fails { artery.animate.Broken } {
+    let r = rig(s)?
+    let wheel = Wheel { left: r.parameter("left")?, ahead: r.parameter("ahead")?, hop: r.parameter("hop")?, talk: r.parameter("talk")?, wave: r.parameter("wave")? }
+    let out = Cast {
+        poser: artery.animate.Poser.new(r), gaze: s.gaze([("chest", 0.6), ("neck", 1.0), ("head", 2.0)], "head", math.Vec3.Z)?
+        mouth: artery.animate.Mouth.jaw(s, "jaw", math.Vec3.X, 0.5)?, speech: artery.animate.Speech.from_loudness(babble(), 100.0)?, wheel: wheel, figures: []
+        feet: [s.joint("l_foot")?, s.joint("r_foot")?], steps: [r.event("left foot")?, r.event("right foot")?], rig: r
+    }
+    let body = [
+        artery.animate.Capsule { joint: s.joint("hips")?, from: v3(-0.05, 0.0, 0.0), to: v3(0.05, 0.0, 0.0), radius: 0.1 }
+        artery.animate.Capsule { joint: s.joint("l_leg")?, from: v3(0.0, -0.05, 0.0), to: v3(0.0, -0.4, 0.0), radius: 0.075 }
+        artery.animate.Capsule { joint: s.joint("r_leg")?, from: v3(0.0, -0.05, 0.0), to: v3(0.0, -0.4, 0.0), radius: 0.075 }
+    ]
+    let strands: Vec<artery.animate.StrandSpec> = [
+        artery.animate.StrandSpec { first: "tail1", last: "tail5", swings: 1.3, calm: 0.35, air: 0.25, gravity: 1.5, radius: 0.045, most: 0.9 }
+        artery.animate.StrandSpec { first: "l_tip", last: "l_tip", swings: 5.0, calm: 0.25, most: 0.7 }
+        artery.animate.StrandSpec { first: "r_tip", last: "r_tip", swings: 5.0, calm: 0.25, most: 0.7 }
+    ]
+    let places = [(Role.Runner, 6.0f32, -6.0f32, 0.0f32), (.Stroller, 1.8, -2.6, 0.0), (.Speaker, -2.7, 2.2, 0.35), (.Sidler, 0.0, 1.0, 0.0), (.Hopper, 2.6, 2.3, -0.3), (.Pacer, -4.4, -2.0, 0.6)]
+    for i in 0..places.len() {
+        let p = places[i]
+        let legs = [(s.limb("l_leg", "l_knee", "l_foot", math.Vec3.Z)?, "l_toes"), (s.limb("r_leg", "r_knee", "r_foot", math.Vec3.Z)?, "r_toes")]
+        let at = artery.world.Pose { at: v3(p.1, ground_at(p.1, p.2), p.2), turn: ry(p.3) }
+        let m = artery.animate.Motion.new(out.rig)
+        // They do not move in one step.
+        m.put_at(out.rig, out.rig.layer("breath")?, i.to_f32() / 6.0)
+        m.put_at(out.rig, out.rig.layer("body")?, i.to_f32() / 6.0)
+        out.figures.push(Figure {
+            role: p.0, motion: m, feet: artery.animate.Feet.new(s, "hips", legs)?, springs: artery.animate.Springs.new(s, strands, body)?, look: artery.animate.Look {}
+            talk: artery.animate.Talk.new(), coat: i, before: at, now: at
+        })
+    }
+    out
+}
+
+/// Sets what a figure should do at a time, and answers how fast it turns.
+fn Figure.steer(mut f: Figure, w: Wheel, t: f32) -> f32 {
+    match f.role {
+        .Runner => {
+            let speed: f32 = 1.25 + 2.35 * (0.5 - 0.5 * (t * 0.55).cos())
+            f.motion.set(w.ahead, speed)
+            -speed / 6.0
+        }
+        .Stroller => {
+            f.motion.set(w.ahead, 1.25)
+            f.motion.set(w.talk, 1.0)
+            f.motion.set(w.wave, if t % 9.0 > 1.0 { 1.0 } else { 0.0 })
+            -1.25 / 2.2
+        }
+        .Speaker => {
+            f.motion.set(w.talk, if t % 12.0 < 9.0 { 1.0 } else { 0.0 })
+            0.0
+        }
+        .Sidler => {
+            f.motion.set(w.left, if t % 6.4 < 3.2 { 0.62 } else { -0.62 })
+            0.0
+        }
+        .Hopper => {
+            f.motion.set(w.wave, if t % 7.0 > 3.2 { 1.0 } else { 0.0 })
+            if t % 7.0 < 1.0 / 60.0 { f.motion.fire(w.hop, 0.2) }
+            0.0
+        }
+        .Pacer => {
+            f.motion.set(w.ahead, if t % 8.0 < 3.0 { 1.25 } else if t % 8.0 < 3.8 { 0.0 } else if t % 8.0 < 7.0 { -0.9 } else { 0.0 })
+            0.0
+        }
+    }
+}
+
+/// One step of the world for all figures: where they go, and where their feet come down.
+fn Demo.step(mut p: Demo) {
+    let (dt, t) = (p.clock.step, p.clock.tick.to_f32() * p.clock.step)
+    for i in 0..p.cast.figures.len() {
+        let turn = p.cast.figures[i].steer(p.cast.wheel, t)
+        p.cast.figures[i].motion.step(p.cast.rig, mut p.cast.poser, dt)
+        let now = p.cast.figures[i].now
+        p.cast.figures[i].before = now
+        now = p.cast.figures[i].motion.stride.move_pose(now)
+        now.turn = now.turn.mul(ry(turn * dt)).normalize_or_identity()
+        now.at.y = ground_at(now.at.x, now.at.z)
+        p.cast.figures[i].now = now
+        for e in p.cast.figures[i].motion.events {
+            for k in 0..2u64 {
+                // Steps of a gait that hardly counts, as while coming to a halt, leave no print.
+                if e.id != p.cast.steps[k] || e.weight < 0.5 { continue }
+                p.cast.poser.pose(p.cast.rig, p.cast.figures[i].motion, 1.0, mut p.poses, mut p.weights)
+                let foot = p.cast.rig.skeleton.model_pose(p.poses, p.cast.feet[k])
+                let at = now.at.add(now.turn.mul_vec3(foot.at.add(foot.turn.mul_vec3(v3(0.0, 0.0, 0.05)))))
+                let ahead = now.turn.mul(foot.turn).mul_vec3(math.Vec3.Z)
+                let up = slope_at(at.x, at.z)
+                let turn = math.Quat.from_rotation_arc(math.Vec3.Y, up).mul(ry(ahead.x.atan2(ahead.z)))
+                p.prints[p.next_print % PRINTS] = Print { place: math.Transform.from_rotation_translation(turn, v3(at.x, ground_at(at.x, at.z) - 0.002, at.z)) }
+                p.next_print += 1
+            }
+        }
+    }
+    p.clock.count()
+}
+
+/// Poses a figure for a picture and lists its parts.
+fn Demo.show(mut p: Demo, i: u64, between: f32, seconds: f32, ball: math.Vec3) {
+    let place = artery.world.Pose.mix(p.cast.figures[i].before, p.cast.figures[i].now, between)
+    p.cast.poser.pose(p.cast.rig, p.cast.figures[i].motion, between, mut p.poses, mut p.weights)
+    let target: Option<math.Vec3> = if p.cast.figures[i].role is .Runner { .None } else { .Some(place.turn.conjugate().mul_vec3(ball.sub(place.at))) }
+    p.cast.figures[i].look.aim(p.cast.rig.skeleton, p.cast.gaze, mut p.poses, target, seconds)
+    let speaks = p.cast.figures[i].role is .Stroller || p.cast.figures[i].role is .Speaker && p.time % 12.0 < 9.0
+    let said = if speaks { p.cast.speech.at((p.time + i.to_f32() * 3.0) % p.cast.speech.seconds()) } else { [0.0f32, 0.0, 0.0, 0.0, 0.0] }
+    p.cast.figures[i].talk.say(p.cast.mouth, said, mut p.poses, mut p.weights, seconds)
+    p.cast.figures[i].feet.plant(p.cast.rig.skeleton, mut p.poses, place, seconds) { at => .Some(artery.animate.Ground { height: ground_at(at.x, at.z), normal: slope_at(at.x, at.z) }) }
+    p.cast.figures[i].springs.swing(p.cast.rig.skeleton, mut p.poses, place, seconds)
+    p.cast.rig.skeleton.to_model(p.poses, mut p.model)
+    let stands = place.transform()
+    for x in p.pieces {
+        let cover = if x.look is .Coat { p.coats[p.cast.figures[i].coat] } else { p.covers[x.look.at()] }
+        p.things.push(artery.render.Thing { mesh: x.mesh, material: cover, place: stands.mul(p.model[x.joint.to_u64()].transform()).mul(x.place) })
+    }
+}
+
+fn Look.at(l: Look) -> u64 { match l { .Coat => 0, .Pale => 1, .Trousers => 2, .Shoe => 3, .Dark => 4, .Eye => 5 } }
+
+fn plain(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, red: u8, green: u8, blue: u8, rough: u8) -> artery.render.MaterialId {
+    let (color, normal, surface): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for _ in 0..16 {
+        for v in [red, green, blue, 255] { color.push(v) }
+        for v in [128u8, 128, 255, 255] { normal.push(v) }
+        for v in [255u8, rough, 0, 255] { surface.push(v) }
+    }
+    r.add_material(mut gpu, artery.render.Material { width: 4, height: 4, color: color, normal: normal, surface: surface, size: math.Vec2.ONE })
+}
+
+/// Sand with a line every metre, which shows whether feet slide.
+fn sand(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> artery.render.MaterialId {
+    let (side, d) = (256u64, artery.world.Dice { state: 3 })
+    let (color, normal, surface): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for y in 0..side {
+        for x in 0..side {
+            let line = x < 3 || y < 3
+            let v: f32 = d.between(0.94, 1.06) * (if line { 0.8 } else { 1.0 })
+            for c in [186.0f32, 164.0, 132.0] { color.push((c * v).min(255.0).to_i32().to_u8()) }
+            color.push(255)
+            for _ in 0..2 { normal.push((128.0 + d.between(-9.0, 9.0)).to_i32().to_u8()) }
+            for v in [252u8, 255] { normal.push(v) }
+            for v in [255u8, 235, 0, 255] { surface.push(v) }
+        }
+    }
+    r.add_material(mut gpu, artery.render.Material { width: 256, height: 256, color: color, normal: normal, surface: surface, size: math.Vec2.ONE })
+}
+
+/// The ground as a grid of quads.
+fn field() -> artery.render.Mesh {
+    let m = artery.render.Mesh { vertices: [], indices: [] }
+    let (count, size): (u64, f32) = (240, 0.2)
+    for z in 0..count + 1 {
+        for x in 0..count + 1 {
+            let (px, pz): (f32, f32) = ((x.to_f32() - 120.0) * size, (z.to_f32() - 120.0) * size)
+            m.corner(v3(px, ground_at(px, pz), pz), slope_at(px, pz), px, pz)
+        }
+    }
+    m.join(0, count, count)
+    m.add_tangents()
+    m
+}
+
+fn Demo.make(mut gpu: artery.gpu.Stream) -> Demo fails { artery.animate.Broken } {
+    let (r, s) = (artery.render.Renderer.new(mut gpu), skeleton()?)
+    let pieces: Vec<Piece> = []
+    for x in body(s)? { pieces.push(Piece { joint: x.joint, mesh: r.add_mesh(mut gpu, x.mesh), look: x.look, place: x.place }) }
+    let covers: Vec<artery.render.MaterialId> = [plain(mut r, mut gpu, 0, 0, 0, 255), plain(mut r, mut gpu, 236, 221, 200, 200), plain(mut r, mut gpu, 62, 70, 92, 220), plain(mut r, mut gpu, 74, 48, 36, 130)
+        plain(mut r, mut gpu, 38, 28, 28, 130), plain(mut r, mut gpu, 14, 12, 12, 40)]
+    let coats: Vec<artery.render.MaterialId> = []
+    for c in [(206u8, 104u8, 52u8), (92, 142, 176), (178, 74, 84), (112, 156, 88), (214, 168, 66), (136, 104, 168)] { coats.push(plain(mut r, mut gpu, c.0, c.1, c.2, 210)) }
+    let field = artery.render.Thing { mesh: r.add_mesh(mut gpu, field()), material: sand(mut r, mut gpu), place: math.Transform.IDENTITY }
+    let ball = artery.render.Thing { mesh: r.add_mesh(mut gpu, artery.render.Mesh.sphere(0.13, 20)), material: plain(mut r, mut gpu, 230, 60, 50, 60), place: math.Transform.IDENTITY }
+    let print = artery.render.Thing { mesh: r.add_mesh(mut gpu, hull(0.05, 0.045, v3(0.0, 0.0, 0.15), v3(1.0, 0.1, 1.0))), material: plain(mut r, mut gpu, 122, 104, 80, 240), place: math.Transform.IDENTITY }
+    let nowhere = Print { place: math.Transform.from_translation(v3(0.0, -50.0, 0.0)) }
+    Demo {
+        renderer: r, cast: cast(s)?, pieces: pieces, covers: covers, coats: coats, field: field, ball: ball, print: print
+        prints: Vec.filled(PRINTS, nowhere), next_print: 0, things: [], clock: artery.world.Clock.new(60), time: 0.0, poses: [], model: [], weights: []
+        light: artery.render.Light {
+            to_sun: v3(0.55, 0.75, 0.6).normalize_or_zero(), sun: v3(8.6, 7.4, 5.8), zenith: v3(0.24, 0.42, 0.9), horizon: v3(1.0, 1.0, 1.0), ground: v3(0.34, 0.3, 0.25)
+            haze: 0.008, exposure: 0.55, contrast: 1.08, saturation: 1.1, shadow_distance: 30.0
+        }
+        turn: 0.12, rise: 0.24, away: 9.5, follow: .None
+    }
+}
+
+/// The demo's own data does not fit together, so it cannot run.
+fn broken(reason: str) -> Demo {
+    let _ = dbg(reason.clone())
+    assert false
+    broken(reason)
+}
+
+impl artery.app.Program for Demo {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
+        try { Demo.make(mut out.gpu)? } catch { artery.animate.Broken { reason } => broken(reason) }
+    }
+
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
+        p.time += input.seconds
+        if input.button(.Left) {
+            p.turn -= input.moved.x * 0.005
+            p.rise = (p.rise + input.moved.y * 0.005).max(0.0).min(1.45)
+        }
+        p.away = (p.away * (-input.wheel.y * 0.12).exp()).max(1.5).min(30.0)
+        // The keys 1 to 6 and 0, by their place.
+        for k in 0..6u32 { if input.key_down(30 + k) { p.follow = .Some(k.to_u64()) } }
+        if input.key_down(39) { p.follow = .None }
+        for _ in 0..p.clock.advance(input.seconds) { p.step() }
+
+        let ball = v3(1.9 * (p.time * 0.8).sin(), 1.5 + 0.35 * (p.time * 1.3).sin(), 4.4)
+        p.things.clear()
+        p.things.push(p.field)
+        p.things.push(artery.render.Thing { place: math.Transform.from_translation(ball), ..p.ball })
+        for x in p.prints { p.things.push(artery.render.Thing { place: x.place, ..p.print }) }
+        let between = p.clock.between()
+        for i in 0..p.cast.figures.len() { p.show(i, between, input.seconds, ball) }
+        let target = v3(0.0, 0.85, 0.0)
+        if p.follow is .Some(i) { target = artery.world.Pose.mix(p.cast.figures[i].before, p.cast.figures[i].now, between).at.add(v3(0.0, 0.9, 0.0)) }
+        let away = v3(p.turn.sin() * p.rise.cos(), p.rise.sin(), p.turn.cos() * p.rise.cos())
+        p.renderer.draw(mut out.gpu, input.width, input.height, input.seconds, artery.render.Camera { eye: target.add(away.scale(p.away)), target: target }, p.light, p.things, [])
+    }
+
+    fn sound(mut p: Self, mut samples: [f32]) { for s in mut samples { s = 0.0 } }
+}
