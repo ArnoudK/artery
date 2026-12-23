@@ -1,0 +1,126 @@
+/// An upright capsule. Feet are just above the floor so that sideways sweeps clear it.
+namespace artery.physics
+
+pub struct Walker {
+    pub feet: math.Vec3
+    pub radius: f32 = 0.3
+    pub standing: f32 = 1.8
+    pub crouched: f32 = 1.1
+    pub low: bool = false
+    pub stair: f32 = 0.28
+    pub snap: f32 = 0.15
+    /// Cosine of the steepest slope to stand on.
+    pub slope: f32 = 0.65
+    pub push: f32 = 300.0
+    pub vertical: f32 = 0.0
+    pub ground: BodyId = BodyId.NONE
+    pub water: u32 = 0
+    pub layers: u32 = ALL_LAYERS
+    pub wet: f32 = 0.0
+    pub anchor: math.Vec3 = math.Vec3.ZERO
+}
+
+fn Walker.form(w: Walker) -> Form {
+    .Capsule { half: 0.5 * (if w.low { w.crouched } else { w.standing }) - w.radius, radius: w.radius }
+}
+
+fn Walker.center(w: Walker) -> Frame {
+    Frame.at(along(w.feet, math.Vec3.Y, 0.5 * (if w.low { w.crouched } else { w.standing })))
+}
+
+fn Walker.sweep_path(w: Walker, s: Space, mut q: Query, path: math.Vec3) -> Option<Hit> {
+    q.cast(s, w.form(), w.center(), path, Filter { layers: w.layers & ~w.water })
+    let best: Option<Hit> = .None
+    for h in q.hits {
+        if h.normal.dot(path) >= 0.0 { continue }
+        let x = s.shapes[h.shape.slot.to_u64()]
+        if x.one_way != math.Vec3.ZERO && turn(s.place(h.body).turn, x.one_way).dot(path) >= 0.0 { continue }
+        if best is .Some(old) { if old.distance <= h.distance { continue } }
+        best = .Some(h)
+    }
+    best
+}
+
+/// Move at a desired horizontal speed. Jump is the upward launch speed, zero to stay down.
+/// Water layers are sensor volumes. Sample immersion at four heights.
+pub fn Walker.walk(mut w: Walker, mut s: Space, mut q: Query, wish: math.Vec3, jump: f32, crouch: bool, dt: f32) {
+    assert dt > 0.0 && w.radius > 0.0 && w.crouched > 2.0 * w.radius && w.standing >= w.crouched && w.stair >= 0.0 && w.snap >= 0.0
+    let up = math.Vec3.Y
+    let grounded = s.has(w.ground)
+    if grounded { w.feet = s.place(w.ground).out(w.anchor) }
+    if crouch { w.low = true } else if w.low {
+        w.low = false
+        w.low = q.overlap(s, w.form(), w.center(), Filter { layers: w.layers & ~w.water }).is_some()
+    }
+    w.wet = 0.0
+    if w.water != 0 {
+        for t in [0.125f32, 0.375, 0.625, 0.875] {
+            let at = along(w.feet, up, t * (if w.low { w.crouched } else { w.standing }))
+            if q.closest(s, at, 0.0, Filter { layers: w.water, sensors: true }).is_some() { w.wet += 0.25 }
+        }
+    }
+    if grounded && jump > 0.0 { w.vertical = jump }
+    w.vertical = (w.vertical + dt * s.rules.gravity.y * (1.0 - 1.4 * w.wet)) / (1.0 + dt * w.wet * 3.0)
+    let walking = grounded && w.vertical <= 0.0
+    let path = v3(wish.x, 0.0, wish.z).scale(dt)
+    let lift = if walking && path.length_sq() > 0.0 { w.stair } else { 0.0f32 }
+    if lift > 0.0 {
+        if w.sweep_path(s, mut q, up.scale(lift)) is .Some(h) { lift = most(0.0, h.distance - 0.005) }
+        w.feet = along(w.feet, up, lift)
+    }
+    let budget = w.push
+    for _ in 0..5 {
+        if path.length_sq() < 1.0e-12 { break }
+        let .Some(h) = w.sweep_path(s, mut q, path) else { w.feet = w.feet.add(path); break }
+        let moved = unit(path).scale(most(0.0, h.distance - 0.005))
+        w.feet = w.feet.add(moved)
+        path = path.sub(moved)
+        let normal = if h.normal.y < w.slope { unit(v3(h.normal.x, 0.0, h.normal.z)) } else { h.normal }
+        if s.motion(h.body) == Motion.Dynamic && budget > 0.0 {
+            let force = least(budget, most(0.0, -path.dot(normal)) * s.mass(h.body) / (dt * dt))
+            s.push_at(h.body, normal.scale(-force), h.point)
+            budget -= force
+        }
+        path = along(path, normal, -path.dot(normal))
+    }
+    w.ground = BodyId.NONE
+    let dy = dt * w.vertical - lift
+    let direction: f32 = if dy > 0.0 { 1.0 } else { -1.0 }
+    let reach = dy - (if walking { w.snap } else { 0.0f32 })
+    if reach != 0.0 {
+        if w.sweep_path(s, mut q, up.scale(reach)) is .Some(h) {
+            let support = h.normal.y >= w.slope
+            // At a stair lip the capsule touches a corner. Check the tread just beyond it.
+            if !support && lift > 0.0 && h.normal.y > 0.2 && h.distance < lift {
+                let over = along(along(h.point, h.normal, -0.01), up, 0.04)
+                if q.ray(s, over, up.scale(-0.08), Filter { layers: w.layers & ~w.water }) is .Some(top) {
+                    support = top.normal.y >= w.slope
+                }
+            }
+            if support && dy <= 0.0 {
+                w.ground = h.body
+                dy = 0.006 - h.distance
+                w.vertical = 0.0
+            } else if h.distance <= dy.abs() {
+                dy = direction * most(0.0, h.distance - 0.006)
+                w.vertical = 0.0
+            }
+        }
+    }
+    w.feet = along(w.feet, up, dy)
+    if w.ground != BodyId.NONE { w.anchor = s.place(w.ground).into(w.feet) }
+}
+
+test "walk up three stairs and jump" {
+    let (s, q) = (with_floor(0.5), Query.new())
+    let w = Walker { feet: v3(0.0, 0.02, 0.0) }
+    for i in 1..=3 {
+        let b = s.add_body(BodySpec { motion: .Static, at: v3(i.to_f32(), i.to_f32() * 0.2 - 0.5, 0.0) })
+        s.add_shape(b, ShapeSpec { form: .Box { half: math.Vec3.splat(0.5) } })
+    }
+    for _ in 0..90 { w.walk(mut s, mut q, v3(2.0, 0.0, 0.0), 0.0, false, TICK) }
+    assert (w.feet.x - 3.0).abs() < 0.01
+    assert (w.feet.y - 0.61).abs() < 0.01
+    w.walk(mut s, mut q, math.Vec3.ZERO, 4.0, false, TICK)
+    assert w.ground == BodyId.NONE && w.feet.y > 0.66
+}
