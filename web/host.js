@@ -1,81 +1,23 @@
-// Runs a program's module in a page: gathers what the player does, and does what the program asks.
+// Runs a program's module in a page: `input.js` gathers what the player does, `helper.js` does what
+// the program asks, `sound.js` plays what it makes, and `play.js` its streams.
+//
 // `app/input.blood` says what events hold, and `app/requests.blood` what a program asks for.
 import { Player } from "./play.js";
+import { Events, real } from "./input.js";
+import { Helper } from "./helper.js";
+import { Speakers, SOUND_RATE } from "./sound.js";
 
-// The USB HID usages of the keys, by the names browsers give their places.
-const KEYS = new Map();
-[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].forEach((c, i) => KEYS.set(`Key${c}`, 4 + i));
-[..."1234567890"].forEach((c, i) => { KEYS.set(`Digit${c}`, 30 + i); KEYS.set(`Numpad${c}`, 89 + i); });
-["Enter", "Escape", "Backspace", "Tab", "Space", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "IntlHash",
-    "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash", "CapsLock"].forEach((c, i) => KEYS.set(c, 40 + i));
-for (let i = 1; i <= 12; i++) KEYS.set(`F${i}`, 57 + i);
-["PrintScreen", "ScrollLock", "Pause", "Insert", "Home", "PageUp", "Delete", "End", "PageDown", "ArrowRight", "ArrowLeft",
-    "ArrowDown", "ArrowUp", "NumLock", "NumpadDivide", "NumpadMultiply", "NumpadSubtract", "NumpadAdd", "NumpadEnter"]
-    .forEach((c, i) => KEYS.set(c, 70 + i));
-KEYS.set("NumpadDecimal", 99).set("IntlBackslash", 100);
-["ControlLeft", "ShiftLeft", "AltLeft", "MetaLeft", "ControlRight", "ShiftRight", "AltRight", "MetaRight"]
-    .forEach((c, i) => KEYS.set(c, 224 + i));
-
-// Gathers the page's events, in the words of `artery.app.Input.read`.
-class Events {
-    constructor(canvas) {
-        this.words = [];
-        const dense = () => canvas.width / canvas.clientWidth;
-        const move = e => this.real(4, e.offsetX * dense(), e.offsetY * dense(), e.movementX * dense(), e.movementY * dense());
-        // Browsers count left, middle, right, back and forward, as the engine does.
-        const button = down => e => { move(e); if (e.button >= 0 && e.button < 5) this.put(3, e.button, down); };
-        canvas.addEventListener("pointermove", move);
-        canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); button(1)(e); });
-        canvas.addEventListener("pointerup", button(0));
-        canvas.addEventListener("contextmenu", e => e.preventDefault());
-        canvas.addEventListener("wheel", e => {
-            e.preventDefault();
-            const notch = e.deltaMode === 0 ? 100 : 3;
-            this.real(5, e.deltaX / notch, -e.deltaY / notch);
-        }, { passive: false });
-        const key = down => e => {
-            const usage = KEYS.get(e.code);
-            if (usage === undefined) return;
-            if (!e.repeat) this.put(2, usage, down);
-            // Keep the page still, but leave the browser its own shortcuts.
-            if (!e.ctrlKey && !e.metaKey && !e.altKey && !/^F\d/.test(e.code)) e.preventDefault();
-        };
-        addEventListener("keydown", key(1));
-        addEventListener("keyup", key(0));
-        addEventListener("focus", () => this.put(10, 1));
-        addEventListener("blur", () => this.put(10, 0));
-    }
-
-    put(kind, ...words) { this.words.push(kind, words.length, ...words); }
-    real(kind, ...floats) { this.words.push(kind, floats.length, ...new Uint32Array(new Float32Array(floats).buffer)); }
-
-    // Something a request brought: `head`, then the bytes and their length.
-    bring(kind, head, bytes) {
-        const padded = new Uint8Array(Math.ceil(bytes.length / 4) * 4);
-        padded.set(bytes);
-        const words = new Uint32Array(padded.buffer);
-        this.words.push(kind, head.length + 1 + words.length, ...head, bytes.length);
-        for (const w of words) this.words.push(w);
-    }
-
-    // The events since the last call, with the frame's own first.
-    take(width, height, seconds, density) {
-        const [s, d] = new Uint32Array(new Float32Array([seconds, density]).buffer);
-        const all = [1, 4, width, height, s, d];
-        for (const w of this.words) all.push(w);
-        this.words = [];
-        return all;
-    }
-}
+// Something that went wrong, in words for the player.
+export class Trouble extends Error {}
 
 // A program's module, with room to pass it words.
 class Program {
-    constructor(exports, features, soundRate) {
+    constructor(exports, features) {
         this.e = exports;
         exports.__wasm_call_ctors?.();
         this.small = exports.blood_alloc(16, 16) >>> 0;
-        this.rooms = [{ at: 0, size: 0 }, { at: 0, size: 0 }];
-        this.call(exports.artery_start(features, soundRate, this.small));
+        this.rooms = [0, 1, 2].map(() => ({ at: 0, size: 0 }));
+        this.call(exports.artery_start(features, SOUND_RATE, this.small));
         this.running = new BigUint64Array(exports.memory.buffer, this.small, 1)[0];
     }
 
@@ -114,85 +56,219 @@ class Program {
             return part;
         });
     }
+
+    // The next samples, left and right in turn.
+    sound(frames) {
+        const at = this.room(2, frames * 2);
+        this.call(this.e.artery_sound(this.running, at, frames * 2));
+        return new Float32Array(this.e.memory.buffer, at, frames * 2).slice();
+    }
 }
 
-// Does what a program asks for. What it brings back arrives with a later frame.
-class Helper {
-    constructor(events) {
-        this.events = events;
-        this.waiting = 0;
+// Turns the moments at which frames begin into the time that each stands for, as
+// `desktop/pace.blood` does. The screen's rate is learned from the frames themselves.
+class Pacer {
+    constructor() {
+        this.last = null;
+        this.owed = 0;
+        this.gaps = [];
+        this.refresh = 0;
     }
 
-    ask(words) {
-        const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
-        for (let at = 0; at < words.length; at += 2 + words[at + 1]) {
-            const w = at + 2;
-            if (words[at] === 1) {
-                const path = new TextDecoder().decode(bytes.subarray((w + 2) * 4, (w + 2) * 4 + words[w + 1]));
-                this.read(words[w], path);
-            }
+    step(now, limited) {
+        const past = this.last === null ? 0 : (now - this.last) / 1000;
+        this.last = now;
+        if (past >= 0.1) {
+            this.owed = 0;
+            return 0.1;
         }
-    }
-
-    async read(request, path) {
-        this.waiting++;
-        const answer = await fetch(`assets/${path}`);
-        if (answer.ok) this.events.bring(12, [request, 1], new Uint8Array(await answer.arrayBuffer()));
-        else this.events.put(12, request, 0, 0);
-        this.waiting--;
+        if (past > 0 && !limited) this.gaps.push(past);
+        if (this.gaps.length > 60) this.gaps.shift();
+        if (this.gaps.length > 20 && this.gaps.length % 10 === 0) {
+            const sorted = this.gaps.slice().sort((a, b) => a - b), some = sorted.slice(Math.floor(sorted.length * 0.3), Math.ceil(sorted.length * 0.7));
+            this.refresh = some.length / some.reduce((a, b) => a + b);
+        }
+        const period = 1 / this.refresh, pictures = Math.round(past / period);
+        if (!this.refresh || past === 0 || limited) return past;
+        if (pictures === 0 || (Math.abs(past / period - pictures) > 0.35 && Math.abs(this.owed) > period * 0.5)) {
+            const whole = past + this.owed;
+            this.owed = 0;
+            return Math.max(whole, 0);
+        }
+        this.owed += past - pictures * period;
+        const back = this.owed * 0.05;
+        this.owed -= back;
+        return pictures * period + back;
     }
 }
 
-// Runs the module at `url` on `canvas`, and calls `shown` after the first picture. With `shot` it
-// plays that many seconds, 60 steps each, waiting for each frame's files before the next, and stops.
-export async function run(url, canvas, { shown = () => {}, shot = null } = {}) {
-    if (!navigator.gpu) throw new Error("This browser has no WebGPU. Try a current Chrome, Edge, Safari or Firefox.");
+// A run kept as the events of its frames, in the form that `desktop/recording.blood` describes.
+const MARK = 0x52545241, VERSION = 1, AGAIN = 2, FRAME = 1, FILE = 12;
+
+class Recording {
+    constructor(all) {
+        this.words = all;
+        this.at = 4;
+    }
+
+    static begin(features) { return new Recording([MARK, VERSION, features, SOUND_RATE]); }
+
+    static read(bytes) {
+        if (bytes.byteLength % 4 || bytes.byteLength < 16) return null;
+        const all = new Uint32Array(bytes);
+        let at = 4;
+        while (at < all.length) at += 1 + all[at];
+        return all[0] === MARK && all[1] === VERSION && at === all.length ? new Recording(all) : null;
+    }
+
+    add(events, own) {
+        const start = this.words.length;
+        this.words.push(0);
+        for (let at = 0; at < events.length; at += 2 + events[at + 1]) {
+            if (events[at] === FILE && own.has(events[at + 2])) this.words.push(FILE, 2, events[at + 2], AGAIN);
+            else for (let i = at; i < at + 2 + events[at + 1]; i++) this.words.push(events[i]);
+        }
+        this.words[start] = this.words.length - start - 1;
+    }
+
+    // The next frame's events, with the files that came in their places, `null` at the end, or the
+    // number of a file that is still to come.
+    next(files) {
+        if (this.at >= this.words.length) return null;
+        const out = [], end = this.at + 1 + this.words[this.at];
+        for (let at = this.at + 1; at < end; at += 2 + this.words[at + 1]) {
+            if (this.words[at] === FILE && this.words[at + 1] === 2) {
+                const file = files.get(this.words[at + 2]);
+                if (!file) return this.words[at + 2];
+                for (const w of file) out.push(w);
+            } else for (let i = at; i < at + 2 + this.words[at + 1]; i++) out.push(this.words[i]);
+        }
+        this.at = end;
+        return out;
+    }
+}
+
+// The module's code, telling `progress` which share of it is here.
+async function load(url, progress) {
+    const answer = await fetch(url);
+    if (!answer.ok) throw new Trouble(`The program ${url} is not there (${answer.status}).`);
+    const size = Number(answer.headers.get("content-length"));
+    let come = 0;
+    const counted = answer.body.pipeThrough(new TransformStream({
+        transform(part, out) {
+            come += part.length;
+            // Packed files are longer than they say.
+            progress(size >= come ? come / size : null);
+            out.enqueue(part);
+        },
+    }));
+    const headers = { "content-type": "application/wasm" };
+    return WebAssembly.instantiateStreaming(new Response(counted, { headers }), {});
+}
+
+const NO_GPU = "This browser cannot draw it yet.\n\nIt needs WebGPU, which current versions of Chrome, Edge, Safari and Firefox have. "
+    + "If yours is one of them, look whether graphics acceleration is turned on in its settings.";
+
+// Runs the module at `url` on `canvas` until the program quits.
+//
+// `progress` gets the share of the module that has come, or null when that is not known, and `shown`
+// is called after the first picture. `shot` plays that many seconds, 60 steps each, waiting for each
+// frame's files before the next, and stops; nothing is recalled or stored. `replay` is the address
+// of a recording to play instead of what the player does. With `record`, `run.recording()` gives
+// what has been played so far, for a file.
+export async function run(url, canvas, { shown = () => {}, progress = () => {}, shot = null, replay = null, record = false } = {}) {
+    if (!navigator.gpu) throw new Trouble(isSecureContext ? NO_GPU : "Browsers let pages draw only when they come over https, or from this machine as localhost.");
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-    if (!adapter) throw new Error("This browser found no graphics card it can use.");
+    if (!adapter) throw new Trouble(NO_GPU);
     const packed = adapter.features.has("texture-compression-bc");
-    const [device, module] = await Promise.all([
+    const [device, module, again] = await Promise.all([
         adapter.requestDevice({ requiredFeatures: ["texture-compression-bc", "timestamp-query"].filter(f => adapter.features.has(f)) }),
-        WebAssembly.instantiateStreaming(fetch(url), {})]);
+        load(url, progress), replay && fetch(replay).then(a => a.arrayBuffer())]);
     let broken = null;
-    device.addEventListener("uncapturederror", e => { broken ??= e.error.message; });
-    device.lost.then(e => { broken ??= `the graphics card was lost: ${e.message}`; });
+    device.addEventListener("uncapturederror", e => { broken ??= new Error(e.error.message); });
+    device.lost.then(e => { broken ??= new Trouble(`The graphics card was lost, as when its driver starts anew. Load the page again to go on.\n\n${e.message}`); });
+
+    const played = again && Recording.read(again);
+    if (again && !played) throw new Trouble(`${replay} is no recording of this version.`);
+    const features = played ? played.words[2] : (packed ? 1 : 0) | (matchMedia("(pointer: coarse)").matches ? 2 : 0);
+    const kept = record ? Recording.begin(features) : null;
+    run.recording = () => new Blob([new Uint32Array(kept.words)]);
 
     const player = new Player(device, canvas.getContext("webgpu"));
-    const program = new Program(module.instance.exports, (packed ? 1 : 0) | (matchMedia("(pointer: coarse)").matches ? 2 : 0), 48000);
-    const events = new Events(canvas), helper = new Helper(events);
-    const step = seconds => {
-        const dense = devicePixelRatio, most = device.limits.maxTextureDimension2D;
-        const width = Math.max(1, Math.min(most, Math.round(canvas.clientWidth * dense)));
-        const height = Math.max(1, Math.min(most, Math.round(canvas.clientHeight * dense)));
-        if (canvas.width !== width) canvas.width = width;
-        if (canvas.height !== height) canvas.height = height;
-        for (const said of player.told.splice(0)) for (const w of said) events.words.push(w);
-        const [making, drawing, freeing, asked] = program.frame(events.take(width, height, seconds, dense));
+    const program = new Program(module.instance.exports, features);
+    const live = shot === null && !played;
+    const events = new Events(canvas, live, device.limits.maxTextureDimension2D), helper = new Helper(events, live);
+    events.replaying = !!played;
+    const times = { program: 0, play: 0, wait: 0 };
+
+    // The events of the next frame, or null when there are no more. `wait` lasts until files come.
+    const gather = async (seconds, wait) => {
+        if (!played) return events.take(seconds, times);
+        for (;;) {
+            const next = played.next(helper.files);
+            if (!Array.isArray(next)) {
+                if (next === null) return null;
+                if (!helper.own.has(next)) throw new Error(`the recording has file ${next}, which the program did not ask for`);
+                await wait();
+                continue;
+            }
+            if (next[0] === FRAME && shot !== null) events.resize(next[2], next[3]);
+            else if (next[0] === FRAME) [next[2], next[3], , next[5]] = events.frame(0);
+            return next;
+        }
+    };
+    const step = (now, all) => {
+        kept?.add(all, helper.own);
+        const [making, drawing, freeing, asked] = program.frame(all);
+        const made = performance.now();
         helper.ask(asked.slice());
         player.play(making, drawing, freeing);
-        if (broken) throw new Error(broken);
+        times.program = (made - now) / 1000;
+        times.play = (performance.now() - made) / 1000;
+        if (broken) throw broken;
     };
+
     if (shot !== null) {
-        for (let i = 0; i <= shot * 60; i++) {
-            step(i === 0 ? 0 : 1 / 60);
-            while (helper.waiting) await new Promise(done => setTimeout(done, 1));
+        const wait = () => new Promise(done => setTimeout(done, 1));
+        for (let i = 0; i <= shot * 60 && !helper.quit; i++) {
+            const all = await gather(i === 0 ? 0 : 1 / 60, wait);
+            if (!all) break;
+            step(performance.now(), all);
+            while (helper.waiting) await wait();
+            if (!played) helper.deliver();
         }
         shown();
         await device.queue.onSubmittedWorkDone();
-        if (broken) throw new Error(broken);
+        if (broken) throw broken;
         return;
     }
-    await new Promise((_, stop) => {
-        let last = null;
-        const next = now => {
-            try {
-                // A stall, such as a hidden page, does not throw the world forward.
-                step(last === null ? 0 : Math.min((now - last) / 1000, 0.1));
-                if (last === null) shown();
-                last = now;
-                requestAnimationFrame(next);
-            } catch (e) { stop(e); }
-        };
-        requestAnimationFrame(next);
-    });
+
+    const pacer = new Pacer(), speakers = new Speakers(program);
+    const picture = () => new Promise(done => requestAnimationFrame(done));
+    let began = 0, first = true;
+    try {
+        while (!helper.quit) {
+            const waiting = performance.now();
+            // A replay goes at the pace of the recording, and a limit about as fast as the screen is none.
+            const least = played ? played.at < played.words.length ? real(played.words[played.at + 5]) * 1000 : 0 : helper.limit;
+            const free = !played && least * pacer.refresh < 1030;
+            let now;
+            do now = await picture(); while (!free && now < began + least - 2);
+            // Before the clock is read, so that a wait for files is no part of it.
+            const all = await gather(free ? pacer.step(now, false) : pacer.step(now, true), picture);
+            if (!all) break;
+            began = !free && now < began + least * 2 ? began + least : now;
+            const start = performance.now();
+            Object.assign(times, { wait: Math.max(0, start - waiting) / 1000, refresh: pacer.refresh, sound: speakers.late, gaps: speakers.gaps });
+            speakers.fill();
+            step(start, all);
+            speakers.fill();
+            if (first) shown();
+            first = false;
+        }
+    } finally {
+        speakers.close();
+        helper.close();
+        events.close();
+    }
 }
