@@ -1,0 +1,182 @@
+/// Tests for leaving out surfaces that covered garments enclose.
+namespace artery.character
+
+fn cover_octa(radius: f32) -> (Vec<math.Vec3>, Vec<math.Vec3>, Vec<u32>) {
+    let pos: Vec<math.Vec3> = []
+    let nrm: Vec<math.Vec3> = []
+    for v in [v3(radius, 0.0, 0.0), v3(-radius, 0.0, 0.0), v3(0.0, radius, 0.0), v3(0.0, -radius, 0.0), v3(0.0, 0.0, radius), v3(0.0, 0.0, -radius)] {
+        pos.push(v)
+        nrm.push(v.normalize_or_zero())
+    }
+    let idx: Vec<u32> = []
+    for sx in [-1.0f32, 1.0] {
+        for sy in [-1.0f32, 1.0] {
+            for sz in [-1.0f32, 1.0] {
+                let a = if sx > 0.0 { 0u32 } else { 1 }
+                let b = if sy > 0.0 { 2u32 } else { 3 }
+                let c = if sz > 0.0 { 4u32 } else { 5 }
+                let pa = pos[a.to_u64()]; let pb = pos[b.to_u64()]; let pc = pos[c.to_u64()]
+                let face = pb.sub(pa).cross(pc.sub(pa))
+                let out = pa.add(pb).add(pc)
+                if face.dot(out) >= 0.0 { idx.push(a); idx.push(b); idx.push(c) } else { idx.push(a); idx.push(c); idx.push(b) }
+            }
+        }
+    }
+    (pos, nrm, idx)
+}
+
+
+fn cover_sphere(radius: f32) -> (Vec<math.Vec3>, Vec<math.Vec3>, Vec<u32>) {
+    let (base_p, _, base_i) = cover_octa(1.0)
+    let pos: Vec<math.Vec3> = []
+    let nrm: Vec<math.Vec3> = []
+    let idx: Vec<u32> = []
+    for t in 0..base_i.len() / 3 {
+        let a = base_p[base_i[t * 3].to_u64()]
+        let b = base_p[base_i[t * 3 + 1].to_u64()]
+        let c = base_p[base_i[t * 3 + 2].to_u64()]
+        let ab = a.add(b).normalize_or_zero()
+        let bc = b.add(c).normalize_or_zero()
+        let ca = c.add(a).normalize_or_zero()
+        for tri in [[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]] {
+            let pa = tri[0].scale(radius); let pb = tri[1].scale(radius); let pc = tri[2].scale(radius)
+            let centre = pa.add(pb).add(pc)
+            let swap = pb.sub(pa).cross(pc.sub(pa)).dot(centre) < 0.0
+            let at = pos.len().to_u32()
+            pos.push(pa); pos.push(pb); pos.push(pc)
+            nrm.push(pa.normalize_or_zero()); nrm.push(pb.normalize_or_zero()); nrm.push(pc.normalize_or_zero())
+            if swap { idx.push(at); idx.push(at + 2); idx.push(at + 1) }
+            else { idx.push(at); idx.push(at + 1); idx.push(at + 2) }
+        }
+    }
+    (pos, nrm, idx)
+}
+
+fn cover_mesh_model(name: str, pos: [math.Vec3], nrm: [math.Vec3], idx: [u32], mat_extras: Option<str>, node_extras: Option<str>) -> artery.model.Model {
+    let m = artery.model.Model { nodes: [], roots: [0], meshes: [], materials: [], images: [], skins: [], clips: [] }
+    m.nodes.push(artery.model.Node { name: "root", parent: .None, children: [1], rest: artery.world.Pose {}, mesh: .None, skin: .None, lamp: .None, camera: .None, extras: .None })
+    m.nodes.push(artery.model.Node { name: name.clone(), parent: .Some(0), children: [], rest: artery.world.Pose {}, mesh: .Some(0), skin: .None, lamp: .None, camera: .None, extras: node_extras.clone() })
+    let part = artery.model.Part {
+        positions: pos.to_vec(), normals: nrm.to_vec(), tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: idx.to_vec(), material: .Some(0), morphs: []
+    }
+    m.meshes.push(artery.model.Mesh { name: name.clone(), parts: [part], morphs: [] })
+    if mat_extras is .Some(e) { m.materials.push(artery.model.Material { name: "cloth", extras: .Some(e.clone()) }) }
+    else { m.materials.push(artery.model.Material { name: "cloth" }) }
+    m
+}
+
+fn cover_bake(c: Character, work: u64) -> artery.model.Model fails { Broken } {
+    let b = Character.bake(c)?
+    while !Baking.done(b) { let _ = Baking.step(mut b, work) }
+    (move b).take()
+}
+
+test "covered body and under-layer triangles go, edges and covers:false stay"(seed: u64) {
+    let (bp, bn, bi) = cover_octa(1.0)
+    let (gp, gn, gi) = cover_octa(1.035)
+    let body = cover_mesh_model("BodyMesh", bp.view_of(), bn.view_of(), bi, .None, .None)
+    let garment = cover_mesh_model("GarmentMesh", gp.view_of(), gn.view_of(), gi, .None, .None)
+    let c = Character.new(body)?
+    Character.dress(mut c, garment, [])?
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() == 0
+    assert out.meshes[1].parts[0].indices.len() == gi.len()
+
+    // Material extras can hold coverage back.
+    let body = cover_mesh_model("BodyMesh", bp.view_of(), bn.view_of(), bi, .None, .None)
+    let garment = cover_mesh_model("GarmentMesh", gp.view_of(), gn.view_of(), gi, .Some(r#"{"covers":false}"#), .None)
+    let c = Character.new(body)?
+    Character.dress(mut c, garment, [])?
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() == bi.len()
+
+    // So can a mesh node's extras.
+    let body = cover_mesh_model("BodyMesh", bp.view_of(), bn.view_of(), bi, .None, .None)
+    let garment = cover_mesh_model("GarmentMesh", gp.view_of(), gn.view_of(), gi, .None, .Some(r#"{"covers":false}"#))
+    let c = Character.new(body)?
+    Character.dress(mut c, garment, [])?
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() == bi.len()
+
+    // A garment over another hides the inner one too, and the outer stays.
+    let (op, on, oi) = cover_octa(1.07)
+    let outer = cover_mesh_model("Outer", op.view_of(), on.view_of(), oi, .None, .None)
+    let body = cover_mesh_model("BodyMesh", bp.view_of(), bn.view_of(), bi, .None, .None)
+    let garment = cover_mesh_model("GarmentMesh", gp.view_of(), gn.view_of(), gi, .None, .None)
+    let c = Character.new(body)?
+    Character.dress(mut c, garment, [])?
+    Character.dress(mut c, outer, [])?
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() == 0
+    assert out.meshes[1].parts[0].indices.len() == 0
+    assert out.meshes[2].parts[0].indices.len() == oi.len()
+
+    // A smaller shell covers only part of the body; triangles with a corner outside stay.
+    let (bp2, bn2, bi2) = cover_sphere(1.0)
+    let (sp, sn, si) = cover_sphere(1.035)
+    // Keep only the half facing -X: its open edge stays, while the rest goes.
+    let cut: Vec<u32> = []
+    for t in 0..si.len() / 3 {
+        let a = sp[si[t * 3].to_u64()]; let b = sp[si[t * 3 + 1].to_u64()]; let c = sp[si[t * 3 + 2].to_u64()]
+        if a.x + b.x + c.x < 0.0 { cut.push(si[t * 3]); cut.push(si[t * 3 + 1]); cut.push(si[t * 3 + 2]) }
+    }
+    let body = cover_mesh_model("BodyMesh", bp2.view_of(), bn2.view_of(), bi2, .None, .None)
+    let garment = cover_mesh_model("Patch", sp.view_of(), sn.view_of(), cut, .None, .None)
+    let c = Character.new(body)?
+    Character.dress(mut c, garment, [])?
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() > 0 && out.meshes[0].parts[0].indices.len() < bi2.len()
+    let _ = seed
+}
+
+test "tuck shapes hide their moved vertices, other keys do not"(seed: u64) {
+    // A body triangle far from a small covering triangle; only Tuck marks its vertices.
+    let body = cover_mesh_model("BodyMesh",
+        [v3(0.0, 0.0, 0.0), v3(0.0, 0.1, 0.0), v3(0.1, 0.0, 0.0)],
+        [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0)], [0u32, 1, 2], .None, .None)
+    let garment = cover_mesh_model("GarmentMesh",
+        [v3(10.0, 0.0, 0.0), v3(10.0, 0.1, 0.0), v3(10.1, 0.0, 0.0)],
+        [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0)], [0u32, 1, 2], .None, .None)
+    let moves: [ShapeIn; 2] = [
+        ShapeIn { name: "TuckTorso", vertices: [0u32, 1, 2], positions: [v3(0.0, 0.005, 0.0), v3(0.0, 0.005, 0.0), v3(0.0, 0.005, 0.0)], normals: [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)] },
+        ShapeIn { name: "Heavy", vertices: [0u32, 1, 2], positions: [v3(0.0, 0.005, 0.0), v3(0.0, 0.005, 0.0), v3(0.0, 0.005, 0.0)], normals: [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)] }
+    ]
+    let bytes = shapes_bytes([MeshIn { mesh: 0, primitive: 0, vertex_count: 3, shapes: moves.to_vec() }])
+    let shapes = Shapes.read(bytes.view_of())?
+    let c = Character.new(body.clone())?
+    Character.shapes(mut c, 0, shapes.clone())?
+    Character.dress(mut c, garment.clone(), [])?
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() == 3
+    let c = Character.new(body.clone())?
+    Character.shapes(mut c, 0, shapes.clone())?
+    Character.dress(mut c, garment.clone(), [])?
+    c.set_key("TuckTorso", 1.0)
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() == 0
+    let c = Character.new(body)?
+    Character.shapes(mut c, 0, shapes)?
+    Character.dress(mut c, garment, [])?
+    c.set_key("Heavy", 1.0)
+    let out = cover_bake(c, 100000)?
+    assert out.meshes[0].parts[0].indices.len() == 3
+    let _ = seed
+}
+
+test "coverage is the same at any work budget"(seed: u64) {
+    let (bp, bn, bi) = cover_octa(1.0)
+    let (gp, gn, gi) = cover_octa(1.035)
+    let body = cover_mesh_model("BodyMesh", bp.view_of(), bn.view_of(), bi, .None, .None)
+    let garment = cover_mesh_model("GarmentMesh", gp.view_of(), gn.view_of(), gi, .None, .None)
+    let c1 = Character.new(body.clone())?
+    Character.dress(mut c1, garment.clone(), [])?
+    let out1 = cover_bake(c1, 1)?
+    let c2 = Character.new(body)?
+    Character.dress(mut c2, garment, [])?
+    let out2 = cover_bake(c2, 100000)?
+    assert out1.meshes[0].parts[0].indices.len() == out2.meshes[0].parts[0].indices.len()
+    for i in 0..out1.meshes[0].parts[0].indices.len() {
+        assert out1.meshes[0].parts[0].indices[i] == out2.meshes[0].parts[0].indices[i]
+    }
+    let _ = seed
+}

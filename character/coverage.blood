@@ -1,0 +1,467 @@
+/// Leaves out the triangles of a character's body and under-layers that covered garments enclose.
+namespace artery.character
+
+/// How far out from a surface a covering garment may lie and still enclose it, in metres.
+const COVER_REACH: f32 = 0.05
+/// How far the four outer rays lean from a vertex normal, in degrees.
+const COVER_CONE_DEG: f32 = 35.0
+const NO_COVER_NODE: u32 = 0xFFFFFFFF
+
+struct CoverTri {
+    a: math.Vec3, b: math.Vec3, c: math.Vec3
+    face: math.Vec3
+    lo: math.Vec3, hi: math.Vec3
+    group: u32
+}
+
+struct CoverNode { lo: math.Vec3, hi: math.Vec3, left: u32, right: u32, first: u32, count: u32 }
+struct CoverTask { node: u32, start: u32, count: u32 }
+struct CoverSource { mesh: u32, part: u32, node: u32, group: u32 }
+struct CoverTarget { mesh: u32, part: u32, node: u32, group: u32 }
+
+enum CoverPhase { PlaceSource, TriSource, Build, BeginTarget, VertTarget, TrimTarget, Done }
+
+struct Coverage {
+    phase: CoverPhase
+    sources: Vec<CoverSource>
+    targets: Vec<CoverTarget>
+    tris: Vec<CoverTri>
+    order: Vec<u32>
+    nodes: Vec<CoverNode>
+    tasks: Vec<CoverTask>
+    source_at: u64
+    vert_at: u64
+    tri_at: u64
+    placed: Vec<math.Vec3>
+    target_at: u64
+    target_enclosed: Vec<bool>
+    tuck: Vec<bool>
+    kept: Vec<u32>
+}
+
+/// Whether an extras object lets its part cover what lies under it: `covers: false` holds it
+/// back, and hair is not cloth.
+fn covers_by_extras(extras: Option<str>) -> bool {
+    let .Some(text) = extras else { return true }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => { return true } }
+    let root = doc.root()
+    if !root.is_object() { return true }
+    if root.get("covers") is .Some(v) {
+        if v.as_bool() is .Some(false) { return false }
+    }
+    if root.get("hair") is .Some(v) {
+        if v.as_bool() is .Some(true) { return false }
+    }
+    true
+}
+
+fn material_covers(model: artery.model.Model, part: artery.model.Part) -> bool {
+    let .Some(at) = part.material else { return true }
+    if at >= model.materials.len() { return true }
+    covers_by_extras(model.materials[at].extras)
+}
+
+fn material_opaque(model: artery.model.Model, part: artery.model.Part) -> bool {
+    let .Some(at) = part.material else { return true }
+    if at >= model.materials.len() { return true }
+    !(model.materials[at].alpha is .Through)
+}
+
+fn cover_place(model: artery.model.Model, rest_world: [math.Transform], node: u32, mesh: u32, part_at: u32, i: u64) -> (math.Vec3, math.Vec3) {
+    let part = model.meshes[mesh.to_u64()].parts[part_at.to_u64()]
+    let p = part.positions[i]
+    let n = if part.normals.len() == part.positions.len() { part.normals[i] } else { math.Vec3.ZERO }
+    let node_info = model.nodes[node.to_u64()]
+    if node_info.skin is .Some(si) && si.to_u64() < model.skins.len() && part.joints.len() == part.positions.len() && part.weights.len() == part.positions.len() {
+        let skin = model.skins[si]
+        let at = math.Vec3.ZERO
+        let nr = math.Vec3.ZERO
+        for k in 0..4 {
+            let w = part.weights[i][k]
+            if w == 0.0 { continue }
+            let j = part.joints[i][k].to_u64()
+            if j >= skin.joints.len() || j >= skin.inverse_rest.len() { continue }
+            let joint = skin.joints[j].to_u64()
+            if joint >= rest_world.len() { continue }
+            let mat = rest_world[joint].mul(skin.inverse_rest[j])
+            at = at.add(mat.transform_point3(p).scale(w))
+            nr = nr.add(mat.transform_vector3(n).scale(w))
+        }
+        return (at, nr.normalize_or_zero())
+    }
+    let mat = rest_world[node.to_u64()]
+    (mat.transform_point3(p), mat.transform_vector3(n).normalize_or_zero())
+}
+
+/// The body's rest world transforms, from the skeleton's rest poses.
+fn cover_rest_world(s: artery.animate.Skeleton) -> Vec<math.Transform> {
+    let out = Vec.filled(s.len(), math.Transform.IDENTITY)
+    for j in s.order {
+        let local = s.rest[j.to_u64()].transform()
+        let up = s.parents[j.to_u64()]
+        out[j.to_u64()] = if up == artery.animate.NO_JOINT { local } else { out[up.to_u64()].mul(local) }
+    }
+    out
+}
+
+fn coverage_begin(model: artery.model.Model, groups: [u32], shapes: [ShapeSet], keys: [ShapeKey]) -> Option<Coverage> {
+    let _ = (shapes, keys)
+    let mesh_node: Vec<u32> = Vec.filled(model.meshes.len(), NO_COVER_NODE)
+    for ni in 0..model.nodes.len() {
+        let n = model.nodes[ni]
+        if n.mesh is .Some(m) {
+            if m.to_u64() < mesh_node.len() && mesh_node[m.to_u64()] == NO_COVER_NODE { mesh_node[m.to_u64()] = ni.to_u32() }
+        }
+    }
+    let sources: Vec<CoverSource> = []
+    let targets: Vec<CoverTarget> = []
+    for m in 0..model.meshes.len() {
+        let group: u32 = if m < groups.len() { groups[m] } else { 0 }
+        for p in 0..model.meshes[m].parts.len() {
+            let part = model.meshes[m].parts[p]
+            if part.indices.len() < 3 || part.positions.len() == 0 { continue }
+            let node = if mesh_node[m] == NO_COVER_NODE { 0 } else { mesh_node[m] }
+            let cover = group > 0 && material_covers(model, part) && covers_by_extras(model.nodes[node.to_u64()].extras)
+            if cover { sources.push(CoverSource { mesh: m.to_u32(), part: p.to_u32(), node: node, group: group }) }
+            if material_opaque(model, part) {
+                // Only material with something to cast back onto it is worth a target.
+                targets.push(CoverTarget { mesh: m.to_u32(), part: p.to_u32(), node: node, group: group })
+            }
+        }
+    }
+    if sources.len() == 0 || targets.len() == 0 { return .None }
+    .Some(Coverage {
+        phase: .PlaceSource, sources: move sources, targets: move targets, tris: [], order: [], nodes: [], tasks: []
+        source_at: 0, vert_at: 0, tri_at: 0, placed: [], target_at: 0
+        target_enclosed: [], tuck: [], kept: []
+    })
+}
+
+fn Coverage.done(c: Coverage) -> bool { c.phase is .Done }
+
+fn tri_center(t: CoverTri, axis: u8) -> f32 {
+    match axis { 0 => (t.lo.x + t.hi.x) * 0.5, 1 => (t.lo.y + t.hi.y) * 0.5, _ => (t.lo.z + t.hi.z) * 0.5 }
+}
+
+fn select_split(mut order: [u32], start: u64, count: u64, axis: u8, tris: [CoverTri]) -> u64 {
+    let k = start + count / 2
+    let lo = start
+    let hi = start + count
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        let pivot = tri_center(tris[order[mid].to_u64()], axis)
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            let v = tri_center(tris[order[i].to_u64()], axis)
+            if v < pivot {
+                let t = order[i]
+                order[i] = order[lt]
+                order[lt] = t
+                i += 1
+                lt += 1
+            } else if v > pivot {
+                gt -= 1
+                let t = order[i]
+                order[i] = order[gt]
+                order[gt] = t
+            } else { i += 1 }
+        }
+        if k < lt { hi = lt } else if k >= gt { lo = gt } else { return k }
+    }
+    k
+}
+
+fn Coverage.build_step(mut c: Coverage, work: u64) -> u64 {
+    let spent: u64 = 0
+    while spent < work && c.tasks.len() > 0 {
+        let task = c.tasks[c.tasks.len() - 1]
+        c.tasks.truncate(c.tasks.len() - 1)
+        let start = task.start.to_u64()
+        let count = task.count.to_u64()
+        let lo = math.Vec3.splat(3.4e38)
+        let hi = math.Vec3.splat(-3.4e38)
+        let clo = math.Vec3.splat(3.4e38)
+        let chi = math.Vec3.splat(-3.4e38)
+        for k in 0..count {
+            let t = c.tris[c.order[start + k].to_u64()]
+            lo = lo.min(t.lo); hi = hi.max(t.hi)
+            let ce = math.Vec3.new((t.lo.x + t.hi.x) * 0.5, (t.lo.y + t.hi.y) * 0.5, (t.lo.z + t.hi.z) * 0.5)
+            clo = clo.min(ce); chi = chi.max(ce)
+        }
+        let n = task.node.to_u64()
+        c.nodes[n].lo = lo
+        c.nodes[n].hi = hi
+        if count <= 4 {
+            c.nodes[n].first = start.to_u32()
+            c.nodes[n].count = count.to_u32()
+        } else {
+            let spread = chi.sub(clo)
+            let axis: u8 = if spread.x >= spread.y && spread.x >= spread.z { 0 } else if spread.y >= spread.z { 1 } else { 2 }
+            let split = select_split(mut c.order, start, count, axis, c.tris.view_of())
+            let left_count0 = split - start
+            let left_count = if left_count0 < 1 { 1u64 } else if left_count0 > count - 1 { count - 1 } else { left_count0 }
+            let split_at = start + left_count
+            let left = c.nodes.len().to_u32()
+            let right = left + 1
+            c.nodes[n].left = left
+            c.nodes[n].right = right
+            c.nodes.push(CoverNode { lo: lo, hi: hi, left: NO_COVER_NODE, right: NO_COVER_NODE, first: 0, count: 0 })
+            c.nodes.push(CoverNode { lo: lo, hi: hi, left: NO_COVER_NODE, right: NO_COVER_NODE, first: 0, count: 0 })
+            c.tasks.push(CoverTask { node: right, start: split_at.to_u32(), count: (start + count - split_at).to_u32() })
+            c.tasks.push(CoverTask { node: left, start: start.to_u32(), count: left_count.to_u32() })
+        }
+        spent += count + 1
+    }
+    spent
+}
+
+fn ray_box(origin: math.Vec3, dir: math.Vec3, lo: math.Vec3, hi: math.Vec3) -> bool {
+    let tmin: f32 = 0.0
+    let tmax: f32 = COVER_REACH
+    for axis in 0..3 {
+        let (o, d, a, b) = if axis == 0 { (origin.x, dir.x, lo.x, hi.x) } else if axis == 1 { (origin.y, dir.y, lo.y, hi.y) } else { (origin.z, dir.z, lo.z, hi.z) }
+        if d.abs() < 1e-8 {
+            if o < a || o > b { return false }
+        } else {
+            let t1 = (a - o) / d
+            let t2 = (b - o) / d
+            let low = t1.min(t2)
+            let high = t1.max(t2)
+            if low > tmin { tmin = low }
+            if high < tmax { tmax = high }
+            if tmin > tmax { return false }
+        }
+    }
+    true
+}
+
+fn hit_tri(origin: math.Vec3, dir: math.Vec3, t: CoverTri) -> bool {
+    if t.face.dot(dir) <= 0.0 { return false }
+    let e1 = t.b.sub(t.a)
+    let e2 = t.c.sub(t.a)
+    let pv = dir.cross(e2)
+    let det = e1.dot(pv)
+    if det.abs() < 1e-12 { return false }
+    let inv = 1.0 / det
+    let tv = origin.sub(t.a)
+    let u = tv.dot(pv) * inv
+    if u < -0.00001 || u > 1.00001 { return false }
+    let qv = tv.cross(e1)
+    let v = dir.dot(qv) * inv
+    if v < -0.00001 || u + v > 1.00001 { return false }
+    let dist = e2.dot(qv) * inv
+    dist > 0.000001 && dist <= COVER_REACH
+}
+
+fn Coverage.hit(c: Coverage, origin: math.Vec3, dir: math.Vec3, skip_group: u32) -> bool {
+    if c.nodes.len() == 0 { return false }
+    let stack: [u32; 128] = [0u32; 128]
+    let sp = 0u64
+    stack[0] = 0
+    sp = 1
+    while sp > 0 {
+        sp -= 1
+        let node = c.nodes[stack[sp].to_u64()]
+        if !ray_box(origin, dir, node.lo, node.hi) { continue }
+        if node.left == NO_COVER_NODE {
+            for k in 0..node.count {
+                let t = c.tris[c.order[node.first + k].to_u64()]
+                if t.group == skip_group { continue }
+                if hit_tri(origin, dir, t) { return true }
+            }
+        } else {
+            if sp + 2 > 128 { continue }
+            stack[sp] = node.left; sp += 1
+            stack[sp] = node.right; sp += 1
+        }
+    }
+    false
+}
+
+fn enclosed_at(c: Coverage, point: math.Vec3, normal: math.Vec3, skip_group: u32) -> bool {
+    let len = normal.length()
+    if !(len > 0.000001) { return false }
+    let n = normal.scale(1.0 / len)
+    let hint = if n.x.abs() < 0.8 { math.Vec3.X } else { math.Vec3.Y }
+    let side = n.cross(hint).normalize_or_zero()
+    let up = n.cross(side)
+    let start = point.add(n.scale(0.0001))
+    if !c.hit(start, n, skip_group) { return false }
+    let lean = COVER_CONE_DEG * std.f32.PI / 180.0
+    let d1 = math.Quat.from_axis_angle(side, lean).mul_vec3(n)
+    if !c.hit(start, d1, skip_group) { return false }
+    let d2 = math.Quat.from_axis_angle(side, -lean).mul_vec3(n)
+    if !c.hit(start, d2, skip_group) { return false }
+    let d3 = math.Quat.from_axis_angle(up, lean).mul_vec3(n)
+    if !c.hit(start, d3, skip_group) { return false }
+    let d4 = math.Quat.from_axis_angle(up, -lean).mul_vec3(n)
+    c.hit(start, d4, skip_group)
+}
+
+fn key_weight(keys: [ShapeKey], name: str) -> f32 {
+    for k in keys { if k.name == name { return k.value } }
+    0.0
+}
+
+/// Vertices a fitted part's active Tuck shapes draw under clothes, including split copies.
+fn cover_tucks(model: artery.model.Model, mesh: u32, part_at: u32, shapes: [ShapeSet], keys: [ShapeKey]) -> Vec<bool> {
+    let part = model.meshes[mesh.to_u64()].parts[part_at.to_u64()]
+    let n = part.positions.len()
+    let out = Vec.filled(n, false)
+    for set in shapes {
+        for sm in set.shapes.meshes {
+            if set.mesh_base.to_u64() + sm.mesh.to_u64() != mesh.to_u64() || sm.primitive != part_at { continue }
+            for sh in sm.shapes {
+                if !sh.name.starts_with("Tuck") { continue }
+                let w = key_weight(keys, sh.name)
+                if w <= 0.0 { continue }
+                for k in 0..sh.vertices.len() {
+                    if sh.positions[k].length() * w <= 0.001 { continue }
+                    let source = sh.vertices[k]
+                    if part.source_vertices.len() == 0 {
+                        if source.to_u64() < n { out[source.to_u64()] = true }
+                    } else {
+                        for v in 0..n { if part.source_vertices[v] == source { out[v] = true } }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn Coverage.step(mut c: Coverage, mut model: artery.model.Model, shapes: [ShapeSet], keys: [ShapeKey], rest_world: [math.Transform], work: u64) -> u64 {
+    let spent: u64 = 0
+    while spent < work && !c.done() {
+        match c.phase {
+            .PlaceSource => {
+                if c.source_at >= c.sources.len() { c.phase = .Build; continue }
+                let s = c.sources[c.source_at]
+                let len = model.meshes[s.mesh.to_u64()].parts[s.part.to_u64()].positions.len()
+                if c.vert_at >= len {
+                    c.phase = .TriSource
+                    c.tri_at = 0
+                    continue
+                }
+                let take = std.num.min(work - spent, len - c.vert_at)
+                for i in c.vert_at..c.vert_at + take {
+                    let (p, _n) = cover_place(model, rest_world, s.node, s.mesh, s.part, i)
+                    c.placed.push(p)
+                }
+                c.vert_at += take
+                spent += take
+                if c.vert_at >= len { c.phase = .TriSource; c.tri_at = 0 }
+            }
+            .TriSource => {
+                let s = c.sources[c.source_at]
+                let indices = model.meshes[s.mesh.to_u64()].parts[s.part.to_u64()].indices
+                let tris = indices.len() / 3
+                if c.tri_at >= tris {
+                    c.source_at += 1
+                    c.vert_at = 0
+                    c.tri_at = 0
+                    c.placed.clear()
+                    if c.source_at >= c.sources.len() {
+                        c.order.clear()
+                        for i in 0..c.tris.len() { c.order.push(i.to_u32()) }
+                        c.nodes.clear()
+                        c.tasks.clear()
+                        if c.order.len() > 0 {
+                            c.nodes.push(CoverNode { lo: math.Vec3.ZERO, hi: math.Vec3.ZERO, left: NO_COVER_NODE, right: NO_COVER_NODE, first: 0, count: 0 })
+                            c.tasks.push(CoverTask { node: 0, start: 0, count: c.order.len().to_u32() })
+                        }
+                        c.phase = .Build
+                    } else { c.phase = .PlaceSource }
+                    continue
+                }
+                let take = std.num.min(work - spent, tris - c.tri_at)
+                for t in c.tri_at..c.tri_at + take {
+                    let i0 = indices[t * 3].to_u64()
+                    let i1 = indices[t * 3 + 1].to_u64()
+                    let i2 = indices[t * 3 + 2].to_u64()
+                    if i0 >= c.placed.len() || i1 >= c.placed.len() || i2 >= c.placed.len() { continue }
+                    let a = c.placed[i0]
+                    let b = c.placed[i1]
+                    let d = c.placed[i2]
+                    let face = b.sub(a).cross(d.sub(a))
+                    if face.length_sq() < 1e-16 { continue }
+                    c.tris.push(CoverTri { a: a, b: b, c: d, face: face, lo: a.min(b).min(d), hi: a.max(b).max(d), group: s.group })
+                }
+                c.tri_at += take
+                spent += take
+            }
+            .Build => {
+                if c.tasks.len() == 0 { c.phase = .BeginTarget; continue }
+                spent += c.build_step(work - spent)
+            }
+            .BeginTarget => {
+                if c.target_at >= c.targets.len() { c.phase = .Done; continue }
+                let t = c.targets[c.target_at]
+                let part = model.meshes[t.mesh.to_u64()].parts[t.part.to_u64()]
+                if part.positions.len() == 0 || part.indices.len() < 3 {
+                    c.target_at += 1
+                    continue
+                }
+                let other = for tri in c.tris { if tri.group != t.group { break true } } else { false }
+                if !other {
+                    c.target_at += 1
+                    continue
+                }
+                c.target_enclosed.clear()
+                c.tuck = cover_tucks(model, t.mesh, t.part, shapes, keys)
+                c.vert_at = 0
+                c.phase = .VertTarget
+            }
+            .VertTarget => {
+                let t = c.targets[c.target_at]
+                let len = model.meshes[t.mesh.to_u64()].parts[t.part.to_u64()].positions.len()
+                if c.vert_at >= len {
+                    c.kept.clear()
+                    c.tri_at = 0
+                    c.phase = .TrimTarget
+                    continue
+                }
+                let take = std.num.min(work - spent, len - c.vert_at)
+                for i in c.vert_at..c.vert_at + take {
+                    let (p, n) = cover_place(model, rest_world, t.node, t.mesh, t.part, i)
+                    let enc = c.tuck[i] || enclosed_at(c, p, n, t.group)
+                    c.target_enclosed.push(enc)
+                }
+                c.vert_at += take
+                spent += take
+                if c.vert_at >= len { c.kept.clear(); c.tri_at = 0; c.phase = .TrimTarget }
+            }
+            .TrimTarget => {
+                let t = c.targets[c.target_at]
+                let indices = model.meshes[t.mesh.to_u64()].parts[t.part.to_u64()].indices
+                let tris = indices.len() / 3
+                if c.tri_at >= tris {
+                    model.meshes[t.mesh.to_u64()].parts[t.part.to_u64()].indices = std.mem.take(mut c.kept)
+                    c.target_at += 1
+                    c.phase = .BeginTarget
+                    continue
+                }
+                let left = work - spent
+                let take = std.num.min(if left < 1 { 1 } else { left }, tris - c.tri_at)
+                for tri in c.tri_at..c.tri_at + take {
+                    let i0 = indices[tri * 3].to_u64()
+                    let i1 = indices[tri * 3 + 1].to_u64()
+                    let i2 = indices[tri * 3 + 2].to_u64()
+                    let inside = i0 < c.target_enclosed.len() && i1 < c.target_enclosed.len() && i2 < c.target_enclosed.len()
+                        && c.target_enclosed[i0] && c.target_enclosed[i1] && c.target_enclosed[i2]
+                    if !inside {
+                        c.kept.push(indices[tri * 3])
+                        c.kept.push(indices[tri * 3 + 1])
+                        c.kept.push(indices[tri * 3 + 2])
+                    }
+                }
+                c.tri_at += take
+                spent += take
+            }
+            .Done => {}
+        }
+    }
+    spent
+}
