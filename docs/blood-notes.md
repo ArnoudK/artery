@@ -1,4 +1,4 @@
-# Notes on Blood 0.0.19
+# Notes on Blood 0.0.20
 
 What the compiler expects, beyond `blood guide`.
 
@@ -10,6 +10,8 @@ What the compiler expects, beyond `blood guide`.
 - Closures are passed as arguments and never stored. Write a named `fn` instead of a local helper.
 - A closure cannot read a structure whose field the call changes. Take the field out with `std.mem.take(mut x.list)`, work on it, and put it back.
 - Strings interpolate with `$name` and `${expression}`. Raw strings are `r"..."`, and WGSL goes in those. No file can be embedded.
+- Hand `v.view_of()` to a generic that wants `[T]` when `v` is a view of a `Vec`. Take a part of a `str` inside each branch of `if`, `match` or `??`, not of what comes out.
+- After the compiler changed, run `blood check` before `blood test`: tests from a half-built cache end with thousands "refused".
 - Slices have `.len`, and `Vec` has `.len()`. Reading `v[i]` of something that is not `Copy` gives a view. A changing slice must be a named place.
 - Integers trap on overflow. Hashes need `@overflow(wrap)` on the function.
 - `Vec.pop`, `Vec.swap_remove` and the like fail with `std.NotFound`. `x?` on an `Option` works only in a function that returns one.

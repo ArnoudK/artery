@@ -6,7 +6,7 @@ So far it has the base: a renderer, a desktop host, a browser host, First Light,
 
 ## Building
 
-You need Linux on x86-64, Blood 0.0.19 and Clang. Put [wgpu-native 29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip) in `desktop/vendor/wgpu`, so that it holds `include/webgpu.h`, `include/wgpu.h` and `lib/libwgpu_native.a`. The zip's SHA-256 is `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`, and its headers sit in a folder deeper, `include/webgpu`.
+You need Linux on x86-64, Blood 0.0.20 and Clang. Put [wgpu-native 29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip) in `desktop/vendor/wgpu`, so that it holds `include/webgpu.h`, `include/wgpu.h` and `lib/libwgpu_native.a`. The zip's SHA-256 is `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`, and its headers sit in a folder deeper, `include/webgpu`.
 
 On the desktop:
 
