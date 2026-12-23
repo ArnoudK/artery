@@ -500,7 +500,8 @@ typedef struct Reading {
     uint32_t size, bytes, request;
     // The labels of the timed passes, one after another, each ended by a 0, or NULL for words a program asked for.
     char *labels;
-    bool busy;
+    // Taken, and already asked for.
+    bool busy, asked;
 } Reading;
 
 static Reading *readings;
@@ -551,13 +552,14 @@ static void on_read(WGPUMapAsyncStatus s, WGPUStringView message, void *it, void
     if (data) wgpuBufferUnmap(r->buffer);
     free(r->labels);
     r->labels = NULL;
-    r->busy = false;
+    r->busy = r->asked = false;
 }
 
 // Has what this frame copied into readings brought back.
 static void fetch_readings(void) {
     for (Reading *r = readings; r; r = r->next) {
-        if (!r->busy || wgpuBufferGetMapState(r->buffer) != WGPUBufferMapState_Unmapped) continue;
+        if (!r->busy || r->asked) continue;
+        r->asked = true;
         WGPUBufferMapCallbackInfo mapped = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         mapped.mode = WGPUCallbackMode_AllowProcessEvents;
         mapped.callback = on_read;
