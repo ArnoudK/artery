@@ -1,0 +1,122 @@
+/// Rules that decide where things grow, and gathering them the same way wherever one comes from.
+namespace artery.scatter
+
+pub const GRASS: u32 = 0
+pub const FLOWER: u32 = 1
+pub const BUSH: u32 = 2
+pub const TREE: u32 = 3
+pub const ROCK: u32 = 4
+/// A rule that takes ground of whatever layer lies under it.
+pub const ANY_LAYER: u32 = 255
+
+/// A map that scales how much grows where, read as heights from `low` to `high`.
+pub struct DensityMap { pub map: artery.terrain.HeightMap, pub low: f32, pub high: f32 }
+
+pub fn DensityMap.share(m: DensityMap, shape: artery.terrain.Shape, x: f32, z: f32) -> f32 {
+    let v = m.map.at(shape, x, z)
+    if m.high <= m.low { if v >= m.high { 1.0 } else { 0.0 } }
+    else { artery.terrain.ease(m.low, m.high, v) }
+}
+
+/// One kind of plant or stone and the ground it likes.
+pub struct Rule {
+    pub kind: u32 = GRASS
+    pub variant: u32 = 0
+    pub layer: u32 = ANY_LAYER
+    pub height: artery.terrain.Band = artery.terrain.ANY
+    pub slope: artery.terrain.Band = artery.terrain.ANY
+    pub flow: artery.terrain.Band = artery.terrain.ANY
+    pub curve: artery.terrain.Band = artery.terrain.ANY
+    /// How many a square metre before ground, clusters and maps take their share.
+    pub density: f32 = 0.0
+    /// Metres that separate neighbours, at least.
+    pub spacing: f32 = 0.5
+    /// Metres over which patches of growth gather, and the share of the ground they cover.
+    pub cluster_scale: f32 = 24.0
+    pub cluster_cover: f32 = 0.55
+    pub density_map: Option<u32> = .None
+    /// Its height in metres at its smallest and largest.
+    pub low_size: f32 = 0.8
+    pub high_size: f32 = 1.2
+}
+
+/// One plant or stone found on the ground.
+@derive(Copy) pub struct Plant {
+    pub at: math.Vec3
+    pub normal: math.Vec3
+    pub yaw: f32
+    pub size: f32
+    pub kind: u32
+    pub variant: u32
+    pub layer: u32
+    /// 0 to 1, a variation to colour and size it by.
+    pub tone: f32
+    /// 0 to 1, how wet the ground under it is.
+    pub wet: f32
+}
+
+const ROUGH: f32 = 1048576.0
+
+fn cell_hash(cx: i64, cz: i64, salt: u32) -> u32 {
+    let x = (cx + 2097152).to_u32()
+    let z = (cz + 2097152).to_u32()
+    artery.terrain.scramble(x, z, salt)
+}
+
+/// Gathers what grows in the rectangle between two corners. Every cell of the world has its own
+/// few candidates, so the same ground gives the same plants whatever rectangle or order it is
+/// asked in, and enough spacing that no two stand closer than a rule's spacing.
+pub fn gather(g: artery.terrain.Ground, rules: [Rule], maps: [DensityMap], seed: u32,
+    x0: f32, z0: f32, x1: f32, z1: f32, mut out: Vec<Plant>) {
+    let shape = g.shape
+    for ri in 0..rules.len {
+        let rule = rules[ri]
+        if rule.density <= 0.0 || x1 <= x0 || z1 <= z0 { continue }
+        let salt = artery.terrain.scramble(ri.to_u32(), 73, seed)
+        let cell = std.num.max(rule.spacing, 1.0 / rule.density.sqrt())
+        let (start_x, start_z) = ((x0 / cell).floor().to_i64(), (z0 / cell).floor().to_i64())
+        let (end_x, end_z) = ((x1 / cell).ceil().to_i64(), (z1 / cell).ceil().to_i64())
+        let steps_x = std.num.max(end_x - start_x, 0i64).to_u64()
+        let steps_z = std.num.max(end_z - start_z, 0i64).to_u64()
+        if steps_x * steps_z > 4000000 { continue }
+        let usable = (cell - rule.spacing).max(0.0)
+        for dz in 0..steps_z + 1 {
+            let cz = start_z + dz.to_i64()
+            for dx in 0..steps_x + 1 {
+                let cx = start_x + dx.to_i64()
+                let r1 = cell_hash(cx, cz, salt ^ 1u32)
+                let r2 = cell_hash(cx, cz, salt ^ 2u32)
+                let x = cx.to_f32() * cell + rule.spacing * 0.5 + artery.terrain.share_of(r1) * usable
+                let z = cz.to_f32() * cell + rule.spacing * 0.5 + artery.terrain.share_of(r2) * usable
+                if x < x0 || x >= x1 || z < z0 || z >= z1 { continue }
+                let .Some(spot) = g.spot(x, z) else { continue }
+                if spot.hole { continue }
+                if rule.layer != ANY_LAYER && spot.layer != rule.layer { continue }
+                let .Some(masks) = g.masks(x, z) else { continue }
+                if rule.height.share(spot.height) <= 0.0 || rule.slope.share(masks.slope) <= 0.0
+                    || rule.flow.share(masks.flow) <= 0.0 || rule.curve.share(masks.curve) <= 0.0 { continue }
+                let r3 = cell_hash(cx, cz, salt ^ 3u32)
+                let r4 = cell_hash(cx, cz, salt ^ 4u32)
+                let r5 = cell_hash(cx, cz, salt ^ 5u32)
+                let r6 = cell_hash(cx, cz, salt ^ 6u32)
+                let share = rule.height.share(spot.height) * rule.slope.share(masks.slope)
+                    * rule.flow.share(masks.flow) * rule.curve.share(masks.curve)
+                if share <= 0.0 { continue }
+                if rule.cluster_scale > 0.0 && rule.cluster_cover < 1.0 {
+                    share *= artery.terrain.patch(x, z, rule.cluster_scale, rule.cluster_cover, salt)
+                }
+                if rule.density_map is .Some(mi) && mi.to_u64() < maps.len {
+                    share *= maps[mi.to_u64()].share(shape, x, z)
+                }
+                if artery.terrain.share_of(r5) >= share { continue }
+                let size = artery.terrain.mix(rule.low_size, rule.high_size, artery.terrain.share_of(r3))
+                let yaw = artery.terrain.share_of(r4) * std.f32.TAU
+                let tone = artery.terrain.share_of(r6)
+                out.push(Plant {
+                    at: math.Vec3.new(x, spot.height, z), normal: spot.normal, yaw: yaw, size: size, kind: rule.kind,
+                    variant: rule.variant, layer: spot.layer, tone: tone, wet: spot.wet
+                })
+            }
+        }
+    }
+}
