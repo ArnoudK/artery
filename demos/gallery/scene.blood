@@ -15,12 +15,11 @@ namespace artery.gallery
 
 struct Stand { path: str, model: artery.assets.ModelId, places: Vec<math.Vec3>, turn: f32, size: f32, clip: Option<u64>, up: bool }
 
-/// A model that has come, and those of its instances that play its clip.
+/// The instances of a model that play its clip, each with a movement of its own.
 struct Player {
-    clip: Option<artery.model.Clip>
-    firsts: Vec<u64>
-    poses: Vec<artery.world.Pose>
-    weights: Vec<f32>
+    rig: artery.animate.Rig
+    poser: artery.animate.Poser
+    motions: Vec<artery.animate.Motion>
     instances: Vec<artery.figure.InstanceId>
 }
 
@@ -36,7 +35,9 @@ pub struct Gallery {
     draws: Vec<artery.render.Draw>
     light: artery.render.Light
     camera: artery.render.Camera
-    time: f32
+    clock: artery.world.Clock
+    poses: Vec<artery.world.Pose>
+    weights: Vec<f32>
     /// About two milliseconds of it in a frame.
     work: u64
 }
@@ -54,7 +55,7 @@ impl artery.app.Program for Gallery {
                 to_sun: v3(0.45, 0.7, 0.55).normalize_or_zero(), sun: v3(4.0, 3.8, 3.5), zenith: v3(0.35, 0.5, 0.85), horizon: v3(0.8, 0.85, 0.9)
                 ground: v3(0.3, 0.28, 0.26), haze: 0.002, exposure: 0.9, shadow_distance: 30.0
             }
-            camera: artery.render.Camera { eye: v3(0.0, 1.2, 4.0), target: v3(0.0, 0.8, 0.0) }, time: 0.0, work: 100000
+            camera: artery.render.Camera { eye: v3(0.0, 1.2, 4.0), target: v3(0.0, 0.8, 0.0) }, clock: artery.world.Clock.new(60), poses: [], weights: [], work: 100000
         }
     }
 
@@ -64,19 +65,18 @@ impl artery.app.Program for Gallery {
         for i in 0..p.stands.len() { p.raise(i) }
         p.figures.load(mut p.renderer, mut out.gpu, p.work)
 
-        p.time += input.seconds
-        for x in mut p.players {
-            let .Some(clip) = x.clip else { continue }
-            let (poses, weights) = (std.mem.take(mut x.poses), std.mem.take(mut x.weights))
-            for k in 0..x.instances.len() {
-                // Those of a crowd are each a little ahead of the last.
-                play(clip, p.time + k.to_f32() * 0.37, x.firsts, mut poses, mut weights)
-                p.figures.pose(x.instances[k], poses)
-                p.figures.morph(x.instances[k], weights)
-            }
-            x.poses = move poses
-            x.weights = move weights
+        let step = p.clock.step
+        for _ in 0..p.clock.advance(input.seconds) {
+            for x in mut p.players { x.step(step) }
+            p.clock.count()
         }
+        let between = p.clock.between()
+        let (poses, weights) = (std.mem.take(mut p.poses), std.mem.take(mut p.weights))
+        for x in mut p.players {
+            x.show(mut p.figures, between, mut poses, mut weights)
+        }
+        p.poses = move poses
+        p.weights = move weights
         p.look(input)
         p.figures.settle(mut out.gpu)
         p.draws.clear()
@@ -87,6 +87,17 @@ impl artery.app.Program for Gallery {
     }
 
     fn sound(mut p: Self, mut samples: [f32]) { for s in mut samples { s = 0.0 } }
+}
+
+fn Player.step(mut x: Player, seconds: f32) { for k in 0..x.motions.len() { x.motions[k].step(x.rig, mut x.poser, seconds) } }
+
+/// Poses the instances for a picture.
+fn Player.show(mut x: Player, mut figures: artery.figure.Figures, between: f32, mut poses: Vec<artery.world.Pose>, mut weights: Vec<f32>) {
+    for k in 0..x.instances.len() {
+        x.poser.pose(x.rig, x.motions[k], between, mut poses, mut weights)
+        figures.pose(x.instances[k], poses)
+        figures.morph(x.instances[k], weights)
+    }
 }
 
 /// Turns the eye round what it looks at.
@@ -174,17 +185,19 @@ fn Gallery.raise(mut p: Gallery, i: u64) {
     if p.stands[i].up || !(p.assets.model_state(id) is .Ready) { return }
     p.stands[i].up = true
     let model = p.assets.look_model(id)
-    let (firsts, box) = (first_weights(model), rest_box(model))
-    let clip: Option<artery.model.Clip> = if p.stands[i].clip is .Some(c) { .Some(model.clips[c].clone()) } else { .None }
-    let (poses, weights): (Vec<artery.world.Pose>, Vec<f32>) = ([], [])
-    for n in model.nodes {
-        poses.push(n.rest)
-        if n.mesh is .Some(x) { for m in model.meshes[x.to_u64()].morphs { weights.push(m.weight) } }
-    }
+    let box = rest_box(model)
     let size = box.1.sub(box.0)
     let scale: f32 = if p.stands[i].size > 0.0 { p.stands[i].size / size.x.max(size.y).max(size.z) } else { 1.0 }
     // On its feet, in the middle.
     let foot = if p.stands[i].size > 0.0 { v3((box.0.x + box.1.x) * -0.5, -box.0.y, (box.0.z + box.1.z) * -0.5) } else { math.Vec3.ZERO }
+    let rig: Option<artery.animate.Rig> = .None
+    if p.stands[i].clip is .Some(c) {
+        // A model may be made in other units than metres, and what it may be off by is too.
+        rig = try { .Some(rig_of(model, c, 0.002 / scale)?) } catch { artery.animate.Broken { reason } => {
+            stop("${p.stands[i].path}: $reason")
+            return
+        } }
+    }
     let owned: artery.model.Model = p.assets.look_model(id).to_owned()
     let figure = try { p.figures.add(move owned)? } catch { artery.figure.Unfit { what } => {
         stop("${p.stands[i].path}: $what")
@@ -196,7 +209,32 @@ fn Gallery.raise(mut p: Gallery, i: u64) {
         let place = math.Transform.from_scale_rotation_translation(math.Vec3.splat(scale), turned, at).mul(math.Transform.from_translation(foot))
         instances.push(p.figures.spawn(figure, place))
     }
-    p.players.push(Player { clip: move clip, firsts: firsts, poses: poses, weights: weights, instances: instances })
+    let .Some(r) = rig else { return }
+    let (layer, motions): (artery.animate.LayerId, Vec<artery.animate.Motion>) = (try { r.layer("all")? } catch { artery.animate.Broken { reason } => {
+        stop(reason)
+        return
+    } }, [])
+    for k in 0..instances.len() {
+        let m = artery.animate.Motion.new(r)
+        // Those of a crowd are each a little ahead of the last.
+        m.put_at(r, layer, (k.to_f32() * 0.37 / r.clips[0].seconds) % 1.0)
+        motions.push(move m)
+    }
+    let poser = artery.animate.Poser.new(r)
+    p.players.push(Player { rig: move r, poser: move poser, motions: move motions, instances: move instances })
+}
+
+/// A rig that plays one clip of a model over and over.
+fn rig_of(m: artery.model.Model, clip: u64, tolerance: f32) -> artery.animate.Rig fails { artery.animate.Broken } {
+    let skeleton = artery.animate.Skeleton.of(m)?
+    let made = artery.animate.Clip.new(m.clips[clip], skeleton, artery.animate.ClipSpec { loops: true, tolerance: tolerance })?
+    let name = made.name.clone()
+    artery.animate.Rig.new(artery.animate.RigSpec {
+        skeleton: move skeleton, clips: [move made], parameters: []
+        layers: [artery.animate.LayerSpec {
+            name: "all", states: artery.animate.MachineSpec { first: "on", states: [artery.animate.StateSpec { name: "on", plays: .Clip { name: name } }] }
+        }]
+    })?
 }
 
 /// Round every vertex at rest, by nodes alone.
