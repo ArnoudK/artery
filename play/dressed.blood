@@ -1,0 +1,108 @@
+/// A dressed body shares one bake and one GPU figure across clips and instances.
+namespace artery.play
+
+struct Dressed {
+    key: str
+    character: artery.character.Character
+    baking: Option<artery.character.Baking>
+    figure: Option<artery.figure.FigureId>
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Other extras (lights, materials and application data) do not change how a figure poses.
+fn character_rules(m: artery.model.Model) -> bool {
+    for node in m.nodes {
+        let .Some(text) = node.extras else { continue }
+        let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => { continue } }
+        if !doc.root().is_object() { continue }
+        for key in ["driven", "correctives", "shape_transform", "shape_translation", "bounce"] {
+            if doc.root().get(key) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+fn shape_path(path: str) -> str fails { artery.animate.Broken } {
+    if path.ends_with(".glb") { return "${path[0..path.len()-4]}.shapes" }
+    if path.ends_with(".gltf") { return "${path[0..path.len()-5]}.shapes" }
+    fail fig_bad("the character model $path needs a .glb or .gltf extension")
+}
+
+fn read_dressed(stage: artery.engine.Stage, models: [artery.assets.ModelId], files: [artery.assets.FileId], morphs: [MorphWeight]) -> artery.character.Character fails { artery.character.Broken } {
+    let c = artery.character.Character.new(stage.assets.look_model(models[0]).to_owned())?
+    for i in 0..models.len {
+        let base = if i == 0 { 0u32 } else { c.mesh_base() }
+        if i > 0 { c.dress(stage.assets.look_model(models[i]), [])? }
+        c.shapes(base, artery.character.Shapes.read(stage.assets.look_file(files[i]).view_of())?)?
+    }
+    for m in morphs {
+        if !c.accepts(m.name) { fail artery.character.Broken { reason: "no shape or morph named ${m.name}" } }
+        c.set_key(m.name, m.weight)
+    }
+    move c
+}
+
+/// Ask only after the body has declared its rules. A failed sidecar never yields an undressed instance.
+fn prepare_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, paths: [str], fp: FigurePart, mut budget: u64) -> Option<u64> fails { artery.animate.Broken } {
+    let models: Vec<artery.assets.ModelId> = []
+    let files: Vec<artery.assets.FileId> = []
+    let key = ""
+    let waiting = false
+    for path in paths {
+        let .Some(mi) = s.models.lookup_str(path) else { fail fig_bad("unknown character model $path") }
+        let model = s.model_assets[mi].asset
+        let name = shape_path(path)?
+        let file = stage.assets.file(mut out.ask, name)
+        match stage.assets.file_state(file) {
+            .Failed { why } => fail fig_bad("$name: $why")
+            .Waiting => waiting = true
+            .Ready => {}
+        }
+        key = "$key${path.len()}:$path@${stage.assets.model_version(model)}+${stage.assets.file_version(file)}|"
+        models.push(model)
+        files.push(file)
+    }
+    if waiting { return .None }
+    for m in fp.morphs { key = "$key${m.name.len()}:${m.name}=${m.weight.to_bits()}|" }
+    let index = for i in 0..s.dressed.len() { if s.dressed[i].key == key { break i } } else { s.dressed.len() }
+    if index == s.dressed.len() {
+        let c = try { read_dressed(stage, models, files, fp.morphs)? } catch { artery.character.Broken { reason } => fail fig_bad("${fp.file}: $reason") }
+        let b = try { c.bake()? } catch { artery.character.Broken { reason } => fail fig_bad("${fp.file}: $reason") }
+        s.dressed.push(Dressed { key: key, character: move c, baking: .Some(move b), figure: .None })
+    }
+    if s.dressed[index].figure is .Some(_) { return .Some(index) }
+    let .Some(b) = std.mem.replace(mut s.dressed[index].baking, .None) else { fail fig_bad("could not load ${fp.file}") }
+    budget -= b.step(budget)
+    if !b.done() {
+        s.dressed[index].baking = .Some(move b)
+        return .None
+    }
+    let model = (move b).take()
+    let (low, high) = model_mesh_box(model_tri_mesh(model))
+    let fig = try { stage.figures.add(move model)? } catch { artery.figure.Unfit { what } => fail fig_bad("${fp.file}: $what") }
+    s.dressed[index].low = low
+    s.dressed[index].high = high
+    s.dressed[index].figure = .Some(fig)
+    .Some(index)
+}
+
+/// Live specs use indices into the cache. Repair the single index moved by swap_remove.
+fn collect_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, live: Vec<artery.figure.FigureId>) {
+    if s.pending_figures.len() > 0 { return }
+    let i = 0u64
+    while i < s.dressed.len() {
+        if s.dressed[i].figure is .Some(fig) {
+            if live.contains(fig) { i += 1; continue }
+            stage.figures.remove(mut out.gpu, fig)
+        }
+        let _ = try { s.dressed.swap_remove(i)? } catch { std.NotFound => { break } }
+        for k in 0..s.figure_specs.len() {
+            if s.figure_specs[k] is .Some(spec) && spec.dressed is .Some(index) && index == s.dressed.len() {
+                let .Some(moved) = std.mem.replace(mut s.figure_specs[k], .None) else { continue }
+                moved.dressed = .Some(i)
+                s.figure_specs[k] = .Some(move moved)
+            }
+        }
+    }
+}

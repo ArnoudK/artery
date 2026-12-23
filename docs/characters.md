@@ -27,6 +27,23 @@ few times until `Baking.done(b)`, then take the model with `(move b).take()`.
 `Bounce.swing(mut b, mut poses, place, seconds)` with freshly animated poses and where the
 figure stands. Call `Bounce.rest(mut b)` when the figure jumps elsewhere.
 
+## In a level
+
+Give a `figure` the body in `file` and its garments in `pieces`. A body with driven joints,
+correctives, shape movements or bounce extras uses the character loader. It expects a
+`.shapes` file next to each model, replacing the `.glb` or `.gltf` extension. Missing files
+and unknown weights are errors. Models without these rules keep the usual figure loader.
+
+```json
+{"figure":{"file":"person.glb","pieces":["base_layer.glb"],"height":1.8,
+  "clip":"Walk","start":0.2,"speed":1,"rig":null,
+  "morphs":[{"name":"Heavy","weight":0.5}]}}
+```
+
+The same weight can drive joints, baked shapes and live morphs. Clips and rigs use the
+joined skeleton. Equal outfits with the same weights share a bake even when their clips
+differ. The level format has no field for the viewer's custom soft stacks.
+
 ## Node extras
 
 Extras are a JSON object on a glTF node. Unknown members (`tissue`, `muscles`, toon and material
@@ -212,7 +229,9 @@ shot female_lean clip:Walk@0.3 front
 `body` names a body, its base layer and both `.shapes` files. `stack`, `shape` and `expression`
 configure the panel. A `shot` names a body, a pose or `clip:NAME@TIME`, a side
 (`front`, `back`, `left`, `right`, `three`), and optionally `bones`, `wires` and
-`KEY=VALUE` weights. At most 10 shot lines fit in one picture. `--shot` runs without a window;
+`KEY=VALUE` weights. At most 10 shot lines fit in one picture. Each has its own camera and caption.
+Left and right are the character's own sides. The studio turns each pose under the same
+lights and fits the view to the posed points. `--shot` runs without a window;
 the interactive program opens the same panel with body, pose or clip, time, side, bones,
 wires, shape and expression sliders. Drag turns the figure round, wheel comes closer.
 
