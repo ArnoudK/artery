@@ -1,0 +1,332 @@
+/// A seeded particle simulation in fixed steps, holding nothing of how it is drawn.
+namespace artery.fx
+
+@derive(Copy) struct Particle {
+    id: u64
+    /// Also the emitter's handle, since each emitter owns one spec.
+    spec: u32
+    age: f32
+    life: f32
+    pos: math.Vec3
+    vel: math.Vec3
+    rot: f32
+    spin: f32
+    size_jitter: f32
+    seed: u32
+    variant: u16
+    stuck: bool
+}
+
+@derive(Copy) struct Emitter {
+    alive: bool
+    active: bool
+    at: math.Vec3
+    turn: math.Quat
+    rate: f32
+    carry: f32
+    pending: u32
+    age: f32
+}
+
+struct SurfaceMesh {
+    tris: Vec<Tri>
+    /// The sum of the areas up to and including each triangle.
+    marks: Vec<f32>
+    total: f32
+}
+
+/// Particles, emitters, fields and colliders. `step` is the only thing that changes it, and the
+/// same seed and steps give the same bits on every host.
+pub struct Sim {
+    /// The seed given at birth.
+    pub seed: u64
+    /// Seconds stepped since birth.
+    pub time: f32
+    /// Most particles that can live at once.
+    pub cap: u32
+    /// Most particles allowed to live at once, which may be less than `cap`.
+    pub max_alive: u32
+    /// Births refused by `max_alive` or `cap`, for tests and meters.
+    pub dropped: u64
+    priv dice: artery.world.Dice
+    priv particles: Vec<Particle>
+    priv specs: Vec<EmitterSpec>
+    priv emitters: Vec<Emitter>
+    priv events: Vec<Event>
+    priv colliders: Vec<Collider>
+    priv vortices: Vec<Vortex>
+    priv attractors: Vec<Attractor>
+    priv meshes: Vec<SurfaceMesh>
+    priv next_particle: u64
+    priv view: Option<math.Vec3>
+}
+
+/// The events of the last step, in the order they happened.
+pub fn events(s: Sim) -> [Event] { s.events }
+/// Particles living now.
+pub fn alive(s: Sim) -> u64 { s.particles.len() }
+
+pub fn Sim.new(seed: u64, cap: u32) -> Sim requires cap > 0 && cap <= 4194304 {
+    assert cap > 0 && cap <= 4194304
+    Sim {
+        seed: seed, time: 0.0, cap: cap, max_alive: cap, dropped: 0, dice: artery.world.Dice { state: seed }
+        particles: Vec.with_capacity(cap.to_u64()), specs: [], emitters: [], events: [], colliders: [], vortices: [], attractors: []
+        meshes: [], next_particle: 1, view: .None
+    }
+}
+
+fn check_spec(spec: EmitterSpec) {
+    assert spec.rate >= 0.0 && std.f32.is_finite(spec.rate)
+    assert spec.duration >= 0.0 && std.f32.is_finite(spec.duration)
+    assert spec.look.life.0 > 0.0 && spec.look.life.1 >= spec.look.life.0
+    assert spec.look.size.n >= 2 && spec.look.color.n >= 2
+    assert spec.look.bounce >= 0.0 && spec.look.bounce <= 1.0
+    assert spec.far <= 0.0 || spec.near >= 0.0 && spec.far > spec.near
+    assert spec.forces.drag >= 0.0 && spec.forces.turbulence >= 0.0 && spec.forces.turb_scale > 0.0
+    assert spec.spread >= -1.0 && spec.spread <= 1.0
+    match spec.shape {
+        .Sphere { radius } => assert radius > 0.0, .Cone { radius, height } => assert radius > 0.0 && height > 0.0
+        .Ring { inner, outer } => assert inner >= 0.0 && outer > inner, .Box { half } => assert half.x > 0.0 && half.y > 0.0 && half.z > 0.0
+        _ => {}
+    }
+}
+
+/// Adds an emitter at `at`, turned by `turn`, and gives its handle. The handle is also the emitter
+/// number its events carry.
+pub fn Sim.add(mut s: Sim, move spec: EmitterSpec, at: math.Vec3, turn: math.Quat) -> u32 {
+    check_spec(spec)
+    let i = s.specs.len().to_u32()
+    let (rate, burst) = (spec.rate, spec.burst)
+    s.specs.push(move spec)
+    s.emitters.push(Emitter { alive: true, active: true, at: at, turn: turn, rate: rate, carry: 0.0, pending: burst, age: 0.0 })
+    i
+}
+
+pub fn Sim.add_at(mut s: Sim, move spec: EmitterSpec, at: math.Vec3) -> u32 {
+    s.add(move spec, at, math.Quat.IDENTITY)
+}
+
+fn emitter_at(s: Sim, id: u32) {
+    assert id.to_i64() >= 0 && id.to_u64() < s.emitters.len() && s.emitters[id.to_u64()].alive
+}
+
+/// Moves an emitter to `at` and turns it by `turn`.
+pub fn Sim.place(mut s: Sim, id: u32, at: math.Vec3, turn: math.Quat) {
+    emitter_at(s, id)
+    s.emitters[id.to_u64()].at = at
+    s.emitters[id.to_u64()].turn = turn
+}
+
+pub fn Sim.set_at(mut s: Sim, id: u32, at: math.Vec3) {
+    emitter_at(s, id)
+    s.emitters[id.to_u64()].at = at
+}
+
+pub fn Sim.set_turn(mut s: Sim, id: u32, turn: math.Quat) {
+    emitter_at(s, id)
+    s.emitters[id.to_u64()].turn = turn
+}
+
+/// Changes how many particles an emitter makes a second. 0 pauses it while keeping its particles.
+pub fn Sim.set_rate(mut s: Sim, id: u32, rate: f32) {
+    emitter_at(s, id)
+    assert rate >= 0.0 && std.f32.is_finite(rate)
+    s.emitters[id.to_u64()].rate = rate
+}
+
+/// Queues `count` particles made at the next step.
+pub fn Sim.burst(mut s: Sim, id: u32, count: u32) {
+    emitter_at(s, id)
+    let left = 0xFFFFFFFFu32 - s.emitters[id.to_u64()].pending
+    s.emitters[id.to_u64()].pending += std.num.min(count, left)
+}
+
+pub fn Sim.stop(mut s: Sim, id: u32) { emitter_at(s, id); s.emitters[id.to_u64()].active = false }
+pub fn Sim.start(mut s: Sim, id: u32) { emitter_at(s, id); s.emitters[id.to_u64()].active = true }
+
+/// Ends an emitter at once. Its particles live on until their own end.
+pub fn Sim.remove(mut s: Sim, id: u32) {
+    emitter_at(s, id)
+    s.emitters[id.to_u64()].alive = false
+    s.emitters[id.to_u64()].active = false
+    s.emitters[id.to_u64()].pending = 0
+}
+
+pub fn Sim.add_collider(mut s: Sim, c: Collider) {
+    match c {
+        .Plane { at, normal } => assert normal.length_sq() > 0.000001 && std.f32.is_finite(at), .Sphere { radius, .. } => assert radius > 0.0
+        .Box { half, .. } => assert half.x > 0.0 && half.y > 0.0 && half.z > 0.0
+    }
+    s.colliders.push(c)
+}
+
+pub fn Sim.clear_colliders(mut s: Sim) { s.colliders.clear() }
+
+pub fn Sim.add_vortex(mut s: Sim, v: Vortex) -> u32 {
+    assert v.axis.length_sq() > 0.000001 && v.radius > 0.0 && std.f32.is_finite(v.strength)
+    s.vortices.push(Vortex { at: v.at, axis: v.axis.normalize_or_zero(), strength: v.strength, radius: v.radius })
+    (s.vortices.len() - 1).to_u32()
+}
+
+pub fn Sim.add_attractor(mut s: Sim, a: Attractor) -> u32 {
+    assert a.reach > 0.0 && std.f32.is_finite(a.strength)
+    s.attractors.push(a)
+    (s.attractors.len() - 1).to_u32()
+}
+
+/// Adds a triangle surface for `Shape.Mesh` to spawn on, and gives its handle.
+pub fn Sim.add_surface(mut s: Sim, tris: [Tri]) -> u32 {
+    assert tris.len > 0
+    let mesh = SurfaceMesh { tris: [], marks: [], total: 0.0 }
+    for t in tris {
+        let a: f32 = t.b.sub(t.a).cross(t.c.sub(t.a)).length() * 0.5
+        if a <= 0.0 { continue }
+        mesh.tris.push(t)
+        mesh.total += a
+        mesh.marks.push(mesh.total)
+    }
+    assert mesh.total > 0.0
+    s.meshes.push(move mesh)
+    (s.meshes.len() - 1).to_u32()
+}
+
+/// Tells LOD how far emitters are from the eye.
+pub fn Sim.look_from(mut s: Sim, eye: math.Vec3) { s.view = .Some(eye) }
+pub fn Sim.look_everywhere(mut s: Sim) { s.view = .None }
+
+/// Advances the simulation by `dt`, once. Births, hits and deaths go to `events`.
+pub fn Sim.step(mut s: Sim, dt: f32) requires dt > 0.0 {
+    assert dt > 0.0 && std.f32.is_finite(dt)
+    let particles = std.mem.take(mut s.particles)
+    let specs = std.mem.take(mut s.specs)
+    let emitters = std.mem.take(mut s.emitters)
+    let events = std.mem.take(mut s.events)
+    let colliders = std.mem.take(mut s.colliders)
+    let vortices = std.mem.take(mut s.vortices)
+    let attractors = std.mem.take(mut s.attractors)
+    let meshes = std.mem.take(mut s.meshes)
+    let dice = s.dice
+    let dropped = s.dropped
+    let next_particle = s.next_particle
+    let time = s.time
+    let view = s.view
+    let cap = s.cap
+    let max_alive = s.max_alive
+
+    events.clear()
+    for ei in 0..emitters.len() {
+        if !emitters[ei].alive || !emitters[ei].active { continue }
+        let e = emitters[ei]
+        let spec = specs[ei]
+        let share = lod_share(spec, e.at, view)
+        let carry = e.carry
+        let age = e.age
+        let pending = e.pending
+        emitters[ei].pending = 0
+        if pending > 0 {
+            let count: u32 = if share >= 1.0 { pending } else { (pending.to_f32() * share).floor().to_u32() }
+            spawn_batch(mut particles, spec, ei.to_u32(), e.at, e.turn, count, mut dice, mut events, cap, max_alive, mut dropped, mut next_particle, meshes)
+        }
+        if share > 0.0 && e.rate > 0.0 {
+            let want = carry + e.rate * share * dt
+            if std.f32.is_finite(want) && want >= 0.0 {
+                let room = std.num.min(max_alive.to_u64(), cap.to_u64())
+                let free = if particles.len() >= room { 0u32 } else { std.num.min(room - particles.len(), 4294967295u64).to_u32() }
+                let whole: u32 = if want >= 4294967295.0 { 4294967295u32 } else { want.floor().to_u32() }
+                let count = std.num.min(whole, free)
+                carry = if whole > 0 { want - whole.to_f32() } else { want }
+                if whole > free { dropped += (whole - free).to_u64() }
+                spawn_batch(mut particles, spec, ei.to_u32(), e.at, e.turn, count, mut dice, mut events, cap, max_alive, mut dropped,
+                    mut next_particle, meshes)
+            } else {
+                carry = 0.0
+            }
+        } else if share <= 0.0 {
+            carry = 0.0
+        }
+        age += dt
+        emitters[ei].carry = carry
+        emitters[ei].age = age
+        if spec.duration > 0.0 && age >= spec.duration { emitters[ei].active = false }
+    }
+
+    let i: u64 = 0
+    while i < particles.len() {
+        let p = particles[i]
+        let spec = specs[p.spec.to_u64()]
+        let look = spec.look
+        let dead = false
+        let hit_normal = math.Vec3.ZERO
+        let hit = false
+        let t0 = (p.age / p.life).min(1.0)
+        if !p.stuck {
+            let acc = forces_on(p.pos, time, p.seed, spec.forces, vortices, attractors)
+            let t1 = ((p.age + dt) / p.life).min(1.0)
+            p.vel = p.vel.add(acc.scale(dt))
+            let v0 = Curve.at(look.velocity, t0).max(0.0001)
+            let v1 = Curve.at(look.velocity, t1)
+            p.vel = p.vel.scale(v1 / v0)
+            p.vel = p.vel.scale(1.0 / (1.0 + spec.forces.drag * dt))
+            p.pos = p.pos.add(p.vel.scale(dt))
+            p.rot += p.spin * Curve.at(look.spin_curve, (t0 + t1) * 0.5) * dt
+            if colliders.len() > 0 {
+                let (did_hit, is_dead, n) = collide(mut p, colliders, look.bounce, look.stick)
+                hit = did_hit
+                dead = is_dead
+                hit_normal = n
+            }
+        } else {
+            p.rot += p.spin * Curve.at(look.spin_curve, t0) * dt
+        }
+        p.age += dt
+        if hit {
+            events.push(Event { kind: .Hit, id: p.id, emitter: p.spec, at: p.pos, normal: hit_normal })
+        }
+        if dead || p.age >= p.life {
+            events.push(Event { kind: .Died, id: p.id, emitter: p.spec, at: p.pos, normal: math.Vec3.ZERO })
+            let gone = try { particles.swap_remove(i)? } catch { std.NotFound => break }
+            let _ = gone
+            continue
+        }
+        particles[i] = p
+        i += 1
+    }
+
+    s.particles = move particles
+    s.specs = move specs
+    s.emitters = move emitters
+    s.events = move events
+    s.colliders = move colliders
+    s.vortices = move vortices
+    s.attractors = move attractors
+    s.meshes = move meshes
+    s.dice = dice
+    s.dropped = dropped
+    s.next_particle = next_particle
+    s.time = time + dt
+}
+
+/// A deterministic hash of all state that changes the future, for saves and replay checks.
+@overflow(wrap)
+pub fn Sim.state_hash(s: Sim) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    h = (h ^ s.dice.state) * 0x100000001B3
+    h = (h ^ s.time.to_bits().to_u64()) * 0x100000001B3
+    h = (h ^ s.next_particle) * 0x100000001B3
+    h = (h ^ s.dropped) * 0x100000001B3
+    for p in s.particles {
+        for x in [p.id, p.spec.to_u64(), p.age.to_bits().to_u64(), p.life.to_bits().to_u64(),
+            p.pos.x.to_bits().to_u64(), p.pos.y.to_bits().to_u64(), p.pos.z.to_bits().to_u64(), p.vel.x.to_bits().to_u64(),
+            p.vel.y.to_bits().to_u64(), p.vel.z.to_bits().to_u64(), p.rot.to_bits().to_u64(), p.spin.to_bits().to_u64(),
+            p.size_jitter.to_bits().to_u64(), p.variant.to_u64(), p.seed.to_u64(), if p.stuck { 1u64 } else { 0u64 }]
+        { h = (h ^ x) * 0x100000001B3 }
+    }
+    for e in s.emitters {
+        for x in [if e.alive { 1u64 } else { 0 }, if e.active { 1u64 } else { 0 }, e.at.x.to_bits().to_u64(),
+            e.at.y.to_bits().to_u64(), e.at.z.to_bits().to_u64(), e.turn.x.to_bits().to_u64(), e.turn.y.to_bits().to_u64(),
+            e.turn.z.to_bits().to_u64(), e.turn.w.to_bits().to_u64(), e.rate.to_bits().to_u64(), e.carry.to_bits().to_u64(),
+            e.pending.to_u64(), e.age.to_bits().to_u64()]
+        { h = (h ^ x) * 0x100000001B3 }
+    }
+    h
+}

@@ -1,0 +1,269 @@
+/// Seeded checks on the particle simulation's laws and bounds.
+namespace artery.fx
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn make_look(life: (f32, f32), speed: f32, bounce: f32, stick: bool) -> Look {
+    Look {
+        sprite: Sprite {}, life: life, size: Curve.of([0.0, 0.2, 1.0, 0.2]), size_jitter: (1.0, 1.0)
+        color: Ramp.of([RampStop { at: 0.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 } },
+            RampStop { at: 1.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 } }])
+        speed: (speed, speed), spin: (0.0, 0.0), turn: (0.0, 0.0), spin_curve: CURVE_ONE, velocity: CURVE_ONE, bounce: bounce, stick: stick
+    }
+}
+
+fn quiet() -> EmitterSpec { EmitterSpec { look: make_look((1.0, 1.0), 0.0, 0.0, false), burst: 1 } }
+
+fn count_kind(ev: [Event], kind: EventKind) -> u64 {
+    let n: u64 = 0
+    for e in ev { if e.kind == kind { n += 1 } }
+    n
+}
+
+fn busy_hash(seed: u64) -> u64 {
+    let s = Sim.new(seed, 1024)
+    s.add_collider(Collider.Plane { at: 0.0, normal: math.Vec3.Y })
+    s.add_at(fire(), v3(0.0, 0.5, 0.0))
+    s.add_at(smoke(), v3(0.0, 0.6, 0.0))
+    let sp = s.add_at(sparks(), v3(0.0, 0.6, 0.0))
+    s.add_at(embers(), v3(0.0, 0.6, 0.0))
+    for i in 0..120 {
+        if i == 60 { s.burst(sp, 40) }
+        s.step(1.0 / 60.0)
+    }
+    s.state_hash()
+}
+
+test "curves and ramps walk between their keys" {
+    let c = Curve.of([0.0, 1.0, 0.5, 3.0, 1.0, 5.0])
+    assert (Curve.at(c, -1.0) - 1.0).abs() < 0.0001
+    assert (Curve.at(c, 0.25) - 2.0).abs() < 0.0001
+    assert (Curve.at(c, 0.75) - 4.0).abs() < 0.0001
+    assert (Curve.at(c, 2.0) - 5.0).abs() < 0.0001
+    let r = Ramp.of([RampStop { at: 0.0, color: math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } },
+        RampStop { at: 1.0, color: math.Vec4 { x: 2.0, y: 4.0, z: 6.0, w: 1.0 } }])
+    let half = Ramp.at(r, 0.5)
+    assert (half.x - 1.0).abs() < 0.0001 && (half.w - 0.5).abs() < 0.0001
+}
+
+test "the same seed and steps give the same bits" (seed: u64) {
+    assert busy_hash(seed) == busy_hash(seed)
+    assert busy_hash(seed) != busy_hash(seed + 1)
+}
+
+test "budgets bound hostile rates and bursts" (seed: u64) {
+    let s = Sim.new(seed, 64)
+    let e = s.add_at(explosion(), v3(0.0, 1.0, 0.0))
+    s.max_alive = 30
+    s.step(1.0 / 60.0)
+    assert alive(s) == 30 && s.dropped == 50
+    assert count_kind(events(s), EventKind.Born) == 30
+    s.max_alive = 64
+    s.set_rate(e, 1.0e30)
+    s.step(1.0 / 60.0)
+    assert alive(s) <= 64 && s.dropped > 50
+    s.burst(e, 0xFFFFFFFFu32)
+    s.step(1.0 / 60.0)
+    assert alive(s) <= 64
+    s.set_rate(e, 0.0)
+    s.step(1.0 / 60.0)
+}
+
+test "particles are born, live and die once" {
+    let s = Sim.new(7, 16)
+    let spec = EmitterSpec { look: make_look((0.2, 0.2), 0.0, 0.0, false), burst: 3 }
+    s.add_at(spec, math.Vec3.ZERO)
+    s.step(0.1)
+    assert alive(s) == 3 && count_kind(events(s), EventKind.Born) == 3
+    s.step(0.05)
+    assert alive(s) == 3 && count_kind(events(s), EventKind.Died) == 0
+    s.step(0.2)
+    assert alive(s) == 0 && count_kind(events(s), EventKind.Died) == 3
+}
+
+test "gravity and drag match one explicit step" {
+    let g = 9.81
+    let drag = 2.0
+    let step = 1.0 / 60.0
+    for trial in 0..5 {
+        let s = Sim.new(1000 + trial, 8)
+        let fall = EmitterSpec {
+            look: make_look((1.0, 1.0), 0.0, 0.0, false), burst: 1, forces: Forces { gravity: v3(0.0, -g, 0.0), drag: drag }
+        }
+        s.add_at(fall, v3(0.0, 10.0, 0.0))
+        s.step(step)
+        let v0 = s.particles[0].vel.y
+        s.step(step)
+        let p1 = s.particles[0]
+        let expected = (v0 - g * step) / (1.0 + drag * step)
+        assert (p1.vel.y - expected).abs() < 0.0001
+        assert p1.pos.y < 10.0
+    }
+}
+
+test "vortices turn round and attractors pull in" {
+    let s = Sim.new(3, 16)
+    s.add_at(quiet(), v3(1.0, 0.0, 0.0))
+    s.add_vortex(Vortex { at: math.Vec3.ZERO, axis: math.Vec3.Y, strength: 5.0, radius: 10.0 })
+    s.step(1.0 / 60.0)
+    let p = s.particles[0]
+    assert p.vel.z < -0.01 && p.vel.x.abs() < 0.01 && p.pos.x > 0.9
+    let s2 = Sim.new(4, 16)
+    s2.add_at(quiet(), v3(2.0, 0.0, 0.0))
+    s2.add_attractor(Attractor { at: math.Vec3.ZERO, strength: 4.0, reach: 3.0 })
+    s2.step(1.0 / 60.0)
+    let q = s2.particles[0]
+    assert q.vel.x < -0.01 && q.pos.x < 2.0
+}
+
+fn falling(bounce: f32, stick: bool, spec_life: (f32, f32)) -> Sim {
+    let s = Sim.new(9, 16)
+    s.add_collider(Collider.Plane { at: 0.0, normal: math.Vec3.Y })
+    let spec = EmitterSpec { look: make_look(spec_life, 2.0, bounce, stick), burst: 1, direction: math.Vec3.NEG_Y, spread: 1.0 }
+    s.add_at(spec, v3(0.0, 1.0, 0.0))
+    s
+}
+
+test "a plane makes particles bounce, stick or die" {
+    let b = falling(0.5, false, (2.0, 2.0))
+    let hits = 0u64
+    for _ in 0..40 {
+        b.step(1.0 / 60.0)
+        hits += count_kind(events(b), EventKind.Hit)
+    }
+    assert alive(b) == 1 && hits >= 1
+    let p = b.particles[0]
+    assert p.vel.y > 0.0 && p.pos.y >= -0.001
+
+    let st = falling(0.0, true, (2.0, 2.0))
+    for _ in 0..40 { st.step(1.0 / 60.0) }
+    assert alive(st) == 1 && st.particles[0].stuck && st.particles[0].vel.length() < 0.0001
+    assert st.particles[0].pos.y.abs() < 0.002
+
+    let d = falling(0.0, false, (2.0, 2.0))
+    let dh = 0u64
+    let dd = 0u64
+    for _ in 0..40 {
+        d.step(1.0 / 60.0)
+        dh += count_kind(events(d), EventKind.Hit)
+        dd += count_kind(events(d), EventKind.Died)
+    }
+    assert alive(d) == 0 && dh == 1 && dd == 1
+}
+
+test "shapes keep their points inside" (seed: u64) {
+    for trial in 0..4 {
+        let s = Sim.new(seed + trial * 17 + 1, 2048)
+        let spec = EmitterSpec { look: make_look((10.0, 10.0), 0.0, 0.0, false), shape: .Sphere { radius: 0.7 }, burst: 500 }
+        s.add_at(spec, math.Vec3.ZERO)
+        s.step(0.01)
+        for p in s.particles { assert p.pos.length() <= 0.7001 }
+    }
+    let b = Sim.new(seed + 9, 600)
+    b.add_at(EmitterSpec { look: make_look((10.0, 10.0), 0.0, 0.0, false), shape: .Box { half: v3(0.3, 0.8, 1.2) }, burst: 400 }, v3(1.0, 2.0, 3.0))
+    b.step(0.01)
+    for p in b.particles {
+        let d = p.pos.sub(v3(1.0, 2.0, 3.0))
+        assert d.x.abs() <= 0.3001 && d.y.abs() <= 0.8001 && d.z.abs() <= 1.2001
+    }
+    let cone = Sim.new(seed + 10, 600)
+    cone.add_at(EmitterSpec { look: make_look((10.0, 10.0), 0.0, 0.0, false), shape: .Cone { radius: 0.6, height: 2.0 }, burst: 400 }, math.Vec3.ZERO)
+    cone.step(0.01)
+    for p in cone.particles {
+        assert p.pos.y >= -0.001 && p.pos.y <= 2.001
+        let r = math.Vec2.new(p.pos.x, p.pos.z).length()
+        assert r <= 0.6 * p.pos.y / 2.0 + 0.001
+    }
+    let ring = Sim.new(seed + 11, 600)
+    ring.add_at(EmitterSpec { look: make_look((10.0, 10.0), 0.0, 0.0, false), shape: .Ring { inner: 1.0, outer: 2.0 }, burst: 400 }, math.Vec3.ZERO)
+    ring.step(0.01)
+    for p in ring.particles {
+        assert p.pos.y.abs() < 0.001
+        let r = math.Vec2.new(p.pos.x, p.pos.z).length()
+        assert r >= 0.999 && r <= 2.001
+    }
+    let mesh = Sim.new(seed + 12, 600)
+    let surface = mesh.add_surface([Tri { a: v3(0.0, 2.0, 0.0), b: v3(2.0, 2.0, 0.0), c: v3(0.0, 2.0, 2.0) }])
+    mesh.add_at(EmitterSpec { look: make_look((10.0, 10.0), 0.0, 0.0, false), shape: .Mesh { it: surface }, burst: 400 }, math.Vec3.ZERO)
+    mesh.step(0.01)
+    for p in mesh.particles {
+        assert (p.pos.y - 2.0).abs() < 0.001 && p.pos.x >= -0.001 && p.pos.z >= -0.001 && p.pos.x + p.pos.z <= 2.001
+    }
+}
+
+test "LOD thins bursts by distance to the eye" (seed: u64) {
+    let near = Sim.new(seed, 128)
+    near.add_at(EmitterSpec { look: make_look((2.0, 2.0), 0.0, 0.0, false), burst: 100, near: 5.0, far: 10.0 }, math.Vec3.ZERO)
+    near.look_from(v3(0.0, 0.0, 2.0))
+    near.step(0.01)
+    assert alive(near) == 100
+    let mid = Sim.new(seed + 1, 128)
+    mid.add_at(EmitterSpec { look: make_look((2.0, 2.0), 0.0, 0.0, false), burst: 100, near: 5.0, far: 10.0 }, math.Vec3.ZERO)
+    mid.look_from(v3(7.5, 0.0, 0.0))
+    mid.step(0.01)
+    assert alive(mid) == 50
+    let far = Sim.new(seed + 2, 128)
+    far.add_at(EmitterSpec { look: make_look((2.0, 2.0), 0.0, 0.0, false), burst: 100, near: 5.0, far: 10.0 }, math.Vec3.ZERO)
+    far.look_from(v3(12.0, 0.0, 0.0))
+    far.step(0.01)
+    assert alive(far) == 0 && far.dropped == 0
+}
+
+test "a steady fire allocates nothing in a step" {
+    let s = Sim.new(99, 512)
+    s.add_collider(Collider.Plane { at: 0.0, normal: math.Vec3.Y })
+    s.add_at(fire(), v3(0.0, 0.5, 0.0))
+    s.add_at(smoke(), v3(0.0, 0.5, 0.0))
+    s.add_at(sparks(), v3(0.0, 0.5, 0.0))
+    let run = 0u64
+    for i in 0..320 {
+        if i == 200 { run = std.perf.heap_allocs() }
+        s.step(1.0 / 60.0)
+    }
+    assert std.perf.heap_allocs() == run
+}
+
+test "trails keep order, stop at their cap and fade away" {
+    let t = Trails.new(42)
+    let style = TrailStyle {
+        life: 1.0, width: Curve.hold(0.1)
+        color: Ramp.of([RampStop { at: 0.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 } },
+            RampStop { at: 1.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.0 } }])
+        spacing: 0.5, most_points: 3
+    }
+    let id = t.add(style)
+    t.emit(id, v3(0.0, 0.0, 0.0))
+    t.emit(id, v3(0.2, 0.0, 0.0))
+    t.emit(id, v3(1.0, 0.0, 0.0))
+    t.emit(id, v3(2.0, 0.0, 0.0))
+    t.emit(id, v3(3.0, 0.0, 0.0))
+    assert t.trails[0].points.len() == 3
+    assert (t.trails[0].points[0].pos.x - 0.0).abs() < 0.001 && (t.trails[0].points[2].pos.x - 2.0).abs() < 0.001
+    t.step(0.5)
+    assert t.trails[0].points.len() == 3 && (t.trails[0].points[0].age - 0.5).abs() < 0.0001
+    t.step(0.6)
+    assert t.trails[0].points.len() == 0
+}
+
+test "arcs stay in a box and come out the same from one seed" {
+    let (a, b) = (Trails.new(77), Trails.new(77))
+    for i in 0..8 {
+        let from = v3(i.to_f32(), 1.0, 0.0)
+        let to = v3(-i.to_f32(), 2.3, 4.0)
+        a.arc(from, to, 0.08, math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, 0.4, 0.3)
+        b.arc(from, to, 0.08, math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, 0.4, 0.3)
+    }
+    assert a.arcs.len() == b.arcs.len()
+    for i in 0..a.arcs.len() {
+        let pa = a.arcs[i].points
+        let pb = b.arcs[i].points
+        assert pa.len() == pb.len()
+        for j in 0..pa.len() { assert pa[j].x == pb[j].x && pa[j].y == pb[j].y && pa[j].z == pb[j].z }
+    }
+    let p = a.arcs[0].points
+    for q in p {
+        assert q.x.abs() < 10.0 && q.y > -3.0 && q.y < 8.0 && q.z > -4.0 && q.z < 8.0
+    }
+    a.step(0.5)
+    assert a.arcs.len() == 0
+}

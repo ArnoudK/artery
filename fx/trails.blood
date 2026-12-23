@@ -1,0 +1,170 @@
+/// Trails behind moving things, beams and lightning arcs, as data for the display.
+namespace artery.fx
+
+/// How a trail looks from its new end to its old end.
+pub struct TrailStyle {
+    /// Seconds a point lives.
+    pub life: f32
+    /// Metres across over age, from 0 new to 1 gone.
+    pub width: Curve
+    /// Linear colour and alpha over age.
+    pub color: Ramp
+    /// Least metres between recorded points.
+    pub spacing: f32 = 0.05
+    /// Most points kept, so a wild path stays bounded.
+    pub most_points: u32 = 256
+    pub additive: bool = true
+}
+
+@derive(Copy) struct TrailPoint { pos: math.Vec3, age: f32 }
+
+struct Trail { style: TrailStyle, points: Vec<TrailPoint>, alive: bool }
+
+@derive(Copy) struct Beam {
+    from: math.Vec3
+    to: math.Vec3
+    width: f32
+    color: math.Vec4
+    age: f32
+    life: f32
+    additive: bool
+}
+
+struct Arc {
+    points: Vec<math.Vec3>
+    width: f32
+    color: math.Vec4
+    age: f32
+    life: f32
+    additive: bool
+}
+
+/// Trails, beams and arcs. `step` ages them and drops what is spent; `emit` adds points.
+pub struct Trails {
+    pub time: f32
+    priv trails: Vec<Trail>
+    priv beams: Vec<Beam>
+    priv arcs: Vec<Arc>
+    priv dice: artery.world.Dice
+}
+
+pub fn Trails.new(seed: u64) -> Trails {
+    Trails { time: 0.0, trails: [], beams: [], arcs: [], dice: artery.world.Dice { state: seed } }
+}
+
+/// Adds a trail and gives its handle.
+pub fn Trails.add(mut t: Trails, move style: TrailStyle) -> u32 {
+    assert style.life > 0.0 && std.f32.is_finite(style.life)
+    assert style.spacing > 0.0 && style.most_points >= 2
+    let pts: Vec<TrailPoint> = []
+    t.trails.push(Trail { style: style, points: pts, alive: true })
+    (t.trails.len() - 1).to_u32()
+}
+
+/// Ends a trail. Its points fade away over their life.
+pub fn Trails.stop(mut t: Trails, id: u32) {
+    assert id.to_u64() < t.trails.len()
+    t.trails[id.to_u64()].alive = false
+}
+
+/// Records `at` on a trail when it is far enough from the last point. Call after `step`.
+pub fn Trails.emit(mut t: Trails, id: u32, at: math.Vec3) {
+    assert id.to_u64() < t.trails.len()
+    let trail = t.trails[id.to_u64()]
+    if !trail.alive || trail.points.len() >= trail.style.most_points.to_u64() { return }
+    if trail.points.len() > 0 {
+        let last = trail.points[trail.points.len() - 1]
+        if last.pos.sub(at).length_sq() < trail.style.spacing * trail.style.spacing { return }
+    }
+    t.trails[id.to_u64()].points.push(TrailPoint { pos: at, age: 0.0 })
+}
+
+/// Ages all points, beams and arcs by `dt` and lets go of the spent ones.
+pub fn Trails.step(mut t: Trails, dt: f32) requires dt >= 0.0 {
+    assert dt >= 0.0 && std.f32.is_finite(dt)
+    t.time += dt
+    for ti in 0..t.trails.len() {
+        let style = t.trails[ti].style
+        let pts = std.mem.take(mut t.trails[ti].points)
+        let out: u64 = 0
+        for i in 0..pts.len() {
+            let p = pts[i]
+            let age = p.age + dt
+            if age < style.life {
+                pts[out] = TrailPoint { pos: p.pos, age: age }
+                out += 1
+            }
+        }
+        pts.truncate(out)
+        t.trails[ti].points = move pts
+    }
+    let kept: u64 = 0
+    for i in 0..t.beams.len() {
+        let b = t.beams[i]
+        if b.age + dt < b.life {
+            t.beams[kept] = Beam { age: b.age + dt, from: b.from, to: b.to, width: b.width, color: b.color, life: b.life, additive: b.additive }
+            kept += 1
+        }
+    }
+    t.beams.truncate(kept)
+    let ai = t.arcs.len()
+    while ai > 0 {
+        ai -= 1
+        let age = t.arcs[ai].age + dt
+        if age >= t.arcs[ai].life {
+            let gone = try { t.arcs.swap_remove(ai)? } catch { std.NotFound => break }
+            let _ = gone
+        } else {
+            t.arcs[ai].age = age
+        }
+    }
+}
+
+/// Adds a straight camera-facing beam from `from` to `to`.
+pub fn Trails.beam(mut t: Trails, from: math.Vec3, to: math.Vec3, width: f32, color: math.Vec4, life: f32, additive: bool) -> u32 {
+    assert width > 0.0 && life > 0.0
+    assert from.sub(to).length_sq() > 0.0000001
+    t.beams.push(Beam { from: from, to: to, width: width, color: color, age: 0.0, life: life, additive: additive })
+    (t.beams.len() - 1).to_u32()
+}
+
+/// Adds a jagged lightning arc from `from` to `to`, with `jag` as its sideways spread as a share
+/// of its length. The same trail seed and calls give the same arc.
+pub fn Trails.arc(mut t: Trails, from: math.Vec3, to: math.Vec3, width: f32, color: math.Vec4, life: f32, jag: f32) {
+    assert width > 0.0 && life > 0.0 && jag >= 0.0 && jag <= 1.0
+    let d = to.sub(from)
+    let length = d.length()
+    if length < 0.001 { return }
+    let dir = d.scale(1.0 / length)
+    let any = if dir.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let u = dir.cross(any).normalize_or_zero()
+    let v = dir.cross(u)
+    let n: u32 = (length * 1.4).max(4.0).min(40.0).to_u32()
+    let main: Vec<math.Vec3> = Vec.with_capacity(n.to_u64() + 1)
+    main.push(from)
+    let amp = length * jag * 0.16
+    for i in 1..n {
+        let f = i.to_f32() / n.to_f32()
+        let envelope = (f * (1.0 - f) * 4.0).min(1.0)
+        let a = t.dice.between(-1.0, 1.0) * amp * envelope
+        let b = t.dice.between(-1.0, 1.0) * amp * envelope
+        main.push(from.add(d.scale(f)).add(u.scale(a)).add(v.scale(b)))
+    }
+    main.push(to)
+    if jag > 0.0 && main.len() > 6 {
+        let pick = 2 + t.dice.below((main.len() - 4).to_u32()).to_u64()
+        let start = main[pick]
+        let side = if t.dice.roll() % 2 == 0 { 1.0 } else { -1.0 }
+        let reach = length * t.dice.between(0.16, 0.32)
+        let bdir = dir.add(u.scale(side * t.dice.between(0.5, 0.9))).add(v.scale(t.dice.between(-0.4, 0.4))).normalize_or_zero()
+        let fork: Vec<math.Vec3> = Vec.with_capacity(5)
+        fork.push(start)
+        for i in 1..5 {
+            let f = i.to_f32() / 4.0
+            let shake = length * jag * 0.03 * (1.0 - f * 0.4)
+            fork.push(start.add(bdir.scale(reach * f)).add(u.scale(t.dice.between(-shake, shake))).add(v.scale(t.dice.between(-shake, shake))))
+        }
+        t.arcs.push(Arc { points: move fork, width: width * 0.55, color: color, age: 0.0, life: life * 0.85, additive: true })
+    }
+    t.arcs.push(Arc { points: move main, width: width, color: color, age: 0.0, life: life, additive: true })
+}

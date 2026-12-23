@@ -1,0 +1,259 @@
+/// Sampling, forces, collision and noise for the particle step.
+namespace artery.fx
+
+@inline fn fx_v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Turns `v` by the quaternion `q`.
+@inline fn fx_turn(q: math.Quat, v: math.Vec3) -> math.Vec3 {
+    let axis = fx_v3(q.x, q.y, q.z)
+    let t = axis.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(axis.cross(t))
+}
+
+/// A point in the unit circle, avoiding trigonometry so every host gives the same bits.
+fn unit_disc(mut dice: artery.world.Dice) -> math.Vec2 {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for _ in 0..8 {
+        let (a, b) = (dice.between(-1.0, 1.0), dice.between(-1.0, 1.0))
+        let l = a * a + b * b
+        if l <= 1.0 && l > 0.0000001 { return math.Vec2.new(a, b) }
+        x = a
+        y = b
+    }
+    let l = (x * x + y * y).sqrt().max(0.0001)
+    math.Vec2.new(x / l * 0.85, y / l * 0.85)
+}
+
+/// A point in the unit ball.
+fn unit_ball(mut dice: artery.world.Dice) -> math.Vec3 {
+    let (x, y, z): (f32, f32, f32) = (0.0, 0.0, 1.0)
+    for _ in 0..10 {
+        let (a, b, c) = (dice.between(-1.0, 1.0), dice.between(-1.0, 1.0), dice.between(-1.0, 1.0))
+        let l = a * a + b * b + c * c
+        if l <= 1.0 && l > 0.0000001 { return fx_v3(a, b, c) }
+        x = a
+        y = b
+        z = c
+    }
+    fx_v3(x, y, z).normalize_or_zero().scale(0.8)
+}
+
+/// A unit direction in the cone whose cosine of half-angle is `spread`.
+fn pick_direction(direction: math.Vec3, spread: f32, mut dice: artery.world.Dice) -> math.Vec3 {
+    let dir = if direction.length_sq() > 0.0000001 { direction.normalize_or_zero() } else { math.Vec3.Y }
+    let c = spread.max(-1.0).min(1.0)
+    if c >= 0.99999 { return dir }
+    if c <= -0.99999 { return unit_ball(mut dice).normalize_or_zero() }
+    let cz = 1.0 - (1.0 - c) * dice.between(0.0, 1.0)
+    let sin = (1.0 - cz * cz).max(0.0).sqrt()
+    let circle = unit_disc(mut dice)
+    let any = if dir.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let u = dir.cross(any).normalize_or_zero()
+    let v = dir.cross(u)
+    dir.scale(cz).add(u.scale(circle.x * sin)).add(v.scale(circle.y * sin)).normalize_or_zero()
+}
+
+/// A point in the shape, in the emitter's own space.
+fn sample_shape(shape: Shape, meshes: [SurfaceMesh], mut dice: artery.world.Dice) -> math.Vec3 {
+    match shape {
+        .Point => math.Vec3.ZERO
+        .Sphere { radius } => unit_ball(mut dice).scale(radius)
+        .Box { half } => fx_v3(dice.between(-half.x, half.x), dice.between(-half.y, half.y), dice.between(-half.z, half.z))
+        .Cone { radius, height } => {
+            let t = dice.between(0.0, 1.0)
+            let d = unit_disc(mut dice)
+            fx_v3(d.x * radius * t, height * t, d.y * radius * t)
+        }
+        .Ring { inner, outer } => {
+            let d = unit_disc(mut dice)
+            let l = (d.x * d.x + d.y * d.y).sqrt().max(0.0001)
+            let r = inner + (outer - inner) * dice.between(0.0, 1.0)
+            fx_v3(d.x / l * r, 0.0, d.y / l * r)
+        }
+        .Mesh { it } => {
+            let mesh = meshes[it.to_u64()]
+            let pick = dice.between(0.0, mesh.total)
+            let j: u64 = 0
+            while j + 1 < mesh.marks.len() && pick > mesh.marks[j] { j += 1 }
+            let t = mesh.tris[j]
+            let u = dice.between(0.0, 1.0)
+            let v = dice.between(0.0, 1.0)
+            if u + v > 1.0 {
+                u = 1.0 - u
+                v = 1.0 - v
+            }
+            t.a.add(t.b.sub(t.a).scale(u)).add(t.c.sub(t.a).scale(v))
+        }
+    }
+}
+
+@overflow(wrap)
+fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    let h = seed ^ ((x.to_i64() + 200000).to_u64().to_u32() * 0x9E3779B1u32)
+    h = (h ^ (y.to_i64() + 200000).to_u64().to_u32() * 0x85EBCA77u32)
+    h = (h ^ (z.to_i64() + 200000).to_u64().to_u32() * 0xC2B2AE3Du32)
+    h = (h ^ h >> 15) * 0x27D4EB2Du32
+    h = (h ^ h >> 13) * 0x165667B1u32
+    h ^ h >> 16
+}
+
+@overflow(wrap)
+fn hash_unit(h: u32) -> f32 { ((h >> 8) & 16777215).to_f32() / 16777216.0 }
+
+/// Smooth value noise from 0 to 1.
+fn noise3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    let bx = x.floor().max(-100000.0).min(100000.0)
+    let by = y.floor().max(-100000.0).min(100000.0)
+    let bz = z.floor().max(-100000.0).min(100000.0)
+    let (tx, ty, tz) = (x - bx, y - by, z - bz)
+    let (ux, uy, uz) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty), tz * tz * (3.0 - 2.0 * tz))
+    let (ix, iy, iz) = (bx.to_i32(), by.to_i32(), bz.to_i32())
+    let c000 = hash_unit(hash3(ix, iy, iz, seed))
+    let c100 = hash_unit(hash3(ix + 1, iy, iz, seed))
+    let c010 = hash_unit(hash3(ix, iy + 1, iz, seed))
+    let c110 = hash_unit(hash3(ix + 1, iy + 1, iz, seed))
+    let c001 = hash_unit(hash3(ix, iy, iz + 1, seed))
+    let c101 = hash_unit(hash3(ix + 1, iy, iz + 1, seed))
+    let c011 = hash_unit(hash3(ix, iy + 1, iz + 1, seed))
+    let c111 = hash_unit(hash3(ix + 1, iy + 1, iz + 1, seed))
+    let x00 = c000 + (c100 - c000) * ux
+    let x10 = c010 + (c110 - c010) * ux
+    let x01 = c001 + (c101 - c001) * ux
+    let x11 = c011 + (c111 - c011) * ux
+    let y0 = x00 + (x10 - x00) * uy
+    let y1 = x01 + (x11 - x01) * uy
+    y0 + (y1 - y0) * uz
+}
+
+fn forces_on(pos: math.Vec3, time: f32, seed: u32, f: Forces, vortices: [Vortex], attractors: [Attractor]) -> math.Vec3 {
+    let acc = f.gravity.add(f.wind)
+    if f.turbulence > 0.0 {
+        let s = 1.0 / f.turb_scale.max(0.0001)
+        let t = time * f.turb_speed
+        let q = pos.scale(s)
+        let a = noise3(q.x + t, q.y, q.z, seed.wrapping_add(1u32)) - 0.5
+        let b = noise3(q.x, q.y + t + 13.7, q.z, seed.wrapping_add(2u32)) - 0.5
+        let c = noise3(q.x, q.y, q.z + t + 29.1, seed.wrapping_add(3u32)) - 0.5
+        acc = acc.add(fx_v3(a, b, c).scale(f.turbulence * 2.0))
+    }
+    for v in vortices {
+        let d = pos.sub(v.at)
+        let along = v.axis.scale(d.dot(v.axis))
+        let radial = d.sub(along)
+        let r2 = radial.length_sq()
+        if r2 < 0.000001 { continue }
+        let fall = 1.0 / (1.0 + r2 / (v.radius * v.radius))
+        let tangent = v.axis.cross(radial).normalize_or_zero()
+        acc = acc.add(tangent.scale(v.strength * fall))
+    }
+    for a in attractors {
+        let to = a.at.sub(pos)
+        let d2 = to.length_sq()
+        if d2 < 0.000001 { continue }
+        let fall = 1.0 / (1.0 + d2 / (a.reach * a.reach))
+        acc = acc.add(to.scale(a.strength * fall / d2.sqrt()))
+    }
+    acc
+}
+
+/// Resolves one contact with surface normal `n` pointing out. Gives whether it hit and whether it died.
+fn contact(mut p: Particle, n: math.Vec3, bounce: f32, stick: bool) -> (bool, bool) {
+    let vn = p.vel.dot(n)
+    if stick {
+        p.stuck = true
+        p.vel = math.Vec3.ZERO
+        return (true, false)
+    }
+    if bounce > 0.0 {
+        if vn < 0.0 { p.vel = p.vel.sub(n.scale((1.0 + bounce) * vn)) }
+        return (vn < -0.05, false)
+    }
+    (true, true)
+}
+
+/// Moves a particle out of the first collider it lies in and answers (hit, dead, normal).
+fn collide(mut p: Particle, colliders: [Collider], bounce: f32, stick: bool) -> (bool, bool, math.Vec3) {
+    for c in colliders {
+        match c {
+            .Plane { at, normal } => {
+                let n = normal.normalize_or_zero()
+                let h = p.pos.dot(n) - at
+                if h < 0.0 {
+                    p.pos = p.pos.sub(n.scale(h))
+                    let (hit, dead) = contact(mut p, n, bounce, stick)
+                    if hit || dead { return (hit, dead, n) }
+                }
+            }
+            .Sphere { center, radius } => {
+                let d = p.pos.sub(center)
+                let l2 = d.length_sq()
+                if l2 < radius * radius {
+                    let l = l2.sqrt()
+                    let n = if l > 0.000001 { d.scale(1.0 / l) } else { math.Vec3.Y }
+                    p.pos = center.add(n.scale(radius))
+                    let (hit, dead) = contact(mut p, n, bounce, stick)
+                    if hit || dead { return (hit, dead, n) }
+                }
+            }
+            .Box { center, half } => {
+                let d = p.pos.sub(center)
+                if d.x.abs() < half.x && d.y.abs() < half.y && d.z.abs() < half.z {
+                    let (px, py, pz) = (half.x - d.x.abs(), half.y - d.y.abs(), half.z - d.z.abs())
+                    let (n, deep, axis) = if px <= py && px <= pz {
+                        (fx_v3(if d.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0), px, 0u32)
+                    } else if py <= pz {
+                        (fx_v3(0.0, if d.y >= 0.0 { 1.0 } else { -1.0 }, 0.0), py, 1u32)
+                    } else {
+                        (fx_v3(0.0, 0.0, if d.z >= 0.0 { 1.0 } else { -1.0 }), pz, 2u32)
+                    }
+                    let _ = axis
+                    p.pos = p.pos.add(n.scale(deep))
+                    let (hit, dead) = contact(mut p, n, bounce, stick)
+                    if hit || dead { return (hit, dead, n) }
+                }
+            }
+        }
+    }
+    (false, false, math.Vec3.ZERO)
+}
+
+fn lod_share(spec: EmitterSpec, at: math.Vec3, view: Option<math.Vec3>) -> f32 {
+    if spec.far <= 0.0 || spec.far <= spec.near { return 1.0 }
+    let .Some(eye) = view else { return 1.0 }
+    let d = at.sub(eye).length()
+    if d <= spec.near { return 1.0 }
+    if d >= spec.far { return 0.0 }
+    (spec.far - d) / (spec.far - spec.near)
+}
+
+/// Makes up to `count` particles, bounded by the capacity and budget, and records them.
+fn spawn_batch(mut particles: Vec<Particle>, spec: EmitterSpec, spec_index: u32, at: math.Vec3, turn: math.Quat,
+    count: u32, mut dice: artery.world.Dice, mut events: Vec<Event>, cap: u32, max_alive: u32, mut dropped: u64,
+    mut next_particle: u64, meshes: [SurfaceMesh])
+{
+    let room = std.num.min(cap.to_u64(), max_alive.to_u64())
+    let alive = particles.len()
+    let can = if alive >= room { 0u64 } else { room - alive }
+    let made = std.num.min(count.to_u64(), can)
+    if count.to_u64() > made { dropped += count.to_u64() - made }
+    let look = spec.look
+    for _ in 0..made {
+        let local = sample_shape(spec.shape, meshes, mut dice)
+        let pos = at.add(fx_turn(turn, local))
+        let dir = fx_turn(turn, pick_direction(spec.direction, spec.spread, mut dice)).normalize_or_zero()
+        let speed = dice.between(look.speed.0, look.speed.1)
+        let life = dice.between(look.life.0, look.life.1).max(0.001)
+        let size_jitter = dice.between(look.size_jitter.0, look.size_jitter.1)
+        let spin = dice.between(look.spin.0, look.spin.1)
+        let rot = dice.between(look.turn.0, look.turn.1)
+        let variant: u16 = if look.sprite.variants > 1 { dice.below(look.sprite.variants.to_u32()).to_u16() } else { 0 }
+        let seed = dice.roll()
+        let id = next_particle
+        next_particle += 1
+        particles.push(Particle {
+            id: id, spec: spec_index, age: 0.0, life: life, pos: pos, vel: dir.scale(speed), rot: rot, spin: spin
+            size_jitter: size_jitter, variant: variant, seed: seed, stuck: false
+        })
+        events.push(Event { kind: .Born, id: id, emitter: spec_index, at: pos, normal: math.Vec3.ZERO })
+    }
+}
