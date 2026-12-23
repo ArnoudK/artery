@@ -1,0 +1,220 @@
+/// What clients and the server say to each other, packed in one binary message each. Every reader
+/// checks lengths and tags before using them, so hostile bytes fail with a `Fault` and no trap.
+/// A connection carries the WebSocket messages of one game: binary frames on the wire, and these
+/// bytes as their payload.
+namespace artery.net
+
+pub const PROTOCOL_VERSION: u32 = 1
+pub const MAGIC: u8 = 0xA7
+pub const MOST_INPUTS: u32 = 64
+pub const MOST_NAME: u64 = 32
+
+/// Why a connection was refused or a player lost a seat.
+@derive(Copy, Eq) pub enum Refusal {
+    Version { client: u32, server: u32 }
+    Full
+    BadName
+    BadPacket
+    Flood
+    Expired
+    Shutdown
+    Slow
+}
+
+pub fn Refusal.explain(r: Refusal) -> str {
+    match r {
+        .Version { client, server } => "protocol version $client does not match server version $server"
+        .Full => "the server is full"
+        .BadName => "a name must be 1 to $MOST_NAME bytes of UTF-8 without control bytes"
+        .BadPacket => "the bytes do not make a valid packet"
+        .Flood => "too many packets arrived too fast"
+        .Expired => "the connection was lost too long ago"
+        .Shutdown => "the server is closing"
+        .Slow => "this connection fell too far behind"
+    }
+}
+
+@derive(Copy, Eq) pub enum Kind {
+    Hello
+    Welcome
+    Refused
+    Inputs
+    Update
+    Confirm
+    Resync
+    Ping
+    Pong
+    Bye
+}
+
+pub enum Message {
+    Hello { version: u32, name: str, resume: u64 }
+    Welcome { player: u32, entity: u32, token: u64, resumed: bool, tick_hz: u32, snapshot_ticks: u32, tick: u64, server_ns: u64 }
+    Refused { why: Refusal }
+    Inputs { first_tick: u64, inputs: Vec<(math.Vec2, u32)> }
+    Update { seq: u64, base_seq: u64, tick: u64, server_ns: u64, body: Vec<u8> }
+    Confirm { seq: u64 }
+    Resync
+    Ping { id: u32, sent_ns: u64 }
+    Pong { id: u32, sent_ns: u64, server_ns: u64 }
+    Bye
+}
+
+pub fn encode(msg: Message) -> Vec<u8> {
+    let out: Vec<u8> = [MAGIC]
+    match msg {
+        .Hello { version, name, resume } => {
+            out.push(1)
+            put_varint(mut out, version.to_u64())
+            put_text(mut out, name)
+            put_varint(mut out, resume)
+        }
+        .Welcome { player, entity, token, resumed, tick_hz, snapshot_ticks, tick, server_ns } => {
+            out.push(2)
+            put_varint(mut out, player.to_u64())
+            put_varint(mut out, entity.to_u64())
+            put_varint(mut out, token)
+            out.push(if resumed { 1u8 } else { 0u8 })
+            put_varint(mut out, tick_hz.to_u64())
+            put_varint(mut out, snapshot_ticks.to_u64())
+            put_varint(mut out, tick)
+            put_fixed_u64(mut out, server_ns)
+        }
+        .Refused { why } => {
+            out.push(3)
+            match why {
+                .Version { client, server } => {
+                    out.push(1)
+                    put_varint(mut out, client.to_u64())
+                    put_varint(mut out, server.to_u64())
+                }
+                .Full => out.push(2),
+                .BadName => out.push(3),
+                .BadPacket => out.push(4),
+                .Flood => out.push(5),
+                .Expired => out.push(6),
+                .Shutdown => out.push(7),
+                .Slow => out.push(8),
+            }
+        }
+        .Inputs { first_tick, inputs } => {
+            out.push(4)
+            put_varint(mut out, first_tick)
+            put_varint(mut out, inputs.len())
+            for x in inputs {
+                write_move(mut out, x.0)
+                put_varint(mut out, x.1.to_u64())
+            }
+        }
+        .Update { seq, base_seq, tick, server_ns, body } => {
+            out.push(5)
+            put_varint(mut out, seq)
+            put_varint(mut out, base_seq)
+            put_varint(mut out, tick)
+            put_fixed_u64(mut out, server_ns)
+            put_bytes_bytes(mut out, body.view_of())
+        }
+        .Confirm { seq } => {
+            out.push(6)
+            put_varint(mut out, seq)
+        }
+        .Resync => out.push(7),
+        .Ping { id, sent_ns } => {
+            out.push(8)
+            put_varint(mut out, id.to_u64())
+            put_fixed_u64(mut out, sent_ns)
+        }
+        .Pong { id, sent_ns, server_ns } => {
+            out.push(9)
+            put_varint(mut out, id.to_u64())
+            put_fixed_u64(mut out, sent_ns)
+            put_fixed_u64(mut out, server_ns)
+        }
+        .Bye => out.push(10),
+    }
+    out
+}
+
+/// Decodes one packet. Refuses unknown magic, tags, impossible counts or trailing bytes.
+pub fn decode(bytes: [u8], max_bytes: u64) -> Message fails { Fault } {
+    if bytes.len > max_bytes { fail Fault.TooLarge }
+    let c = Cursor.new()
+    if rd_u8(bytes, mut c)? != MAGIC { fail Fault.BadTag }
+    let kind = rd_u8(bytes, mut c)?
+    let msg = match kind {
+        1u8 => {
+            let version = rd_u32(bytes, mut c)?
+            let name = rd_text(bytes, mut c, MOST_NAME)?
+            let resume = rd_u64(bytes, mut c)?
+            .Hello { version, name, resume }
+        }
+        2u8 => {
+            let player = rd_u32(bytes, mut c)?
+            let entity = rd_u32(bytes, mut c)?
+            let token = rd_u64(bytes, mut c)?
+            let resumed = rd_bool(bytes, mut c)?
+            let tick_hz = rd_u32(bytes, mut c)?
+            let snapshot_ticks = rd_u32(bytes, mut c)?
+            let tick = rd_u64(bytes, mut c)?
+            let server_ns = rd_fixed_u64(bytes, mut c)?
+            .Welcome { player, entity, token, resumed, tick_hz, snapshot_ticks, tick, server_ns }
+        }
+        3u8 => {
+            let code = rd_u8(bytes, mut c)?
+            let why = match code {
+                1 => {
+                    let client = rd_u32(bytes, mut c)?
+                    let server = rd_u32(bytes, mut c)?
+                    Refusal.Version { client: client, server: server }
+                }
+                2 => Refusal.Full,
+                3 => Refusal.BadName,
+                4 => Refusal.BadPacket,
+                5 => Refusal.Flood,
+                6 => Refusal.Expired,
+                7 => Refusal.Shutdown,
+                8 => Refusal.Slow,
+                _ => fail Fault.BadTag,
+            }
+            .Refused { why }
+        }
+        4u8 => {
+            let first_tick = rd_u64(bytes, mut c)?
+            let count = rd_varint(bytes, mut c)?
+            if count > MOST_INPUTS.to_u64() || count > bytes.len - c.at { fail Fault.TooMany }
+            let inputs: Vec<(math.Vec2, u32)> = []
+            for _ in 0..count {
+                let m = read_move(bytes, mut c)?
+                let a = rd_u32(bytes, mut c)?
+                inputs.push((m, a))
+            }
+            .Inputs { first_tick, inputs }
+        }
+        5u8 => {
+            let seq = rd_u64(bytes, mut c)?
+            let base_seq = rd_u64(bytes, mut c)?
+            let tick = rd_u64(bytes, mut c)?
+            let server_ns = rd_fixed_u64(bytes, mut c)?
+            let body = rd_bytes(bytes, mut c, max_bytes)?
+            .Update { seq, base_seq, tick, server_ns, body }
+        }
+        6u8 => .Confirm { seq: rd_u64(bytes, mut c)? },
+        7u8 => .Resync,
+        8u8 => .Ping { id: rd_u32(bytes, mut c)?, sent_ns: rd_fixed_u64(bytes, mut c)? },
+        9u8 => .Pong { id: rd_u32(bytes, mut c)?, sent_ns: rd_fixed_u64(bytes, mut c)?, server_ns: rd_fixed_u64(bytes, mut c)? },
+        10u8 => .Bye,
+        _ => fail Fault.BadTag,
+    }
+    done(bytes, c)?
+    msg
+}
+
+/// Whether `name` is a legal player name: not empty, short, no control bytes.
+pub fn name_ok(name: str) -> bool {
+    if name.is_empty() || name.len > MOST_NAME { return false }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}

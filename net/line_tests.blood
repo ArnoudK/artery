@@ -1,0 +1,428 @@
+/// Tests over a pretend line: per-connection delay, jitter and ordering that differ between
+/// connections, dropped lines, and hostile bytes, all driven by seeds.
+namespace artery.net
+
+@derive(Copy) struct Roam {
+    id: u32
+    owner: Option<u32>
+    at: math.Vec3
+    speed: math.Vec3
+    turn: math.Quat
+}
+
+struct RoamWorld {
+    bodies: Vec<Roam>
+    next_id: u32
+}
+
+fn roam_world() -> RoamWorld { RoamWorld { bodies: [], next_id: 1 } }
+
+impl Sim for RoamWorld {
+    fn join(mut w: Self, player: u32) -> u32 {
+        let id = w.next_id
+        w.next_id += 1
+        w.bodies.push(Roam { id: id, owner: .Some(player), at: math.Vec3.new((player.to_f32() - 1.0) * 3.0, 0.0, 0.0), speed: math.Vec3.ZERO, turn: math.Quat.IDENTITY })
+        id
+    }
+    fn leave(mut w: Self, player: u32) {
+        let kept: Vec<Roam> = []
+        for b in w.bodies { if !(b.owner is .Some(o) && o == player) { kept.push(b) } }
+        w.bodies = move kept
+    }
+    fn step(mut w: Self, inputs: Inputs, dt: f32) {
+        for i in 0..w.bodies.len() {
+            let b = w.bodies[i]
+            let .Some(player) = b.owner else { continue }
+            let .Some(inp) = inputs.get(player) else { w.bodies[i].speed = math.Vec3.ZERO; continue }
+            let wish = math.Vec3.new(inp.way.x * 5.0, 0.0, inp.way.y * 5.0)
+            w.bodies[i].speed = wish
+            w.bodies[i].at = b.at.add(wish.scale(dt))
+            if wish.x * wish.x + wish.z * wish.z > 0.0001 { w.bodies[i].turn = math.Quat.from_rotation_y(wish.x.atan2(wish.z)) }
+        }
+    }
+    fn view(w: Self) -> WorldView {
+        let out: Vec<EntityState> = []
+        for b in w.bodies { out.push(EntityState { id: b.id, owner: b.owner, at: b.at, turn: b.turn, speed: b.speed, value: .Null }) }
+        WorldView { entities: move out, values: .Null }
+    }
+    fn restore(view: WorldView) -> Self {
+        let bodies: Vec<Roam> = []
+        let next: u32 = 1
+        for e in view.entities {
+            if e.id >= next { next = e.id + 1 }
+            bodies.push(Roam { id: e.id, owner: e.owner, at: e.at, speed: e.speed, turn: e.turn })
+        }
+        RoamWorld { bodies: move bodies, next_id: next }
+    }
+}
+
+struct WireEvent {
+    due: u64
+    order: u64
+    kind: u8
+    peer: u32
+    conn: u32
+    bytes: Vec<u8>
+}
+
+struct LinePeer {
+    client: Client<RoamWorld>
+    conn: u32
+    link: bool
+    blocked: bool
+}
+
+struct LineRoom {
+    server: Server<RoamWorld>
+    peers: Vec<LinePeer>
+    events: Vec<WireEvent>
+    order: u64
+    now: u64
+    delay_ns: u64
+    dice: artery.world.Dice
+    conn_next: u32
+    bias: Map<u32, u64>
+    next_free: Map<u64, u64>
+    bytes_up: u64
+    bytes_down: u64
+}
+
+const START_NS: u64 = 2_000_000_000u64
+
+fn line_room(delay_ns: u64, seed: u64) -> LineRoom {
+    let cfg = ServerConfig { tick_hz: 60, snapshot_ticks: 2, interest: 1000.0, budget: 1200, max_players: 8, outbox_bytes: 1_048_576 }
+    LineRoom {
+        server: Server.new<RoamWorld>(roam_world(), cfg, START_NS), peers: [], events: [], order: 0,
+        now: START_NS, delay_ns: delay_ns, dice: artery.world.Dice { state: seed }, conn_next: 1,
+        bias: Map.new(), next_free: Map.new(), bytes_up: 0, bytes_down: 0
+    }
+}
+
+fn line_add(mut r: LineRoom, name: str, version: u32) -> u32 {
+    r.peers.push(LinePeer {
+        client: Client.new<RoamWorld>(ClientConfig { name: name.clone(), version: version, max_lead: 32 }),
+        conn: 0, link: false, blocked: false
+    })
+    (r.peers.len() - 1).to_u32()
+}
+
+fn line_schedule(mut r: LineRoom, conn: u32, dir: u64, now: u64) -> u64 {
+    let key = (conn.to_u64() << 1) | dir
+    let bias = r.bias.lookup(conn) ?? 0u64
+    let base = now + r.delay_ns + bias
+    let prev = r.next_free.lookup(key) ?? 0u64
+    let due = std.num.max(base, prev)
+    r.next_free.insert(key, due)
+    due
+}
+
+fn line_push(mut r: LineRoom, due: u64, kind: u8, peer: u32, conn: u32, bytes: Vec<u8>) {
+    r.order += 1
+    r.events.push(WireEvent { due: due, order: r.order, kind: kind, peer: peer, conn: conn, bytes: bytes.clone() })
+}
+
+fn line_peer_of(r: LineRoom, conn: u32) -> Option<u32> {
+    for i in 0..r.peers.len() { if r.peers[i].conn == conn && r.peers[i].link { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn line_deliver(mut r: LineRoom, now: u64) {
+    let evs = std.mem.take(mut r.events)
+    evs.sort_by({ a, b => a.due.cmp(b.due).then(a.order.cmp(b.order)) })
+    let kept: Vec<WireEvent> = []
+    for e in evs {
+        if e.due > now { kept.push(e.clone()); continue }
+        match e.kind {
+            0 => { if line_peer_of(r, e.conn) is .Some(_) { Server.data(mut r.server, e.conn, e.bytes.view_of(), e.due) } }
+            1 => { if line_peer_of(r, e.conn) is .Some(_) { Client.receive(mut r.peers[e.peer.to_u64()].client, e.bytes.view_of(), e.due) } }
+            2 => {
+                if r.peers[e.peer.to_u64()].conn == e.conn && !r.peers[e.peer.to_u64()].link {
+                    r.peers[e.peer.to_u64()].link = true
+                    Client.opened(mut r.peers[e.peer.to_u64()].client, e.due)
+                }
+            }
+            3 => {
+                if r.peers[e.peer.to_u64()].conn == e.conn {
+                    r.peers[e.peer.to_u64()].link = false
+                    Client.closed(mut r.peers[e.peer.to_u64()].client, e.due)
+                }
+            }
+            4 => {
+                Server.closed(mut r.server, e.conn, e.due)
+                if r.peers[e.peer.to_u64()].conn == e.conn {
+                    r.peers[e.peer.to_u64()].link = false
+                    r.peers[e.peer.to_u64()].conn = 0
+                }
+            }
+            _ => {}
+        }
+    }
+    for e in kept { r.events.push(e.clone()) }
+}
+
+fn line_flush_clients(mut r: LineRoom, now: u64) {
+    for i in 0..r.peers.len() {
+        if !r.peers[i].link { continue }
+        let conn = r.peers[i].conn
+        for pkt in Client.take_out(mut r.peers[i].client) {
+            let due = line_schedule(mut r, conn, 0, now)
+            r.bytes_up += pkt.len()
+            line_push(mut r, due, 0, i.to_u32(), conn, pkt)
+        }
+    }
+}
+
+fn line_flush_server(mut r: LineRoom, now: u64) {
+    for o in Server.take_out(mut r.server) {
+        let due = line_schedule(mut r, o.conn, 1, now)
+        let .Some(pi) = line_peer_of(r, o.conn) else { continue }
+        let has = !o.bytes.is_empty()
+        r.bytes_down += o.bytes.len()
+        if has { line_push(mut r, due, 1, pi, o.conn, o.bytes) }
+        if o.close {
+            line_push(mut r, due, 3, pi, o.conn, [])
+            line_push(mut r, due, 4, pi, o.conn, [])
+        }
+    }
+}
+
+/// Runs one frame at `now`: deliveries due, connection wishes, server steps, client prediction
+/// and the packets each sends now.
+fn line_step(mut r: LineRoom, now: u64, inputs: Vec<PlayerInput>) {
+    r.now = now
+    line_deliver(mut r, now)
+    for i in 0..r.peers.len() {
+        if Client.wants_close(mut r.peers[i].client) {
+            if r.peers[i].link && r.peers[i].conn != 0 { Server.closed(mut r.server, r.peers[i].conn, now) }
+            Client.closed(mut r.peers[i].client, now)
+            r.peers[i].link = false
+            r.peers[i].conn = 0
+            continue
+        }
+        if !r.peers[i].blocked && Client.wants_connect(mut r.peers[i].client) {
+            let conn = r.conn_next
+            r.conn_next += 1
+            let b = r.dice.below(12_000_000).to_u64()
+            r.bias.insert(conn, b)
+            r.peers[i].conn = conn
+            r.peers[i].link = false
+            Server.open(mut r.server, conn, now)
+            let due = line_schedule(mut r, conn, 1, now)
+            line_push(mut r, due, 2, i.to_u32(), conn, [])
+        }
+    }
+    line_flush_clients(mut r, now)
+    Server.advance(mut r.server, now)
+    line_flush_server(mut r, now)
+    for i in 0..r.peers.len() {
+        let inp = if i < inputs.len() { inputs[i] } else { PlayerInput {} }
+        Client.advance(mut r.peers[i].client, now, inp)
+    }
+    line_flush_clients(mut r, now)
+    line_deliver(mut r, now)
+}
+
+fn line_drop(mut r: LineRoom, peer: u32, now: u64) {
+    let i = peer.to_u64()
+    if r.peers[i].link && r.peers[i].conn != 0 { Server.closed(mut r.server, r.peers[i].conn, now) }
+    Client.closed(mut r.peers[i].client, now)
+    r.peers[i].link = false
+    r.peers[i].conn = 0
+}
+
+fn line_junk(mut r: LineRoom, peer: u32, bytes: Vec<u8>, now: u64) {
+    let conn = r.peers[peer.to_u64()].conn
+    if conn == 0 { return }
+    let due = line_schedule(mut r, conn, 0, now)
+    line_push(mut r, due, 0, peer, conn, bytes)
+}
+
+fn line_find(r: LineRoom, entity: u32) -> Option<EntityState> {
+    let v = Server.view(r.server)
+    v.find(entity)
+}
+
+test "reordered delayed lines still predict, agree on clocks and interpolate others" (seed: u64) {
+    let r = line_room(25_000_000, seed)
+    for name in ["a", "b", "c"] { let _ = line_add(mut r, name, PROTOCOL_VERSION) }
+    let d = artery.world.Dice { state: seed ^ 0x5050u64 }
+    let worst_a = 0.0f32
+    let worst_b = 0.0f32
+    let worst_c = 0.0f32
+    for frame in 0..240u32 {
+        let t = START_NS + frame.to_u64() * 16_666_666u64
+        if frame % 17u32 == 0 && frame > 0 {
+            // Keep the inputs each client was given between frames; they change every few steps.
+        }
+        let phase = (frame / 20u32)
+        let inputs: Vec<PlayerInput> = [
+            PlayerInput { way: math.Vec2.new(if phase % 2 == 0 { 1.0 } else { -1.0 }, (phase % 3).to_f32() - 1.0), actions: if phase % 5 == 0 { 1u32 } else { 0 } },
+            PlayerInput { way: math.Vec2.new((phase % 4).to_f32() - 1.5, if phase % 2 == 0 { -0.5 } else { 0.5 }), actions: 0 },
+            PlayerInput { way: math.Vec2.new(0.5, (phase % 5).to_f32() * 0.25 - 0.5), actions: 0 },
+        ]
+        line_step(mut r, t, inputs)
+        if frame > 90 {
+            worst_a = worst_a.max(Client.correction(r.peers[0].client))
+            worst_b = worst_b.max(Client.correction(r.peers[1].client))
+            worst_c = worst_c.max(Client.correction(r.peers[2].client))
+        }
+    }
+    let _ = d
+    for i in 0..3u64 {
+        assert Client.phase(r.peers[i].client) == Phase.Playing
+        assert Client.rtt_ns(r.peers[i].client) > 10_000_000u64
+        assert Client.offset_ns(r.peers[i].client).abs() < 20_000_000i64
+    }
+    // The line's different per-connection delays make the clients see different round trips.
+    assert Client.rtt_ns(r.peers[0].client) != Client.rtt_ns(r.peers[1].client) || Client.rtt_ns(r.peers[1].client) != Client.rtt_ns(r.peers[2].client)
+    assert worst_a < 0.05 && worst_b < 0.05 && worst_c < 0.05
+    let t_end = START_NS + 240u64 * 16_666_666u64
+    for i in 0..3u64 {
+        let v = Client.scene(r.peers[i].client, t_end)
+        assert v.entities.len() == 3
+        let own = v.owned(Client.player(r.peers[i].client))
+        assert own is .Some(_)
+    }
+    // Others are drawn a little in the past, between two snapshots near the estimated time.
+    let delay = 33_333_332u64 * 2u64
+    let query = t_end - delay
+    let tick = if query > START_NS { (query - START_NS) / 16_666_666u64 } else { 0u64 }
+
+    if Server.past(r.server, tick) is .Some(past) {
+        let scene = Client.scene(r.peers[0].client, t_end)
+        let me = Client.player(r.peers[0].client)
+        for e in scene.entities {
+            if e.owner is .Some(o) && o == me { continue }
+            if past.find(e.id) is .Some(old) {
+                assert e.at.distance(old.at) < 0.6
+            }
+        }
+    }
+    assert r.bytes_up > 0 && r.bytes_down > 0
+    assert Server.player_count(r.server) == 3
+}
+
+test "a lost line comes back to the same seat, and an expired one is told why" (seed: u64) {
+    let r = line_room(20_000_000, seed)
+    let _ = line_add(mut r, "a", PROTOCOL_VERSION)
+    let _ = line_add(mut r, "b", PROTOCOL_VERSION)
+    let max_corr = 0.0f32
+    for frame in 0..120u32 {
+        let t = START_NS + frame.to_u64() * 16_666_666u64
+        let phase = frame / 15u32
+        let inputs: Vec<PlayerInput> = [
+            PlayerInput { way: math.Vec2.new(if phase % 2 == 0 { 1.0 } else { -1.0 }, 0.25) },
+            PlayerInput { way: math.Vec2.new(0.0, if phase % 2 == 0 { 1.0 } else { -1.0 }) }
+        ]
+        line_step(mut r, t, inputs)
+        if frame > 40 { max_corr = max_corr.max(Client.correction(r.peers[0].client)) }
+    }
+    assert max_corr < 0.05
+    let player = Client.player(r.peers[0].client)
+    let token = Client.token(r.peers[0].client)
+    let entity = Client.own_entity(r.peers[0].client)
+    let t_drop = START_NS + 120u64 * 16_666_666u64
+    line_drop(mut r, 0, t_drop)
+    r.peers[0].blocked = true
+    let t = t_drop
+    for frame in 1..45u32 {
+        t = t_drop + frame.to_u64() * 16_666_666u64
+        let inputs: Vec<PlayerInput> = [PlayerInput {}, PlayerInput { way: math.Vec2.new(0.0, 1.0) }]
+        line_step(mut r, t, inputs)
+    }
+    assert Client.phase(r.peers[0].client) == Phase.Reconnecting
+    assert Server.player_count(r.server) == 2
+    r.peers[0].blocked = false
+    for frame in 0..90u32 {
+        let t2 = t_drop + 45u64 * 16_666_666u64 + frame.to_u64() * 16_666_666u64
+        let inputs: Vec<PlayerInput> = [PlayerInput { way: math.Vec2.new(1.0, 0.0) }, PlayerInput { way: math.Vec2.new(0.0, 1.0) }]
+        line_step(mut r, t2, inputs)
+    }
+    assert Client.phase(r.peers[0].client) == Phase.Playing
+    assert Client.player(r.peers[0].client) == player && Client.token(r.peers[0].client) == token && Client.own_entity(r.peers[0].client) == entity
+    assert Server.player_count(r.server) == 2
+    let t2 = t_drop + (45u64 + 90u64) * 16_666_666u64
+    assert Client.correction(r.peers[0].client) < 0.05
+
+    // Second loss lasts longer than the grace: the seat is gone and the old token is refused.
+    line_drop(mut r, 0, t2)
+    r.peers[0].blocked = true
+    for frame in 1..380u32 {
+        let t3 = t2 + frame.to_u64() * 16_666_666u64
+        let inputs: Vec<PlayerInput> = [PlayerInput {}, PlayerInput {}]
+        line_step(mut r, t3, inputs)
+    }
+    assert Server.player_count(r.server) == 1
+    r.peers[0].blocked = false
+    for frame in 0..40u32 {
+        let t3 = t2 + (380u64 + frame.to_u64()) * 16_666_666u64
+        let inputs: Vec<PlayerInput> = [PlayerInput {}, PlayerInput {}]
+        line_step(mut r, t3, inputs)
+    }
+    assert Client.phase(r.peers[0].client) == Phase.Refused
+    assert Client.why(r.peers[0].client) == .Some(Refusal.Expired)
+}
+
+test "hostile bytes on a live line close it with a reason and never trap" (seed: u64) {
+    let r = line_room(10_000_000, seed)
+    let _ = line_add(mut r, "a", PROTOCOL_VERSION)
+    let _ = line_add(mut r, "b", PROTOCOL_VERSION)
+    for frame in 0..30u32 {
+        let t = START_NS + frame.to_u64() * 16_666_666u64
+        let inputs: Vec<PlayerInput> = [PlayerInput { way: math.Vec2.new(1.0, 0.0) }, PlayerInput {}]
+        line_step(mut r, t, inputs)
+    }
+    assert Client.phase(r.peers[0].client) == Phase.Playing
+    let d = artery.world.Dice { state: seed ^ 0xBADu64 }
+    for _ in 0..4u32 {
+        let junk: Vec<u8> = []
+        for _ in 0..d.below(50) { junk.push(d.roll().to_u8()) }
+        line_junk(mut r, 0, junk, START_NS + 30u64 * 16_666_666u64)
+    }
+    let got = false
+    for frame in 30..180u32 {
+        let t = START_NS + frame.to_u64() * 16_666_666u64
+        let inputs: Vec<PlayerInput> = [PlayerInput {}, PlayerInput { way: math.Vec2.new(0.0, 1.0) }]
+        line_step(mut r, t, inputs)
+        if Client.phase(r.peers[0].client) == Phase.Refused {
+            assert Client.why(r.peers[0].client) == .Some(Refusal.BadPacket) || Client.why(r.peers[0].client) == .Some(Refusal.Flood)
+            got = true
+            break
+        }
+    }
+    assert got
+    // The other line keeps playing; the bad one cannot stall the server.
+    assert Client.phase(r.peers[1].client) == Phase.Playing
+}
+
+test "prediction stays inside its smoothing error at 50, 150 and 300 ms" (seed: u64) {
+    for one_way in [25_000_000u64, 75_000_000u64, 150_000_000u64] {
+        let r = line_room(one_way, seed + one_way / 1_000_000)
+        let _ = line_add(mut r, "a", PROTOCOL_VERSION)
+        let _ = line_add(mut r, "b", PROTOCOL_VERSION)
+        let worst = 0.0f32
+        let total = 0.0f32
+        let count = 0u32
+        for frame in 0..210u32 {
+            let t = START_NS + frame.to_u64() * 16_666_666u64
+            let phase = frame / 25u32
+            let inputs: Vec<PlayerInput> = [
+                PlayerInput { way: math.Vec2.new(if phase % 2 == 0 { 1.0 } else { -1.0 }, if phase % 3 == 0 { 1.0 } else { -0.5 }) },
+                PlayerInput { way: math.Vec2.new(0.3, -1.0) }
+            ]
+            line_step(mut r, t, inputs)
+            if frame > 60 {
+                let c = Client.correction(r.peers[0].client)
+                worst = worst.max(c)
+                total += c
+                count += 1
+            }
+        }
+        assert Client.phase(r.peers[0].client) == Phase.Playing
+        let avg = if count > 0 { total / count.to_f32() } else { 0.0 }
+        // A 300 ms trip still leaves the input schedule well inside its lead, so the correction
+        // is just quantisation noise plus a little smoothing.
+        assert avg < 0.012 && worst < 0.02
+        assert Client.rtt_ns(r.peers[0].client) >= one_way * 2u64 - 1_000_000u64
+    }
+}

@@ -63,6 +63,7 @@ In the browser the files are in `assets`, beside the page.
 | `paint` | Flat drawing in one batch: boxes, shadows, gradients, paths, pictures, tiles, tile maps, text and panels in the world |
 | `ui` | Immediate interfaces: layout, themes, widgets, focus for several players, text fields, localisation and accessibility |
 | `tools` | Developer overlay of frame times, a console of commands and an inspector for structures |
+| `net` | Playing together: quantised snapshots with distance interest and a byte budget, inputs, prediction, clocks and a sans-I/O server |
 | `app` | What a program is to its host: keys, input events, requests, saves, sound and recordings |
 | `signal` | Spectra, filters, resampling and noise |
 | `sound_files` | Reads WAV, FLAC, Ogg Vorbis, MP3 and QOA, whole or streamed, and writes WAV and QOA |

@@ -1,0 +1,409 @@
+namespace artery.net
+
+@derive(Copy) struct Body {
+    id: u32
+    owner: Option<u32>
+    at: math.Vec3
+    turn: math.Quat
+    speed: math.Vec3
+}
+
+struct TestWorld {
+    bodies: Vec<Body>
+    tick: u64
+    next_id: u32
+    values: std.json.Value
+}
+
+fn test_world() -> TestWorld {
+    TestWorld { bodies: [], tick: 0, next_id: 1, values: artery.store.object([("tick", artery.store.number_u(0))]) }
+}
+
+impl Sim for TestWorld {
+    fn join(mut w: Self, player: u32) -> u32 {
+        let id = w.next_id
+        w.next_id += 1
+        w.bodies.push(Body {
+            id: id, owner: .Some(player), at: math.Vec3.new((player.to_f32() - 1.0) * 2.0, 0.0, 0.0),
+            turn: math.Quat.IDENTITY, speed: math.Vec3.ZERO
+        })
+        id
+    }
+
+    fn leave(mut w: Self, player: u32) {
+        let kept: Vec<Body> = []
+        for b in w.bodies { if !(b.owner is .Some(o) && o == player) { kept.push(b) } }
+        w.bodies = move kept
+    }
+
+    fn step(mut w: Self, inputs: Inputs, dt: f32) {
+        w.tick += 1
+        for i in 0..w.bodies.len() {
+            let b = w.bodies[i]
+            let .Some(player) = b.owner else { continue }
+            let .Some(inp) = inputs.get(player) else {
+                w.bodies[i].speed = math.Vec3.ZERO
+                continue
+            }
+            let wish = math.Vec3.new(inp.way.x * 4.0, 0.0, inp.way.y * 4.0)
+            w.bodies[i].speed = wish
+            w.bodies[i].at = b.at.add(wish.scale(dt))
+            if wish.x * wish.x + wish.z * wish.z > 0.0001 {
+                w.bodies[i].turn = math.Quat.from_rotation_y(wish.x.atan2(wish.z))
+            }
+        }
+        w.values = artery.store.object([("tick", artery.store.number_u(w.tick))])
+    }
+
+    fn view(w: Self) -> WorldView {
+        let out: Vec<EntityState> = []
+        for b in w.bodies {
+            out.push(EntityState { id: b.id, owner: b.owner, at: b.at, turn: b.turn, speed: b.speed, value: .Null })
+        }
+        WorldView { entities: move out, values: w.values.clone() }
+    }
+
+    fn restore(view: WorldView) -> Self {
+        let bodies: Vec<Body> = []
+        let max_id: u32 = 0
+        for e in view.entities {
+            if e.id >= max_id { max_id = e.id + 1 }
+            bodies.push(Body { id: e.id, owner: e.owner, at: e.at, turn: e.turn, speed: e.speed })
+        }
+        let tick: u64 = 0
+        if view.values is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] == "tick" {
+                    if values[i].clone().as_u64() is .Some(n) { tick = n }
+                }
+            }
+        }
+        TestWorld { bodies: move bodies, tick: tick, next_id: max_id, values: view.values.clone() }
+    }
+}
+
+fn test_server(now: u64, players: u32) -> Server<TestWorld> {
+    Server.new<TestWorld>(test_world(), ServerConfig { max_players: players, budget: 1200, outbox_bytes: 1_048_576 }, now)
+}
+
+fn test_client(name: str, version: u32) -> Client<TestWorld> {
+    Client.new<TestWorld>(ClientConfig { name: name.clone(), version: version })
+}
+
+test "quantised places, turns, speeds and inputs stay inside their stated error" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for _ in 0..400u32 {
+        let at = math.Vec3.new(d.between(-300.0, 300.0), d.between(-50.0, 50.0), d.between(-300.0, 300.0))
+        let q = EntityState { id: 1, at: at }
+        let qv = quant_entity(q)
+        let back = dequant_entity(qv)
+        assert back.at.distance(at) <= PLACE_ERROR + 0.00001
+        let speed = math.Vec3.new(d.between(-20.0, 20.0), d.between(-20.0, 20.0), d.between(-20.0, 20.0))
+        let qe = EntityState { id: 1, speed: speed }
+        assert dequant_entity(quant_entity(qe)).speed.distance(speed) <= SPEED_ERROR + 0.00001
+        let axis = math.Vec3.new(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0)).normalize_or_zero()
+        let turn = if axis == math.Vec3.ZERO { math.Quat.IDENTITY } else { math.Quat.from_axis_angle(axis, d.between(-std.f32.PI, std.f32.PI)) }
+        let qd = math.Quat.try_normalize(turn) ?? math.Quat.IDENTITY
+        let back_turn = dequantise_turn(quantise_turn(qd))
+        let dot = qd.dot(back_turn).abs().max(-1.0).min(1.0)
+        let angle = 2.0 * std.f32.acos(dot)
+        assert angle <= TURN_ERROR + 0.0001
+        let raw = PlayerInput { way: math.Vec2.new(d.between(-1.0, 1.0), d.between(-1.0, 1.0)), actions: d.roll() }
+        let qi = raw.quantise()
+        let off = math.Vec2.new(qi.way.x - raw.way.x, qi.way.y - raw.way.y)
+        assert off.length() <= MOVE_ERROR + 0.00001
+        assert qi.actions == raw.actions
+    }
+}
+
+test "deltas carry changes within budget and values round trip through the store" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let base_view = WorldView { entities: [], values: .Null }
+    let target_entities: Vec<EntityState> = []
+    for i in 0..40u32 {
+        target_entities.push(EntityState {
+            id: i + 1, owner: if i % 5 == 0 { .Some(i) } else { .None },
+            at: math.Vec3.new(d.between(-10.0, 10.0), 0.0, d.between(-10.0, 10.0)),
+            turn: math.Quat.from_rotation_y(d.between(-3.0, 3.0)),
+            speed: math.Vec3.new(d.between(-4.0, 4.0), 0.0, d.between(-4.0, 4.0)),
+            value: if i % 3 == 0 { artery.store.object([("hp", artery.store.number_u((i + 1).to_u64()))]) } else { .Null }
+        })
+    }
+    let target = WorldView {
+        entities: target_entities,
+        values: artery.store.object([("score", artery.store.number_u(17)), ("names", artery.store.list([artery.store.text("fox")]))])
+    }
+    let qbase = quantise(base_view)
+    let qtarget = quantise(target)
+    let budget: u64 = 140
+    let (body, sent) = encode_delta(qbase, qtarget, math.Vec3.ZERO, .None, budget)
+    assert body.len() <= budget
+    let got = apply_delta(base_view, body.view_of())?
+    assert got.entities.len() < target.entities.len()
+    // Repeated bounded deltas converge on everything, including removed things.
+    let current = got
+    let qcur = quantise(current)
+    let rounds = 0u32
+    while qcur.entities.len() < target.entities.len() && rounds < 100u32 {
+        let (more, next) = encode_delta(qcur, qtarget, math.Vec3.ZERO, .None, budget)
+        assert more.len() <= budget
+        current = apply_delta(current, more.view_of())?
+        qcur = next
+        rounds += 1
+    }
+    assert rounds < 100u32 && qcur.entities.len() == target.entities.len()
+    assert !(current.values is .Null)
+    assert artery.store.compact(current.values) == artery.store.compact(target.values)
+    // Removing one and changing another produces a small difference.
+    let changed = target.clone()
+    drop_first(mut changed.entities)
+    let first = changed.entities[0].clone()
+    changed.entities[0].at = first.at.add(math.Vec3.new(5.0, 0.0, 0.0))
+    changed.values = artery.store.object([("score", artery.store.number_u(18))])
+    let (patch, _) = encode_delta(quantise(target), quantise(changed), math.Vec3.ZERO, .Some(0), 4096)
+    let after = apply_delta(target, patch.view_of())?
+    assert after.entities.len() == target.entities.len() - 1
+    let moved = after.entities[0]
+    assert moved.at.distance(changed.entities[0].at) <= PLACE_ERROR + 0.00001
+}
+
+test "hostile bytes never trap a packet reader" (seed: u64) {
+    let hello = Message.Hello { version: PROTOCOL_VERSION, name: "fox", resume: 0 }
+    let bytes = encode(hello)
+    let got = decode(bytes.view_of(), 1024)?
+    assert got is .Hello { version: _, name: "fox", resume: _ }
+    let update = Message.Update { seq: 7, base_seq: 3, tick: 99, server_ns: 123456, body: [1u8, 2, 3] }
+    let ubytes = encode(update)
+    assert decode(ubytes.view_of(), 1024)? is .Update { seq: 7, base_seq: 3, tick: 99, .. }
+    let inputs = Message.Inputs { first_tick: 5, inputs: [(math.Vec2.new(0.5, -0.25), 3u32), (math.Vec2.new(-1.0, 1.0), 0u32)] }
+    assert decode(encode(inputs).view_of(), 1024)? is .Inputs { first_tick: 5, .. }
+
+    let d = artery.world.Dice { state: seed }
+    for _ in 0..400u32 {
+        let junk: Vec<u8> = []
+        let n = d.below(64)
+        for _ in 0..n { junk.push(d.roll().to_u8()) }
+        let ok = try { let _ = decode(junk.view_of(), 1024)?; false } catch {
+            Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => true
+        }
+        assert ok || n == 0
+    }
+    // Truncations of a valid packet all fail with a reason.
+    for k in 0..bytes.len() - 1u64 {
+        let ok = try { let _ = decode(bytes.view_of()[0..k], 1024)?; false } catch {
+            Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => true
+        }
+        assert ok
+    }
+    let over = try { let _ = decode(bytes.view_of(), 2)?; false } catch {
+        Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => true
+    }
+    assert over
+    // Impossible counts are refused before allocating a list.
+    let bad_count: Vec<u8> = [MAGIC, 4, 0, 64]
+    assert try { let _ = decode(bad_count.view_of(), 1024)?; false } catch { Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => true }
+}
+
+priv const LINE_NOW: u64 = 1_000_000_000
+
+fn advance_client(mut c: Client<TestWorld>, now: u64, way: math.Vec2, actions: u32) {
+    Client.advance(mut c, now, PlayerInput { tick: 0, way: way, actions: actions })
+}
+
+test "clocks agree and a world keeps going through loss and rejoin" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    // Direct handshake with no delay: client and server clocks are the same here.
+    let now = LINE_NOW
+
+    // A wrong version is refused with the two numbers.
+    let s = test_server(now, 4)
+    let bad = test_client("v", PROTOCOL_VERSION + 5)
+    assert Client.wants_connect(mut bad)
+    Server.open(mut s, 1, now)
+    Client.opened(mut bad, now)
+    let hellos = Client.take_out(mut bad)
+    assert hellos.len() == 1
+    Server.data(mut s, 1, hellos[0].view_of(), now)
+    let out = Server.take_out(mut s)
+    assert out.len() == 1 && out[0].close
+    Client.receive(mut bad, out[0].bytes.view_of(), now)
+    assert Client.phase(bad) == Phase.Refused
+    assert Client.why(bad) == .Some(Refusal.Version { client: PROTOCOL_VERSION + 5, server: PROTOCOL_VERSION })
+    let _ = d
+
+    // Two clients join, move, one loses its line and comes back with the same seat.
+    let s2 = test_server(now, 4)
+    let a = test_client("a", PROTOCOL_VERSION)
+    let b = test_client("b", PROTOCOL_VERSION)
+    Server.open(mut s2, 1, now); Server.open(mut s2, 2, now)
+    Client.opened(mut a, now); Client.opened(mut b, now)
+    for h in Client.take_out(mut a) { Server.data(mut s2, 1, h.view_of(), now) }
+    for h in Client.take_out(mut b) { Server.data(mut s2, 2, h.view_of(), now) }
+    for o in Server.take_out(mut s2) {
+        if o.conn == 1 { Client.receive(mut a, o.bytes.view_of(), now) } else { Client.receive(mut b, o.bytes.view_of(), now) }
+    }
+    assert Client.phase(a) == Phase.Playing && Client.phase(b) == Phase.Playing
+    assert Server.player_count(s2) == 2
+    let token_a = Client.token(a)
+    let player_a = Client.player(a)
+    let entity_a = Client.own_entity(a)
+    assert token_a != 0 && player_a != 0
+
+    // Run several frames with input and let time and snapshots pass.
+    for frame in 0..90u32 {
+        let t = now + frame.to_u64() * 16_666_666u64
+        Server.advance(mut s2, t)
+        advance_client(mut a, t, math.Vec2.new(1.0, 0.25), if frame % 20 == 0 { 1u32 } else { 0 })
+        advance_client(mut b, t, math.Vec2.new(-0.5, 0.5), 0)
+        for p in Client.take_out(mut a) { Server.data(mut s2, 1, p.view_of(), t) }
+        for p in Client.take_out(mut b) { Server.data(mut s2, 2, p.view_of(), t) }
+        for o in Server.take_out(mut s2) {
+            if o.conn == 1 { Client.receive(mut a, o.bytes.view_of(), t) } else if o.conn == 2 { Client.receive(mut b, o.bytes.view_of(), t) }
+        }
+    }
+    let ca = Client.correction(a)
+    let cb = Client.correction(b)
+    assert ca < 0.05 && cb < 0.05
+    assert Client.rtt_ns(a) < 1_000_000u64 && Client.offset_ns(a).abs() < 30_000_000i64
+
+    // Lose a's connection and remove the old line; its seat stays for a while.
+    let t_lost = now + 90u64 * 16_666_666u64
+    Server.closed(mut s2, 1, t_lost)
+    Client.closed(mut a, t_lost)
+    assert Client.phase(a) == Phase.Reconnecting
+    assert Server.player_count(s2) == 2
+    // Server keeps stepping during the grace.
+    for k in 1..20u32 { Server.advance(mut s2, t_lost + k.to_u64() * 16_666_666u64) }
+    for o in Server.take_out(mut s2) {
+        if o.conn == 2 { Client.receive(mut b, o.bytes.view_of(), t_lost + 333_333_320u64) }
+    }
+    let t_back = t_lost + 500_000_000u64
+    // The transport reconnects on a new line number and resumes the same seat.
+    if !Client.wants_connect(mut a) {
+        advance_client(mut a, t_back, math.Vec2.ZERO, 0)
+        assert Client.wants_connect(mut a)
+    }
+    Server.open(mut s2, 3, t_back)
+    Client.opened(mut a, t_back)
+    for h in Client.take_out(mut a) { Server.data(mut s2, 3, h.view_of(), t_back) }
+    for o in Server.take_out(mut s2) {
+        if o.conn == 3 {
+            Client.receive(mut a, o.bytes.view_of(), t_back)
+        }
+    }
+    assert Client.phase(a) == Phase.Playing
+    assert Client.player(a) == player_a && Client.token(a) == token_a && Client.own_entity(a) == entity_a
+    assert Server.player_count(s2) == 2
+
+    // Resuming after the grace expired is refused with a reason.
+    let t_leave = t_back + 16_666_666u64
+    Server.closed(mut s2, 3, t_leave)
+    Client.closed(mut a, t_leave)
+    let t_late = t_leave + 6_000_000_000u64
+    for k in 0..400u32 { Server.advance(mut s2, t_leave + k.to_u64() * 16_666_666u64) }
+    assert Server.player_count(s2) == 1
+    if !Client.wants_connect(mut a) {
+        advance_client(mut a, t_late, math.Vec2.ZERO, 0)
+        assert Client.wants_connect(mut a)
+    }
+    Server.open(mut s2, 4, t_late)
+    Client.opened(mut a, t_late)
+    for h in Client.take_out(mut a) { Server.data(mut s2, 4, h.view_of(), t_late) }
+    for o in Server.take_out(mut s2) {
+        if o.conn == 4 { Client.receive(mut a, o.bytes.view_of(), t_late) }
+    }
+    assert Client.phase(a) == Phase.Refused
+    assert Client.why(a) == .Some(Refusal.Expired)
+    let _ = t_late
+}
+
+test "a full server, a bad name and a flood are refused with reasons" (seed: u64) {
+    let now = LINE_NOW
+    let s = test_server(now, 1)
+    let bad_name = test_client("name with\nline", PROTOCOL_VERSION)
+    let _ = Client.wants_connect(mut bad_name)
+    Server.open(mut s, 1, now); Client.opened(mut bad_name, now)
+    for h in Client.take_out(mut bad_name) { Server.data(mut s, 1, h.view_of(), now) }
+    let out = Server.take_out(mut s)
+    assert out.len() == 1 && out[0].close && decode(out[0].bytes.view_of(), 1024)? is .Refused { why: Refusal.BadName }
+
+    let one = test_client("one", PROTOCOL_VERSION)
+    Server.open(mut s, 2, now); Client.opened(mut one, now)
+    for h in Client.take_out(mut one) { Server.data(mut s, 2, h.view_of(), now) }
+    let init = Server.take_out(mut s)
+    assert init.len() >= 2 && Server.player_count(s) == 1
+    let two = test_client("two", PROTOCOL_VERSION)
+    Server.open(mut s, 3, now); Client.opened(mut two, now)
+    for h in Client.take_out(mut two) { Server.data(mut s, 3, h.view_of(), now) }
+    let out2 = Server.take_out(mut s)
+    let refused = false
+    for o in out2 { if o.conn == 3 && decode(o.bytes.view_of(), 1024)? is .Refused { why: Refusal.Full } { refused = true } }
+    assert refused
+
+    // Hostile bytes and a flood on an open line both end in a refusal, never a trap.
+    let d = artery.world.Dice { state: seed }
+    let junk: Vec<u8> = [0xA7u8, 5, 1, d.roll().to_u8(), 3]
+    Server.data(mut s, 2, junk.view_of(), now + 1000)
+    let out3 = Server.take_out(mut s)
+    let bad = false
+    for o in out3 { if o.conn == 2 && o.close && decode(o.bytes.view_of(), 1024)? is .Refused { why: Refusal.BadPacket } { bad = true } }
+    assert bad
+    // Packets that decode fine still cannot make an unbounded amount of work: one a second
+    // limit is refused with a reason.
+    let sf = test_server(now, 2)
+    let flood = test_client("flood", PROTOCOL_VERSION)
+    Server.open(mut sf, 9, now); Client.opened(mut flood, now)
+    for h in Client.take_out(mut flood) { Server.data(mut sf, 9, h.view_of(), now) }
+    let _ = Server.take_out(mut sf)
+    let ping = encode(.Ping { id: 1, sent_ns: now })
+    for i in 0..320u32 { Server.data(mut sf, 9, ping.view_of(), now + i.to_u64()) }
+    let out4 = Server.take_out(mut sf)
+    let flood_refused = false
+    for o in out4 {
+        if o.conn == 9 && o.close && decode(o.bytes.view_of(), 1024)? is .Refused { why: Refusal.Flood } { flood_refused = true }
+    }
+    assert flood_refused
+    assert Server.player_count(sf) == 1
+}
+
+test "history looks back and a slow reader is cut off instead of growing" (seed: u64) {
+    let now = LINE_NOW
+    let s = Server.new<TestWorld>(test_world(), ServerConfig { max_players: 2, budget: 1200, outbox_bytes: 4096 }, now)
+    let c = test_client("one", PROTOCOL_VERSION)
+    Server.open(mut s, 1, now); Client.opened(mut c, now)
+    for h in Client.take_out(mut c) { Server.data(mut s, 1, h.view_of(), now) }
+    for o in Server.take_out(mut s) { if o.conn == 1 { Client.receive(mut c, o.bytes.view_of(), now) } }
+    for frame in 0..10u32 {
+        let t = now + frame.to_u64() * 16_666_666u64
+        Server.advance(mut s, t)
+        advance_client(mut c, t, math.Vec2.new(if seed % 2 == 0 { 1.0 } else { 1.5 }, (seed % 5).to_f32() * 0.05), 0)
+        for p in Client.take_out(mut c) { Server.data(mut s, 1, p.view_of(), t) }
+        for o in Server.take_out(mut s) { if o.conn == 1 { Client.receive(mut c, o.bytes.view_of(), t) } }
+    }
+    let old = Server.past(s, 5)
+    assert old is .Some(_)
+    if old is .Some(v) {
+        let .Some(found) = v.find(1) else { assert false; return }
+        assert found.at.x > -10.0
+    }
+    let current = Server.view(s)
+    let .Some(found_now) = current.find(1) else { assert false; return }
+    assert found_now.at.x > 0.5
+    // Never reading the outbox eventually cuts the slow client off at a fixed cap.
+    let cap = Server.config(s).outbox_bytes
+    for frame in 10..400u32 { Server.advance(mut s, now + frame.to_u64() * 16_666_666u64) }
+    let out = Server.take_out(mut s)
+    let total: u64 = 0
+    let cut = false
+    for o in out {
+        total += o.bytes.len()
+        if o.conn == 1 && o.close {
+            assert decode(o.bytes.view_of(), 1024)? is .Refused { why: Refusal.Slow }
+            cut = true
+        }
+    }
+    assert cut && total <= cap + 128u64
+}
+
+
+

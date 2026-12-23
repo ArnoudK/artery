@@ -1,0 +1,457 @@
+/// The authoritative side of a game, without sockets or a clock of its own: bytes arrive with the
+/// time, bytes leave to go on the wire, and `advance` gives the world its fixed steps. Every
+/// connection is bounded in what it may buffer, how far ahead its inputs may reach, and how many
+/// bytes may wait for it.
+namespace artery.net
+
+@derive(Copy) pub struct ServerConfig {
+    pub tick_hz: u32 = 60
+    pub snapshot_ticks: u32 = 2
+    pub interest: f32 = 40.0
+    pub budget: u32 = 1200
+    pub max_players: u32 = 16
+    pub reconnect_ns: u64 = 5_000_000_000
+    pub history_ticks: u32 = 128
+    pub max_packet: u64 = 16_384
+    pub outbox_bytes: u64 = 131_072
+    pub packets_a_second: u32 = 240
+}
+
+pub struct Outgoing { pub conn: u32, pub bytes: Vec<u8>, pub close: bool }
+
+priv const MOST_LEAD_TICKS: u64 = 128
+priv const MOST_PENDING_VIEWS: u64 = 8
+priv const MAX_STEPS: u32 = 8
+
+priv struct Conn {
+    id: u32
+    open: bool
+    closing: bool
+    player: Option<u32>
+    acked_seq: u64
+    acked: QView
+    pending: Vec<(u64, QView)>
+    queued_bytes: u64
+    window_ns: u64
+    packets: u32
+}
+
+priv struct Player {
+    id: u32
+    name: str
+    token: u64
+    entity: u32
+    conn: Option<u32>
+    connected: bool
+    dropped_ns: u64
+    inputs: Map<u64, PlayerInput>
+    last_move: math.Vec2
+    applied_tick: u64
+    focus: math.Vec3
+}
+
+/// A world owned by the server.
+pub struct Server<W: Sim> {
+    pub tick: u64
+    priv world: W
+    priv config: ServerConfig
+    priv tick_ns: u64
+    priv snapshot_ns: u64
+    priv next_tick_ns: u64
+    priv next_seq: u64
+    priv next_player: u32
+    priv next_token: u64
+    priv conns: Vec<Conn>
+    priv players: Vec<Player>
+    priv out: Vec<Outgoing>
+    priv history: Vec<(u64, WorldView)>
+}
+
+priv fn empty_qview() -> QView { QView { entities: [], values: .Null, values_text: "null" } }
+
+@overflow(wrap)
+priv fn mix_token(x: u64) -> u64 {
+    let z: u64 = x ^ 0x9E3779B97F4A7C15u64
+    let z = (z ^ z >> 30) * 0xBF58476D1CE4E5B9u64
+    let z = (z ^ z >> 27) * 0x94D049BB133111EBu64
+    let v = z ^ z >> 31
+    if v == 0u64 { 1u64 } else { v }
+}
+
+// Methods of `Server` are free functions so the type stays plain data.
+
+/// Starts a server over `world`. `now_ns` anchors its fixed step clock. The config must ask
+/// for a nonzero rate and enough budget for a packet header.
+pub fn Server.new<W: Sim>(move world: W, config: ServerConfig, now_ns: u64) -> Server<W> {
+    assert config.tick_hz > 0 && config.snapshot_ticks > 0 && config.max_players > 0
+    assert config.budget >= 96 && config.max_packet >= 256 && config.outbox_bytes >= 256
+    let tick_ns = 1_000_000_000u64 / config.tick_hz.to_u64()
+    let snapshot_ns = tick_ns * config.snapshot_ticks.to_u64()
+    let start_view = Sim.view<W>(world)
+    Server {
+        tick: 0, world: move world, config: config, tick_ns: tick_ns, snapshot_ns: snapshot_ns,
+        next_tick_ns: now_ns + tick_ns, next_seq: 1, next_player: 1, next_token: mix_token(now_ns ^ 0xA5A5A5A5u64),
+        conns: [], players: [], out: [], history: [(0u64, start_view)]
+    }
+}
+
+pub fn Server.config<W: Sim>(s: Server<W>) -> ServerConfig { s.config }
+
+pub fn Server.view<W: Sim>(s: Server<W>) -> WorldView { Sim.view<W>(s.world) }
+
+/// The world view at a tick still in the history, for looking back at a hit.
+pub fn Server.past<W: Sim>(s: Server<W>, tick: u64) -> Option<WorldView> {
+    for h in s.history { if h.0 == tick { return .Some(h.1.clone()) } }
+    .None
+}
+
+pub fn Server.player_count<W: Sim>(s: Server<W>) -> u64 { s.players.len() }
+
+pub fn Server.connection_count<W: Sim>(s: Server<W>) -> u64 { s.conns.len() }
+
+/// Takes the packets and close requests made since the last call.
+pub fn Server.take_out<W: Sim>(mut s: Server<W>) -> Vec<Outgoing> {
+    let out = std.mem.take(mut s.out)
+    for c in mut s.conns { c.queued_bytes = 0 }
+    out
+}
+
+/// A connection opened by the transport.
+pub fn Server.open<W: Sim>(mut s: Server<W>, conn: u32, now_ns: u64) {
+    if s.conns.any({ c => c.id == conn }) { return }
+    if s.conns.len() >= s.config.max_players.to_u64() * 4u64 + 16u64 { return }
+    s.conns.push(Conn {
+        id: conn, open: false, closing: false, player: .None, acked_seq: 0, acked: empty_qview(), pending: [],
+        queued_bytes: 0, window_ns: now_ns, packets: 0
+    })
+}
+
+/// Bytes from one connection.
+pub fn Server.data<W: Sim>(mut s: Server<W>, conn: u32, bytes: [u8], now_ns: u64) {
+    let ci: Option<u64> = .None
+    for i in 0..s.conns.len() { if s.conns[i].id == conn { ci = .Some(i); break } }
+    let .Some(ci) = ci else { return }
+    if s.conns[ci].closing { return }
+    if now_ns >= s.conns[ci].window_ns + 1_000_000_000u64 {
+        s.conns[ci].window_ns = now_ns
+        s.conns[ci].packets = 0
+    }
+    s.conns[ci].packets += 1
+    if s.conns[ci].packets > s.config.packets_a_second {
+        s.refuse(conn, Refusal.Flood, now_ns)
+        return
+    }
+    if bytes.len > s.config.max_packet {
+        s.refuse(conn, Refusal.BadPacket, now_ns)
+        return
+    }
+    let msg = try { decode(bytes, s.config.max_packet)? } catch {
+        Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => {
+            s.refuse(conn, Refusal.BadPacket, now_ns)
+            return
+        }
+    }
+    if !s.conns[ci].open {
+        match msg {
+            .Hello { version, name, resume } => s.hello(conn, version, name, resume, now_ns),
+            _ => s.refuse(conn, Refusal.BadPacket, now_ns),
+        }
+    } else {
+        s.open_message(conn, msg, now_ns)
+    }
+}
+
+/// Bytes from one connection, before its handshake completes.
+priv fn Server.hello<W: Sim>(mut s: Server<W>, conn: u32, version: u32, name: str, resume: u64, now_ns: u64) {
+    if version != PROTOCOL_VERSION {
+        s.refuse(conn, Refusal.Version { client: version, server: PROTOCOL_VERSION }, now_ns)
+        return
+    }
+    if resume != 0u64 {
+        let pi: Option<u64> = .None
+        for i in 0..s.players.len() { if s.players[i].token == resume { pi = .Some(i); break } }
+        if pi is .None {
+            s.refuse(conn, Refusal.Expired, now_ns)
+            return
+        }
+        let p = pi ?? 0
+        // An old line for the same seat is let go quietly.
+        if s.players[p].connected {
+            if s.players[p].conn is .Some(old) { s.drop_conn(old, now_ns) }
+        }
+        if s.players[p].dropped_ns > 0u64 && now_ns > s.players[p].dropped_ns + s.config.reconnect_ns {
+            s.leave_player(s.players[p].id)
+            s.refuse(conn, Refusal.Expired, now_ns)
+            return
+        }
+        let pid = s.players[p].id
+        let entity = s.players[p].entity
+        let token = s.players[p].token
+        s.players[p].conn = .Some(conn)
+        s.players[p].connected = true
+        s.players[p].dropped_ns = 0
+        for c in mut s.conns { if c.id == conn { c.player = .Some(pid); c.open = true; c.acked_seq = 0; c.acked = empty_qview(); c.pending.clear() } }
+        let welcome = encode(.Welcome {
+            player: pid, entity: entity, token: token, resumed: true, tick_hz: s.config.tick_hz,
+            snapshot_ticks: s.config.snapshot_ticks, tick: s.tick, server_ns: now_ns
+        })
+        s.queue(conn, welcome, false)
+        let qv = quantise(Sim.view<W>(s.world))
+        s.send_snapshot(conn, qv, now_ns)
+        return
+    }
+    if !name_ok(name) {
+        s.refuse(conn, Refusal.BadName, now_ns)
+        return
+    }
+    if s.players.len() >= s.config.max_players.to_u64() {
+        s.refuse(conn, Refusal.Full, now_ns)
+        return
+    }
+    if s.next_player == std.u32.MAX { s.refuse(conn, Refusal.Full, now_ns); return }
+    let pid = s.next_player
+    s.next_player += 1
+    let token = s.next_token
+    s.next_token = mix_token(token ^ (pid.to_u64() << 32) ^ now_ns) | 1u64
+    let entity = Sim.join<W>(mut s.world, pid)
+    s.players.push(Player {
+        id: pid, name: name.clone(), token: token, entity: entity, conn: .Some(conn), connected: true,
+        dropped_ns: 0, inputs: Map.new(), last_move: math.Vec2.ZERO, applied_tick: 0, focus: math.Vec3.ZERO
+    })
+    for c in mut s.conns {
+        if c.id == conn { c.player = .Some(pid); c.open = true; c.acked_seq = 0; c.acked = empty_qview(); c.pending.clear() }
+    }
+    let welcome = encode(.Welcome {
+        player: pid, entity: entity, token: token, resumed: false, tick_hz: s.config.tick_hz,
+        snapshot_ticks: s.config.snapshot_ticks, tick: s.tick, server_ns: now_ns
+    })
+    s.queue(conn, welcome, false)
+    let qv = quantise(Sim.view<W>(s.world))
+    s.send_snapshot(conn, qv, now_ns)
+}
+
+priv fn Server.open_message<W: Sim>(mut s: Server<W>, conn: u32, msg: Message, now_ns: u64) {
+    let pid: Option<u32> = .None
+    for c in s.conns { if c.id == conn { pid = c.player } }
+    match msg {
+        .Inputs { first_tick, inputs } => {
+            let .Some(pid) = pid else { s.refuse(conn, Refusal.BadPacket, now_ns); return }
+            let pi: Option<u64> = .None
+            for i in 0..s.players.len() { if s.players[i].id == pid { pi = .Some(i); break } }
+            let .Some(pi) = pi else { s.refuse(conn, Refusal.BadPacket, now_ns); return }
+            let limit = s.tick + MOST_LEAD_TICKS
+            for i in 0..inputs.len() {
+                let tick = first_tick + i
+                if tick <= s.players[pi].applied_tick || tick > limit { continue }
+                if s.players[pi].inputs.len() >= 256u64 { break }
+                let raw = PlayerInput { tick: tick, way: inputs[i].0, actions: inputs[i].1 }
+                let input = raw.quantise()
+                s.players[pi].inputs.insert(tick, input)
+            }
+        }
+        .Confirm { seq } => {
+            let .Some(ci) = s.conn_index(conn) else { return }
+            if seq <= s.conns[ci].acked_seq { return }
+            let found: Option<u64> = .None
+            for i in 0..s.conns[ci].pending.len() { if s.conns[ci].pending[i].0 == seq { found = .Some(i); break } }
+            if found is .Some(fi) {
+                s.conns[ci].acked = s.conns[ci].pending[fi].1.clone()
+                s.conns[ci].acked_seq = seq
+                let left = std.mem.take(mut s.conns[ci].pending)
+                left.retain { p => p.0 > seq }
+                s.conns[ci].pending = move left
+            }
+        }
+        .Resync => {
+            let .Some(ci) = s.conn_index(conn) else { return }
+            s.conns[ci].acked = empty_qview()
+            s.conns[ci].acked_seq = 0
+            s.conns[ci].pending.clear()
+            let qv = quantise(Sim.view<W>(s.world))
+            s.send_snapshot(conn, qv, now_ns)
+        }
+        .Ping { id, sent_ns } => {
+            let pong = encode(.Pong { id: id, sent_ns: sent_ns, server_ns: now_ns })
+            s.queue(conn, pong, false)
+        }
+        .Bye => {
+            if pid is .Some(p) { s.leave_player(p) }
+            s.queue(conn, [], true)
+        }
+        .Hello { .. } | .Welcome { .. } | .Refused { .. } | .Update { .. } | .Pong { .. } => {
+            s.refuse(conn, Refusal.BadPacket, now_ns)
+        }
+    }
+}
+
+priv fn Server.conn_index<W: Sim>(s: Server<W>, id: u32) -> Option<u64> {
+    for i in 0..s.conns.len() { if s.conns[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Tells a connection why, then lets the transport close it.
+priv fn Server.refuse<W: Sim>(mut s: Server<W>, conn: u32, why: Refusal, now_ns: u64) {
+    let .Some(ci) = s.conn_index(conn) else { return }
+    if s.conns[ci].closing { return }
+    s.detach(conn, now_ns)
+    s.conns[ci].closing = true
+    let bytes = encode(.Refused { why: why })
+    s.queue(conn, bytes, true)
+}
+
+priv fn Server.detach<W: Sim>(mut s: Server<W>, conn: u32, now_ns: u64) {
+    let pid: Option<u32> = .None
+    let .Some(ci) = s.conn_index(conn) else { return }
+    pid = s.conns[ci].player
+    if pid is .Some(p) {
+        for i in 0..s.players.len() {
+            if s.players[i].id == p && s.players[i].conn is .Some(cid) && cid == conn {
+                s.players[i].conn = .None
+                s.players[i].connected = false
+                s.players[i].dropped_ns = now_ns
+                s.players[i].inputs.clear()
+            }
+        }
+    }
+}
+
+priv fn Server.drop_conn<W: Sim>(mut s: Server<W>, conn: u32, now_ns: u64) {
+    s.detach(conn, now_ns)
+    s.conns.retain { c => c.id != conn }
+}
+
+/// A connection went away at the transport.
+pub fn Server.closed<W: Sim>(mut s: Server<W>, conn: u32, now_ns: u64) {
+    s.drop_conn(conn, now_ns)
+}
+
+priv fn Server.leave_player<W: Sim>(mut s: Server<W>, player: u32) {
+    let pi: Option<u64> = .None
+    for i in 0..s.players.len() { if s.players[i].id == player { pi = .Some(i); break } }
+    let .Some(pi) = pi else { return }
+    Sim.leave<W>(mut s.world, player)
+    if s.players[pi].conn is .Some(c) {
+        for i in 0..s.conns.len() { if s.conns[i].id == c { s.conns[i].player = .None } }
+    }
+    let _: Player = try { s.players.remove(pi)? } catch { std.NotFound => return }
+}
+
+priv fn Server.queue<W: Sim>(mut s: Server<W>, conn: u32, move bytes: Vec<u8>, close: bool) {
+    let .Some(ci) = s.conn_index(conn) else { return }
+    if s.conns[ci].closing && !close { return }
+    let extra = bytes.len()
+    if !close && s.conns[ci].queued_bytes + extra > s.config.outbox_bytes {
+        // A slow reader loses its line, with a reason, instead of growing the server.
+        s.conns[ci].closing = true
+        s.conns[ci].pending.clear()
+        s.out.retain { o => o.conn != conn }
+        s.conns[ci].queued_bytes = 0
+        let why = encode(.Refused { why: Refusal.Slow })
+        s.out.push(Outgoing { conn: conn, bytes: why, close: true })
+        return
+    }
+    s.conns[ci].queued_bytes += extra
+    s.out.push(Outgoing { conn: conn, bytes: bytes, close: close })
+}
+
+/// Gives the world its steps up to `now_ns`, at most eight in one call.
+pub fn Server.advance<W: Sim>(mut s: Server<W>, now_ns: u64) {
+    let steps = 0u32
+    while s.next_tick_ns <= now_ns && steps < MAX_STEPS {
+        s.step_tick(now_ns)
+        steps += 1
+    }
+    if s.next_tick_ns <= now_ns { s.next_tick_ns = now_ns + s.tick_ns }
+    // Seats kept for a lost line come back only while the grace lasts.
+    let gone: Vec<u32> = []
+    for p in s.players {
+        if !p.connected && p.dropped_ns > 0u64 && now_ns > p.dropped_ns + s.config.reconnect_ns { gone.push(p.id) }
+    }
+    for pid in gone { s.leave_player(pid) }
+}
+
+priv fn Server.step_tick<W: Sim>(mut s: Server<W>, now_ns: u64) {
+    s.tick += 1
+    let tick = s.tick
+    let inputs = Inputs.new()
+    for i in 0..s.players.len() {
+        let pid = s.players[i].id
+        let found: Option<PlayerInput> = s.players[i].inputs.remove(tick)
+        if found is .None {
+            // A missing input keeps walking, but never repeats a jump or another action.
+            if s.players[i].connected {
+                let m = s.players[i].last_move
+                inputs.put(pid, PlayerInput { tick: tick, way: m, actions: 0 })
+            }
+            continue
+        }
+        let input = found ?? PlayerInput { tick: tick }
+        s.players[i].last_move = input.way
+        s.players[i].applied_tick = tick
+        inputs.put(pid, input)
+    }
+    Sim.step<W>(mut s.world, inputs, 1.0f32 / s.config.tick_hz.to_f32())
+    s.next_tick_ns += s.tick_ns
+    let view = Sim.view<W>(s.world)
+    let history = std.mem.take(mut s.history)
+    history.push((tick, view.clone()))
+    while history.len() > s.config.history_ticks.to_u64() { drop_first(mut history) }
+    s.history = move history
+    if tick % s.config.snapshot_ticks.to_u64() == 0u64 {
+        let qv = quantise(view)
+        let conns: Vec<u32> = []
+        for c in s.conns { if c.open && !c.closing && c.player is .Some(_) { conns.push(c.id) } }
+        for id in conns { s.send_snapshot(id, qv, now_ns) }
+    }
+}
+
+priv fn Server.send_snapshot<W: Sim>(mut s: Server<W>, conn: u32, qv: QView, now_ns: u64) {
+    let .Some(ci) = s.conn_index(conn) else { return }
+    if s.conns[ci].closing { return }
+    let .Some(pid) = s.conns[ci].player else { return }
+    let pi = s.player_index(pid)
+    let .Some(pi) = pi else { return }
+    let focus = s.focus_of(pi, qv)
+    let target = filter_interest(qv, pid, focus, s.config.interest)
+    let seq = s.next_seq
+    s.next_seq += 1
+    let base_seq = s.conns[ci].acked_seq
+    let probe = encode(.Update { seq: seq, base_seq: base_seq, tick: s.tick, server_ns: now_ns, body: [] })
+    let reserve = probe.len() + 2u64
+    let budget = s.config.budget.to_u64()
+    if budget <= reserve { return }
+    let (body, sent) = encode_delta(s.conns[ci].acked.clone(), target, focus, .Some(pid), budget - reserve)
+    let packet = encode(.Update { seq: seq, base_seq: base_seq, tick: s.tick, server_ns: now_ns, body: move body })
+    s.conns[ci].pending.push((seq, move sent))
+    while s.conns[ci].pending.len() > MOST_PENDING_VIEWS { drop_first(mut s.conns[ci].pending) }
+    s.queue(conn, packet, false)
+}
+
+priv fn Server.player_index<W: Sim>(s: Server<W>, pid: u32) -> Option<u64> {
+    for i in 0..s.players.len() { if s.players[i].id == pid { return .Some(i) } }
+    .None
+}
+
+/// Keeps each player's view centred where their own thing is, or was last seen.
+priv fn Server.focus_of<W: Sim>(mut s: Server<W>, pi: u64, qv: QView) -> math.Vec3 {
+    for e in qv.entities {
+        if e.owner is .Some(o) && o == s.players[pi].id {
+            let at = math.Vec3.new(unfixed(e.at[0]), unfixed(e.at[1]), unfixed(e.at[2]))
+            s.players[pi].focus = at
+            s.players[pi].entity = e.id
+            return at
+        }
+    }
+    s.players[pi].focus
+}
+
+priv fn filter_interest(qv: QView, player: u32, focus: math.Vec3, reach: f32) -> QView {
+    let out: Vec<QEntity> = []
+    let lim = reach * reach
+    for e in qv.entities {
+        let owned = e.owner is .Some(o) && o == player
+        let at = math.Vec3.new(unfixed(e.at[0]), unfixed(e.at[1]), unfixed(e.at[2]))
+        if owned || at.distance_sq(focus) <= lim { out.push(e.clone()) }
+    }
+    QView { entities: out, values: qv.values.clone(), values_text: qv.values_text.clone() }
+}

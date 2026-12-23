@@ -1,0 +1,288 @@
+/// Quantisation and delta snapshots. Places and speeds are fixed point in 1/256 metre or metre a
+/// second (error at most 0.0034 overall, 1/512 on each axis), inputs are fixed point in 1/256 (error at most 0.0034 overall, 1/512 on each axis), and turns
+/// are quaternions in the smallest-three form at ten bits a component (error at most 0.004 rad).
+/// Game data travels as `std.json.Value` trees through `artery.store`'s compact binary form.
+namespace artery.net
+
+pub const PLACE_QUANTUM: f32 = 1.0 / 256.0
+pub const PLACE_ERROR: f32 = 0.0034
+pub const SPEED_QUANTUM: f32 = 1.0 / 256.0
+pub const SPEED_ERROR: f32 = 0.0034
+pub const MOVE_QUANTUM: f32 = 1.0 / 256.0
+pub const MOVE_ERROR: f32 = 0.0028
+pub const TURN_ERROR: f32 = 0.004
+
+priv const Q_HALF: f32 = 0.70710677
+priv const Q_SPAN: f32 = 1.41421354
+priv const MOST_ENTITIES: u64 = 4096
+
+const FLAG_OWNER: u8 = 1
+const FLAG_PLACE: u8 = 2
+const FLAG_TURN: u8 = 4
+const FLAG_SPEED: u8 = 8
+const FLAG_VALUE: u8 = 16
+const FLAG_VALUES: u8 = 1
+
+priv fn fixed(v: f32) -> i32 { (v * 256.0).round().to_i32() }
+priv fn unfixed(v: i32) -> f32 { v.to_f32() / 256.0 }
+
+pub fn PlayerInput.quantise(mut i: PlayerInput) -> PlayerInput {
+    i.way = math.Vec2.new(
+        (i.way.x.max(-1.0).min(1.0) * 256.0).round() / 256.0,
+        (i.way.y.max(-1.0).min(1.0) * 256.0).round() / 256.0,
+    )
+    i
+}
+
+fn write_move(mut out: Vec<u8>, v: math.Vec2) {
+    put_i16le(mut out, (v.x.max(-1.0).min(1.0) * 256.0).round().to_i16())
+    put_i16le(mut out, (v.y.max(-1.0).min(1.0) * 256.0).round().to_i16())
+}
+
+fn read_move(bytes: [u8], mut c: Cursor) -> math.Vec2 fails { Fault } {
+    let x = rd_i16le(bytes, mut c)?.to_f32() / 256.0
+    let y = rd_i16le(bytes, mut c)?.to_f32() / 256.0
+    math.Vec2.new(x, y)
+}
+
+pub fn quantise_turn(q: math.Quat) -> u32 {
+    let n = q.try_normalize() ?? math.Quat.IDENTITY
+    let c = [n.x, n.y, n.z, n.w]
+    let big: u32 = 0
+    let best: f32 = c[0].abs()
+    for k in 1..4u32 {
+        if c[k.to_u64()].abs() > best { best = c[k.to_u64()].abs(); big = k }
+    }
+    let sign: f32 = if c[big.to_u64()] < 0.0 { -1.0 } else { 1.0 }
+    let raw: u32 = big & 3
+    let shift: u32 = 2
+    for k in 0..4u32 {
+        if k == big { continue }
+        let t = ((c[k.to_u64()] * sign + Q_HALF) / Q_SPAN).max(0.0).min(1.0)
+        raw = raw | (std.num.min((t * 1023.0).round().to_u32(), 1023u32) << shift)
+        shift += 10
+    }
+    raw
+}
+
+pub fn dequantise_turn(raw: u32) -> math.Quat {
+    let big = raw & 3
+    let parts = [0.0f32, 0.0, 0.0, 0.0]
+    let shift: u32 = 2
+    let sum: f32 = 0.0
+    for k in 0..4u32 {
+        if k == big { continue }
+        let v = (raw >> shift & 1023).to_f32() / 1023.0 * Q_SPAN - Q_HALF
+        parts[k.to_u64()] = v
+        sum += v * v
+        shift += 10
+    }
+    parts[big.to_u64()] = (1.0 - sum).max(0.0).sqrt()
+    let q = math.Quat { x: parts[0], y: parts[1], z: parts[2], w: parts[3] }
+    q.try_normalize() ?? math.Quat.IDENTITY
+}
+
+struct QEntity {
+    id: u32
+    owner: Option<u32>
+    at: [i32; 3]
+    turn: u32
+    speed: [i32; 3]
+    value: std.json.Value
+    value_text: str
+}
+
+struct QView {
+    entities: Vec<QEntity>
+    values: std.json.Value
+    values_text: str
+}
+
+priv fn value_text(v: std.json.Value) -> str { artery.store.compact(v) }
+
+priv fn quant_entity(e: EntityState) -> QEntity {
+    QEntity {
+        id: e.id, owner: e.owner,
+        at: [fixed(e.at.x), fixed(e.at.y), fixed(e.at.z)],
+        turn: quantise_turn(e.turn),
+        speed: [fixed(e.speed.x), fixed(e.speed.y), fixed(e.speed.z)],
+        value: e.value.clone(), value_text: value_text(e.value)
+    }
+}
+
+priv fn dequant_entity(q: QEntity) -> EntityState {
+    EntityState {
+        id: q.id, owner: q.owner,
+        at: math.Vec3.new(unfixed(q.at[0]), unfixed(q.at[1]), unfixed(q.at[2])),
+        turn: dequantise_turn(q.turn),
+        speed: math.Vec3.new(unfixed(q.speed[0]), unfixed(q.speed[1]), unfixed(q.speed[2])),
+        value: q.value.clone()
+    }
+}
+
+priv fn quantise(view: WorldView) -> QView {
+    let out: Vec<QEntity> = []
+    for e in view.entities { out.push(quant_entity(e)) }
+    QView { entities: out, values: view.values.clone(), values_text: value_text(view.values) }
+}
+
+priv fn find_q(v: QView, id: u32) -> Option<u64> {
+    for i in 0..v.entities.len() { if v.entities[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn same_quant(a: QEntity, b: QEntity) -> bool {
+    if a.id != b.id || a.turn != b.turn || a.value_text != b.value_text || a.owner != b.owner { return false }
+    for k in 0..3u64 { if a.at[k] != b.at[k] || a.speed[k] != b.speed[k] { return false } }
+    true
+}
+
+priv fn entity_flags(q: QEntity, base: Option<QEntity>) -> u8 {
+    if base is .None {
+        let f: u8 = FLAG_PLACE | FLAG_TURN | FLAG_SPEED
+        if q.owner is .Some(_) { f = f | FLAG_OWNER }
+        if !(q.value is .Null) { f = f | FLAG_VALUE }
+        return f
+    }
+    let b = base ?? q
+    let f: u8 = 0
+    if q.owner != b.owner && q.owner is .Some(_) { f = f | FLAG_OWNER }
+    for k in 0..3u64 { if q.at[k] != b.at[k] { f = f | FLAG_PLACE; break } }
+    if q.turn != b.turn { f = f | FLAG_TURN }
+    for k in 0..3u64 { if q.speed[k] != b.speed[k] { f = f | FLAG_SPEED; break } }
+    if q.value_text != b.value_text { f = f | FLAG_VALUE }
+    f
+}
+
+priv fn encode_entity(mut out: Vec<u8>, e: QEntity, flags: u8) {
+    put_varint(mut out, e.id.to_u64())
+    out.push(flags)
+    if flags & FLAG_OWNER != 0 { put_varint(mut out, (e.owner ?? 0u32).to_u64()) }
+    if flags & FLAG_PLACE != 0 { for k in 0..3u64 { put_i32le(mut out, e.at[k]) } }
+    if flags & FLAG_TURN != 0 { put_u32le(mut out, e.turn) }
+    if flags & FLAG_SPEED != 0 { for k in 0..3u64 { put_i32le(mut out, e.speed[k]) } }
+    if flags & FLAG_VALUE != 0 {
+        let blob = artery.store.encode(e.value)
+        put_bytes_bytes(mut out, blob.view_of())
+    }
+}
+
+/// Encodes a delta body from `base` to `target`, limited to `budget` bytes, and returns the body
+/// with the view the client will hold after applying it.
+fn encode_delta(base: QView, target: QView, focus: math.Vec3, priority: Option<u32>, budget: u64) -> (Vec<u8>, QView) {
+    let out: Vec<u8> = [0u8]
+    let sent = QView { entities: base.entities.clone(), values: base.values.clone(), values_text: base.values_text.clone() }
+    let used: u64 = 1
+    if target.values_text != base.values_text {
+        let blob = artery.store.encode(target.values)
+        let cost = blob.len() + 2u64
+        if used + cost <= budget {
+            out[0] = FLAG_VALUES
+            put_bytes_bytes(mut out, blob.view_of())
+            sent.values = target.values.clone()
+            sent.values_text = target.values_text.clone()
+            used += cost
+        }
+    }
+    let removes: Vec<u32> = []
+    for e in base.entities { if find_q(target, e.id) is .None { removes.push(e.id) } }
+    removes.sort()
+    let chosen_removes: Vec<u32> = []
+    out.push(0)
+    let remove_at = out.len() - 1
+    used += 1
+    for id in removes {
+        if chosen_removes.len() >= 255u64 { break }
+        let one: Vec<u8> = []
+        put_varint(mut one, id.to_u64())
+        if used + one.len() <= budget {
+            for b in one { out.push(b) }
+            used += one.len()
+            chosen_removes.push(id)
+        }
+    }
+    out[remove_at] = chosen_removes.len().to_u8()
+
+    let placed: Vec<(u64, u32, u8)> = []
+    for i in 0..target.entities.len() {
+        let q = target.entities[i]
+        let found = find_q(base, q.id)
+        if found is .Some(fi) && same_quant(q, base.entities[fi]) { continue }
+        let flags = entity_flags(q, if found is .Some(fi) { Option.Some(base.entities[fi].clone()) } else { Option.None })
+        let dx = unfixed(q.at[0]) - focus.x
+        let dz = unfixed(q.at[2]) - focus.z
+        let owned: u64 = if priority is .Some(p) && q.owner is .Some(o) && p == o { 0 } else { 1 }
+        let far = ((dx * dx + dz * dz).sqrt() * 4096.0).min(65535.0).to_u64()
+        placed.push((owned << 56 | far << 24 | q.id.to_u64(), i.to_u32(), flags))
+    }
+    placed.sort_by_key { p => p.0 }
+    let chosen: Vec<u32> = []
+    out.push(0)
+    let change_at = out.len() - 1
+    used += 1
+    for p in placed {
+        if chosen.len() >= 255u64 { break }
+        let q = target.entities[p.1.to_u64()]
+        let one: Vec<u8> = []
+        encode_entity(mut one, q, p.2)
+        if used + one.len() <= budget {
+            for b in one { out.push(b) }
+            used += one.len()
+            chosen.push(p.1)
+        }
+    }
+    out[change_at] = chosen.len().to_u8()
+    sent.entities.retain { e => !chosen_removes.contains(e.id) }
+    for ci in chosen {
+        let q = target.entities[ci.to_u64()]
+        if find_q(sent, q.id) is .Some(si) { sent.entities[si] = q.clone() } else { sent.entities.push(q.clone()) }
+    }
+    (out, sent)
+}
+
+/// Applies a delta body to the world view a client confirmed. Refuses truncated, oversized or
+/// malformed data with a reason.
+fn apply_delta(base: WorldView, body: [u8]) -> WorldView fails { Fault } {
+    let c = Cursor.new()
+    let flags = rd_u8(body, mut c)?
+    if flags & ~FLAG_VALUES != 0 { fail Fault.BadTag }
+    let out = WorldView { entities: base.entities.clone(), values: base.values.clone() }
+    if flags & FLAG_VALUES != 0 {
+        let blob = rd_bytes(body, mut c, MOST_BLOB)?
+        out.values = try { artery.store.decode(blob.view_of())? } catch { _ => fail Fault.BadValue }
+    }
+    let rcount = rd_u8(body, mut c)?
+    if rcount.to_u64() > body.len - c.at { fail Fault.Short }
+    for _ in 0..rcount {
+        let id = rd_u32(body, mut c)?
+        out.entities.retain { e => e.id != id }
+    }
+    let ccount = rd_u8(body, mut c)?
+    if ccount.to_u64() > body.len - c.at { fail Fault.Short }
+    for _ in 0..ccount {
+        let id = rd_u32(body, mut c)?
+        if id >= MOST_ENTITIES.to_u32() { fail Fault.BadValue }
+        let f = rd_u8(body, mut c)?
+        if f & ~(FLAG_OWNER | FLAG_PLACE | FLAG_TURN | FLAG_SPEED | FLAG_VALUE) != 0 { fail Fault.BadTag }
+        if out.entities.len() >= MOST_ENTITIES { fail Fault.TooMany }
+        let e = EntityState { id: id }
+        let existing: Option<u64> = .None
+        for k in 0..out.entities.len() { if out.entities[k].id == id { existing = .Some(k); break } }
+        if existing is .Some(k) { e = out.entities[k].clone() }
+        if f & FLAG_OWNER != 0 { e.owner = .Some(rd_u32(body, mut c)?) }
+        if f & FLAG_PLACE != 0 {
+            e.at = math.Vec3.new(unfixed(rd_i32le(body, mut c)?), unfixed(rd_i32le(body, mut c)?), unfixed(rd_i32le(body, mut c)?))
+        }
+        if f & FLAG_TURN != 0 { e.turn = dequantise_turn(rd_u32le(body, mut c)?) }
+        if f & FLAG_SPEED != 0 {
+            e.speed = math.Vec3.new(unfixed(rd_i32le(body, mut c)?), unfixed(rd_i32le(body, mut c)?), unfixed(rd_i32le(body, mut c)?))
+        }
+        if f & FLAG_VALUE != 0 {
+            let blob = rd_bytes(body, mut c, MOST_BLOB)?
+            e.value = try { artery.store.decode(blob.view_of())? } catch { _ => fail Fault.BadValue }
+        }
+        if existing is .Some(k) { out.entities[k] = e } else { out.entities.push(e) }
+    }
+    done(body, c)?
+    out
+}

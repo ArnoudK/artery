@@ -1,0 +1,101 @@
+/// What one snapshot delta and a server's tick cost.
+namespace artery.net
+
+@derive(Copy) struct BenchBody { id: u32, owner: u32, at: math.Vec3, speed: math.Vec3 }
+
+struct BenchWorld { bodies: Vec<BenchBody>, next_id: u32, tick: u64 }
+
+fn bench_world() -> BenchWorld { BenchWorld { bodies: [], next_id: 1, tick: 0 } }
+
+impl Sim for BenchWorld {
+    fn join(mut w: Self, player: u32) -> u32 {
+        let id = w.next_id
+        w.next_id += 1
+        let col = (player % 20u32).to_f32() * 1.5
+        let row = (player / 20u32).to_f32() * 1.5
+        w.bodies.push(BenchBody {
+            id: id, owner: player, at: math.Vec3.new(col - 15.0, 0.0, row - 7.0),
+            speed: math.Vec3.new(1.0, 0.0, (player % 3u32).to_f32() * 0.5 - 0.5)
+        })
+        id
+    }
+    fn leave(mut w: Self, player: u32) {
+        let kept: Vec<BenchBody> = []
+        for b in w.bodies { if b.owner != player { kept.push(b) } }
+        w.bodies = move kept
+    }
+    fn step(mut w: Self, inputs: Inputs, dt: f32) {
+        let _ = inputs
+        w.tick += 1
+        for b in mut w.bodies { b.at = b.at.add(b.speed.scale(dt)) }
+    }
+    fn view(w: Self) -> WorldView {
+        let out: Vec<EntityState> = []
+        for b in w.bodies {
+            out.push(EntityState {
+                id: b.id, owner: .Some(b.owner), at: b.at,
+                turn: math.Quat.from_rotation_y(b.at.x * 0.1), speed: b.speed, value: .Null
+            })
+        }
+        WorldView { entities: move out, values: .Null }
+    }
+    fn restore(view: WorldView) -> Self {
+        let bodies: Vec<BenchBody> = []
+        let next: u32 = 1
+        for e in view.entities {
+            if e.id >= next { next = e.id + 1 }
+            bodies.push(BenchBody { id: e.id, owner: e.owner ?? 1u32, at: e.at, speed: e.speed })
+        }
+        BenchWorld { bodies: move bodies, next_id: next, tick: 0 }
+    }
+}
+
+/// Encoding and applying one 40-entity delta within a 1200-byte budget.
+pub fn bench_delta(mut b: std.perf.Bencher) -> u64 {
+    let w = bench_world()
+    for i in 1..=40u32 { let _ = Sim.join<BenchWorld>(mut w, i); }
+    let base = quantise(Sim.view<BenchWorld>(w))
+    let n: u64 = 0
+    while b.step() {
+        let moved = bench_world()
+        for i in 1..=40u32 { let _ = Sim.join<BenchWorld>(mut moved, i); }
+        let inputs = Inputs.new()
+        for i in 1..=40u32 { inputs.put(i, PlayerInput { tick: 1, way: math.Vec2.new(1.0, 0.25), actions: 0 }) }
+        Sim.step<BenchWorld>(mut moved, inputs, 1.0 / 60.0)
+        let target = quantise(Sim.view<BenchWorld>(moved))
+        let (body, _sent) = encode_delta(base, target, math.Vec3.ZERO, .Some(1), 1200)
+        let decoded = apply_delta(WorldView { entities: [], values: .Null }, body.view_of()) catch { Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => WorldView { entities: [], values: .Null } }
+        n += body.len() + decoded.entities.len()
+    }
+    n
+}
+
+fn bench_server(mut b: std.perf.Bencher, players: u32) -> u64 {
+    let cfg = ServerConfig { max_players: players, budget: 900, outbox_bytes: 1_000_000_000 }
+    let s = Server.new<BenchWorld>(bench_world(), cfg, 0)
+    for i in 0..players {
+        let conn = i + 1u32
+        Server.open(mut s, conn, 0)
+        let hello = encode(.Hello { version: PROTOCOL_VERSION, name: "bench", resume: 0 })
+        Server.data(mut s, conn, hello.view_of(), 0)
+    }
+    let _ = Server.take_out(mut s)
+    let tick_ns = 1_000_000_000u64 / 60u64
+    let n: u64 = 0
+    while b.step() {
+        let before = s.tick
+        // One tick and the snapshots it makes, for every client.
+        let now = s.tick * tick_ns + tick_ns
+        Server.advance(mut s, now)
+        for o in Server.take_out(mut s) { n += o.bytes.len() }
+        if s.tick == before { Server.advance(mut s, now + tick_ns) }
+    }
+    n
+}
+
+/// A server step with 10 clients in a 10-body world, drained every tick.
+pub fn bench_server_10(mut b: std.perf.Bencher) -> u64 { bench_server(mut b, 10) }
+/// A server step with 50 clients in a 50-body world, drained every tick.
+pub fn bench_server_50(mut b: std.perf.Bencher) -> u64 { bench_server(mut b, 50) }
+/// A server step with 200 clients in a 200-body world, drained every tick.
+pub fn bench_server_200(mut b: std.perf.Bencher) -> u64 { bench_server(mut b, 200) }

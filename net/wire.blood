@@ -1,0 +1,169 @@
+/// Bounds-checked binary reading and writing for network packets. Nothing here allocates for a
+/// length it has not first seen fit in the bytes that are left.
+namespace artery.net
+
+/// Why bytes could not be read as what they claimed to be.
+@derive(Copy, Eq) pub enum Fault {
+    Short
+    BadVarint
+    TooMany
+    BadText
+    BadTag
+    BadValue
+    TooLarge
+}
+
+const MOST_BLOB: u64 = 65536
+const MOST_TEXT: u64 = 1024
+
+@derive(Copy) pub struct Cursor { pub at: u64 }
+
+pub fn Cursor.new() -> Cursor { Cursor { at: 0 } }
+
+fn need(bytes: [u8], c: Cursor, n: u64) -> () fails { Fault } {
+    if c.at > bytes.len || n > bytes.len - c.at { fail Fault.Short }
+}
+
+pub fn rd_u8(bytes: [u8], mut c: Cursor) -> u8 fails { Fault } {
+    need(bytes, c, 1)?
+    let b = bytes[c.at]
+    c.at += 1
+    b
+}
+
+pub fn rd_bool(bytes: [u8], mut c: Cursor) -> bool fails { Fault } {
+    match rd_u8(bytes, mut c)? {
+        0 => false
+        1 => true
+        _ => fail Fault.BadTag,
+    }
+}
+
+/// An unsigned number in seven-bit groups, least significant first, at most ten bytes.
+pub fn rd_varint(bytes: [u8], mut c: Cursor) -> u64 fails { Fault } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    for i in 0..10u32 {
+        let b = rd_u8(bytes, mut c)?
+        if shift == 63 && b > 1 { fail Fault.BadVarint }
+        n = n | ((b & 127).to_u64() << shift)
+        if b < 128 { return n }
+        shift += 7
+    }
+    fail Fault.BadVarint
+}
+
+pub fn rd_u32(bytes: [u8], mut c: Cursor) -> u32 fails { Fault } {
+    let n = rd_varint(bytes, mut c)?
+    if n > std.u32.MAX.to_u64() { fail Fault.BadValue }
+    n.to_u32()
+}
+
+pub fn rd_u64(bytes: [u8], mut c: Cursor) -> u64 fails { Fault } { rd_varint(bytes, mut c)? }
+
+/// An unsigned number in eight fixed bytes, little endian.
+pub fn rd_fixed_u64(bytes: [u8], mut c: Cursor) -> u64 fails { Fault } {
+    need(bytes, c, 8)?
+    let at = c.at
+    c.at += 8
+    let n: u64 = 0
+    for i in 0..8u64 { n = n | (bytes[at + i].to_u64() << (i * 8)) }
+    n
+}
+
+/// A signed number in eight fixed bytes, little endian.
+pub fn rd_fixed_i64(bytes: [u8], mut c: Cursor) -> i64 fails { Fault } {
+    let n = rd_fixed_u64(bytes, mut c)?
+    n.to_i64()
+}
+
+pub fn rd_u16le(bytes: [u8], mut c: Cursor) -> u16 fails { Fault } {
+    need(bytes, c, 2)?
+    let at = c.at
+    c.at += 2
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+pub fn rd_i16le(bytes: [u8], mut c: Cursor) -> i16 fails { Fault } {
+    rd_u16le(bytes, mut c)?.to_i16()
+}
+
+pub fn rd_u32le(bytes: [u8], mut c: Cursor) -> u32 fails { Fault } {
+    need(bytes, c, 4)?
+    let at = c.at
+    c.at += 4
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+pub fn rd_i32le(bytes: [u8], mut c: Cursor) -> i32 fails { Fault } {
+    rd_u32le(bytes, mut c)?.to_i32()
+}
+
+/// Bytes with their length in front, at most `most`.
+pub fn rd_bytes(bytes: [u8], mut c: Cursor, most: u64) -> Vec<u8> fails { Fault } {
+    let n = rd_varint(bytes, mut c)?
+    if n > most { fail Fault.TooLarge }
+    need(bytes, c, n)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push(bytes[c.at + i]) }
+    c.at += n
+    out
+}
+
+/// UTF-8 text with its byte length in front. Bad UTF-8 is a reason, never a replacement.
+pub fn rd_text(bytes: [u8], mut c: Cursor, most: u64) -> str fails { Fault } {
+    let n = rd_varint(bytes, mut c)?
+    if n > most || n > MOST_TEXT { fail Fault.TooLarge }
+    need(bytes, c, n)?
+    let start = c.at
+    c.at += n
+    let s = try { std.text.from_utf8_slice(bytes[start..c.at])? } catch { std.Malformed { .. } => fail Fault.BadText }
+    s.clone()
+}
+
+pub fn done(bytes: [u8], c: Cursor) -> () fails { Fault } {
+    if c.at != bytes.len { fail Fault.BadValue }
+}
+
+pub fn put_varint(mut out: Vec<u8>, n: u64) {
+    let x = n
+    loop {
+        let b = (x & 127).to_u8()
+        let rest = x >> 7
+        if rest == 0 { out.push(b); break }
+        out.push(b | 128)
+        x = rest
+    }
+}
+
+pub fn put_fixed_u64(mut out: Vec<u8>, n: u64) {
+    for i in 0..8u64 { out.push(((n >> (i * 8)) & 255).to_u8()) }
+}
+
+pub fn put_fixed_i64(mut out: Vec<u8>, n: i64) { put_fixed_u64(mut out, n.to_u64()) }
+
+pub fn put_u16le(mut out: Vec<u8>, n: u16) {
+    out.push((n & 255).to_u8())
+    out.push((n >> 8).to_u8())
+}
+
+pub fn put_i16le(mut out: Vec<u8>, n: i16) { put_u16le(mut out, n.to_u16()) }
+
+pub fn put_u32le(mut out: Vec<u8>, n: u32) {
+    out.push((n & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push((n >> 24).to_u8())
+}
+
+pub fn put_i32le(mut out: Vec<u8>, n: i32) { put_u32le(mut out, n.to_u32()) }
+
+pub fn put_bytes_bytes(mut out: Vec<u8>, data: [u8]) {
+    put_varint(mut out, data.len)
+    for b in data { out.push(b) }
+}
+
+pub fn put_text(mut out: Vec<u8>, s: str) {
+    put_varint(mut out, s.len)
+    for i in 0..s.len { out.push(s.byte(i)) }
+}

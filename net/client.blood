@@ -1,0 +1,460 @@
+/// The player's side of a game, pure and without a socket: it says which packets to send and when
+/// to open or close a line, takes packets and the time, predicts its own thing at once, replays
+/// what the server has not answered, and draws others between two snapshots a little in the past.
+/// Clocks are compared by timing round trips and the best recent one wins.
+namespace artery.net
+
+@derive(Copy, Eq) pub enum Phase { Connecting, Handshaking, Playing, Reconnecting, Refused, Closed }
+
+pub struct ClientConfig {
+    pub version: u32 = PROTOCOL_VERSION
+    pub name: str = "player"
+    /// How many snapshot intervals the rest of the world trails behind the clock estimate.
+    pub interp_snapshots: f32 = 2.0
+    /// Seconds over which a correction to the predicted figure fades away.
+    pub smooth_seconds: f32 = 0.10
+    /// Most input ticks a prediction may run ahead of the server clock.
+    pub max_lead: u32 = 24
+    pub max_packet: u64 = 16_384
+    pub ping_ns: u64 = 250_000_000
+    pub resend_ns: u64 = 50_000_000
+    pub reconnect_ns: u64 = 250_000_000
+}
+
+struct Snap { seq: u64, tick: u64, server_ns: u64, view: WorldView }
+
+pub struct Client<W: Sim> {
+    priv config: ClientConfig
+    priv phase: Phase
+    priv why: Option<Refusal>
+    priv player: u32
+    priv own_entity: u32
+    priv token: u64
+    priv connected: bool
+    priv want_open: bool
+    priv want_close: bool
+    priv outgoing: Vec<Vec<u8>>
+    priv reconnect_at_ns: u64
+    priv opened_ns: u64
+    priv last_advance_ns: u64
+    priv tick_ns: u64
+    priv snapshot_ticks: u32
+    priv server_tick: u64
+    priv last_seq: u64
+    priv snaps: Vec<Snap>
+    priv pending_confirm: Option<u64>
+    priv last_resync_ns: u64
+    priv local: Vec<W>
+    priv pred_tick: u64
+    priv last_auth_tick: u64
+    priv pending_inputs: Vec<(u64, PlayerInput)>
+    priv held: PlayerInput
+    priv next_input_resend_ns: u64
+    priv smooth_at: math.Vec3
+    priv smooth_turn: math.Quat
+    priv offset_ns: i64
+    priv rtt_ns: u64
+    priv best_rtt_ns: u64
+    priv clock_at_ns: u64
+    priv has_clock: bool
+    priv ping_id: u32
+    priv next_ping_ns: u64
+    priv server_ns_latest: u64
+    priv base_tick: u64
+    priv base_server_ns: i64
+    priv correction: f32
+    priv server_move: math.Vec2
+    priv hello_sent_ns: u64
+    priv opening: bool
+}
+
+// Methods of `Client` are free functions so the type stays plain data.
+
+pub fn Client.new<W: Sim>(move config: ClientConfig) -> Client<W> {
+    assert config.max_lead > 0 && config.max_packet >= 64
+    Client {
+        config: config, phase: Phase.Connecting, why: .None, player: 0, own_entity: 0, token: 0,
+        connected: false, want_open: true, want_close: false, outgoing: [], reconnect_at_ns: 0,
+        opened_ns: 0, last_advance_ns: 0, tick_ns: 16_666_666, snapshot_ticks: 2, server_tick: 0,
+        last_seq: 0, snaps: [], pending_confirm: .None, last_resync_ns: 0, local: [], pred_tick: 0,
+        last_auth_tick: 0, pending_inputs: [], held: PlayerInput {}, next_input_resend_ns: 0,
+        smooth_at: math.Vec3.ZERO, smooth_turn: math.Quat.IDENTITY, offset_ns: 0, rtt_ns: 0,
+        best_rtt_ns: std.u64.MAX, clock_at_ns: 0, has_clock: false, ping_id: 1, next_ping_ns: 0, server_ns_latest: 0, correction: 0.0, base_tick: 0, base_server_ns: 0, server_move: math.Vec2.ZERO, hello_sent_ns: 0, opening: false
+    }
+}
+
+pub fn Client.phase<W: Sim>(c: Client<W>) -> Phase { c.phase }
+pub fn Client.why<W: Sim>(c: Client<W>) -> Option<Refusal> { c.why }
+pub fn Client.player<W: Sim>(c: Client<W>) -> u32 { c.player }
+pub fn Client.own_entity<W: Sim>(c: Client<W>) -> u32 { c.own_entity }
+pub fn Client.token<W: Sim>(c: Client<W>) -> u64 { c.token }
+pub fn Client.rtt_ns<W: Sim>(c: Client<W>) -> u64 { c.rtt_ns }
+pub fn Client.offset_ns<W: Sim>(c: Client<W>) -> i64 { c.offset_ns }
+pub fn Client.server_tick<W: Sim>(c: Client<W>) -> u64 { c.server_tick }
+/// The size in metres of the last correction applied to the predicted figure.
+pub fn Client.correction<W: Sim>(c: Client<W>) -> f32 { c.correction }
+
+/// Whether the host should ask for a new transport connection now. Taking the wish clears it.
+pub fn Client.wants_connect<W: Sim>(mut c: Client<W>) -> bool {
+    if c.want_open { c.want_open = false; c.opening = true; true } else { false }
+}
+
+pub fn Client.wants_close<W: Sim>(mut c: Client<W>) -> bool {
+    if c.want_close { c.want_close = false; true } else { false }
+}
+
+pub fn Client.take_out<W: Sim>(mut c: Client<W>) -> Vec<Vec<u8>> { std.mem.take(mut c.outgoing) }
+
+/// The transport connected; it is time to say hello.
+pub fn Client.opened<W: Sim>(mut c: Client<W>, now_ns: u64) {
+    if c.phase is Phase.Refused | Phase.Closed { return }
+    c.connected = true
+    c.opening = false
+    c.phase = Phase.Handshaking
+    c.opened_ns = now_ns
+    c.last_advance_ns = now_ns
+    c.hello_sent_ns = now_ns
+    c.outgoing.clear()
+    let hello = encode(.Hello { version: c.config.version, name: c.config.name.clone(), resume: c.token })
+    c.outgoing.push(hello)
+}
+
+/// The transport went away.
+pub fn Client.closed<W: Sim>(mut c: Client<W>, now_ns: u64) {
+    c.connected = false
+    c.opening = false
+    c.outgoing.clear()
+    c.local.clear()
+    c.pending_inputs.clear()
+    c.snaps.clear()
+    c.pending_confirm = .None
+    if c.phase is Phase.Refused | Phase.Closed { return }
+    c.phase = Phase.Reconnecting
+    c.want_open = false
+    c.reconnect_at_ns = now_ns + c.config.reconnect_ns
+}
+
+/// A packet came from the server.
+pub fn Client.receive<W: Sim>(mut c: Client<W>, bytes: [u8], now_ns: u64) {
+    if !c.connected { return }
+    let msg = try { decode(bytes, c.config.max_packet)? } catch {
+        Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => {
+            c.phase = Phase.Refused
+            c.why = .Some(Refusal.BadPacket)
+            c.want_close = true
+            c.outgoing.clear()
+            return
+        }
+    }
+    if c.phase is Phase.Handshaking {
+        match msg {
+            .Welcome { player, entity, token, resumed, tick_hz, snapshot_ticks, tick, server_ns } => {
+                if tick_hz == 0u32 || snapshot_ticks == 0u32 { c.phase = Phase.Refused; c.why = .Some(Refusal.BadPacket); c.want_close = true; return }
+                c.player = player
+                c.own_entity = entity
+                c.token = token
+                c.tick_ns = 1_000_000_000u64 / tick_hz.to_u64()
+                c.snapshot_ticks = snapshot_ticks
+                c.server_tick = tick
+                c.pred_tick = tick
+                c.last_auth_tick = tick
+                c.opened_ns = now_ns
+                c.last_advance_ns = now_ns
+                // The Welcome answers our Hello, so its round trip measures both the clock
+                // offset and how far ahead inputs must be sent from the very first tick.
+                let handshake_rtt = if now_ns >= c.hello_sent_ns { now_ns - c.hello_sent_ns } else { 0u64 }
+                c.offset_ns = server_ns.to_i64() + (handshake_rtt / 2u64).to_i64() - now_ns.to_i64()
+                c.has_clock = true
+                c.rtt_ns = handshake_rtt
+                c.best_rtt_ns = handshake_rtt
+                c.clock_at_ns = now_ns
+                c.server_ns_latest = server_ns
+                c.base_tick = tick
+                c.base_server_ns = server_ns.to_i64()
+                c.next_ping_ns = now_ns
+                c.ping_id = 1
+                c.last_seq = 0
+                c.snaps.clear()
+                c.local.clear()
+                c.pending_inputs.clear()
+                c.pending_confirm = .None
+                c.smooth_at = math.Vec3.ZERO
+                c.smooth_turn = math.Quat.IDENTITY
+                c.phase = Phase.Playing
+                let _ = resumed
+            }
+            .Refused { why } => { c.phase = Phase.Refused; c.why = .Some(why); c.want_close = true; c.outgoing.clear() }
+            _ => {}
+        }
+        return
+    }
+    if !(c.phase is Phase.Playing) { return }
+    match msg {
+        .Update { seq, base_seq, tick, server_ns, body } => c.update(seq, base_seq, tick, server_ns, body, now_ns),
+        .Pong { id, sent_ns, server_ns } => c.clock_sample(id, sent_ns, server_ns, now_ns),
+        .Refused { why } => { c.phase = Phase.Refused; c.why = .Some(why); c.want_close = true; c.outgoing.clear() }
+        .Bye => { c.phase = Phase.Refused; c.why = .Some(Refusal.Shutdown); c.want_close = true; c.outgoing.clear() }
+        _ => {}
+    }
+}
+
+priv fn Client.update<W: Sim>(mut c: Client<W>, seq: u64, base_seq: u64, tick: u64, server_ns: u64, body: Vec<u8>, now_ns: u64) {
+    if seq <= c.last_seq { return }
+    let base: Option<WorldView> = if base_seq == 0u64 {
+        .Some(WorldView { entities: [], values: .Null })
+    } else {
+        let found: Option<WorldView> = .None
+        for s in c.snaps { if s.seq == base_seq { found = .Some(s.view.clone()) } }
+        found
+    }
+    let .Some(base_view) = base else { c.resync(now_ns); return }
+    let view = try { apply_delta(base_view, body)? } catch { Fault.Short | Fault.BadVarint | Fault.TooMany | Fault.BadText | Fault.BadTag | Fault.BadValue | Fault.TooLarge => { c.resync(now_ns); return } }
+    c.last_seq = seq
+    let latest_seq = c.snaps.len()
+
+    // Keep the snapshot for interpolation and for tailoring later deltas to it.
+    c.snaps.push(Snap { seq: seq, tick: tick, server_ns: server_ns, view: view.clone() })
+    c.snaps.sort_by_key { s => s.server_ns }
+    while c.snaps.len() > 32u64 { drop_first(mut c.snaps) }
+    let _ = latest_seq
+
+    let confirm = encode(.Confirm { seq: seq })
+    c.outgoing.push(confirm)
+    if tick > c.server_tick { c.server_tick = tick }
+    if server_ns > c.server_ns_latest { c.server_ns_latest = server_ns }
+
+    // Prediction: restore the authoritative world at `tick` and replay the inputs the server
+    // has not yet applied. The difference from what was on screen fades out smoothly.
+    // The server uses the last move with no action for any tick a client left empty.
+    let base_move = c.server_move
+    for pp in c.pending_inputs { if pp.0 <= tick { base_move = pp.1.way } }
+    c.server_move = base_move
+    c.pending_inputs.retain { x => x.0 > tick }
+    let dt_step = 1.0f32 / (1_000_000_000u64 / c.tick_ns).to_f32()
+    if c.local.is_empty() {
+        let was_tick = c.pred_tick
+        c.local.push(Sim.restore<W>(view))
+        c.pred_tick = if was_tick > tick { was_tick } else { tick }
+        c.last_auth_tick = tick
+        let .Some(w) = c.take_local() else { return }
+        replay_ticks(mut w, c.player, tick, c.pred_tick, c.pending_inputs, base_move, dt_step)
+        c.local.push(move w)
+        c.smooth_at = math.Vec3.ZERO
+        c.smooth_turn = math.Quat.IDENTITY
+        c.correction = 0.0
+    } else if tick > c.last_auth_tick {
+        let (old_own, old_found): (Option<EntityState>, bool) = c.own_state()
+        c.local.clear()
+        let w = Sim.restore<W>(view)
+        if c.pred_tick < tick { c.pred_tick = tick }
+        replay_ticks(mut w, c.player, tick, c.pred_tick, c.pending_inputs, base_move, dt_step)
+        c.local.push(move w)
+        c.last_auth_tick = tick
+        let (new_own, new_found) = c.own_state()
+        if old_found && new_found && old_own is .Some(a) && new_own is .Some(b) {
+            let d = a.at.sub(b.at)
+            c.smooth_at = if d.length() > 4.0 { math.Vec3.ZERO } else { d }
+            c.smooth_turn = a.turn.mul(b.turn.inverse())
+            c.correction = d.length()
+        }
+    }
+}
+
+priv fn replay_ticks<W: Sim>(mut w: W, player: u32, from_tick: u64, to_tick: u64, pending: Vec<(u64, PlayerInput)>, base_move: math.Vec2, dt: f32) {
+    if to_tick <= from_tick { return }
+    let last_way = base_move
+    for t in from_tick + 1u64..=to_tick {
+        let found: Option<PlayerInput> = .None
+        for pp in pending { if pp.0 == t { found = .Some(pp.1); break } }
+        if found is .Some(inp) {
+            last_way = inp.way
+            let ins = Inputs.new()
+            ins.put(player, inp)
+            Sim.step<W>(mut w, ins, dt)
+        } else {
+            let ins = Inputs.new()
+            ins.put(player, PlayerInput { tick: t, way: last_way, actions: 0 })
+            Sim.step<W>(mut w, ins, dt)
+        }
+    }
+}
+
+priv fn Client.take_local<W: Sim>(mut c: Client<W>) -> Option<W> {
+    try { .Some(c.local.pop()?) } catch { std.NotFound => .None }
+}
+
+priv fn Client.own_state<W: Sim>(c: Client<W>) -> (Option<EntityState>, bool) {
+    if c.local.is_empty() { return (.None, false) }
+    let w = c.local[0]
+    let v = Sim.view<W>(w)
+    for e in v.entities {
+        if e.id == c.own_entity || e.owner is .Some(o) && o == c.player { return (.Some(e.clone()), true) }
+    }
+    (.None, false)
+}
+
+priv fn Client.resync<W: Sim>(mut c: Client<W>, now_ns: u64) {
+    if now_ns >= c.last_resync_ns + 200_000_000u64 || c.last_resync_ns == 0u64 {
+        c.last_resync_ns = now_ns
+        c.outgoing.push(encode(.Resync))
+    }
+}
+
+priv fn Client.clock_sample<W: Sim>(mut c: Client<W>, id: u32, sent_ns: u64, server_ns: u64, now_ns: u64) {
+    let _ = id
+    if now_ns < sent_ns { return }
+    let rtt = now_ns - sent_ns
+    let fresh = now_ns > c.clock_at_ns + 2_000_000_000u64
+    if fresh { c.best_rtt_ns = std.u64.MAX }
+    if rtt <= c.best_rtt_ns || fresh || !c.has_clock {
+        let half = (rtt / 2u64).to_i64()
+        c.offset_ns = server_ns.to_i64() + half - now_ns.to_i64()
+        c.rtt_ns = rtt
+        c.best_rtt_ns = rtt
+        c.clock_at_ns = now_ns
+        c.has_clock = true
+    }
+}
+
+priv fn Client.lead_ticks<W: Sim>(c: Client<W>) -> u64 {
+    let want: u64 = if c.rtt_ns == 0u64 {
+        4u64
+    } else {
+        (c.rtt_ns / 2u64 + c.tick_ns - 1u64) / c.tick_ns + 2u64
+    }
+    std.num.max(1u64, std.num.min(want, c.config.max_lead.to_u64()))
+}
+
+priv fn Client.server_tick_estimate<W: Sim>(c: Client<W>, now_ns: u64) -> u64 {
+    let est_i: i64 = if c.has_clock { now_ns.to_i64() + c.offset_ns } else { c.base_server_ns + (now_ns - c.opened_ns).to_i64() }
+    if est_i <= c.base_server_ns { return c.base_tick }
+    c.base_tick + (est_i - c.base_server_ns).to_u64() / c.tick_ns
+}
+
+/// One frame of the client: schedules inputs ahead of the server clock, predicts, and resends
+/// unconfirmed inputs now and then. Call every frame with the local player's wishes.
+pub fn Client.advance<W: Sim>(mut c: Client<W>, now_ns: u64, input: PlayerInput) {
+    if c.phase is Phase.Reconnecting && !c.connected && !c.opening && now_ns >= c.reconnect_at_ns && !c.want_open {
+        c.want_open = true
+    }
+    if !(c.phase is Phase.Playing) { return }
+    let dt = if now_ns > c.last_advance_ns { now_ns - c.last_advance_ns } else { 0u64 }
+    let last = c.last_advance_ns
+    c.last_advance_ns = now_ns
+    let _ = last
+    let fresh = PlayerInput { tick: 0, way: input.way, actions: input.actions }
+c.held = fresh.quantise()
+
+    if now_ns >= c.next_ping_ns {
+        let ping = encode(.Ping { id: c.ping_id, sent_ns: now_ns })
+        c.outgoing.push(ping)
+        c.ping_id += 1
+        c.next_ping_ns = now_ns + c.config.ping_ns
+    }
+
+    let target = c.server_tick_estimate(now_ns) + c.lead_ticks()
+    let stepped: u32 = 0
+    let dt_step = 1.0f32 / (1_000_000_000u64 / c.tick_ns).to_f32()
+    // A measured clock can jump far from the first rough guess. Restart the input timeline
+    // instead of spending frames catching up with ticks the server has already passed.
+    if target > c.pred_tick + 8u64 {
+        c.pending_inputs.clear()
+        c.pred_tick = target - 1u64
+    }
+    while c.pred_tick < target && stepped < 4u32 {
+        let next = c.pred_tick + 1u64
+        let inp = PlayerInput { tick: next, way: c.held.way, actions: c.held.actions }
+        if c.pending_inputs.len() >= 96u64 { drop_first(mut c.pending_inputs) }
+        c.pending_inputs.push((next, inp))
+        if !c.local.is_empty() {
+            let .Some(w) = c.take_local() else { break }
+            let ins = Inputs.new()
+            ins.put(c.player, inp)
+            Sim.step<W>(mut w, ins, dt_step)
+            c.local.push(move w)
+        }
+        c.pred_tick = next
+        stepped += 1
+    }
+
+    if c.connected && (!c.pending_inputs.is_empty() && (stepped > 0u32 || now_ns >= c.next_input_resend_ns)) {
+        c.next_input_resend_ns = now_ns + c.config.resend_ns
+        let total = c.pending_inputs.len()
+        let count = std.num.min(total, MOST_INPUTS.to_u64())
+        let start = total - count
+        let first_tick = c.pending_inputs[start].0
+        let batch: Vec<(math.Vec2, u32)> = []
+        for i in start..total {
+            let inp = c.pending_inputs[i].1
+            batch.push((inp.way, inp.actions))
+        }
+        c.outgoing.push(encode(.Inputs { first_tick: first_tick, inputs: move batch }))
+    }
+
+    // The correction fades towards nothing in about `smooth_seconds`.
+    let secs = std.num.min(dt, 100_000_000u64).to_f32() / 1_000_000_000.0
+    let tau = c.config.smooth_seconds
+    let keep: f32 = if tau <= 0.0 { 0.0 } else { (1.0 - secs / tau).max(0.0) }
+    c.smooth_at = c.smooth_at.scale(keep)
+    c.smooth_turn = math.Quat.slerp(c.smooth_turn, math.Quat.IDENTITY, 1.0 - keep)
+}
+
+/// What to draw now: others between the two snapshots around `now` minus the interpolation
+/// delay, and the player's own figure from the local prediction with its fading correction.
+pub fn Client.scene<W: Sim>(c: Client<W>, now_ns: u64) -> WorldView {
+    if !(c.phase is Phase.Playing) || c.snaps.is_empty() { return WorldView { entities: [], values: .Null } }
+    let period = c.tick_ns * c.snapshot_ticks.to_u64()
+    let delay = (period.to_f32() * c.config.interp_snapshots).max(0.0).to_u64()
+    let est_i = if c.has_clock { now_ns.to_i64() + c.offset_ns } else { c.server_ns_latest.to_i64() }
+    let query_i = est_i - delay.to_i64()
+    let query = if query_i <= 0i64 { 0u64 } else { query_i.to_u64() }
+
+    let count = c.snaps.len()
+    let ai: u64 = 0
+    let bi: u64 = 0
+    if query <= c.snaps[0].server_ns {
+        ai = 0; bi = 0
+    } else if query >= c.snaps[count - 1].server_ns {
+        ai = count - 1; bi = count - 1
+    } else {
+        for i in 1..count {
+            if c.snaps[i].server_ns >= query {
+                ai = i - 1; bi = i; break
+            }
+        }
+    }
+    let a = c.snaps[ai]
+    let b = c.snaps[bi]
+    let frac: f32 = if b.server_ns > a.server_ns {
+        (query - a.server_ns).to_f32() / (b.server_ns - a.server_ns).to_f32()
+    } else { 0.0 }
+    let t = frac.max(0.0).min(1.0)
+    let out: Vec<EntityState> = []
+    for e in b.view.entities {
+        if e.owner is .Some(o) && o == c.player { continue }
+        if e.id == c.own_entity { continue }
+        let shown = e.clone()
+        if t > 0.0 && a.seq != b.seq {
+            for old in a.view.entities {
+                if old.id == e.id {
+                    shown.at = old.at.lerp(e.at, t)
+                    shown.turn = old.turn.slerp(e.turn, t)
+                    shown.speed = old.speed.lerp(e.speed, t)
+                    break
+                }
+            }
+        }
+        out.push(shown)
+    }
+    if !c.local.is_empty() {
+        let (own, found) = c.own_state()
+        if found && own is .Some(e) {
+            let mine = e
+            mine.at = mine.at.add(c.smooth_at)
+            mine.turn = c.smooth_turn.mul(mine.turn)
+            out.push(mine)
+        }
+    }
+    let latest = c.snaps[count - 1]
+    WorldView { entities: out, values: latest.view.values.clone() }
+}
