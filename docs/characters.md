@@ -1,0 +1,225 @@
+# Characters
+
+A body model carries the rules that make it move in the JSON extras of its glTF nodes, and
+creator shapes in a `.shapes` file beside it. `artery.character` reads them, dresses a body in
+garments, bakes shapes, and lets a figure pose as its maker meant. Units are metres, radians and
+seconds; +Y is up and a bone points along its own +Y.
+
+## Using a character
+
+`Character.new(body)` checks the body's extras and skeleton. Then, in any order:
+
+- `Character.dress(mut c, garment, keys)` joins a garment model and sets its tuck keys.
+- `Character.shapes(mut c, mesh_base, Shapes.read(bytes)?)` attaches a `.shapes` file to the body
+  (`mesh_base` 0) or to a garment (`mesh_base` was `Character.mesh_base(c)` before dressing).
+- `Character.set_stacks(mut c, stacks)` makes named shapes add softly together.
+- `Character.set_key(c, name, weight)` sets a shape key, a tuck key or a morph weight.
+
+`Character.pose(c, mut poses, mut weights)` applies all extras to a pose and weights made by
+animation: shape-driven joints, then driven helper bones, then correctives. `Character.play(c,
+clip, seconds, mut poses, mut weights)` samples a model clip and calls `pose`.
+
+`Character.bake(c)` starts baking shape keys into the character's own meshes, shared by
+`Character.look_key(c)` among characters that look the same. Call `Baking.step(mut b, work)` a
+few times until `Baking.done(b)`, then take the model with `(move b).take()`.
+
+`Character.bounce(c)` builds the swinging parts. After posing each picture, call
+`Bounce.swing(mut b, mut poses, place, seconds)` with freshly animated poses and where the
+figure stands. Call `Bounce.rest(mut b)` when the figure jumps elsewhere.
+
+## Node extras
+
+Extras are a JSON object on a glTF node. Unknown members (`tissue`, `muscles`, toon and material
+data, and so on) are left alone. A malformed value or name fails with the bone and the reason.
+
+### `driven`: helper bones
+
+Helper bones follow source joints after animation.
+
+```json
+{"driven": {
+  "twists": [{"bone": "ForearmTwist.L", "from": "UpperArm.L", "share": 0.5}],
+  "poses": [{"bone": "KneeHelper.L", "from": "UpperLeg.L", "samples": [
+    {"direction": [0, 0.94, -0.34], "rotation": [0, 0, 0.7071, 0.7071], "translation": [0, 0.02, 0]}
+  ]}]
+}}
+```
+
+- A **twist** turns `bone` about its own +Y by `share` of the twist from `from` to `bone` about
+  their shared axis below their common ancestor. It is zero at rest and continuous past half a
+  turn. `share` is a fraction, usually 0 to 1.
+- A **pose** moves `bone` to follow `from`: the implicit rest sample is `direction` [0, 1, 0],
+  zero `rotation` and zero `translation`. A sample is chosen by the current +Y direction of the
+  source in the source's rest axes, weighted by inverse squared distance, and exact at its own
+  direction. `direction` must be a unit vector; `rotation` is a unit quaternion `[x, y, z, w]`
+  about the source's rest axes; `translation` is metres in the source's rest axes. Samples
+  cannot repeat a direction, including rest.
+
+`bone` and `from` must be joints of a skin that has `bone`. No source path may pass through a
+driven joint. Driven helpers run after shape-driven joints and before correctives.
+
+### `correctives`: bent-joint morphs
+
+A corrective writes morph weights from a bone's turn away from `from`. Names the morph must
+exist on at least one mesh of the skeleton.
+
+```json
+{"correctives": [{"from": "UpperLeg.L", "axis": "X", "keys": [
+  {"angle": 1.5708, "key": "KneeBend.L"}, {"angle": 2.1817, "key": "KneeFold.L"}
+]}]}
+```
+
+A **hinge** uses `axis` `"X"` or `"Z"`, angles in radians, and strictly increasing `angle` knots.
+Negative angles turn the opposite way and form a separate side of rest. Each key is 1 at its
+knot, 0 at its neighbours on that side, and linear between; the outermost knot holds past itself;
+the other side of zero is 0.
+
+```json
+{"correctives": [{"from": "Shoulder.L", "axis": "swing",
+  "keys": [{"key": "ArmUp.L", "direction": [0, 0.5, -0.866]}],
+  "neutral": [[0, 0.766, 0.643]]}]}
+```
+
+A **swing** matches `direction` unit vectors in the same rest axes as a driven pose, blended by
+inverse squared distance and exact at each key. `neutral` lists directions where every key of
+this corrective is 0; rest (+Y) is always neutral. The bone must have a skin and `from` must be
+in it.
+
+### `shape_transform` and `shape_translation`: joints moved by keys
+
+```json
+{"shape_translation": {"key": "LegsLong", "along": 0.04}}
+```
+
+Moves the node along its own rest +Y by `along` metres times the key's weight.
+
+```json
+{"shape_transform": [{"key": "Heavy", "translation": [0.01, -0.02, 0], "scale": [0.05, 0, 0.05]}]}
+```
+
+Adds the weighted `translation` (metres in the node's rest axes) and `scale` to the node's rest
+translation and scale. Either member may be left out. `shape_transform` accepts the list or
+`{"entries": [...]}`. Both run on every posed joint before `driven`.
+
+### `bounce` and `colliders`: swinging parts
+
+```json
+{"bounce": {"stiffness": 140, "damping": 10.5, "drag": 4.8, "droop": 0.14,
+  "reach": 0.03, "length": 0.12, "down": [0, -0.71, -0.71],
+  "turn": true, "radius": 0.008}}
+```
+
+A bounce bone swings its tip on a damped spring anchored to where its clip puts it.
+
+- `stiffness` is per second squared, above 0: the spring's pull back to the clip. `damping` and
+  `drag` are per second, at least 0. `damping` calms its motion against the body; `drag` calms
+  its motion through the air, so a chain trails behind a moving figure by `drag` over
+  `stiffness` for each metre per second. `drag` defaults to 0.
+- `droop` is the share of gravity it feels, at least 0. `down` is where world gravity points in
+  the bone's rest axes; it is normalized, and at rest the modelled shape already hangs that way.
+- `reach` is the farthest its tip may stray, in metres, and `length` is the bone's length along
+  its own +Y, above 0.
+- `turn` must be `true`: the bone turns about its head towards its tip. A bone with `turn`
+  false shifts instead, which is not done yet and is refused.
+- `radius` is the ball around the tip kept out of the character's capsules, in metres. Without
+  it the tip passes through capsules.
+
+Bounce bones may hang in chains: a parent turns first, and its children follow its moved tip.
+Strands settle in fixed short steps, so they look the same at any frame rate.
+
+```json
+{"colliders": [{"from": [0, 0.1, 0], "to": [0, 0.35, 0], "radius": 0.06}]}
+```
+
+Capsules belong to the node that carries them, with ends in that node's space and radius in
+metres, scaled with the node. Every bounce tip with a `radius` of the same character rests
+against all its capsules and never goes deeper than the clip's own tip does.
+
+## Garments
+
+A garment is another glTF model posed against the same skeleton. `Character.dress` matches its
+nodes to the body's by name; matched nodes use the body's joints and must not carry a mesh,
+skin, light or camera. Garment-only nodes are added, hanging from their mapped parents, or
+become new roots and scene roots. Skins are remapped, meshes, materials and images get new
+indices, and clips are added (two clips of one name are refused). Extras on garment-only nodes
+are copied, so a hair or cloth lock can carry its own `bounce`, `colliders` or shape keys.
+
+A garment's `.shapes` file names its own mesh and primitive numbers beginning at 0; attach it
+with the `Character.mesh_base(c)` taken before dressing. Tuck keys such as `TuckTorso` and
+`TuckUpperArms` are ordinary shape keys: `Character.dress(c, garment, [("TuckTorso", 1.0)])`
+sets them for that garment.
+
+Every picture shows bodies wearing their base layer. A garment that fails to load is a fault
+to report, never a reason to draw the bare body.
+
+## `.shapes` files
+
+A `.shapes` file is little-endian:
+
+- 8 bytes `SHAPES01`;
+- u32 mesh count;
+- for each mesh: u32 mesh index, u32 primitive index, u32 original vertex count, u32 shape
+  count;
+- for each shape: u32 UTF-8 name length, that many name bytes, u32 moved vertex count;
+  strictly increasing u32 original vertex indices; then that many position deltas
+  (`[f32; 3]`); then that many normal deltas (`[f32; 3]`).
+
+Position deltas are metres being added to the vertex at that weight. Normal deltas are added
+to the vertex normal at that weight, and the normal is normalized again; tangents stay square
+to the changed normal. A vertex split for normals or tangents in glTF moves all its copies.
+A file with a wrong magic, early end, trailing bytes, unknown order, out-of-range vertex or
+non-finite number is refused.
+
+`Character.set_stacks` names soft stacks such as `["Heavy", "BellyFull", "ChestDeep"]`: shapes
+that add at one vertex instead of taking turns. The largest single move counts in full, and
+what the sum adds beyond it counts at half, so layered shapes stay sculpted. A shape can be in
+only one stack, and each stack needs at least two shapes.
+
+`Character.bake` never runs off the calling thread, so it works in the browser. Step it with a
+work budget and reuse the result through `Character.look_key`, which can share a bake and a
+figure among characters with the same body, garments, stacks and shape weights.
+
+## Looking at a body
+
+The character viewer is `demos/character`:
+
+```sh
+blood build character_demo.main --release -o build/character_demo
+mkdir -p build/charassets
+# put the .glb and .shapes files, character.txt and fonts/ in build/charassets
+build/character_demo --assets build/charassets --shot build/char.png 4 1280 720
+```
+
+`character.txt` in the assets folder lists what can be shown:
+
+```
+body ID BODY.glb GARMENT.glb BODY.shapes GARMENT.shapes
+stack Heavy BellyFull ChestDeep
+shape Heavy
+expression Joy
+shot female_lean arms_up three bones wires Heavy=0.7 Joy=0.8
+shot female_lean clip:Walk@0.3 front
+```
+
+`body` names a body, its base layer and both `.shapes` files. `stack`, `shape` and `expression`
+configure the panel. A `shot` names a body, a pose or `clip:NAME@TIME`, a side
+(`front`, `back`, `left`, `right`, `three`), and optionally `bones`, `wires` and
+`KEY=VALUE` weights. At most 10 shot lines fit in one picture. `--shot` runs without a window;
+the interactive program opens the same panel with body, pose or clip, time, side, bones,
+wires, shape and expression sliders. Drag turns the figure round, wheel comes closer.
+
+For the browser, build `character_demo_web` to a `program.wasm` beside the host files, with the
+same `assets` folder, and open it with `?shot=4&width=1280&height=720`. Compare that picture
+with the desktop one.
+
+## Not done yet
+
+- Soft flesh (`tissue`, `muscles`) and the toon look are outside this package; their extras are
+  ignored.
+- Bounce bones with `turn` false are refused. Per-character `core.bounce` overrides and an
+  overall softness amount are not read, and a run of more than a few frames without drawing is
+  capped rather than replayed.
+- Bounce tips rest only against the capsules of their own character, not against other
+  characters or soft bodies, and there is no distance at which secondary springs sleep.
+- `artery.character` does not read game2's `.character.ron` templates. Callers pass garment
+  tuck keys to `Character.dress`.

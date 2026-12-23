@@ -94,7 +94,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/levels` | One level file with every kind of part on a stage, on both hosts (`levels.main`, `levels_web`) |
 | `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour, `--edit` lets it change project files |
 
-[docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
+[docs/design.md](docs/design.md) has the rules the packages follow, [docs/characters.md](docs/characters.md) how to make and look at bodies and garments, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 
 The engine never calls a graphics API. Each frame it fills an `artery.gpu.Stream`, and the host plays it: `desktop/play.c` or `web/play.js`. Those two are the only code that differs between desktop and browser. `gpu/stream.blood` defines every command; change it, both players and `VERSION` together.
 
