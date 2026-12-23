@@ -1,0 +1,284 @@
+/// Levels inside levels, with changes applied, shown and picked as the item that holds them.
+namespace artery.play
+
+fn fault_id(s: Set, id: u64) -> u64 {
+    if s.by_item.lookup(id) is .Some(at) {
+        let r = s.records[at]
+        if !r.exposed { return r.owner }
+    }
+    id
+}
+
+struct NestedPlan {
+    file: str
+    changes: Vec<LevelChangePart>
+}
+
+fn parse_level_plan(p: LevelPart) -> NestedPlan {
+    let changes: Vec<LevelChangePart> = []
+    for c in p.changes { changes.push(c.clone()) }
+    NestedPlan { file: p.file.clone(), changes: move changes }
+}
+
+fn apply_change(mut l: artery.level.Level, c: LevelChangePart, kinds: Option<artery.level.Kinds>) -> Option<str> {
+    let .Some(item_id) = artery.level.read_id(c.item) else { return .Some("change names no proper item id: ${c.item}") }
+    let .Some(row) = l.row(item_id) else { return .Some("change names item ${c.item}, which is not in the nested level") }
+    let item = l.items()[row].clone()
+    let value = try { std.json.Value.parse(c.value)? } catch { std.json.Bad { .. } => return .Some("change value is not JSON: ${c.value}") }
+    if c.place != "" {
+        if c.part != "" || c.field != "" { return .Some("a change has both a place and a part") }
+        if c.place == "at" || c.place == "scale" {
+            let nums: Option<[f32; 3]> = if value.is_array() && value.len() == 3 {
+                let out: [f32; 3] = [0.0, 0.0, 0.0]
+                let ok = true
+                for i in 0..3u64 {
+                    if value.at_view(i) is .Some(x) && x.as_f64() is .Some(n) && std.f64.is_finite(n) { out[i] = n.to_f32() } else { ok = false }
+                }
+                if ok { .Some(out) } else { .None }
+            } else { .None }
+            let .Some(n) = nums else { return .Some("${c.place} needs 3 numbers") }
+            if c.place == "at" { item.pose.at = v3(n[0], n[1], n[2]) } else { item.pose.scale = v3(n[0], n[1], n[2]) }
+        } else if c.place == "turn" {
+            let nums: Option<[f32; 4]> = if value.is_array() && value.len() == 4 {
+                let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                let ok = true
+                for i in 0..4u64 {
+                    if value.at_view(i) is .Some(x) && x.as_f64() is .Some(n) && std.f64.is_finite(n) { out[i] = n.to_f32() } else { ok = false }
+                }
+                if ok { .Some(out) } else { .None }
+            } else { .None }
+            let .Some(n) = nums else { return .Some("turn needs 4 numbers") }
+            let q = math.Quat { x: n[0], y: n[1], z: n[2], w: n[3] }
+            if (q.dot(q) - 1.0).abs() > 0.001 { return .Some("turn is not a unit quaternion") }
+            item.pose.turn = q
+        } else { return .Some("place must be at, turn or scale, not ${c.place}") }
+        l.put(item, row)
+        return .None
+    }
+    if c.part == "" { return .Some("a change needs a part or a place") }
+    let .Some(pi) = item.find(c.part) else { return .Some("item ${c.item} has no part ${c.part}") }
+    if c.field == "" {
+        item.parts[pi].value = value
+        l.put(item, row)
+        return .None
+    }
+    if kinds is .Some(k) {
+        let .Some(ki) = k.find(c.part) else { return .Some("part ${c.part} is of no known kind") }
+        let fields = k.list[ki].fields
+        let f = false
+        let low: f32 = 0.0
+        let high: f32 = 0.0
+        for x in fields {
+            if x.name == c.field {
+                if artery.level.misfit(x.form, value) is .Some(why) { return .Some("${c.part}.${c.field} $why") }
+            }
+        }
+        let _ = (f, low, high)
+    }
+    let part = item.parts[pi].clone()
+    let new_value = artery.store.put(part.value, c.field, value)
+    item.parts[pi] = artery.level.Part { kind: part.kind, value: new_value }
+    l.put(item, row)
+    .None
+}
+
+fn remove_nested_children(mut s: Set, container_id: u64, mut stage: artery.engine.Stage) {
+    if s.children_nested.lookup(container_id) is .Some(list) {
+        let copy: Vec<u64> = []
+        for x in list { copy.push(x) }
+        for child_id in copy {
+            remove_nested_children(mut s, child_id, mut stage)
+            // remove_record handles maps and entities
+            remove_record(mut s, child_id, mut stage)
+        }
+        let _ = s.children_nested.remove(container_id)
+    }
+}
+
+fn alloc_internal(mut s: Set) -> u64 {
+    loop {
+        let id = s.next_internal
+        s.next_internal += 1
+        if id != 0 && s.by_item.lookup(id) is .None { return id }
+    }
+}
+
+fn spawn_nested_item(mut s: Set, container_row: u64, item: artery.level.Item, base_local: math.Transform, chain_in: Vec<str>, mut stage: artery.engine.Stage, mut out: artery.app.Output) -> u64 {
+    let container_id = s.records[container_row].id
+    let owner_id = if s.records[container_row].exposed { container_id } else { s.records[container_row].owner }
+    let .Some(owner_row) = s.by_item.lookup(owner_id) else { return 0 }
+    let id = alloc_internal(mut s)
+    let world = s.records[owner_row].world.mul(base_local)
+    let e = stage.spawn(pose_of(world))
+    let empty = artery.level.Item { id: id, name: item.name.clone(), parent: item.parent, pose: item.pose, parts: [] }
+    let row = s.records.len()
+    s.records.push(Record {
+        id: id, entity: e, item: empty, world: world
+        shape_mesh: .None, paint_mat: .None, has_shape: false, shape_low: math.Vec3.ZERO, shape_high: math.Vec3.ZERO
+        model_lods: [], model_low: math.Vec3.ZERO, model_high: math.Vec3.ZERO, has_model_box: false, model_draw_distance: 0.0
+        terrain: .None, plants: .None, water: .None, effect: .None
+        sound_asset: .None, sound_voice: .None, sound_started: false, sound_at: math.Vec3.ZERO
+        body: .None, shape: .None, has_collider: false, collider_low: math.Vec3.ZERO, collider_high: math.Vec3.ZERO
+        tags: [], path_index: 0, marker: false, springs_dirty: true, figure: .None, model_fit: math.Transform.IDENTITY
+        had_sun: false, follow_now: 0.0, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
+        exposed: false, owner: owner_id, container: .Some(container_id), base_local: base_local, chain: chain_in.clone()
+        nested_file: "", nested_version: 0, nested_plan_changes: [], nested_pending: false
+    })
+    let _ = s.by_item.insert(id, row)
+    let _ = s.by_entity.insert(entity_key(e), row)
+    if s.owned_nested.lookup(owner_id) is .Some(owned) { owned.push(id); let _ = s.owned_nested.insert(owner_id, move owned) }
+    else { let owned: Vec<u64> = [id]; let _ = s.owned_nested.insert(owner_id, owned) }
+    let child_container = s.children_nested.lookup(container_id)
+    if child_container is .Some(list) { list.push(id); let _ = s.children_nested.insert(container_id, move list) }
+    else { let list: Vec<u64> = [id]; let _ = s.children_nested.insert(container_id, list) }
+    let old_empty = artery.level.Item { id: id, name: item.name.clone(), parent: item.parent, pose: item.pose, parts: [] }
+    sync_parts(mut s, row, old_empty, item.clone(), mut stage, mut out)
+    s.records[row].item = item.clone()
+    refresh_bounds(mut s, row)
+    id
+}
+
+fn build_nested_level(mut s: Set, container_row: u64, l: artery.level.Level, file: str, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let base = s.records[container_row].base_local
+    let parent_chain = s.records[container_row].chain.clone()
+    let chain = parent_chain.clone()
+    chain.push(file.clone())
+    for x in l.items() {
+        let local = l.placed(x.id)
+        spawn_nested_item(mut s, container_row, x.clone(), base.mul(local), chain.clone(), mut stage, mut out)
+    }
+}
+
+fn invalidate_nested(mut s: Set, container_row: u64, mut stage: artery.engine.Stage) {
+    let container_id = s.records[container_row].id
+    remove_nested_children(mut s, container_id, mut stage)
+    s.records[container_row].nested_file = ""
+    s.records[container_row].nested_version = 0
+}
+
+fn nested_container_add(mut s: Set, id: u64) {
+    if !s.nested_containers.contains(id) { s.nested_containers.push(id) }
+}
+fn nested_container_remove(mut s: Set, id: u64) {
+    let kept: Vec<u64> = []
+    for x in s.nested_containers { if x != id { kept.push(x) } }
+    s.nested_containers = move kept
+}
+
+fn sync_nested(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if !part_changed(old, new, "level") { return }
+    let id = s.records[row].id
+    invalidate_nested(mut s, row, mut stage)
+    s.records[row].nested_pending = false
+    let lp: Option<LevelPart> = read_part(new, "level")
+    let .Some(p) = lp else { nested_container_remove(mut s, id); return }
+    if p.file == "" {
+        let fid = fault_id(s, id)
+        s.add_fault(fid, "level", "no level chosen")
+        s.records[row].marker = true
+        refresh_bounds(mut s, row)
+        refresh_prop(mut s, mut stage, mut out, row)
+        nested_container_remove(mut s, id)
+        return
+    }
+    let _ = ensure_text(mut s, mut stage, mut out, p.file.clone())
+    let plan = parse_level_plan(p)
+    s.records[row].nested_plan_changes = plan.changes
+    s.records[row].nested_file = plan.file
+    s.records[row].nested_pending = true
+    nested_container_add(mut s, id)
+}
+
+fn resolve_nested(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    refresh_text_state(mut s, stage)
+    // Check for changed files for containers already built.
+    let containers = s.nested_containers.clone()
+    for id in containers {
+        let .Some(at) = s.by_item.lookup(id) else { continue }
+        let row = at
+        let file = s.records[row].nested_file.clone()
+        if file == "" { continue }
+        let .Some(ti) = s.texts.lookup_str(file) else { continue }
+        if s.text_assets[ti].state != 1 { continue }
+        let version = s.text_assets[ti].version
+        if s.records[row].nested_version != 0 && s.records[row].nested_version != version {
+            invalidate_nested(mut s, row, mut stage)
+            s.records[row].nested_pending = true
+        }
+    }
+    let ids: Vec<u64> = []
+    for id in s.nested_containers { ids.push(id) }
+    for id in ids {
+        let .Some(at) = s.by_item.lookup(id) else { continue }
+        let row = at
+        if !s.records[row].nested_pending { continue }
+        let file = s.records[row].nested_file.clone()
+        let .Some(ti) = s.texts.lookup_str(file) else { continue }
+        if s.text_assets[ti].state == 0 { continue }
+        let fault_item = fault_id(s, id)
+        if s.text_assets[ti].state == 2 {
+            let why = s.text_assets[ti].why.clone()
+            s.records[row].nested_pending = false
+            s.add_fault(fault_item, "level", "$file: $why")
+            s.records[row].marker = true
+            refresh_bounds(mut s, row)
+            refresh_prop(mut s, mut stage, mut out, row)
+            continue
+        }
+        // Ring?
+        let ring = s.records[row].chain.contains(file)
+        if ring {
+            s.records[row].nested_pending = false
+            s.add_fault(fault_item, "level", "$file includes itself")
+            s.records[row].marker = true
+            refresh_bounds(mut s, row)
+            refresh_prop(mut s, mut stage, mut out, row)
+            continue
+        }
+        let text = s.text_assets[ti].content.clone()
+        let parsed: Option<artery.level.Level> = try { .Some(artery.level.Level.read(text)?) } catch {
+            artery.level.Bad { why } => { s.add_fault(fault_item, "level", "$file: $why"); .None }
+        }
+        let .Some(l) = parsed else {
+            s.records[row].nested_pending = false
+            s.records[row].marker = true
+            refresh_bounds(mut s, row)
+            refresh_prop(mut s, mut stage, mut out, row)
+            continue
+        }
+        let changes = s.records[row].nested_plan_changes.clone()
+        for c in changes {
+            let kinds_opt: Option<artery.level.Kinds> = .None
+            if s.kinds is .Some(k) { kinds_opt = .Some(k.clone()) }
+            let why = apply_change(mut l, c, kinds_opt)
+            if why is .Some(w) {
+                let ww: str = w.clone()
+                s.add_fault(fault_item, "level", "$file: $ww")
+            }
+        }
+        // Validate the changed nested level with the known kinds.
+        if s.kinds is .Some(k) {
+            for f in l.faults(k) {
+                s.add_fault(fault_item, "level", "$file item ${artery.level.id_text(f.item)}: ${f.why}")
+            }
+        }
+        s.records[row].nested_pending = false
+        s.records[row].nested_version = s.text_assets[ti].version
+        build_nested_level(mut s, row, l, file, mut stage, mut out)
+        refresh_bounds(mut s, row)
+    }
+}
+
+fn update_owned_worlds(mut s: Set, owner_id: u64, mut stage: artery.engine.Stage) {
+    if s.owned_nested.lookup(owner_id) is .Some(list) {
+        let .Some(owner_row) = s.by_item.lookup(owner_id) else { return }
+        let owner_world = s.records[owner_row].world
+        for rid in list {
+            let .Some(rr) = s.by_item.lookup(rid) else { continue }
+            let world = owner_world.mul(s.records[rr].base_local)
+            s.records[rr].world = world
+            let e = s.records[rr].entity
+            stage.jump_to(e, pose_of(world))
+        }
+    }
+}

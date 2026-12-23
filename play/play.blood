@@ -48,6 +48,15 @@ struct Record {
     model_high: math.Vec3
     has_model_box: bool
     model_draw_distance: f32
+    exposed: bool
+    owner: u64
+    container: Option<u64>
+    base_local: math.Transform
+    chain: Vec<str>
+    nested_file: str
+    nested_version: u64
+    nested_plan_changes: Vec<LevelChangePart>
+    nested_pending: bool
     terrain: Option<TerrainState>
     plants: Option<PlantsState>
     water: Option<WaterState>
@@ -101,6 +110,11 @@ pub struct Set {
     sound_files: Map<str, u64>
     sound_assets: Vec<SoundAsset>
     sound_buses: Vec<(str, u32)>
+    kinds: Option<artery.level.Kinds>
+    next_internal: u64
+    owned_nested: Map<u64, Vec<u64>>
+    children_nested: Map<u64, Vec<u64>>
+    nested_containers: Vec<u64>
     kind_index: Map<str, u64>
     kind_rows: Vec<(str, Vec<u64>)>
     empty_items: Vec<u64>
@@ -116,15 +130,17 @@ pub fn Set.new() -> Set {
         models: Map.new(), model_assets: [], texts: Map.new(), text_assets: [], figure_specs: [], figure_keys: []
         pending_figures: [], pending: [], env: .None, sun: .None, sun_item: .None, views: [], fx: .None
         sound_files: Map.new(), sound_assets: [], sound_buses: []
+        kinds: .None, next_internal: 0x8000000000000000, owned_nested: Map.new(), children_nested: Map.new(), nested_containers: []
         kind_index: Map.new(), kind_rows: [], empty_items: [], empty_tags: [], marker_mesh: .None, marker_mat: .None
     }
 }
 
 fn Set.add_fault(mut s: Set, item: u64, part: str, why: str) {
+    let id = fault_id(s, item)
     for f in s.faults {
-        if f.item == item && f.part == part && f.why == why { return }
+        if f.item == id && f.part == part && f.why == why { return }
     }
-    s.faults.push(artery.level.Fault { item: item, part: part.clone(), why: why.clone() })
+    s.faults.push(artery.level.Fault { item: id, part: part.clone(), why: why.clone() })
 }
 
 fn target_ids(l: artery.level.Level, ids: [u64]) -> Vec<u64> {
@@ -140,6 +156,7 @@ fn target_ids(l: artery.level.Level, ids: [u64]) -> Vec<u64> {
 /// Asks for the files that these items need. `ready` says when all have come, `problems` what is
 /// wrong, by item. Give no ids for all items.
 pub fn Set.want(mut s: Set, l: artery.level.Level, kinds: artery.level.Kinds, ids: [u64], mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    s.kinds = .Some(kinds.clone())
     s.faults = l.faults(kinds)
     let list = target_ids(l, ids)
     for id in list {
@@ -151,6 +168,22 @@ pub fn Set.want(mut s: Set, l: artery.level.Level, kinds: artery.level.Kinds, id
                 if mp is .Some(m) {
                     if m.file == "" { s.add_fault(id, "model", "no model chosen") }
                     else { for path in model_part_paths(m) { let _ = ensure_model(mut s, mut stage, mut out, path); } }
+                }
+            }
+            if p.kind == "level" {
+                let lp: Option<LevelPart> = try { .Some(p.read<LevelPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if lp is .Some(lv) {
+                    if lv.file == "" { s.add_fault(id, "level", "no level chosen") }
+                    else { let _ = ensure_text(mut s, mut stage, mut out, lv.file.clone()); }
+                }
+            }
+            if p.kind == "level" {
+                let lp: Option<LevelPart> = try { .Some(p.read<LevelPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if lp is .Some(lv) {
+                    if lv.file == "" { s.add_fault(x.id, "level", "no level chosen") }
+                    else if s.texts.lookup_str(lv.file) is .Some(ti) {
+                        if s.text_assets[ti].state == 2 { s.add_fault(x.id, "level", "${lv.file}: ${s.text_assets[ti].why}") }
+                    }
                 }
             }
             if p.kind == "sound" {
@@ -237,6 +270,7 @@ fn find_record(s: Set, id: u64) -> Option<u64> { s.by_item.lookup(id) }
 
 pub fn Set.entity(s: Set, item: u64) -> Option<artery.world.Entity> {
     let .Some(row) = s.by_item.lookup(item) else { return .None }
+    if !s.records[row].exposed { return .None }
     .Some(s.records[row].entity)
 }
 
@@ -265,6 +299,7 @@ pub fn Set.follow(mut s: Set, l: artery.level.Level, ids: [u64], mut stage: arte
     resolve_models(mut s, mut stage, mut out)
     resolve_figures(mut s, mut stage, mut out)
     resolve_sounds(mut s, mut stage, mut out)
+    resolve_nested(mut s, mut stage, mut out)
 }
 
 fn remove_from_parent(mut s: Set, id: u64, parent: u64) {
@@ -297,6 +332,25 @@ fn despawn_lods(mut s: Set, row: u64, mut stage: artery.engine.Stage) {
 fn remove_record(mut s: Set, id: u64, mut stage: artery.engine.Stage) {
     let .Some(at) = s.by_item.lookup(id) else { return }
     let row = at
+    let nested_kids = s.children_nested.lookup(id)
+    if nested_kids is .Some(_) { remove_nested_children(mut s, id, mut stage) }
+    let .Some(at2) = s.by_item.lookup(id) else { return }
+    let row = at2
+    let rec_owner = s.records[row].owner
+    let rec_exposed = s.records[row].exposed
+    if !rec_exposed && s.owned_nested.lookup(rec_owner) is .Some(owned) {
+        let kept: Vec<u64> = []
+        for o in owned { if o != id { kept.push(o) } }
+        let _ = s.owned_nested.insert(rec_owner, kept)
+    }
+    if s.records[row].container is .Some(cid) {
+        if s.children_nested.lookup(cid) is .Some(kids) {
+            let kept: Vec<u64> = []
+            for k in kids { if k != id { kept.push(k) } }
+            let _ = s.children_nested.insert(cid, kept)
+        }
+    }
+    nested_container_remove(mut s, id)
     let had_sun = s.records[row].had_sun
     let parts_item = s.records[row].item.clone()
     let parent = parts_item.parent
@@ -340,6 +394,7 @@ fn update_descendants(mut s: Set, l: artery.level.Level, id: u64, mut stage: art
         stage.jump_to(e, pose_of(tr))
         update_descendants(mut s, l, cid, mut stage)
     }
+    update_owned_worlds(mut s, id, mut stage)
 }
 
 fn update_record(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
@@ -358,6 +413,7 @@ fn update_record(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.e
             id: id, entity: e, item: old, world: tr
             shape_mesh: .None, paint_mat: .None, has_shape: false, shape_low: math.Vec3.ZERO, shape_high: math.Vec3.ZERO
             model_lods: [], model_low: math.Vec3.ZERO, model_high: math.Vec3.ZERO, has_model_box: false, model_draw_distance: 0.0
+            exposed: true, owner: 0, container: .None, base_local: math.Transform.IDENTITY, chain: [], nested_file: "", nested_version: 0, nested_plan_changes: [], nested_pending: false
             terrain: .None, plants: .None, water: .None, effect: .None
             sound_asset: .None, sound_voice: .None, sound_started: false, sound_at: math.Vec3.ZERO, body: .None, shape: .None, has_collider: false, collider_low: math.Vec3.ZERO, collider_high: math.Vec3.ZERO
             tags: [], path_index: 0, marker: false, springs_dirty: true, figure: .None, model_fit: math.Transform.IDENTITY, had_sun: false, follow_now: 0.0, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
@@ -426,8 +482,10 @@ fn valid_tag(t: str) -> bool {
 fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
     let e = s.records[row].entity
     let id = s.records[row].id
-    for p in old.parts { if new.find(p.kind) is .None { remove_kind_item(mut s, p.kind.clone(), id) } }
-    for p in new.parts { if old.find(p.kind) is .None { add_kind_item(mut s, p.kind.clone(), id) } }
+    if s.records[row].exposed {
+        for p in old.parts { if new.find(p.kind) is .None { remove_kind_item(mut s, p.kind.clone(), id) } }
+        for p in new.parts { if old.find(p.kind) is .None { add_kind_item(mut s, p.kind.clone(), id) } }
+    }
     if part_changed(old, new, "tags") {
         let tags_part: Option<TagsPart> = read_part(new, "tags")
         let list: Vec<str> = []
@@ -563,6 +621,18 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
     sync_effect(mut s, row, old, new, mut stage, mut out)
     sync_sound(mut s, row, old, new, mut stage, mut out)
     sync_springs(mut s, row, old, new)
+    sync_nested(mut s, row, old, new, mut stage, mut out)
+}
+
+fn transform_box(t: math.Transform, low: math.Vec3, high: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let lo = v3(1e30, 1e30, 1e30)
+    let hi = v3(-1e30, -1e30, -1e30)
+    for i in 0..8u32 {
+        let p = v3(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z })
+        let w = t.transform_point3(p)
+        lo = lo.min(w); hi = hi.max(w)
+    }
+    (lo, hi)
 }
 
 fn refresh_bounds(mut s: Set, row: u64) {
@@ -580,6 +650,16 @@ fn refresh_bounds(mut s: Set, row: u64) {
     if rec.has_collider {
         if any { low = low.min(rec.collider_low); high = high.max(rec.collider_high) }
         else { any = true; low = rec.collider_low; high = rec.collider_high }
+    }
+    if rec.exposed && s.owned_nested.lookup(rec.id) is .Some(kids) {
+        for kid in kids {
+            let .Some(kr) = s.by_item.lookup(kid) else { continue }
+            let k = s.records[kr]
+            if k.bounded {
+                let (nlo, nhi) = transform_box(k.base_local, k.low, k.high)
+                if any { low = low.min(nlo); high = high.max(nhi) } else { any = true; low = nlo; high = nhi }
+            }
+        }
     }
     if rec.marker {
         let m = v3(-0.25, -0.25, -0.25)
@@ -704,6 +784,7 @@ pub fn Set.draw(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rende
     resolve_models(mut s, mut stage, mut out)
     resolve_figures(mut s, mut stage, mut out)
     draw_figures(mut s, mut stage, mut out, seconds)
+    resolve_nested(mut s, mut stage, mut out)
     draw_terrains(mut s, mut stage, camera, seconds, mut out)
     draw_plants(mut s, mut stage, camera, mut out)
     draw_waters(mut s, mut stage, seconds, mut out)

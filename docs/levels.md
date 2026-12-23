@@ -290,6 +290,17 @@ The sun that lights the scene. One sun part in a level is enough; the last one a
 | `shadows` | true/false | | whether shadows cover `shadow_distance`; false keeps only a tiny reach |
 | `shadow_distance` | number | m | distance that shadows cover |
 
+## level
+
+Another level file placed inside this one, transformed by this item's place, to any depth. Items inside are shown and picked as this item; bounds include them. A file that includes itself, directly or through others, is refused with a reason. `changes` are applied after reading the nested file, in order.
+
+Each change has `item` (the 16-digit id of an item in the nested level), `part` and `field`, or `place` (`at`, `turn` or `scale`, or empty), and `value` as JSON text. A change with `place` sets a component of the item's place; a change with `part` and `field` replaces that field; a change with `part` and empty `field` replaces the whole part with an object.
+
+| Field | Form | Meaning |
+| --- | --- | --- |
+| `file` | path ending `.level.json` | the nested level; empty means none chosen |
+| `changes` | list of groups | `item`, `part`, `field`, `place`, `value` |
+
 ## A full example
 
 ```json
