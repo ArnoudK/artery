@@ -1,0 +1,119 @@
+/// A part's vertices as the shaders read them.
+namespace artery.figure
+
+/// Words of a vertex in the first buffer, and in the second, which only parts with more have.
+const VERTEX_WORDS: u64 = 7
+const EXTRA_WORDS: u64 = 8
+
+fn vertex_buffers(extras: bool) -> Vec<artery.gpu.VertexBuffer> {
+    let out: Vec<artery.gpu.VertexBuffer> = [artery.gpu.VertexBuffer { parts: [.Float3, .Uint2, .Float2] }]
+    if extras { out.push(artery.gpu.VertexBuffer { parts: [.Float2, .Unorm16x2, .Unorm16x2, .Uint16x4, .Unorm16x2, .Unorm16x2] }) }
+    out
+}
+
+/// A number from 0 to 1 as a share of `most`, which is below 2^23.
+fn share(v: f32, most: f32) -> u32 { (v.max(0.0).min(1.0) * most + 0.5).to_i32().to_u32() }
+
+/// A direction folded onto a square, both sides from 0 to 1.
+fn fold(v: math.Vec3) -> math.Vec2 {
+    let sum: f32 = v.x.abs() + v.y.abs() + v.z.abs()
+    if !(sum > 0.0) { return math.Vec2.new(0.5, 0.5) }
+    let (x, y): (f32, f32) = (v.x / sum, v.y / sum)
+    if v.z < 0.0 {
+        let (fx, fy): (f32, f32) = ((1.0 - y.abs()) * (if x >= 0.0 { 1.0 } else { -1.0 }), (1.0 - x.abs()) * (if y >= 0.0 { 1.0 } else { -1.0 }))
+        x = fx
+        y = fy
+    }
+    math.Vec2.new(x * 0.5 + 0.5, y * 0.5 + 0.5)
+}
+
+fn pack_normal(n: math.Vec3) -> u32 {
+    let f = fold(n)
+    share(f.x, 65535.0) | share(f.y, 65535.0) << 16
+}
+
+/// A tangent, with the side V grows on in the top bit.
+fn pack_tangent(t: math.Vec4) -> u32 {
+    let f = fold(t.truncate())
+    share(f.x, 65535.0) | share(f.y, 32767.0) << 16 | (if t.w < 0.0 { 0u32 } else { 0x80000000u32 })
+}
+
+/// Any direction along the surface, for parts that show no relief.
+fn some_tangent(n: math.Vec3) -> math.Vec4 {
+    let side = if n.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    side.cross(n).normalize_or_zero().extend(1.0)
+}
+
+fn push_vertex(mut out: Vec<u32>, p: artery.model.Part, i: u64) {
+    let (at, n) = (p.positions[i], p.normals[i])
+    for f in [at.x, at.y, at.z] { out.push(f.to_bits()) }
+    out.push(pack_normal(n))
+    out.push(pack_tangent(if p.tangents.len() > 0 { p.tangents[i] } else { some_tangent(n) }))
+    let uv = if p.uvs.len() > 0 { p.uvs[i] } else { math.Vec2.ZERO }
+    out.push(uv.x.to_bits())
+    out.push(uv.y.to_bits())
+}
+
+fn push_extras(mut out: Vec<u32>, p: artery.model.Part, i: u64) {
+    let uv = if p.uvs2.len() > 0 { p.uvs2[i] } else { math.Vec2.ZERO }
+    out.push(uv.x.to_bits())
+    out.push(uv.y.to_bits())
+    let c = if p.colors.len() > 0 { p.colors[i] } else { math.Vec4.ONE }
+    out.push(share(c.x, 65535.0) | share(c.y, 65535.0) << 16)
+    out.push(share(c.z, 65535.0) | share(c.w, 65535.0) << 16)
+    if p.weights.len() > 0 {
+        let j = p.joints[i]
+        out.push(j[0].to_u32() | j[1].to_u32() << 16)
+        out.push(j[2].to_u32() | j[3].to_u32() << 16)
+        for w in pack_weights(p.weights[i]) { out.push(w) }
+    } else { for _ in 0..4u64 { out.push(0) } }
+}
+
+/// Weights in 16 bits each that still add up to 1, so that a figure keeps its size.
+fn pack_weights(w: [f32; 4]) -> [u32; 2] {
+    let parts: [u32; 4] = [0, 0, 0, 0]
+    let (sum, most) = (0u32, 0u64)
+    for i in 0..4u64 {
+        parts[i] = share(w[i], 65535.0)
+        sum += parts[i]
+        if parts[i] > parts[most] { most = i }
+    }
+    // Rounding leaves at most two over or short, and the most is at least a quarter.
+    if sum > 65535 { parts[most] = parts[most].saturating_sub(sum - 65535) } else { parts[most] += 65535 - sum }
+    [parts[0] | parts[1] << 16, parts[2] | parts[3] << 16]
+}
+
+/// The words of a morph for each vertex it may move.
+const DELTA_WORDS: u64 = 3
+/// The most a morph turns a normal, in each direction.
+const MOST_TURN: f32 = 2.0
+
+/// Which vertices a morph moves, and how far at most.
+@derive(Copy) struct Reach { first: u64, count: u64, most: f32 }
+
+fn reach_of(m: artery.model.Morph) -> Reach {
+    let (first, end, most) = (m.positions.len(), 0u64, 0.0f32)
+    for i in 0..m.positions.len() {
+        let d = m.positions[i]
+        let far: f32 = d.x.abs().max(d.y.abs()).max(d.z.abs())
+        let turns = i < m.normals.len() && m.normals[i].length_sq() > 0.000001
+        if !(far > 0.0) && !turns { continue }
+        most = most.max(far)
+        first = std.num.min(first, i)
+        end = i + 1
+    }
+    if end == 0 { Reach { first: 0, count: 0, most: 0.0 } } else { Reach { first: first, count: end - first, most: most } }
+}
+
+fn pair(a: f32, b: f32) -> u32 {
+    let (x, y) = ((a.max(-1.0).min(1.0) * 32767.0).round().to_i32(), (b.max(-1.0).min(1.0) * 32767.0).round().to_i32())
+    (x & 0xFFFF).to_u32() | (y & 0xFFFF).to_u32() << 16
+}
+
+fn push_delta(mut out: Vec<u32>, m: artery.model.Morph, i: u64, most: f32) {
+    let d = m.positions[i].scale(if most > 0.0 { 1.0 / most } else { 0.0 })
+    let n = if i < m.normals.len() { m.normals[i].scale(1.0 / MOST_TURN) } else { math.Vec3.ZERO }
+    out.push(pair(d.x, d.y))
+    out.push(pair(d.z, n.x))
+    out.push(pair(n.y, n.z))
+}

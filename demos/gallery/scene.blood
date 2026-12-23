@@ -1,0 +1,234 @@
+/// Models on show. `gallery.txt` in the assets lists them, one to a line:
+///
+/// ```text
+/// eye X Y Z  X Y Z  FOV        where the camera is, what it looks at, and its angle in degrees
+/// ground R G B                 a floor of this colour
+/// work N                       texels and the like to load in a frame, 100000 without this line
+/// sun X Y Z  POWER  SKY        the way to the sun, its strength and the sky's
+/// model PATH  X Y Z  TURN SIZE CLIP
+/// crowd PATH  COUNT STEP SIZE CLIP
+/// ```
+///
+/// `SIZE` is what the longest side of the model at rest becomes in metres, 0 to leave it. `CLIP` is
+/// a number, or `-`. Drag to look round, and scroll to come closer.
+namespace artery.gallery
+
+struct Stand { path: str, model: artery.assets.ModelId, places: Vec<math.Vec3>, turn: f32, size: f32, clip: Option<u64>, up: bool }
+
+/// A model that has come, and those of its instances that play its clip.
+struct Player {
+    clip: Option<artery.model.Clip>
+    firsts: Vec<u64>
+    poses: Vec<artery.world.Pose>
+    weights: Vec<f32>
+    instances: Vec<artery.figure.InstanceId>
+}
+
+pub struct Gallery {
+    renderer: artery.render.Renderer
+    figures: artery.figure.Figures
+    assets: artery.assets.Assets
+    list: artery.assets.TextId
+    read: bool
+    stands: Vec<Stand>
+    players: Vec<Player>
+    things: Vec<artery.render.Thing>
+    draws: Vec<artery.render.Draw>
+    light: artery.render.Light
+    camera: artery.render.Camera
+    time: f32
+    /// About two milliseconds of it in a frame.
+    work: u64
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+impl artery.app.Program for Gallery {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
+        let renderer = artery.render.Renderer.new(mut out.gpu)
+        let assets = artery.assets.Assets.new()
+        let list = assets.text(mut out.ask, "gallery.txt")
+        Gallery {
+            renderer: renderer, figures: artery.figure.Figures.new(mut out.gpu, host), assets: assets, list: list, read: false, stands: [], players: [], things: [], draws: []
+            light: artery.render.Light {
+                to_sun: v3(0.45, 0.7, 0.55).normalize_or_zero(), sun: v3(4.0, 3.8, 3.5), zenith: v3(0.35, 0.5, 0.85), horizon: v3(0.8, 0.85, 0.9)
+                ground: v3(0.3, 0.28, 0.26), haze: 0.002, exposure: 0.9, shadow_distance: 30.0
+            }
+            camera: artery.render.Camera { eye: v3(0.0, 1.2, 4.0), target: v3(0.0, 0.8, 0.0) }, time: 0.0, work: 100000
+        }
+    }
+
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
+        p.assets.step(input.files, mut out.ask, p.work)
+        if !p.read && p.assets.text_state(p.list) is .Ready { p.read_list(mut out) }
+        for i in 0..p.stands.len() { p.raise(i) }
+        p.figures.load(mut p.renderer, mut out.gpu, p.work)
+
+        p.time += input.seconds
+        for x in mut p.players {
+            let .Some(clip) = x.clip else { continue }
+            let (poses, weights) = (std.mem.take(mut x.poses), std.mem.take(mut x.weights))
+            for k in 0..x.instances.len() {
+                // Those of a crowd are each a little ahead of the last.
+                play(clip, p.time + k.to_f32() * 0.37, x.firsts, mut poses, mut weights)
+                p.figures.pose(x.instances[k], poses)
+                p.figures.morph(x.instances[k], weights)
+            }
+            x.poses = move poses
+            x.weights = move weights
+        }
+        p.look(input)
+        p.figures.settle(mut out.gpu)
+        p.draws.clear()
+        p.figures.draws(mut p.renderer, mut out.gpu, p.camera, input.height, mut p.draws)
+        p.renderer.draw(mut out.gpu, input.width, input.height, input.seconds, p.camera, p.light, p.things, p.draws)
+        // What cannot be shown is a mistake in the list.
+        for x in p.assets.failures() { stop("${x.0}: ${x.1}") }
+    }
+
+    fn sound(mut p: Self, mut samples: [f32]) { for s in mut samples { s = 0.0 } }
+}
+
+/// Turns the eye round what it looks at.
+fn Gallery.look(mut p: Gallery, input: artery.app.Input) {
+    let away = p.camera.eye.sub(p.camera.target)
+    let far = away.length() * (-input.wheel.y * 0.12).exp()
+    let (turn, rise): (f32, f32) = (away.x.atan2(away.z), (away.y / away.length()).asin())
+    if input.button(.Left) {
+        turn -= input.moved.x * 0.005
+        rise = (rise + input.moved.y * 0.005).max(-1.4).min(1.4)
+    } else if input.wheel.y == 0.0 { return }
+    p.camera.eye = p.camera.target.add(v3(turn.sin() * rise.cos(), rise.sin(), turn.cos() * rise.cos()).scale(far))
+}
+
+fn stop(why: str) {
+    dbg(why.clone())
+    assert false
+}
+
+/// The numbers after the first `skip` words of a line.
+fn numbers(words: [str], skip: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in skip..words.len {
+        out.push(try { std.num.parse_f32(words[i])? } catch { std.Malformed => {
+            stop("gallery.txt: ${words[i]} is no number")
+            0.0
+        } })
+    }
+    out
+}
+
+fn Gallery.read_list(mut p: Gallery, mut out: artery.app.Output) {
+    p.read = true
+    let text = p.assets.look_text(p.list).to_owned()
+    for line in text.split("\n") {
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") { if w != "" { words.push(w.clone()) } }
+        if words.len() == 0 { continue }
+        match words[0] {
+            "eye" => {
+                let n = numbers(words, 1)
+                p.camera = artery.render.Camera { eye: v3(n[0], n[1], n[2]), target: v3(n[3], n[4], n[5]), fov: n[6] * std.f32.PI / 180.0 }
+            }
+            "work" => { p.work = numbers(words, 1)[0].to_u64() }
+            "sun" => {
+                let n = numbers(words, 1)
+                p.light.to_sun = v3(n[0], n[1], n[2]).normalize_or_zero()
+                p.light.sun = p.light.sun.scale(n[3])
+                p.light.zenith = p.light.zenith.scale(n[4])
+                p.light.horizon = p.light.horizon.scale(n[4])
+                p.light.ground = p.light.ground.scale(n[4])
+            }
+            "ground" => {
+                let n = numbers(words, 1)
+                let mesh = p.renderer.add_mesh(mut out.gpu, artery.render.Mesh.plane(400.0))
+                let material = p.renderer.add_material(mut out.gpu, artery.render.Material {
+                    width: 1, height: 1, color: [255, 255, 255, 255], normal: [128, 128, 255, 255], surface: [255, 200, 0, 255], size: math.Vec2.ONE, tint: v3(n[0], n[1], n[2])
+                })
+                p.things.push(artery.render.Thing { mesh: mesh, material: material, place: math.Transform.IDENTITY })
+            }
+            "model" => {
+                let n = numbers(words[0..7], 2)
+                p.stands.push(Stand {
+                    path: words[1].clone(), model: p.assets.model(mut out.ask, words[1]), places: [v3(n[0], n[1], n[2])], turn: n[3] * std.f32.PI / 180.0, size: n[4], clip: clip_of(words[7]), up: false
+                })
+            }
+            "crowd" => {
+                let n = numbers(words[0..5], 2)
+                let (places, side): (Vec<math.Vec3>, u64) = ([], n[0].sqrt().ceil().to_u64())
+                for i in 0..n[0].to_u64() {
+                    places.push(v3(((i % side).to_f32() - side.to_f32() * 0.5 + 0.5) * n[1], 0.0, -((i / side).to_f32()) * n[1]))
+                }
+                p.stands.push(Stand { path: words[1].clone(), model: p.assets.model(mut out.ask, words[1]), places: places, turn: 0.0, size: n[2], clip: clip_of(words[5]), up: false })
+            }
+            _ => stop("gallery.txt: what is ${words[0]}?")
+        }
+    }
+}
+
+fn clip_of(word: str) -> Option<u64> { if word == "-" { .None } else { .Some(numbers([word.clone()], 0)[0].to_u64()) } }
+
+/// Puts up the instances of a line once its model has come.
+fn Gallery.raise(mut p: Gallery, i: u64) {
+    let id = p.stands[i].model
+    if p.stands[i].up || !(p.assets.model_state(id) is .Ready) { return }
+    p.stands[i].up = true
+    let model = p.assets.look_model(id)
+    let (firsts, box) = (first_weights(model), rest_box(model))
+    let clip: Option<artery.model.Clip> = if p.stands[i].clip is .Some(c) { .Some(model.clips[c].clone()) } else { .None }
+    let (poses, weights): (Vec<artery.world.Pose>, Vec<f32>) = ([], [])
+    for n in model.nodes {
+        poses.push(n.rest)
+        if n.mesh is .Some(x) { for m in model.meshes[x.to_u64()].morphs { weights.push(m.weight) } }
+    }
+    let size = box.1.sub(box.0)
+    let scale: f32 = if p.stands[i].size > 0.0 { p.stands[i].size / size.x.max(size.y).max(size.z) } else { 1.0 }
+    // On its feet, in the middle.
+    let foot = if p.stands[i].size > 0.0 { v3((box.0.x + box.1.x) * -0.5, -box.0.y, (box.0.z + box.1.z) * -0.5) } else { math.Vec3.ZERO }
+    let owned: artery.model.Model = p.assets.look_model(id).to_owned()
+    let figure = try { p.figures.add(move owned)? } catch { artery.figure.Unfit { what } => {
+        stop("${p.stands[i].path}: $what")
+        return
+    } }
+    let turned = math.Quat.from_axis_angle(math.Vec3.Y, p.stands[i].turn)
+    let instances: Vec<artery.figure.InstanceId> = []
+    for at in p.stands[i].places {
+        let place = math.Transform.from_scale_rotation_translation(math.Vec3.splat(scale), turned, at).mul(math.Transform.from_translation(foot))
+        instances.push(p.figures.spawn(figure, place))
+    }
+    p.players.push(Player { clip: move clip, firsts: firsts, poses: poses, weights: weights, instances: instances })
+}
+
+/// Round every vertex at rest, by nodes alone.
+fn rest_box(m: artery.model.Model) -> (math.Vec3, math.Vec3) {
+    let (low, high) = (math.Vec3.splat(1e30), math.Vec3.splat(-1e30))
+    for r in m.roots { grow(m, r, math.Transform.IDENTITY, mut low, mut high) }
+    (low, high)
+}
+
+fn grow(m: artery.model.Model, node: u32, parent: math.Transform, mut low: math.Vec3, mut high: math.Vec3) {
+    let n = m.nodes[node.to_u64()]
+    let here = parent.mul(n.rest.transform())
+    if n.mesh is .Some(x) {
+        // Joints carry a skinned mesh, and most carry it to where its vertices are at rest.
+        let way = if n.skin is .Some(s) { rest_joint(m, m.skins[s.to_u64()]) } else { here }
+        for p in m.meshes[x.to_u64()].parts { for v in p.positions {
+            let at = way.transform_point3(v)
+            low = low.min(at)
+            high = high.max(at)
+        } }
+    }
+    for c in n.children { grow(m, c, here, mut low, mut high) }
+}
+
+/// Where the first joint of a skin takes its mesh at rest.
+fn rest_joint(m: artery.model.Model, s: artery.model.Skin) -> math.Transform {
+    let (at, way) = (s.joints[0], math.Transform.IDENTITY)
+    while true {
+        let n = m.nodes[at.to_u64()]
+        way = n.rest.transform().mul(way)
+        let .Some(p) = n.parent else { break }
+        at = p
+    }
+    way.mul(s.inverse_rest[0])
+}

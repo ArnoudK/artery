@@ -1,0 +1,160 @@
+/// Materials on the GPU.
+namespace artery.figure
+
+/// What an image is read for, which decides how it is kept.
+@derive(Copy, Eq) enum Purpose { Color, Leaves { cutoff: f32 }, Glass, Relief, RoughMetal, Occlusion, Emission }
+
+/// An image for a purpose. Materials that share both share the texture.
+@derive(Copy) struct Map { image: u32, purpose: Purpose, texture: Option<artery.gpu.Texture> }
+
+/// The five maps of a material, in the order of the shader.
+fn maps_of(x: artery.model.Material) -> [Option<artery.model.TextureUse>; 5] { [x.color_map, x.normal_map, x.rough_metal_map, x.occlusion_map, x.emission_map] }
+
+fn purposes_of(x: artery.model.Material) -> [Purpose; 5] {
+    let color: Purpose = match x.alpha {
+        .Solid => .Color, .Through => .Glass
+        // Of the image's own alpha.
+        .Holes { cutoff } => .Leaves { cutoff: if x.color.w > 0.0 { (cutoff / x.color.w).min(1.0) } else { 1.0 } }
+    }
+    [color, .Relief, .RoughMetal, .Occlusion, .Emission]
+}
+
+fn Purpose.store(p: Purpose, packed: bool) -> (artery.gpu.Format, artery.texture.Store) {
+    if packed {
+        match p {
+            .Color | .Emission => (.Bc1Srgb, .Packed { blocks: .Bc1 }), .Leaves { .. } | .Glass => (.Bc3Srgb, .Packed { blocks: .Bc3 })
+            .Relief => (.Bc5, .Packed { blocks: .Bc5 { first: 0, second: 1 } }), .RoughMetal => (.Bc5, .Packed { blocks: .Bc5 { first: 1, second: 2 } })
+            .Occlusion => (.Bc4, .Packed { blocks: .Bc4 { channel: 0 } })
+        }
+    } else {
+        match p {
+            .Color | .Emission | .Leaves { .. } | .Glass => (.Rgba8Srgb, .Plain), .Relief => (.Rg8, .Two { first: 0, second: 1 })
+            .RoughMetal => (.Rg8, .Two { first: 1, second: 2 }), .Occlusion => (.R8, .One { channel: 0 })
+        }
+    }
+}
+
+/// Pictures of no more texels than this stay as they are: they take little room, and three colours
+/// that meet in one block show most where texels are large.
+const LEAST_PACKED: u64 = 65536
+
+/// Bakes one map after another, and puts at most one on the GPU in a call.
+fn Figures.load_map(mut f: Figures, mut gpu: artery.gpu.Stream, i: u64, mut m: Making, work: u64) -> u64 {
+    if m.item == 0 && m.at == 0 && m.maps.len() == 0 { m.maps = maps_needed(m.model) }
+    if m.item == m.maps.len() {
+        m.next(.Looks)
+        return 1
+    }
+    let map = m.maps[m.item]
+    let picture = m.model.images[map.image.to_u64()]
+    let (width, height) = (picture.width.to_u64(), picture.height.to_u64())
+    // Blocks are four texels wide, so the first level must be a whole number of them.
+    let (w, h) = (width, height)
+    while std.num.max(w, h) > f.largest_texture.to_u64() {
+        w = artery.texture.half(w)
+        h = artery.texture.half(h)
+    }
+    let (format, store) = map.purpose.store(f.packed && w % 4 == 0 && h % 4 == 0 && w * h > LEAST_PACKED)
+    let baking = std.mem.replace(mut m.baking, .None) ?? begin_baking(width, height, map.purpose, store, f.largest_texture.to_u64())
+    let cost = baking.step(picture.texels, work)
+    if !baking.is_done() {
+        m.baking = .Some(move baking)
+        return cost
+    }
+    let baked = (move baking).finish()
+    let texture = gpu.texture(artery.gpu.TextureSpec { format: format, width: baked.width, height: baked.height, mips: baked.levels })
+    let at: u64 = 0
+    for level in 0..baked.levels {
+        let (lw, lh) = (artery.texture.level_side(baked.width.to_u64(), level), artery.texture.level_side(baked.height.to_u64(), level))
+        let bytes = format.level_bytes(lw.to_u32(), lh.to_u32())
+        gpu.write_texture(texture, format, level, 0, lw.to_u32(), lh.to_u32(), baked.bytes[at..at + bytes])
+        at += bytes
+    }
+    f.figures[i].textures.push(texture)
+    m.maps[m.item].texture = .Some(texture)
+    m.item += 1
+    // Handing it over is all this frame should do.
+    std.num.max(cost, work)
+}
+
+fn begin_baking(width: u64, height: u64, p: Purpose, store: artery.texture.Store, largest: u64) -> artery.texture.Baking {
+    let (srgb, texels): (bool, artery.texture.Texels) = match p {
+        .Color | .Glass | .Emission => (true, .Color), .Leaves { cutoff } => (true, .Cutout { cutoff: cutoff }), .Relief => (false, .Direction)
+        .RoughMetal | .Occlusion => (false, .Color)
+    }
+    artery.texture.Baking.new(width, height, srgb, texels, store, largest)
+}
+
+/// Every image that a material reads, once for each purpose.
+fn maps_needed(m: artery.model.Model) -> Vec<Map> {
+    let out: Vec<Map> = []
+    for x in m.materials {
+        let (maps, purposes) = (maps_of(x), purposes_of(x))
+        for k in 0..MAPS {
+            let .Some(t) = maps[k] else { continue }
+            if find_map(out, t.image, purposes[k]) == out.len() { out.push(Map { image: t.image, purpose: purposes[k], texture: .None }) }
+        }
+    }
+    out
+}
+
+fn find_map(maps: [Map], image: u32, purpose: Purpose) -> u64 {
+    for i in 0..maps.len { if maps[i].image == image && maps[i].purpose == purpose { return i } }
+    maps.len
+}
+
+/// Makes the bind group of every material, and after them one for parts that have none.
+fn Figures.load_looks(mut f: Figures, mut gpu: artery.gpu.Stream, i: u64, m: Making) {
+    for x in m.model.materials { f.add_look(mut gpu, i, m.maps, x) }
+    f.add_look(mut gpu, i, m.maps, artery.model.Material { name: "" })
+}
+
+fn Figures.add_look(mut f: Figures, mut gpu: artery.gpu.Stream, i: u64, made: [Map], x: artery.model.Material) {
+    let (maps, purposes) = (maps_of(x), purposes_of(x))
+    let b = gpu.buffer(artery.gpu.UNIFORM, LOOK_FLOATS * 4)
+    gpu.write_floats(b, 0, look_floats(x))
+    f.figures[i].buffers.push(b)
+    let bound: Vec<artery.gpu.Bound> = [.Buffer { it: b }]
+    for k in 0..MAPS {
+        let it = if purposes[k] is .Relief { f.shared.flat } else { f.shared.white }
+        if maps[k] is .Some(t) {
+            let at = find_map(made, t.image, purposes[k])
+            if made[at].texture is .Some(texture) { it = texture }
+        }
+        bound.push(.Texture { it: it })
+    }
+    for k in 0..MAPS { bound.push(.Sampler { it: f.shared.samplers[if maps[k] is .Some(t) { sampler_of(t) } else { 0 }] }) }
+    f.figures[i].looks.push(gpu.bind_group(f.shared.look_layout, bound))
+}
+
+fn wraps(t: artery.model.TextureUse) -> (artery.model.Wrap, artery.model.Wrap) {
+    let own: artery.model.Wrap = if t.repeat { .Repeat } else { .Hold }
+    (t.wrap_u ?? own, t.wrap_v ?? own)
+}
+
+/// The sampler that does what one of the axes wants, repeating before mirroring before holding. The
+/// shader does the other.
+fn sampler_of(t: artery.model.TextureUse) -> u64 {
+    let (u, v) = wraps(t)
+    if u is .Repeat || v is .Repeat { 0 } else if u is .Mirror || v is .Mirror { 1 } else { 2 }
+}
+
+fn look_floats(x: artery.model.Material) -> Vec<f32> {
+    let cutoff: f32 = match x.alpha { .Holes { cutoff } => cutoff, _ => 0.5 }
+    let emission = if x.unlit { math.Vec3.ZERO } else { x.emission }
+    let out: Vec<f32> = [x.color.x, x.color.y, x.color.z, x.color.w, emission.x, emission.y, emission.z, x.relief, x.roughness, x.metal, x.occlusion, cutoff]
+    for map in maps_of(x) {
+        let t = map ?? artery.model.TextureUse { image: 0 }
+        // The image's place of three corners says all of the way there.
+        let (o, u, v) = (t.uv(math.Vec2.ZERO), t.uv(math.Vec2.X), t.uv(math.Vec2.Y))
+        for f in [u.x - o.x, v.x - o.x, o.x, 0.0, u.y - o.y, v.y - o.y, o.y, 0.0] { out.push(f) }
+        let (native, (along, down)) = (sampler_of(t), wraps(t))
+        out.push(if t.second_uvs { 1.0 } else { 0.0 })
+        out.push(if t.smooth { 0.0 } else { 1.0 })
+        for w in [along, down] {
+            let (own, how): (u64, f32) = match w { .Repeat => (0, 0.0), .Mirror => (1, 1.0), .Hold => (2, 2.0) }
+            out.push(if own == native { 0.0 } else { how })
+        }
+    }
+    out
+}

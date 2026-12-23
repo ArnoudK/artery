@@ -1,0 +1,117 @@
+/// Which instances to draw, how finely, and together with which.
+namespace artery.figure
+
+/// A piece of an instance to draw at a level.
+@derive(Copy) struct Item { instance: u32, piece: u32, level: u32, kind: u32 }
+
+/// Adds what a camera needs to draw all instances, for a picture `height` pixels high. The
+/// renderer leaves out what cannot be seen, so this is right for shadows too.
+///
+/// Instances of a figure that stand near each other are drawn as one. A figure too small for half
+/// a pixel is left out.
+pub fn Figures.draws(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, camera: artery.render.Camera, height: u32, mut out: Vec<artery.render.Draw>) {
+    // Pixels that a metre fills one metre away.
+    let scale: f32 = height.to_f32() * 0.5 / (camera.fov * 0.5).tan()
+    f.items.clear()
+    f.keys.clear()
+    for i in 0..f.instances.len() {
+        let of = f.instances[i].figure.at.to_u64()
+        if !f.instances[i].live || !f.instances[i].shown || !f.figures[of].ready || f.instances[i].box.is_empty() { continue }
+        let (center, radius) = f.instances[i].box.ball()
+        let away: f32 = (center.distance(camera.eye) - radius).max(camera.near)
+        if radius * 2.0 * scale < 0.5 * away { continue }
+        for p in 0..f.figures[of].pieces.len() { f.add_item(mut r, mut gpu, i, of, p, away / scale) }
+    }
+    std.slice.sort_u64(mut f.keys)
+    let first = f.moving.thing_count
+    f.write_things(mut gpu)
+    let group = f.moving.group(mut gpu, f.shared.thing_layout)
+    let at: u64 = 0
+    while at < f.keys.len() {
+        let (item, end) = (f.items[f.keys[at] & INDEX], at + 1)
+        let (figure, use_at) = (f.instances[item.instance.to_u64()].figure, f.figures[f.instances[item.instance.to_u64()].figure.at.to_u64()].pieces[item.piece.to_u64()].of_use.to_u64())
+        let box = f.instances[item.instance.to_u64()].uses[use_at].box
+        while end < f.keys.len() && f.keys[end] >> INDEX_BITS == f.keys[at] >> INDEX_BITS {
+            let next = f.items[f.keys[end] & INDEX]
+            let same = next.piece == item.piece && next.level == item.level && next.kind == item.kind && f.instances[next.instance.to_u64()].figure == figure
+            if !same || f.kinds[item.kind.to_u64()].0.see is .Through { break }
+            box = box.with(f.instances[next.instance.to_u64()].uses[use_at].box)
+            end += 1
+        }
+        out.push(f.draw_of(item, group, box, (first + at).to_u32(), (end - at).to_u32()))
+        at = end
+    }
+}
+
+const INDEX_BITS: u64 = 21
+const INDEX: u64 = 0x1FFFFF
+
+/// `pixel` is how many metres a pixel covers where the instance stands.
+fn Figures.add_item(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, i: u64, of: u64, p: u64, pixel: f32) {
+    let piece = f.figures[of].pieces[p]
+    let u = piece.of_use.to_u64()
+    let now = f.instances[i].uses[u]
+    if now.box.is_empty() { return }
+    let side: u64 = if now.is_mirrored(piece.kind) { 1 } else { 0 }
+    if piece.kinds[side] is .None {
+        let k = piece.kind
+        if k.cull is .Back { k.cull = .Front }
+        piece.kinds[side] = .Some(f.kind(mut r, mut gpu, k))
+        f.figures[of].pieces[p].kinds[side] = piece.kinds[side]
+    }
+    let kind = piece.kinds[side] ?? 0
+    // Parts are measured in the mesh's space, so what they are off grows with the place.
+    let place = if f.figures[of].uses[u].skin is .Some(_) { f.instances[i].place } else { f.instances[i].world[f.figures[of].uses[u].node.to_u64()] }
+    let allowed: f32 = f.detail * pixel / (growth(place) * 0.57735).max(0.000001)
+    let level: u64 = 0
+    let levels = f.figures[of].shapes[piece.shape.to_u64()].levels.view_of()
+    while level + 1 < levels.len && levels[level + 1].error <= allowed { level += 1 }
+    assert f.items.len() < INDEX
+    // Those that stand in one cell of the world go together, so that what is out of sight as a whole is left out.
+    let (middle, radius) = now.box.ball()
+    let size: f32 = (radius * 8.0).max(16.0)
+    let cell = (middle.x / size).floor().to_i64() * 31 + (middle.y / size).floor().to_i64() * 97 + (middle.z / size).floor().to_i64() * 7
+    let key = (kind.to_u64() & 255) << 56 | (of & 0xFFF) << 44 | (p & 0xFFF) << 32 | (level & 7) << 29 | (cell & 255).to_u64() << INDEX_BITS
+    f.keys.push(key | f.items.len())
+    f.items.push(Item { instance: i.to_u32(), piece: p.to_u32(), level: level.to_u32(), kind: kind })
+}
+
+/// Writes a `Thing` for each item in the order they are drawn.
+fn Figures.write_things(mut f: Figures, mut gpu: artery.gpu.Stream) {
+    let (first, end) = (f.moving.thing_count, f.moving.thing_count + f.keys.len())
+    if end > f.moving.thing_room {
+        // What other cameras were given goes on with the old buffer until the frame is over.
+        f.moving.forget_groups(mut gpu)
+        gpu.free_buffer(f.moving.things)
+        f.moving.thing_room = grown(f.moving.thing_room, end)
+        f.moving.things = gpu.buffer(artery.gpu.STORAGE, f.moving.thing_room * THING_WORDS * 4)
+    }
+    f.words.clear()
+    for k in f.keys {
+        let item = f.items[k & INDEX]
+        let i = f.instances[item.instance.to_u64()]
+        let of = f.figures[i.figure.at.to_u64()]
+        let piece = of.pieces[item.piece.to_u64()]
+        let (u, node) = (i.uses[piece.of_use.to_u64()], of.uses[piece.of_use.to_u64()].node.to_u64())
+        push_rows(mut f.words, i.world[node])
+        push_rows(mut f.words, i.before[node])
+        for v in [i.tint.x, i.tint.y, i.tint.z, i.tint.w] { f.words.push(v.to_bits()) }
+        let active = i.actives[item.piece.to_u64()]
+        for w in [u.joints, u.joints_before, active[0], active[1] | (if u.is_mirrored(piece.kind) { 0x80000000u32 } else { 0u32 })] { f.words.push(w) }
+    }
+    gpu.write(f.moving.things, first * THING_WORDS * 4, f.words)
+    f.moving.thing_count = end
+}
+
+fn Figures.draw_of(f: Figures, item: Item, group: artery.gpu.BindGroup, box: Box, first: u32, instances: u32) -> artery.render.Draw {
+    let of = f.figures[f.instances[item.instance.to_u64()].figure.at.to_u64()]
+    let piece = of.pieces[item.piece.to_u64()]
+    let shape = of.shapes[piece.shape.to_u64()]
+    let (level, (center, radius)) = (shape.levels[item.level.to_u64()], box.ball())
+    let look = of.looks[if shape.material is .Some(m) { m.to_u64() } else { of.looks.len() - 1 }]
+    artery.render.Draw {
+        surface: f.kinds[item.kind.to_u64()].1, groups: [.Some(look), .Some(group), if piece.kind.morphed { of.delta_group } else { .None }]
+        vertices: [of.vertices, if piece.kind.extras { of.extras } else { .None }], indices: .Some(level.indices), first: level.first, count: level.count
+        first_instance: first, instances: instances, center: center, radius: radius
+    }
+}

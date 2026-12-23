@@ -1,0 +1,387 @@
+/// From a model to a figure on the GPU, a little each frame.
+namespace artery.figure
+
+@derive(Copy, Eq) enum Stage { Vertices, Morphs, Maps, Looks, Levels }
+
+/// A figure on its way, with the model it is made from.
+struct Making {
+    model: artery.model.Model
+    stage: Stage
+    /// The shape, map or material at hand, and how far it has got.
+    item: u64
+    at: u64
+    maps: Vec<Map>
+    baking: Option<artery.texture.Baking>
+    simplifier: Option<artery.model.Simplifier>
+}
+
+fn fits(ok: bool, what: str) fails { Unfit } { if !ok { fail Unfit { what: what.clone() } } }
+
+/// Checks everything the GPU would trip over.
+fn check(m: artery.model.Model) fails { Unfit } {
+    for i in 0..m.images.len() {
+        let p = m.images[i]
+        fits(p.width > 0 && p.height > 0 && p.texels.len() == p.width.to_u64() * p.height.to_u64() * 4, "image $i does not have the texels of its size")?
+    }
+    for x in m.materials {
+        for map in [x.color_map, x.normal_map, x.rough_metal_map, x.occlusion_map, x.emission_map] {
+            if map is .Some(t) { fits(t.image.to_u64() < m.images.len(), "material ${x.name} has image ${t.image} of ${m.images.len()}")? }
+        }
+    }
+    for x in m.meshes { for i in 0..x.parts.len() { check_part(m, x, x.parts[i], "part $i of mesh ${x.name}")? } }
+    for s in m.skins {
+        fits(s.joints.len() > 0 && s.joints.len() == s.inverse_rest.len(), "skin ${s.name} does not have a rest for each joint")?
+        for j in s.joints { fits(j.to_u64() < m.nodes.len(), "skin ${s.name} has joint $j of ${m.nodes.len()} nodes")? }
+    }
+    for n in m.nodes {
+        if n.parent is .Some(p) { fits(p.to_u64() < m.nodes.len(), "node ${n.name} hangs from node $p of ${m.nodes.len()}")? }
+        let .Some(mesh) = n.mesh else { continue }
+        fits(mesh.to_u64() < m.meshes.len(), "node ${n.name} has mesh $mesh of ${m.meshes.len()}")?
+        let .Some(skin) = n.skin else { continue }
+        fits(skin.to_u64() < m.skins.len(), "node ${n.name} has skin $skin of ${m.skins.len()}")?
+        let joints = m.skins[skin.to_u64()].joints.len()
+        for p in m.meshes[mesh.to_u64()].parts { for v in 0..p.joints.len() { for k in 0..4u64 {
+            fits(p.joints[v][k].to_u64() < joints, "mesh ${m.meshes[mesh.to_u64()].name} follows joint ${p.joints[v][k]} of $joints")?
+        } } }
+    }
+}
+
+fn check_part(m: artery.model.Model, x: artery.model.Mesh, p: artery.model.Part, name: str) fails { Unfit } {
+    let n = p.positions.len()
+    for i in p.indices { fits(i.to_u64() < n, "$name has index $i of $n vertices")? }
+    fits(p.indices.len() % 3 == 0, "$name has a triangle with corners missing")?
+    fits(p.normals.len() == n, "$name has no normals")?
+    for count in [p.tangents.len(), p.uvs.len(), p.uvs2.len(), p.colors.len(), p.joints.len(), p.weights.len()] {
+        fits(count == 0 || count == n, "$name has $count of something for $n vertices")?
+    }
+    fits(p.joints.len() == p.weights.len(), "$name has joints without weights")?
+    fits(p.morphs.len() == x.morphs.len(), "$name has ${p.morphs.len()} morphs of ${x.morphs.len()}")?
+    for t in p.morphs { fits(t.positions.len() == n && (t.normals.len() == 0 || t.normals.len() == n), "$name has a morph for other vertices")? }
+    let .Some(at) = p.material else { return }
+    fits(at.to_u64() < m.materials.len(), "$name has material $at of ${m.materials.len()}")?
+    fits(m.materials[at.to_u64()].normal_map is .None || p.tangents.len() == n, "$name shows relief and has no tangents")?
+}
+
+/// Begins to put a model on the GPU. `load` does the work; the figure can have instances at once.
+/// Only what hangs from the first scene is drawn.
+pub fn Figures.add(mut f: Figures, move model: artery.model.Model) -> FigureId fails { Unfit } {
+    check(model)?
+    let made = plan(model)?
+    made.making = .Some(Making { model: move model, stage: .Vertices, item: 0, at: 0, maps: [], baking: .None, simplifier: .None })
+    for i in 0..f.figures.len() {
+        if f.figures[i].live { continue }
+        made.age = f.figures[i].age
+        let age = made.age
+        f.figures[i] = move made
+        return FigureId { at: i.to_u32(), age: age }
+    }
+    f.figures.push(move made)
+    FigureId { at: (f.figures.len() - 1).to_u32(), age: 0 }
+}
+
+/// All of a figure that needs no GPU.
+fn plan(m: artery.model.Model) -> Figure fails { Unfit } {
+    let f = Figure.empty(0)
+    f.live = true
+    for n in m.nodes {
+        f.parents.push(n.parent)
+        f.rest.push(n.rest)
+    }
+    for r in m.roots { hang(m, r, mut f.order) }
+    fits(f.order.len() == m.nodes.len(), "its nodes do not all hang from its roots once")?
+    for s in m.skins { f.skins.push(Skin { joints: s.joints.clone(), inverse_rest: s.inverse_rest.clone() }) }
+    plan_shapes(m, mut f)
+    // Weights lie as `Figures.morph` says, for all nodes, drawn or not.
+    let firsts: Vec<u32> = []
+    for n in m.nodes {
+        firsts.push(f.rest_weights.len().to_u32())
+        if n.mesh is .Some(x) { for w in m.meshes[x.to_u64()].morphs { f.rest_weights.push(w.weight) } }
+    }
+    let drawn: Vec<u32> = []
+    for r in (if m.scenes.len() > 0 { m.scenes[0].roots.clone() } else { m.roots.clone() }) { hang(m, r, mut drawn) }
+    for n in drawn {
+        let node = m.nodes[n.to_u64()]
+        let .Some(mesh) = node.mesh else { continue }
+        let morphs = m.meshes[mesh.to_u64()].morphs.len()
+        f.uses.push(Use {
+            node: n, mesh: mesh, skin: node.skin, first_weight: firsts[n.to_u64()], weights: morphs.to_u32(), box: Box.EMPTY, joints: [], reach: Vec.filled(morphs, 0.0)
+        })
+        for s in 0..f.shapes.len() {
+            if f.shapes[s].mesh != mesh { continue }
+            let kind = kind_of(m, f.shapes[s], node.skin is .Some(_))
+            f.pieces.push(Piece { of_use: (f.uses.len() - 1).to_u32(), shape: s.to_u32(), kind: kind, kinds: [.None, .None] })
+        }
+    }
+    f
+}
+
+/// Lists a node and all that hangs from it, each after its parent, and stops short of a ring.
+fn hang(m: artery.model.Model, root: u32, mut out: Vec<u32>) {
+    let at = out.len()
+    out.push(root)
+    while at < out.len() && out.len() <= m.nodes.len() {
+        for c in m.nodes[out[at].to_u64()].children { out.push(c) }
+        at += 1
+    }
+}
+
+/// The parts of all meshes, those with more to a vertex first, so that these share the front of
+/// the vertices and only the front needs the second buffer.
+fn plan_shapes(m: artery.model.Model, mut f: Figure) {
+    let base: u32 = 0
+    for extras in [true, false] {
+        for x in 0..m.meshes.len() { for p in 0..m.meshes[x].parts.len() {
+            let part = m.meshes[x].parts[p]
+            let has = part.weights.len() > 0 || part.uvs2.len() > 0 || part.colors.len() > 0
+            if has != extras || part.indices.len() == 0 { continue }
+            f.shapes.push(Shape {
+                mesh: x.to_u32(), part: p.to_u32(), material: part.material, base: base, extras: has, weighted: part.weights.len() > 0, morphs: [], levels: [], box: Box.EMPTY, joints: []
+            })
+            base += part.positions.len().to_u32()
+        } }
+    }
+}
+
+fn kind_of(m: artery.model.Model, s: Shape, skin: bool) -> Kind {
+    let k = Kind {
+        see: .Solid, cull: .Back, unlit: false, extras: s.extras, skinned: skin && s.weighted, morphed: m.meshes[s.mesh.to_u64()].morphs.len() > 0
+    }
+    if s.material is .Some(at) {
+        let x = m.materials[at.to_u64()]
+        k.see = match x.alpha { .Solid => .Solid, .Holes { .. } => .Holes, .Through => .Through }
+        k.unlit = x.unlit
+        if x.two_sided { k.cull = .None }
+    }
+    k
+}
+
+/// Goes on putting figures on the GPU, in the order they came, for about `work` texels, vertices
+/// or corners. Gives how many were done, 0 when there is nothing left to do.
+///
+/// Shaders are built here, for each new mix of features, which takes the host longer than `work`
+/// tells. So load behind a screen that hides a pause, or load early one figure of each kind.
+pub fn Figures.load(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let done: u64 = 0
+    for i in 0..f.figures.len() {
+        while done < work {
+            let .Some(m) = std.mem.replace(mut f.figures[i].making, .None) else { break }
+            let (left, cost) = f.go_on(mut r, mut gpu, i, move m, work - done)
+            f.figures[i].making = move left
+            done += cost
+        }
+    }
+    done
+}
+
+fn Making.next(mut m: Making, stage: Stage) {
+    m.stage = stage
+    m.item = 0
+    m.at = 0
+}
+
+/// One piece of the work for a figure.
+fn Figures.go_on(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, i: u64, move m: Making, work: u64) -> (Option<Making>, u64) {
+    let cost: u64 = 1
+    match m.stage {
+        .Vertices => { cost = f.figures[i].load_vertices(mut gpu, mut m, work) }
+        .Morphs => { cost = f.figures[i].load_morphs(mut gpu, mut m, f.shared.delta_layout) }
+        .Maps => { cost = f.load_map(mut gpu, i, mut m, work) }
+        .Looks => {
+            f.load_looks(mut gpu, i, m)
+            for p in 0..f.figures[i].pieces.len() {
+                let kind = f.figures[i].pieces[p].kind
+                f.figures[i].pieces[p].kinds[0] = .Some(f.kind(mut r, mut gpu, kind))
+            }
+            f.figures[i].ready = true
+            m.next(.Levels)
+        }
+        .Levels => {
+            if m.item == f.figures[i].shapes.len() { return (.None, 1) }
+            cost = f.figures[i].load_levels(mut gpu, mut m, work)
+        }
+    }
+    (.Some(move m), cost)
+}
+
+/// The surface for a kind of part, by its place in `kinds`.
+fn Figures.kind(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, k: Kind) -> u32 {
+    for i in 0..f.kinds.len() { if f.kinds[i].0 == k { return i.to_u32() } }
+    let layouts: Vec<artery.gpu.Layout> = [f.shared.look_layout, f.shared.thing_layout]
+    if k.morphed { layouts.push(f.shared.delta_layout) }
+    let id = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: k.code(), layouts: layouts, vertices: vertex_buffers(k.extras), see: k.see, cull: k.cull, lit: if k.unlit { .Flat } else { .Standard }
+    })
+    f.kinds.push((k, id))
+    (f.kinds.len() - 1).to_u32()
+}
+
+/// Makes the buffers at first, and then fills them.
+fn Figure.load_vertices(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making, work: u64) -> u64 {
+    if m.item == 0 && m.at == 0 { f.make_buffers(mut gpu, m.model) }
+    if m.item == f.shapes.len() {
+        f.join_boxes()
+        m.next(.Morphs)
+        return 1
+    }
+    let s = m.item
+    let (base, extras) = (f.shapes[s].base.to_u64(), f.shapes[s].extras)
+    let part = m.model.meshes[f.shapes[s].mesh.to_u64()].parts[f.shapes[s].part.to_u64()]
+    let end = std.num.min(m.at + work / 2 + 1, part.positions.len())
+    let words: Vec<u32> = Vec.with_capacity((end - m.at) * VERTEX_WORDS)
+    for i in m.at..end { push_vertex(mut words, part, i) }
+    if f.vertices is .Some(b) { gpu.write(b, (base + m.at) * VERTEX_WORDS * 4, words) }
+    if extras {
+        words.clear()
+        for i in m.at..end { push_extras(mut words, part, i) }
+        if f.extras is .Some(b) { gpu.write(b, (base + m.at) * EXTRA_WORDS * 4, words) }
+    }
+    f.shapes[s].bound(part, m.at, end)
+    let cost = (end - m.at) * 2
+    m.at = end
+    if m.at == part.positions.len() {
+        m.at = 0
+        m.item += 1
+    }
+    cost
+}
+
+fn Figure.make_buffers(mut f: Figure, mut gpu: artery.gpu.Stream, m: artery.model.Model) {
+    let (vertices, extras, indices) = (0u64, 0u64, 0u64)
+    for s in f.shapes {
+        let part = m.meshes[s.mesh.to_u64()].parts[s.part.to_u64()]
+        vertices += part.positions.len()
+        if s.extras { extras = vertices }
+        indices += part.indices.len()
+    }
+    if vertices == 0 { return }
+    let v = gpu.buffer(artery.gpu.VERTICES, vertices * VERTEX_WORDS * 4)
+    f.vertices = .Some(v)
+    f.buffers.push(v)
+    if extras > 0 {
+        let e = gpu.buffer(artery.gpu.VERTICES, extras * EXTRA_WORDS * 4)
+        f.extras = .Some(e)
+        f.buffers.push(e)
+    }
+    let all = gpu.buffer(artery.gpu.INDICES, indices * 4)
+    f.buffers.push(all)
+    let first: u64 = 0
+    for s in 0..f.shapes.len() {
+        let part = m.meshes[f.shapes[s].mesh.to_u64()].parts[f.shapes[s].part.to_u64()]
+        gpu.write(all, first * 4, based(part.indices, f.shapes[s].base))
+        f.shapes[s].levels.push(LevelAt { indices: all, first: first.to_u32(), count: part.indices.len().to_u32(), error: 0.0 })
+        first += part.indices.len()
+    }
+}
+
+fn based(indices: [u32], base: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(indices.len)
+    for i in indices { out.push(i + base) }
+    out
+}
+
+/// Grows the boxes round vertices `from` to `to`: that of each joint that moves them, or else the shape's.
+fn Shape.bound(mut s: Shape, p: artery.model.Part, from: u64, to: u64) {
+    for i in from..to {
+        let at = p.positions[i]
+        if s.weighted {
+            for k in 0..4u64 {
+                if p.weights[i][k] <= 0.0 { continue }
+                let joint = p.joints[i][k].to_u32()
+                let slot = s.joints.len()
+                for j in 0..s.joints.len() { if s.joints[j].joint == joint { slot = j } }
+                if slot == s.joints.len() { s.joints.push(JointBox { joint: joint, box: Box.EMPTY }) }
+                s.joints[slot].box = s.joints[slot].box.with_point(at)
+            }
+        }
+        s.box = s.box.with_point(at)
+    }
+}
+
+/// Gives each use the boxes of its shapes together.
+fn Figure.join_boxes(mut f: Figure) {
+    for p in f.pieces {
+        let (u, s) = (p.of_use.to_u64(), p.shape.to_u64())
+        if !p.kind.skinned {
+            f.uses[u].box = f.uses[u].box.with(f.shapes[s].box)
+            continue
+        }
+        for b in f.shapes[s].joints {
+            let slot = f.uses[u].joints.len()
+            for j in 0..f.uses[u].joints.len() { if f.uses[u].joints[j].joint == b.joint { slot = j } }
+            if slot == f.uses[u].joints.len() { f.uses[u].joints.push(JointBox { joint: b.joint, box: Box.EMPTY }) }
+            f.uses[u].joints[slot].box = f.uses[u].joints[slot].box.with(b.box)
+        }
+    }
+}
+
+/// Finds what each morph moves at first, and then writes one morph of a shape at a time.
+fn Figure.load_morphs(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making, layout: artery.gpu.Layout) -> u64 {
+    if m.item == 0 && m.at == 0 {
+        let (words, looked) = (0u64, 1u64)
+        for s in 0..f.shapes.len() {
+            let part = m.model.meshes[f.shapes[s].mesh.to_u64()].parts[f.shapes[s].part.to_u64()]
+            for t in part.morphs {
+                let r = reach_of(t)
+                looked += t.positions.len() / 2
+                f.shapes[s].morphs.push(MorphAt { first: f.shapes[s].base + r.first.to_u32(), count: r.count.to_u32(), words: words.to_u32(), most: r.most })
+                words += r.count * DELTA_WORDS
+            }
+        }
+        for p in f.pieces { for k in 0..f.shapes[p.shape.to_u64()].morphs.len() {
+            let u = p.of_use.to_u64()
+            f.uses[u].reach[k] = f.uses[u].reach[k].max(f.shapes[p.shape.to_u64()].morphs[k].most)
+        } }
+        let any = false
+        for p in f.pieces { if p.kind.morphed { any = true } }
+        if !any {
+            m.next(.Maps)
+            return looked
+        }
+        let b = gpu.buffer(artery.gpu.STORAGE, std.num.max(words, 4) * 4)
+        f.deltas = .Some(b)
+        f.buffers.push(b)
+        f.delta_group = .Some(gpu.bind_group(layout, [.Buffer { it: b }]))
+    }
+    if m.item == f.shapes.len() {
+        m.next(.Maps)
+        return 1
+    }
+    let shape = f.shapes[m.item]
+    if m.at == shape.morphs.len() {
+        m.item += 1
+        m.at = 0
+        if m.item == f.shapes.len() { m.next(.Maps) }
+        return 1
+    }
+    let (it, base) = (shape.morphs[m.at], shape.base.to_u64())
+    let t = m.model.meshes[shape.mesh.to_u64()].parts[shape.part.to_u64()].morphs[m.at]
+    let words: Vec<u32> = Vec.with_capacity(it.count.to_u64() * DELTA_WORDS)
+    for i in 0..it.count.to_u64() { push_delta(mut words, t, it.first.to_u64() - base + i, it.most) }
+    if f.deltas is .Some(b) { gpu.write(b, it.words.to_u64() * 4, words) }
+    m.at += 1
+    it.count.to_u64() + 1
+}
+
+/// Works out coarser levels of one shape after another.
+fn Figure.load_levels(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making, work: u64) -> u64 {
+    let part = m.model.meshes[f.shapes[m.item].mesh.to_u64()].parts[f.shapes[m.item].part.to_u64()]
+    let s = std.mem.replace(mut m.simplifier, .None) ?? artery.model.Simplifier.new(part)
+    let cost = s.step(part, work)
+    if !s.is_done() {
+        m.simplifier = .Some(move s)
+        return cost
+    }
+    let (levels, total) = ((move s).finish(), 0u64)
+    for l in levels { total += l.indices.len() }
+    if total > 0 {
+        let (b, first) = (gpu.buffer(artery.gpu.INDICES, total * 4), 0u64)
+        f.buffers.push(b)
+        for l in levels {
+            gpu.write(b, first * 4, based(l.indices, f.shapes[m.item].base))
+            f.shapes[m.item].levels.push(LevelAt { indices: b, first: first.to_u32(), count: l.indices.len().to_u32(), error: l.error })
+            first += l.indices.len()
+        }
+    }
+    m.item += 1
+    cost + total + 1
+}

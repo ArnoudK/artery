@@ -1,0 +1,208 @@
+/// The surface of figures. Its structures match what the rest of the package writes.
+namespace artery.figure
+
+/// What a part needs of its shader. Each kind that is met gets a surface of its own.
+@derive(Copy, Eq) struct Kind {
+    see: artery.render.See
+    cull: artery.gpu.Cull
+    unlit: bool
+    /// Whether it has second coordinates, colours or joints, and whether joints move it.
+    extras: bool
+    skinned: bool
+    morphed: bool
+}
+
+fn Kind.code(k: Kind) -> str {
+    let extras = if k.extras { EXTRAS_WGSL } else { "" }
+    let index = if k.morphed { "@builtin(vertex_index) index: u32," } else { "" }
+    let morph = if k.morphed { MORPH_WGSL } else { NO_MORPH_WGSL }
+    let joints = if k.skinned { SKIN_WGSL } else { NO_SKIN_WGSL }
+    let more = if k.extras { "p.uv2 = v.uv2; p.color = vec4f(v.color_rg, v.color_ba);" } else { "" }
+    let holes = if k.see is .Holes { "const CUTS = true;" } else { "const CUTS = false;" }
+    "$holes\nstruct Vertex { @location(0) position: vec3f, @location(1) turned: vec2u, @location(2) uv: vec2f, $extras $index }\n$THINGS_WGSL$morph$joints\nfn more(v: Vertex, q: Placed) -> Placed { var p = q; $more return p; }\n$PLACE_WGSL$LOOK_WGSL"
+}
+
+const EXTRAS_WGSL: str = "@location(3) uv2: vec2f, @location(4) color_rg: vec2f, @location(5) color_ba: vec2f, @location(6) joints: vec4u, @location(7) weights: vec2f, @location(8) weights2: vec2f,"
+
+/// Words of a `Thing`, a `Row` and an `Active` morph.
+const THING_WORDS: u64 = 32
+const ROW_WORDS: u64 = 12
+const ACTIVE_WORDS: u64 = 8
+
+const THINGS_WGSL: str = r"
+struct Rows { x: vec4f, y: vec4f, z: vec4f }
+struct Thing {
+    // Where a rigid part stands, now and in the last picture.
+    now: Rows,
+    before: Rows,
+    tint: vec4f,
+    // The first joint now and in the last picture, the first active morph, and how many there are.
+    // The top bit of the last says that the part stands mirrored.
+    marks: vec4u,
+}
+struct Active {
+    // The vertices it moves, the first and how many, and its first word.
+    first: u32, count: u32, words: u32, unused: u32,
+    // Weights now and before, times the metres that a full 16 bits stand for. Then the weight for normals.
+    now: f32, before: f32, turn: f32, unused2: f32,
+}
+@group(2) @binding(0) var<storage, read> things: array<Thing>;
+@group(2) @binding(1) var<storage, read> joints: array<Rows>;
+@group(2) @binding(2) var<storage, read> joints_before: array<Rows>;
+@group(2) @binding(3) var<storage, read> actives: array<Active>;
+
+struct Stand { at: vec3f, before: vec3f, normal: vec3f }
+
+fn to_place(r: Rows, v: vec3f) -> vec3f { let p = vec4f(v, 1.0); return vec3f(dot(r.x, p), dot(r.y, p), dot(r.z, p)); }
+fn to_way(r: Rows, v: vec3f) -> vec3f { return vec3f(dot(r.x.xyz, v), dot(r.y.xyz, v), dot(r.z.xyz, v)); }
+// Normals turn by the cofactors, which hold for uneven scales too.
+fn to_normal(r: Rows, n: vec3f) -> vec3f {
+    return vec3f(dot(cross(r.y.xyz, r.z.xyz), n), dot(cross(r.z.xyz, r.x.xyz), n), dot(cross(r.x.xyz, r.y.xyz), n));
+}
+
+// A direction from the unfolded sides of an octahedron.
+fn unfold(e: vec2f) -> vec3f {
+    let n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-n.z, 0.0);
+    return normalize(vec3f(n.xy - select(vec2f(-t), vec2f(t), n.xy >= vec2f(0.0)), n.z));
+}
+"
+
+const MORPH_WGSL: str = r"
+@group(3) @binding(0) var<storage, read> deltas: array<u32>;
+
+fn morphed(v: Vertex, marks: vec4u, normal: vec3f) -> Stand {
+    var s = Stand(v.position, v.position, normal);
+    for (var i = 0u; i < (marks.w & 0xFFFFu); i++) {
+        let a = actives[marks.z + i];
+        let k = v.index - a.first;
+        if (v.index < a.first || k >= a.count) { continue; }
+        let at = a.words + k * 3u;
+        let xy = unpack2x16snorm(deltas[at]);
+        let zn = unpack2x16snorm(deltas[at + 1u]);
+        let mn = unpack2x16snorm(deltas[at + 2u]);
+        let d = vec3f(xy, zn.x);
+        s.at += d * a.now;
+        s.before += d * a.before;
+        s.normal += vec3f(zn.y, mn) * a.turn;
+    }
+    return s;
+}
+"
+const NO_MORPH_WGSL: str = "fn morphed(v: Vertex, marks: vec4u, normal: vec3f) -> Stand { return Stand(v.position, v.position, normal); }\n"
+
+const SKIN_WGSL: str = r"
+// The joints of a vertex as one, by its weights.
+fn stands(v: Vertex, t: Thing) -> Rows {
+    let j = v.joints + t.marks.x;
+    let a = joints[j.x]; let b = joints[j.y]; let c = joints[j.z]; let d = joints[j.w];
+    let w = vec4f(v.weights, v.weights2);
+    return Rows(a.x * w.x + b.x * w.y + c.x * w.z + d.x * w.w, a.y * w.x + b.y * w.y + c.y * w.z + d.y * w.w, a.z * w.x + b.z * w.y + c.z * w.z + d.z * w.w);
+}
+fn stood(v: Vertex, t: Thing) -> Rows {
+    if (t.marks.y == 0xFFFFFFFFu) { return stands(v, t); }
+    let j = v.joints + t.marks.y;
+    let a = joints_before[j.x]; let b = joints_before[j.y]; let c = joints_before[j.z]; let d = joints_before[j.w];
+    let w = vec4f(v.weights, v.weights2);
+    return Rows(a.x * w.x + b.x * w.y + c.x * w.z + d.x * w.w, a.y * w.x + b.y * w.y + c.y * w.z + d.y * w.w, a.z * w.x + b.z * w.y + c.z * w.z + d.z * w.w);
+}
+"
+const NO_SKIN_WGSL: str = r"
+fn stands(v: Vertex, t: Thing) -> Rows { return t.now; }
+fn stood(v: Vertex, t: Thing) -> Rows { return t.before; }
+"
+
+const PLACE_WGSL: str = r"
+fn place(v: Vertex, i: u32) -> Placed {
+    let t = things[i];
+    let mirrored = select(1.0, -1.0, (t.marks.w >> 31u) == 1u);
+    let n = unfold(vec2f(vec2u(v.turned.x & 0xFFFFu, v.turned.x >> 16u)) / 32767.5 - 1.0);
+    let along = unfold(vec2f(f32(v.turned.y & 0xFFFFu) / 32767.5, f32((v.turned.y >> 16u) & 0x7FFFu) / 16383.5) - 1.0);
+    let s = morphed(v, t.marks, n);
+    let now = stands(v, t);
+    var p = more(v, new_placed());
+    p.world = to_place(now, s.at);
+    p.before = to_place(stood(v, t), s.before);
+    p.normal = normalize(to_normal(now, s.normal)) * mirrored;
+    p.tangent = vec4f(normalize(to_way(now, along)), select(-1.0, 1.0, (v.turned.y >> 31u) == 1u) * mirrored);
+    p.uv = v.uv;
+    p.color *= t.tint;
+    p.data = vec4f(mirrored, 0.0, 0.0, 0.0);
+    return p;
+}
+"
+
+/// Floats of a `Look`.
+const LOOK_FLOATS: u64 = 72
+const MAPS: u64 = 5
+
+const LOOK_WGSL: str = r"
+struct MapUse {
+    // Two rows that take texture coordinates to the image.
+    x: vec4f, y: vec4f,
+    // Whether it lies by the second coordinates, whether its texels stay hard up close, and what U
+    // and V do past the edges that the sampler does not: 1 to mirror and 2 to hold.
+    how: vec4f,
+}
+struct Look {
+    color: vec4f,
+    // Emission, then the strength of the relief.
+    emission: vec4f,
+    // Roughness, metalness, the strength of occlusion, and the alpha at which holes end.
+    rest: vec4f,
+    maps: array<MapUse, 5>,
+}
+@group(1) @binding(0) var<uniform> look: Look;
+@group(1) @binding(1) var color_map: texture_2d<f32>;
+@group(1) @binding(2) var normal_map: texture_2d<f32>;
+@group(1) @binding(3) var rough_metal_map: texture_2d<f32>;
+@group(1) @binding(4) var occlusion_map: texture_2d<f32>;
+@group(1) @binding(5) var emission_map: texture_2d<f32>;
+@group(1) @binding(6) var color_texels: sampler;
+@group(1) @binding(7) var normal_texels: sampler;
+@group(1) @binding(8) var rough_metal_texels: sampler;
+@group(1) @binding(9) var occlusion_texels: sampler;
+@group(1) @binding(10) var emission_texels: sampler;
+
+fn fold(u: f32, how: f32, half_texel: f32) -> f32 {
+    if (how == 0.0) { return u; }
+    let inside = select(u, 1.0 - abs(u - 2.0 * floor(u * 0.5) - 1.0), how == 1.0);
+    return clamp(inside, half_texel, 1.0 - half_texel);
+}
+
+fn read_map(map: texture_2d<f32>, texels_of: sampler, i: i32, p: Placed) -> vec4f {
+    let m = look.maps[i];
+    let lies = select(p.uv, p.uv2, m.how.x == 1.0);
+    let uv = vec2f(dot(m.x.xy, lies) + m.x.z, dot(m.y.xy, lies) + m.y.z);
+    if (all(m.how.yzw == vec3f(0.0))) { return textureSample(map, texels_of, uv); }
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let size = vec2f(textureDimensions(map));
+    // Texels a pixel covers, at least one.
+    let wide = max(max(length(dx * size), length(dy * size)), 1.0);
+    let half_texel = min(vec2f(0.5 * exp2(ceil(log2(wide)))) / size, vec2f(0.5));
+    var at = vec2f(fold(uv.x, m.how.z, half_texel.x), fold(uv.y, m.how.w, half_texel.y));
+    if (m.how.y == 1.0 && wide == 1.0) { at = (floor(at * size) + 0.5) / size; }
+    return textureSampleGrad(map, texels_of, at, dx, dy);
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    let mirrored = p.data.x < 0.0;
+    let outside = front != mirrored;
+    var s = new_surface(p, outside);
+    let base = read_map(color_map, color_texels, 0, p) * look.color * p.color;
+    s.color = base.rgb;
+    // A hole begins under a half, whatever the look says.
+    s.alpha = select(base.a, base.a * 0.5 / max(look.rest.w, 1e-6), CUTS);
+    let bump = read_map(normal_map, normal_texels, 1, p).xy * 2.0 - 1.0;
+    // Up the image is against V. Seen from behind, a bump is a dent.
+    let lean = vec2f(bump.x * select(-1.0, 1.0, outside), -bump.y) * look.emission.w;
+    s.normal = relief(p, s.shape_normal, vec3f(lean, sqrt(max(1.0 - dot(bump, bump), 0.0))));
+    let rough_metal = read_map(rough_metal_map, rough_metal_texels, 2, p).xy;
+    s.roughness = rough_metal.x * look.rest.x;
+    s.metal = rough_metal.y * look.rest.y;
+    s.occlusion = 1.0 + (read_map(occlusion_map, occlusion_texels, 3, p).x - 1.0) * look.rest.z;
+    s.emission = read_map(emission_map, emission_texels, 4, p).rgb * look.emission.rgb;
+    return s;
+}
+"

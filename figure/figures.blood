@@ -1,0 +1,294 @@
+/// Models on the GPU, and where, how and in what pose each instance of them stands.
+///
+/// Once a picture: `load` with a budget, set places, poses and weights, `settle`, then `draws` for
+/// each camera, and hand those to the renderer.
+namespace artery.figure
+
+@derive(Copy, Eq) pub struct FigureId { at: u32, age: u32 }
+@derive(Copy, Eq) pub struct InstanceId { at: u32, age: u32 }
+
+/// Why a model cannot be drawn.
+pub struct Unfit { pub what: str }
+
+/// Triangles in the figure's indices, and how many metres they are off.
+@derive(Copy) struct LevelAt { indices: artery.gpu.Buffer, first: u32, count: u32, error: f32 }
+
+/// A morph of a shape: the vertices it moves, counted through the figure, where its words begin,
+/// and how far it moves at most.
+@derive(Copy) struct MorphAt { first: u32, count: u32, words: u32, most: f32 }
+
+/// The vertices in the mesh's space that a joint moves.
+@derive(Copy) struct JointBox { joint: u32, box: Box }
+
+/// A part of a mesh.
+struct Shape {
+    mesh: u32
+    part: u32
+    material: Option<u32>
+    base: u32
+    extras: bool
+    weighted: bool
+    morphs: Vec<MorphAt>
+    levels: Vec<LevelAt>
+    box: Box
+    joints: Vec<JointBox>
+}
+
+/// A mesh at a node.
+struct Use {
+    node: u32
+    mesh: u32
+    skin: Option<u32>
+    /// Its weights in the list of all of a figure's.
+    first_weight: u32
+    weights: u32
+    box: Box
+    joints: Vec<JointBox>
+    /// How far each morph moves any vertex, along any axis.
+    reach: Vec<f32>
+}
+
+/// A shape at a use, which is what gets drawn. `kinds` are for one that stands as made and for one
+/// that stands mirrored.
+@derive(Copy) struct Piece { of_use: u32, shape: u32, kind: Kind, kinds: [Option<u32>; 2] }
+
+struct Skin { joints: Vec<u32>, inverse_rest: Vec<math.Transform> }
+
+struct Figure {
+    age: u32
+    live: bool
+    parents: Vec<Option<u32>>
+    /// Nodes, each after its parent.
+    order: Vec<u32>
+    rest: Vec<artery.world.Pose>
+    rest_weights: Vec<f32>
+    skins: Vec<Skin>
+    shapes: Vec<Shape>
+    uses: Vec<Use>
+    pieces: Vec<Piece>
+    vertices: Option<artery.gpu.Buffer>
+    extras: Option<artery.gpu.Buffer>
+    deltas: Option<artery.gpu.Buffer>
+    delta_group: Option<artery.gpu.BindGroup>
+    looks: Vec<artery.gpu.BindGroup>
+    /// All that is freed with it.
+    buffers: Vec<artery.gpu.Buffer>
+    textures: Vec<artery.gpu.Texture>
+    ready: bool
+    making: Option<Making>
+}
+
+struct Instance {
+    age: u32
+    live: bool
+    shown: bool
+    figure: FigureId
+    place: math.Transform
+    tint: math.Vec4
+    poses: Vec<artery.world.Pose>
+    weights: Vec<f32>
+    weights_before: Vec<f32>
+    /// Every node in the world, for this picture and the last.
+    world: Vec<math.Transform>
+    before: Vec<math.Transform>
+    uses: Vec<UseNow>
+    /// The active morphs of each piece: the first and how many.
+    actives: Vec<[u32; 2]>
+    box: Box
+    changed: bool
+    /// Whether it changed for the last picture, so that `before` has yet to catch up.
+    moved: bool
+    /// Whether there is no last picture to have moved from.
+    fresh: bool
+}
+
+/// What `settle` found for a use: its bounds, where its joints are for this picture and were for
+/// the last, and whether the joints and the node mirror what they carry.
+@derive(Copy) struct UseNow { box: Box, joints: u32, joints_before: u32, mirrored: bool, node_mirrored: bool }
+
+fn UseNow.is_mirrored(u: UseNow, k: Kind) -> bool { if k.skinned { u.mirrored } else { u.node_mirrored } }
+
+/// Stands for joints that were not drawn in the last picture.
+const NO_JOINTS: u32 = 0xFFFFFFFF
+
+/// Buffers that are written anew for each picture.
+struct Moving {
+    things: artery.gpu.Buffer
+    thing_room: u64
+    /// Things written since `settle`.
+    thing_count: u64
+    joints: [artery.gpu.Buffer; 2]
+    joint_room: [u64; 2]
+    actives: artery.gpu.Buffer
+    active_room: u64
+    /// With this picture's joints in the first buffer, or in the second.
+    groups: [Option<artery.gpu.BindGroup>; 2]
+    turn: u64
+}
+
+pub struct Figures {
+    /// How many pixels a shape may be off for being drawn with fewer triangles.
+    pub detail: f32
+    /// Textures are kept no larger than this along either side.
+    pub largest_texture: u32
+    priv packed: bool
+    priv figures: Vec<Figure>
+    priv instances: Vec<Instance>
+    priv unused: Vec<u32>
+    priv kinds: Vec<(Kind, artery.render.SurfaceId)>
+    priv shared: Shared
+    priv moving: Moving
+    priv rows: Vec<u32>
+    priv words: Vec<u32>
+    priv items: Vec<Item>
+    priv keys: Vec<u64>
+}
+
+/// What all figures use.
+struct Shared {
+    look_layout: artery.gpu.Layout
+    thing_layout: artery.gpu.Layout
+    delta_layout: artery.gpu.Layout
+    white: artery.gpu.Texture
+    flat: artery.gpu.Texture
+    /// That repeat, mirror and hold.
+    samplers: [artery.gpu.Sampler; 3]
+}
+
+pub fn Figures.new(mut gpu: artery.gpu.Stream, host: artery.app.Host) -> Figures {
+    let (image, filter) = (artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }, artery.gpu.Slot { kind: .Filter, stages: artery.gpu.FRAGMENT })
+    let read = artery.gpu.Slot { kind: .Storage, stages: artery.gpu.VERTEX }
+    let look_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.FRAGMENT }, image, image, image, image, image, filter, filter, filter, filter, filter])
+    let thing_layout = gpu.layout([read, read, read, read])
+    let delta_layout = gpu.layout([read])
+    let shared = Shared {
+        look_layout: look_layout, thing_layout: thing_layout, delta_layout: delta_layout
+        white: one_texel(mut gpu, [255, 255, 255, 255]), flat: one_texel(mut gpu, [128, 128, 255, 255])
+        samplers: [
+            gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat, anisotropy: 8 }), gpu.sampler(artery.gpu.SamplerSpec { wrap: .Mirror, anisotropy: 8 })
+            gpu.sampler(artery.gpu.SamplerSpec { wrap: .Clamp, anisotropy: 8 })
+        ]
+    }
+    Figures {
+        detail: 1.0, largest_texture: 4096, packed: host.packed_textures, figures: [], instances: [], unused: [], kinds: [], shared: shared
+        moving: Moving.new(mut gpu), rows: [], words: [], items: [], keys: []
+    }
+}
+
+fn one_texel(mut gpu: artery.gpu.Stream, texel: [u8]) -> artery.gpu.Texture {
+    let t = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: 1, height: 1 })
+    gpu.write_texture(t, .Rgba8, 0, 0, 1, 1, texel)
+    t
+}
+
+/// Whether the figure can be drawn. Instances may stand before that, unseen.
+pub fn Figures.is_ready(f: Figures, id: FigureId) -> bool { f.holds(id) && f.figures[id.at.to_u64()].ready }
+
+/// Whether all of it is done, its coarser levels too.
+pub fn Figures.is_finished(f: Figures, id: FigureId) -> bool { f.is_ready(id) && f.figures[id.at.to_u64()].making is .None }
+
+fn Figures.holds(f: Figures, id: FigureId) -> bool { id.at.to_u64() < f.figures.len() && f.figures[id.at.to_u64()].live && f.figures[id.at.to_u64()].age == id.age }
+
+/// Takes a figure off the GPU, with all its instances.
+pub fn Figures.remove(mut f: Figures, mut gpu: artery.gpu.Stream, id: FigureId) {
+    if !f.holds(id) { return }
+    for i in 0..f.instances.len() { if f.instances[i].live && f.instances[i].figure == id { f.drop_instance(i) } }
+    let at = id.at.to_u64()
+    for g in f.figures[at].looks { gpu.free_bind_group(g) }
+    if f.figures[at].delta_group is .Some(g) { gpu.free_bind_group(g) }
+    for b in f.figures[at].buffers { gpu.free_buffer(b) }
+    for t in f.figures[at].textures { gpu.free_texture(t) }
+    f.figures[at] = Figure.empty(id.age + 1)
+}
+
+fn Figure.empty(age: u32) -> Figure {
+    Figure {
+        age: age, live: false, parents: [], order: [], rest: [], rest_weights: [], skins: [], shapes: [], uses: [], pieces: [], vertices: .None, extras: .None
+        deltas: .None, delta_group: .None, looks: [], buffers: [], textures: [], ready: false, making: .None
+    }
+}
+
+fn Figures.drop_instance(mut f: Figures, at: u64) {
+    f.instances[at].live = false
+    f.instances[at].age += 1
+    f.unused.push(at.to_u32())
+}
+
+/// Stands an instance of a figure at `place`, in the pose the model rests in.
+pub fn Figures.spawn(mut f: Figures, figure: FigureId, place: math.Transform) -> InstanceId {
+    assert f.holds(figure)
+    let of = f.figures[figure.at.to_u64()]
+    let it = Instance {
+        age: 0, live: true, shown: true, figure: figure, place: place, tint: math.Vec4.ONE, poses: of.rest.clone(), weights: of.rest_weights.clone()
+        weights_before: of.rest_weights.clone(), world: Vec.filled(of.rest.len(), math.Transform.IDENTITY), before: Vec.filled(of.rest.len(), math.Transform.IDENTITY)
+        uses: Vec.filled(of.uses.len(), UseNow { box: Box.EMPTY, joints: NO_JOINTS, joints_before: NO_JOINTS, mirrored: false, node_mirrored: false })
+        actives: Vec.filled(of.pieces.len(), [0u32, 0u32]), box: Box.EMPTY, changed: true, moved: false, fresh: true
+    }
+    if f.unused.len() == 0 {
+        f.instances.push(move it)
+        return InstanceId { at: (f.instances.len() - 1).to_u32(), age: 0 }
+    }
+    let at = f.unused[f.unused.len() - 1]
+    f.unused.truncate(f.unused.len() - 1)
+    it.age = f.instances[at.to_u64()].age
+    let age = it.age
+    f.instances[at.to_u64()] = move it
+    InstanceId { at: at, age: age }
+}
+
+pub fn Figures.has(f: Figures, id: InstanceId) -> bool { id.at.to_u64() < f.instances.len() && f.instances[id.at.to_u64()].live && f.instances[id.at.to_u64()].age == id.age }
+
+fn Figures.at(f: Figures, id: InstanceId) -> u64 {
+    assert f.has(id)
+    id.at.to_u64()
+}
+
+pub fn Figures.despawn(mut f: Figures, id: InstanceId) { f.drop_instance(f.at(id)) }
+
+/// Moves an instance, which counts as motion.
+pub fn Figures.move_to(mut f: Figures, id: InstanceId, place: math.Transform) {
+    let at = f.at(id)
+    f.instances[at].place = place
+    f.instances[at].changed = true
+}
+
+/// Puts an instance elsewhere without having moved there.
+pub fn Figures.jump_to(mut f: Figures, id: InstanceId, place: math.Transform) {
+    f.move_to(id, place)
+    f.instances[f.at(id)].fresh = true
+}
+
+/// Gives an instance a pose: one for each node of the model, in its parent's space.
+pub fn Figures.pose(mut f: Figures, id: InstanceId, poses: [artery.world.Pose]) {
+    let at = f.at(id)
+    assert poses.len == f.instances[at].poses.len()
+    for i in 0..poses.len { f.instances[at].poses[i] = poses[i] }
+    f.instances[at].changed = true
+}
+
+/// Sets the weights of the morphs: those of the first node whose mesh has any, then of the next.
+pub fn Figures.morph(mut f: Figures, id: InstanceId, weights: [f32]) {
+    let at = f.at(id)
+    assert weights.len == f.instances[at].weights.len()
+    for i in 0..weights.len { f.instances[at].weights[i] = weights[i] }
+    f.instances[at].changed = true
+}
+
+/// A linear colour, and alpha for see-through materials, that all of its own are multiplied by.
+pub fn Figures.tint(mut f: Figures, id: InstanceId, tint: math.Vec4) { f.instances[f.at(id)].tint = tint }
+
+pub fn Figures.show(mut f: Figures, id: InstanceId, on: bool) {
+    let at = f.at(id)
+    // Whatever it did unseen is no motion.
+    if on && !f.instances[at].shown {
+        f.instances[at].fresh = true
+        f.instances[at].changed = true
+    }
+    f.instances[at].shown = on
+}
+
+/// Where a node of an instance stood in the world when last settled, to hang things from.
+pub fn Figures.node_place(f: Figures, id: InstanceId, node: u32) -> math.Transform { f.instances[f.at(id)].world[node.to_u64()] }
+
+/// A ball round an instance as last settled.
+pub fn Figures.ball(f: Figures, id: InstanceId) -> (math.Vec3, f32) { f.instances[f.at(id)].box.ball() }
