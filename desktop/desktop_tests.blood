@@ -1,0 +1,222 @@
+namespace artery.desktop
+
+fn dice(seed: u64) -> artery.world.Dice { artery.world.Dice { state: seed } }
+
+test "frames that follow a screen stand for whole pictures, and lose no time"(seed: u64) {
+    let (d, p) = (dice(seed), Pacer {})
+    let refresh = [59.94f32, 60.0, 74.97, 119.88, 143.86, 240.0][d.below(6).to_u64()]
+    let period = 1.0 / refresh.to_f64()
+    let (true_time, told, start): (f64, f64, f64) = (1.0, 0.0, 1.0)
+    let _ = p.step(nanoseconds(true_time), refresh)
+    for _ in 0..600u32 {
+        // Now and then a picture is missed, and the clock is read a little late.
+        let pictures = if d.below(20) == 0 { d.below(4).to_f64() + 1.0 } else { 1.0 }
+        true_time += pictures * period
+        let read = true_time + d.between(0.0, 0.2).to_f64() * period
+        let step = p.step(nanoseconds(read), refresh).to_f64()
+        told += step
+        if pictures * period < LONGEST { assert (step - pictures * period).abs() < period * 0.02 }
+        assert (told - (true_time - start)).abs() < period
+    }
+}
+
+test "frames without a screen stand for the time that passed, and a stall for no more than its share"(seed: u64) {
+    let (d, p, now) = (dice(seed), Pacer {}, 5_000_000_000u64)
+    assert p.step(now, 0.0) == 0.0
+    for _ in 0..200u32 {
+        let past = d.below(300_000_000).to_u64() + 1
+        now += past
+        // A screen whose rate changes from picture to picture.
+        let step = p.step(now, if d.below(2) == 0 { 0.0 } else { 144.0 }).to_f64()
+        assert step >= 0.0 && step <= LONGEST + 1e-6
+        if past > 100_000_000 { assert (step - LONGEST).abs() < 1e-6 }
+    }
+}
+
+test "sound lasts from frame to frame once the longest is known, and grows prompt again"(seed: u64) {
+    let (d, r, now, ready) = (dice(seed), Reservoir {}, 1_000_000_000u64, 0.0f64)
+    let usual = d.between(0.004, 0.02).to_f64()
+    let (dry, slowest): (u32, f64) = (0, 0.0)
+    for frame in 0..4000u32 {
+        // Every fifty frames one takes several times as long.
+        let gap = if frame % 50 == 49 { usual * 4.0 } else { usual * d.between(0.7, 1.3).to_f64() }
+        slowest = slowest.max(gap)
+        now += nanoseconds(gap)
+        ready -= gap * SOUND_RATE.to_f64()
+        if ready < 0.0 {
+            if frame > 60 { dry += 1 }
+            ready = 0.0
+        }
+        ready = ready.max(r.wanted(now).to_f64())
+    }
+    assert dry == 0 && ready < slowest * 1.3 * SOUND_RATE.to_f64() + 600.0
+    for _ in 0..12000u32 {
+        now += 5_000_000
+        ready = r.wanted(now).to_f64()
+    }
+    // Some 17 milliseconds after a minute of quick frames.
+    assert ready < 0.018 * SOUND_RATE.to_f64()
+}
+
+/// A device with these buttons and axes, all axes from -1000 to 1000 and at rest.
+fn device(vendor: u32, keys: [u32], axes: [u32]) -> Vec<u32> {
+    let about: Vec<u32> = Vec.filled(PAD_ABOUT_WORDS, 0)
+    about[1] = vendor
+    for k in keys { about[4 + (k / 32).to_u64()] = about[4 + (k / 32).to_u64()] | 1 << (k % 32) }
+    for a in axes {
+        about[28 + (a / 32).to_u64()] = about[28 + (a / 32).to_u64()] | 1 << (a % 32)
+        about[PAD_AXES + a.to_u64() * 4] = (-1000i32).to_u32()
+        about[PAD_AXES + a.to_u64() * 4 + 1] = 1000
+    }
+    about
+}
+fn push_axis(mut about: Vec<u32>, axis: u32, to: i32) { about[PAD_AXES + axis.to_u64() * 4 + 3] = to.to_u32() }
+fn press(mut keys: Vec<u32>, code: u32) { keys[(code / 32).to_u64()] = keys[(code / 32).to_u64()] | 1 << (code % 32) }
+fn part_of(words: [u32; 7], i: u64) -> f32 { std.f32.from_bits(words[i]) }
+
+test "a pad's line says what its parts do" {
+    let about = device(0, [0x120, 0x121, 0x122, 0x2C0, 0x2C1], [0, 1, 2, 5, 16, 17])
+    let uses = read_known("a:b1,b:b3,leftx:a0,lefty:a1~,righttrigger:a2,lefttrigger:+a3,+rightx:b0,-rightx:b2,dpup:h0.1,dpright:h0.2,start:b9,", about)
+    assert uses.len() == 10
+    let keys: Vec<u32> = Vec.filled(PAD_KEY_WORDS, 0)
+    press(mut keys, 0x121)
+    press(mut keys, 0x122)
+    push_axis(mut about, 1, -1000)
+    push_axis(mut about, 5, 500)
+    push_axis(mut about, 17, -1000)
+    push_axis(mut about, 16, 1000)
+    let w = pad_words(uses, about, keys)
+    // Button 3 is the code after the joystick ones, and is up. The turned axis goes down.
+    assert w[0] == 1 | 1 << 12 | 1 << 15 && part_of(w, 1) == 0.0 && part_of(w, 2) == -1.0 && part_of(w, 3) == -1.0
+    assert part_of(w, 5) == 0.5 && part_of(w, 6) == 0.5
+}
+
+test "the kernel's own rules read a pad that nobody has described" {
+    let about = device(SONY, [0x130, 0x131, 0x133, 0x134, 0x138], [0, 1, 2, 3, 4, 5, 16, 17])
+    let keys: Vec<u32> = Vec.filled(PAD_KEY_WORDS, 0)
+    press(mut keys, 0x133)
+    push_axis(mut about, 2, -1000)
+    push_axis(mut about, 5, 1000)
+    push_axis(mut about, 4, 1000)
+    let w = pad_words(kernel_uses(about), about, keys)
+    assert w[0] == 1 << 3 | 1 << 7 && part_of(w, 4) == -1.0 && part_of(w, 5) == 0.0 && part_of(w, 6) == 1.0
+    assert is_pad(about) && !is_pad(device(0, [0x130, 0x14A], [0, 1])) && !is_pad(device(0, [30, 0x110], [0, 1]))
+}
+
+test "every line that is known gives pads whose numbers stay in bounds" {
+    let d = dice(5)
+    provide { std.sys.SystemFs } { try_lines(mut d, read_file("desktop/pads_known.h") ?? []) }
+}
+
+fn try_lines(mut d: artery.world.Dice, bytes: [u8]) {
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines: Vec<str> = []
+    for l in text.lines() { if l.starts_with("    \"0") { lines.push(l[38..l.len() - 2].clone()) } }
+    assert lines.len() > 700
+    let keys: Vec<u32> = [0x120 + i for i in 0..32u32]
+    let about = device(0, keys, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19])
+    for a in [0u32, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19] { push_axis(mut about, a, d.below(2401).to_i32() - 1200) }
+    let held: Vec<u32> = [d.roll() for _ in 0..PAD_KEY_WORDS]
+    for line in lines {
+        let uses = read_known(line, about)
+        assert uses.len() > 1
+        let w = pad_words(uses, about, held)
+        for i in 1..7u64 { assert part_of(w, i).abs() <= 1.0 && (i < 5 || part_of(w, i) >= 0.0) }
+    }
+}
+
+test "every key has one place, and every place one key" {
+    let seen: Set<u32> = Set.new()
+    for code in 0..256u32 {
+        let .Some(usage) = usage_of(code) else { continue }
+        assert !seen.contains(usage) && usage < 256
+        seen.insert(usage)
+    }
+    assert usage_of(30) == .Some(artery.app.KEY_A) && usage_of(110) == .Some(artery.app.KEY_INSERT) && usage_of(111) == .Some(artery.app.KEY_DELETE)
+}
+
+/// Some events, with a file for request 7 among them.
+fn some_events(mut d: artery.world.Dice) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..d.below(5) {
+        put(mut out, d.below(2) + 2, [d.below(200), d.below(2)])
+        if d.below(3) == 0 { put_bytes(mut out, artery.app.EVENT_FILE, [7 + d.below(2), 1], "fünf") }
+    }
+    out
+}
+
+test "a recording gives back every frame, and files where they were"(seed: u64) {
+    let (d, r) = (dice(seed), Recording.new(3))
+    let (frames, own, arrived): (Vec<Vec<u32>>, Vec<u32>, Map<u32, Vec<u32>>) = ([], [7], Map.new())
+    arrived.insert(7, arrival(7, .Some(b"f\xC3\xBCnf")))
+    for _ in 0..d.below(20) {
+        let events = some_events(mut d)
+        r.add(events, own)
+        frames.push(move events)
+    }
+    let bytes = bytes_of(r.words)
+    let .Some(back) = Recording.read(bytes) else { assert false; return }
+    for expected in frames {
+        let .Some(got) = back.next() else { assert false; return }
+        assert put_files(mut got, arrived) is .None && got == expected
+    }
+    assert back.next() is .None
+    // A cut anywhere is noticed, but for one between two frames.
+    let cut = d.below(bytes.len().to_u32()).to_u64()
+    if Recording.read(bytes[0..cut]) is .Some(some) { assert cut % 4 == 0 && some.words.len() == cut / 4 }
+}
+
+test "a file that never came is named" {
+    let events: Vec<u32> = [artery.app.EVENT_FILE, 2, 41, READ_AGAIN]
+    assert put_files(mut events, Map.new()) == .Some(41) && events.len() == 4
+}
+
+test "requests come apart as they were put together" {
+    let r = artery.app.Requests.new()
+    let _ = r.read("a/b.txt")
+    r.store("slot-1", [1, 2, 3, 4, 5])
+    r.quit()
+    let all = asked(r.words)
+    assert all.len() == 3 && all[0].0 == artery.app.ASK_READ && text_at(all[0].1[1..all[0].1.len()]) == "a/b.txt"
+    assert text_at(all[1].1) == "slot-1" && all[2].1.is_empty()
+}
+
+test "folders have plain names, whatever the title"(seed: u64) {
+    let d = dice(seed)
+    let bytes: Vec<u8> = []
+    for _ in 0..d.below(30) { bytes.push(d.below(256).to_u8()) }
+    let title = std.text.from_utf8_lossy(bytes)
+    let name = folder_name(title)
+    assert name.len() > 0 && !name.starts_with("-") && !name.ends_with("-") && !name.contains("--") && artery.app.is_name(name)
+    assert folder_name("  The Last Käse: II ") == "the-last-k-se-ii" && folder_name("∞") == "game"
+}
+
+test "an X server's screens are found one after another" {
+    let setup: Vec<u8> = Vec.filled(400, 0)
+    // A vendor of 5 bytes, one pixmap format, then a screen with two depths of 1 and 0 visuals.
+    setup[24] = 5
+    setup[29] = 1
+    let first: u64 = 40 + 8 + 8
+    setup[first] = 77
+    setup[first + 39] = 2
+    setup[first + 40 + 2] = 1
+    setup[first + 40 + 8 + 24 + 8] = 99
+    assert root_of(setup, 0) == 77 && root_of(setup, 1) == 99
+    assert scale_of("Xcursor.size:\t24\nXft.dpi:\t144\n") == 1.5 && scale_of("Xft.dpi: many") == 1.0 && scale_of("") == 1.0
+}
+
+test "a WAV file is as long as it says" {
+    let w = wav([0.5, -0.5, 0.25, 0.0])
+    assert w.len() == 58 + 16 && u32_at(w, 4).to_u64() == w.len() - 8 && u32_at(w, 54) == 16 && u32_at(w, 58) == 0.5f32.to_bits()
+}
+
+test "the frame's marks are drawn in place at every scale"(seed: u64) {
+    let (d, scale) = (dice(seed), [1.0f32, 1.25, 1.5, 2.0, 3.0][seed % 5])
+    let (width, height) = (((d.below(300) + 200).to_f32() * scale).to_u32(), (BAR.to_f32() * scale).to_u32())
+    let picture = bar_picture(width, height, scale, 0, true)
+    assert picture.len() == width.to_u64() * height.to_u64() * 4
+    // The corners are clear, and the middle of the closing mark is not the bar's colour.
+    assert picture[3] == 0 && picture[(width.to_u64() - 1) * 4 + 3] == 0
+    let middle = (height / 2).to_u64() * width.to_u64() + (width.to_f32() - 22.0 * scale).to_u64()
+    assert picture[middle * 4 + 3] == 255 && picture[middle * 4] > picture[(height / 2).to_u64() * width.to_u64() * 4 + 40]
+}

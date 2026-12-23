@@ -105,6 +105,7 @@ void artery_fd_close(int32_t fd) { close(fd); }
 // A second process that outlives this one. It passes on what this one writes to its standard error,
 // and when this one ends without `artery_unwatch`, keeps the last of it in a file.
 static int watched = -1;
+void artery_unwatch(void);
 
 static void watch(int lines, int goodbye, const char *folder, const char *about) {
     static char kept[65536];
@@ -154,12 +155,27 @@ static void on_fault(int s) {
     raise(s);
 }
 
+// Set when the system asks for an end. Asked again, the program ends without closing anything.
+static volatile sig_atomic_t stopping = 0;
+
+static void on_stop(int s) {
+    if (stopping) {
+        artery_unwatch();
+        signal(s, SIG_DFL);
+        raise(s);
+    }
+    stopping = 1;
+}
+
+uint32_t artery_stopping(void) { return (uint32_t)stopping; }
+
 // Watches this process from now on. Call it before there are threads. `folder` must exist.
 uint32_t artery_watch(const uint8_t *folder, size_t folder_len, const uint8_t *about, size_t about_len) {
     char where[4096], name[256];
     snprintf(where, sizeof where, "%.*s", (int)folder_len, (const char *)folder);
     snprintf(name, sizeof name, "%.*s", (int)about_len, (const char *)about);
     signal(SIGPIPE, SIG_IGN);
+    for (int i = 0; i < 3; i++) sigaction((int[]){SIGINT, SIGTERM, SIGHUP}[i], &(struct sigaction){.sa_handler = on_stop}, NULL);
     int lines[2], goodbye[2];
     if (pipe2(lines, O_CLOEXEC) != 0) return 0;
     if (pipe2(goodbye, O_CLOEXEC) != 0) return 0;
