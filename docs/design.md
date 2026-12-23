@@ -104,6 +104,12 @@ Level 0 is the truth: `Ground.height`, `spot`, `masks` and `ray` answer from it,
 `artery.scatter.Rule` says which kind of plant or stone grows, on which layers and bands of slope, height, flow and curvature, how densely, how far apart, in what clusters and by what density map. `gather` over a rectangle gives the same `Plant`s wherever it is asked, in world-anchored cells, so chunks agree. `Grass` grows chunks of blades near the eye, simplified and faded with distance, bent by wind and by `Sphere`s such as players; `Plants` draws bushes, trees and rocks from procedural meshes with near and middle levels and baked billboard impostors far off.
 
 
+## Water
+
+`artery.water.Water` holds bodies made from plain data: `Body.sea(level, waves)`, `Body.basin(center, radius, level, waves)`, `Body.river(control, half, flow, waves)` or `Body.river_points`. `Waves.sea`, `Waves.lake` and `Waves.river` make deterministic spectra, and `Waves.of` takes plain `Wave`s. A wave is a Gerstner wave with deep-water dispersion, and a set's slopes add to less than one so the surface never folds over. `Water.step(seconds)` moves only the clock; `Water.at(x, z)` gives the highest `Found` (height, normal, velocity and body) at the water's time, and `Water.at_time` asks another time. The shader runs the same waves from the body uniform, so buoyancy and pictures agree.
+
+`Water.new(renderer, gpu, bodies, look, detail)` creates one `.Through`, `.Own` surface. It refracts the renderer's solid scene colour and depth with `scene_color`, `scene_depth` and `scene_place`, tints what it takes by depth and `murk`, reflects sky and the screen's mirrored solid scene through `standard_ambient`, and makes shore and crest foam from depth and waves. `Water.draws(gpu, out)` writes the look and adds a draw for each body, and a sheet per sea or basin that filters the solid scene when the eye is under its surface. `Detail` turns refraction, reflection, caustics, foam and fine ripples off; `Look` sets colours, murk, roughness, foam and distortion.
+
 ## Paths, crowds, minds and stores
 
 `artery.navigate` turns triangles and height grids into walked tiles and ways; a `Link` crosses what is not walked. `artery.crowd` holds walkers on one mesh: its written wishes drive a steering step and `Gait.carried` lets something else own the motion. Gates are found by the crowd as walkers meet narrow places, so no game declares doors.

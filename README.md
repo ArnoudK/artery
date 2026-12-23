@@ -43,6 +43,7 @@ In the browser the files are in `assets`, beside the page.
 | `engine` | The standard parts joined into a stage, so that a small game is a short program |
 | `terrain` | Ground as tiles of heights and layers: files, a country generator, brushes, paths, queries and drawing |
 | `scatter` | Rules for planting, grass blades, instanced trees, bushes and rocks with levels of detail and impostors |
+| `water` | Waves, seas, lakes, ponds and rivers: how they look, move, and their surface for buoyancy |
 | `world` | Entities and their data, places and what hangs from them, fixed steps, seeded chance |
 | `navigate` | Where bodies can walk, as meshes built tile by tile, and the shortest ways over them for one or for a crowd |
 | `crowd` | People walking on a mesh: steering clear of each other, queues at narrow doors, and groups in ranks |
@@ -79,6 +80,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/devices` | Every key, stick, finger, typed text, clipboard, file, save and tone the hosts report, with actions bound to them |
 | `demos/interface` | Embergate: a game's title, settings, HUD, dialog and inventory over a 3D scene, in two art directions |
 | `demos/sound` | Three rooms and moving sources seen from above, with meters and music; `sound_demo --wav FOLDER` writes WAV files to listen to |
+| `demos/water` | A coast, lake, pond and river with foam, reflections, refraction and an underwater view |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 
