@@ -1,0 +1,240 @@
+namespace artery.animate
+
+/// A limb on a joint that is turned and moved at random, with a joint between the parts at times.
+fn some_limb(mut d: artery.world.Dice) -> (Skeleton, Limb) fails { Broken } {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = (["root", "upper", "lower", "end"], [NO_JOINT, 0, 1, 2], [])
+    for i in 0..4 {
+        let long = some_vec(mut d, 1.0).normalize_or_zero().scale(d.between(0.2, 0.6))
+        rest.push(artery.world.Pose { at: long, turn: some_turn(mut d, 3.0) })
+    }
+    if d.below(2) == 0 {
+        // A twist joint halfway along the lower part.
+        names.push("twist")
+        parents.push(2)
+        parents[3] = 4
+        rest.push(artery.world.Pose { at: rest[3].at.scale(0.5) })
+        rest[3].at = rest[3].at.scale(0.5)
+    }
+    let s = Skeleton.new(names, parents, rest)?
+    let limb = s.limb("upper", "lower", "end", some_vec(mut d, 1.0))?
+    (s, limb)
+}
+
+test "a limb gets where it can, and as near as it can"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (s, limb) = some_limb(mut d)?
+    for _ in 0..50 {
+        let poses = s.rest.clone()
+        for p in mut poses { p.turn = p.turn.mul(some_turn(mut d, 2.0)).normalize_or_identity() }
+        let (a, b, c) = (s.model_pose(poses, limb.upper).at, s.model_pose(poses, limb.lower).at, s.model_pose(poses, limb.end))
+        let (one, two): (f32, f32) = (a.distance(b), b.distance(c.at))
+        let target = a.add(some_vec(mut d, 1.0).normalize_or_zero().scale((one + two) * d.between(0.02, 1.5)))
+        let far: f32 = target.distance(a)
+        let stretch: f32 = if d.below(2) == 0 { 0.1 } else { 0.0 }
+        let turn: Option<math.Quat> = if d.below(2) == 0 { .Some(some_turn(mut d, 3.0)) } else { .None }
+        let pole: Option<math.Vec3> = if d.below(2) == 0 { .Some(a.add(some_vec(mut d, 2.0))) } else { .None }
+        s.reach(mut poses, limb, Reach { at: target, turn: turn, pole: pole, stretch: stretch })
+        let end = s.model_pose(poses, limb.end)
+        let short: f32 = if far > (one + two) * 0.979 { far - (one + two) * 0.979 } else { ((one - two).abs() - far).max(0.0) }
+        assert end.at.distance(target) <= short + 0.002
+        if far < (one + two) * 1.07 && stretch > 0.0 && far > (one - two).abs() + 0.01 { assert end.at.distance(target) < 0.002 }
+        assert end.turn.dot(turn ?? c.turn).abs() > 0.9999
+        assert s.model_pose(poses, limb.upper).at.distance(a) < 0.0001
+        // The middle lies on the pole's side.
+        if pole is .Some(p) {
+            let n = end.at.sub(a).normalize_or_zero()
+            let (knee, want) = (across(s.model_pose(poses, limb.lower).at.sub(a), n), across(p.sub(a), n))
+            if knee.length() > 0.02 && want.length() > 0.1 { assert knee.normalize_or_zero().dot(want.normalize_or_zero()) > 0.99 }
+        }
+    }
+}
+
+test "a limb follows a point without a snap, also through straight"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = Skeleton.new(["hip", "knee", "foot"], [NO_JOINT, 0, 1], [artery.world.Pose { at: math.Vec3.Y }, artery.world.Pose { at: math.Vec3.new(0.0, -0.45, 0.12) }, artery.world.Pose { at: math.Vec3.new(0.0, -0.45, -0.12) }])?
+    let limb = s.limb("hip", "knee", "foot", math.Vec3.Z)?
+    let side: f32 = d.between(-0.2, 0.2)
+    let before = math.Vec3.ZERO
+    for i in 0..400 {
+        // From bent, straight down past the full length.
+        let poses = s.rest.clone()
+        s.reach(mut poses, limb, Reach { at: math.Vec3.new(side, 0.6 - i.to_f32() * 0.002, side * 0.5) })
+        let knee = s.model_pose(poses, limb.lower).at
+        assert knee.z > -0.12
+        if i > 0 { assert knee.distance(before) < 0.012 }
+        before = knee
+    }
+}
+
+fn head() -> Skeleton fails { Broken } {
+    Skeleton.new(["chest", "neck", "head"], [NO_JOINT, 0, 1], [
+        artery.world.Pose { at: math.Vec3.new(0.0, 1.3, 0.0) }, artery.world.Pose { at: math.Vec3.new(0.0, 0.2, 0.0) }, artery.world.Pose { at: math.Vec3.new(0.0, 0.1, 0.02) }
+    ])?
+}
+
+test "a head looks at what it can see, within its limits, and never leaps"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = head()?
+    let (g, l) = (s.gaze([("neck", 1.0), ("head", 2.0)], "head", math.Vec3.Z)?, Look {})
+    let (target, before) = (math.Vec3.Z, math.Vec3.Z)
+    for i in 0..900 {
+        let poses = s.rest.clone()
+        let wave: f32 = i.to_f32() * 0.05
+        poses[0].turn = math.Quat.from_rotation_y(0.3 * wave.sin())
+        poses[2].turn = math.Quat.from_rotation_x(0.1 * (wave * 0.7).sin())
+        if i % 150 == 0 { target = some_vec(mut d, 4.0) }
+        l.aim(s, g, mut poses, if i % 150 < 130 { .Some(target) } else { .None }, 1.0 / 60.0)
+        let head = s.model_pose(poses, 2)
+        let face = head.turn.mul_vec3(math.Vec3.Z)
+        if i > 0 { assert face.distance(before) < 0.25 }
+        before = face
+        let (side, rise) = ways(poses[0].turn.conjugate().mul_vec3(face))
+        assert side.abs() < g.side + 0.05 && rise.abs() < g.up + 0.15
+        let way = target.sub(head.at).normalize_or_zero()
+        let (x, y) = ways(poses[0].turn.conjugate().mul_vec3(way))
+        // The eyes move a little as the neck turns, which counts for near things alone.
+        if i % 150 > 90 && i % 150 < 130 && x.abs() < g.side && y.abs() < g.up && target.distance(head.at) > 1.0 { assert face.distance(way) < 0.12 }
+    }
+}
+
+fn tail() -> Skeleton fails { Broken } {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = (["body"], [NO_JOINT], [artery.world.Pose { at: math.Vec3.Y }])
+    for i in 0..5u32 {
+        names.push("t$i")
+        parents.push(i)
+        rest.push(artery.world.Pose { at: math.Vec3.new(0.0, 0.0, -0.12), turn: math.Quat.from_rotation_x(-0.1) })
+    }
+    Skeleton.new(names, parents, rest)?
+}
+
+/// Where the end of a tail is after a run with a halt, at a number of pictures a second.
+fn tail_end(rate: u64, seed: u64, wild: bool) -> math.Vec3 fails { Broken } {
+    let (d, s) = (artery.world.Dice { state: seed }, tail()?)
+    let w = Springs.new(s, [StrandSpec { first: "t0", last: "t4", swings: d.between(if wild { 0.5 } else { 1.5 }, 4.0), calm: d.between(if wild { 0.1 } else { 0.3 }, 1.2), gravity: d.between(0.0, 10.0) }], [])?
+    let (speed, bend) = (d.between(1.0, if wild { 6.0 } else { 2.5 }), d.between(-2.0, 2.0))
+    let out = math.Vec3.ZERO
+    for i in 0..rate + 1 {
+        let t: f32 = i.to_f32() / rate.to_f32()
+        let go: f32 = speed * t.min(0.7)
+        let place = artery.world.Pose { at: math.Vec3.new(go * 0.3, 0.0, go), turn: math.Quat.from_rotation_y(bend * t) }
+        let poses = s.rest.clone()
+        w.swing(s, mut poses, place, 1.0 / rate.to_f32())
+        out = onto(place, s.model_pose(poses, 5)).at
+    }
+    out
+}
+
+test "springs swing alike at any rate of pictures"(seed: u64) {
+    for rate in [20u64, 30, 60] { assert tail_end(rate, seed, true)?.distance(tail_end(120, seed, true)?) < 0.002 }
+    // Rates that cut time into other pieces agree too, but for the end of a whip.
+    for rate in [75u64, 144, 240] { assert tail_end(rate, seed, false)?.distance(tail_end(120, seed, false)?) < 0.08 }
+}
+
+test "strands keep their length and stay out of the body, however wildly it moves"(seed: u64) {
+    let (d, s) = (artery.world.Dice { state: seed }, tail()?)
+    let ball = Capsule { joint: 0, from: math.Vec3.new(-0.5, -0.45, -0.1), to: math.Vec3.new(0.5, -0.45, -0.1), radius: 0.3 }
+    let w = Springs.new(s, [StrandSpec { first: "t0", last: "t4", swings: d.between(0.2, 30.0), calm: d.between(0.0, 1.5), gravity: 9.8, radius: 0.02, most: 3.0 }], [ball])?
+    let (at, turn) = (math.Vec3.ZERO, 0.0f32)
+    let still: u32 = 0
+    for i in 0..400 {
+        if d.below(30) == 0 {
+            at = at.add(some_vec(mut d, 3.0))
+            still = 0
+        }
+        still += 1
+        let seconds = [0.0f32, 0.001, 0.016, 0.033, 0.4][d.below(5).to_u64()]
+        if seconds > 0.0 { turn += d.between(-0.1, 0.1) }
+        let place = artery.world.Pose { at: at, turn: math.Quat.from_rotation_y(turn) }
+        let poses = s.rest.clone()
+        w.swing(s, mut poses, place, seconds)
+        for j in 0..poses.len() {
+            assert poses[j].turn.is_finite() && poses[j].at.distance(s.rest[j].at) == 0.0
+            let p = s.model_pose(poses, j.to_u32()).at.sub(math.Vec3.new(0.0, 0.55, -0.1))
+            let away: f32 = math.Vec3.new((p.x.abs() - 0.5).max(0.0), p.y, p.z).length()
+            // The first joint hangs from the body itself.
+            if j > 2 && still > 5 { assert away > 0.29 }
+        }
+    }
+}
+
+fn p(x: f32, y: f32, z: f32) -> artery.world.Pose { artery.world.Pose { at: math.Vec3.new(x, y, z) } }
+
+fn legs() -> Skeleton fails { Broken } {
+    Skeleton.new(["hips", "l1", "l2", "l3", "l4", "r1", "r2", "r3", "r4"], [NO_JOINT, 0, 1, 2, 3, 0, 5, 6, 7],
+        [p(0.0, 0.95, 0.0), p(0.1, -0.05, 0.0), p(0.0, -0.4, 0.03), p(0.0, -0.4, -0.03), p(0.0, -0.06, 0.15), p(-0.1, -0.05, 0.0), p(0.0, -0.4, 0.03), p(0.0, -0.4, -0.03), p(0.0, -0.06, 0.15)])?
+}
+
+test "standing feet meet sloping ground under both, wherever the figure faces"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = legs()?
+    let f = Feet.new(s, "hips", [(s.limb("l1", "l2", "l3", math.Vec3.Z)?, "l4"), (s.limb("r1", "r2", "r3", math.Vec3.Z)?, "r4")])?
+    let (sx, sz, base) = (d.between(-0.35, 0.35), d.between(-0.35, 0.35), d.between(-20.0, 20.0))
+    let place = artery.world.Pose { at: math.Vec3.new(3.0, base, 5.0), turn: math.Quat.from_rotation_y(d.between(-3.0, 3.0)) }
+    let poses = s.rest.clone()
+    for _ in 0..3 {
+        poses = s.rest.clone()
+        f.plant(s, mut poses, place, 0.016) { p => .Some(Ground { height: base + (p.x - 3.0) * sx + (p.z - 5.0) * sz, normal: math.Vec3.new(-sx, 1.0, -sz).normalize_or_zero() }) }
+    }
+    for leg in [3u32, 7] {
+        for k in 0..2u32 {
+            let p = onto(place, s.model_pose(poses, leg + k)).at
+            let up = math.Vec3.new(-sx, 1.0, -sz).normalize_or_zero()
+            let over: f32 = p.sub(math.Vec3.new(3.0, base, 5.0)).dot(up)
+            // The ankle is 10 cm over the sole and the toes 4.
+            assert (over - (if k == 0 { 0.1 } else { 0.04 })).abs() < 0.02
+        }
+    }
+}
+
+test "a clip goes to a figure of other size and rest with every bone pointing the same way"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let from = legs()?
+    let c = some_clip(mut d, from, "c", 0.2)
+    // Bones that change their length have no match in a figure with lengths of its own.
+    c.tracks.retain { t => t.channel is .Turn }
+    c.tracks.push(artery.model.Track { node: 0, channel: .At, curve: .Linear, times: [0.0, c.seconds], values: [0.0, 0.95, 0.0, 0.3, 1.0, 1.0] })
+    let (names, rest): (Vec<str>, Vec<artery.world.Pose>) = ([], [])
+    let grown: f32 = d.between(0.5, 2.0)
+    // The other one is larger by parts, rests with its legs apart, and has turned joints.
+    let turns: Vec<math.Quat> = []
+    let (theirs, ours): (Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], [])
+    from.to_model(from.rest, mut theirs)
+    for j in 0..from.len() {
+        names.push("rig:${from.names[j]}")
+        turns.push(some_turn(mut d, 3.0))
+        let way = if j == 0 { from.rest[0].at.scale(grown) } else { some_turn(mut d, 0.4).mul_vec3(from.rest[j].at).scale(grown * d.between(0.8, 1.2)) }
+        let up = from.parents[j]
+        rest.push(artery.world.Pose { at: if up == NO_JOINT { way } else { turns[up.to_u64()].conjugate().mul_vec3(way) }, turn: if up == NO_JOINT { turns[j] } else { turns[up.to_u64()].conjugate().mul(turns[j]) } })
+    }
+    let to = Skeleton.new(names, from.parents.clone(), rest)?
+    let new = retarget(c, from, to, Match {})?
+    for _ in 0..20 {
+        // At a key of the new clip, where nothing is between.
+        let t: f32 = new.tracks[0].times[d.below(new.tracks[0].times.len().to_u32()).to_u64()]
+        let (a, b) = (Still.of(c, from, t)?, Still.of(new, to, t)?)
+        from.to_model(a.poses, mut theirs)
+        to.to_model(b.poses, mut ours)
+        assert ours[0].at.sub(to.rest[0].at).distance(theirs[0].at.sub(from.rest[0].at).scale(grown)) < 0.001
+        for j in 2..from.len() {
+            // Joints with one below point along it.
+            if j == 5 { continue }
+            let up = from.parents[j].to_u64()
+            let (x, y) = (theirs[j].at.sub(theirs[up].at).normalize_or_zero(), ours[j].at.sub(ours[up].at).normalize_or_zero())
+            assert x.distance(y) < 0.002
+        }
+    }
+}
+
+test "a mouth opens with speech and shuts after it" {
+    let s = head()?
+    let (m, t, weights) = (Mouth.jaw(s, "head", math.Vec3.X, 0.3)?, Talk.new(), Vec.filled(0, 0.0f32))
+    let speech = Speech.from_loudness([0.0, 0.8, 1.0, 0.6, 0.0], 10.0)?
+    let (widest, last) = (0.0f32, 0.0f32)
+    for i in 0..60 {
+        let poses = s.rest.clone()
+        t.say(m, speech.at(i.to_f32() / 60.0), mut poses, mut weights, 1.0 / 60.0)
+        last = 2.0 * poses[2].turn.x.abs().asin()
+        widest = widest.max(last)
+    }
+    assert widest > 0.15 && widest < 0.3 && last < 0.001
+}

@@ -1,0 +1,156 @@
+/// Clips of one figure for another of like shape.
+namespace artery.animate
+
+/// Which joints of two skeletons are the same. Names count as equal when they differ only in case,
+/// in a prefix that ends in a colon, and in spaces, dots, dashes and underscores.
+pub struct Match {
+    /// Pairs of the source's name and the target's, before any match by name.
+    pub names: Vec<(str, str)> = []
+    /// Joints of the target that keep the way they rest and only take the movement. Feet should,
+    /// since soles are flat at rest on both, however steep the bones in them are.
+    pub keep: Vec<str> = []
+}
+
+/// Keys a second in the new clip.
+const KEYS: f32 = 60.0
+
+fn plain_name(name: str) -> str {
+    let bytes: [u8] = name
+    let out: Vec<u8> = []
+    for c in bytes {
+        if c == ':' { out.clear() } else if c >= 'A' && c <= 'Z' { out.push(c + 32) } else if c != '_' && c != '.' && c != '-' && c != ' ' { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Turns the bones of `to` the way the clip turns those of `from`, so that each points where its
+/// match points, whatever its own length and rest pose. The way of the topmost joints is scaled
+/// by their heights. Joints without a match stay at rest, and lengths stay the target's.
+pub fn retarget(c: artery.model.Clip, from: Skeleton, to: Skeleton, how: Match) -> artery.model.Clip fails { Broken } {
+    check_clip(c, from)?
+    let source = match_joints(from, to, how)?
+    let (rest_from, rest_to): (Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], [])
+    from.to_model(from.rest, mut rest_from)
+    to.to_model(to.rest, mut rest_to)
+    // How each target joint would rest if its bones pointed as the source's do.
+    let bearing: Vec<math.Quat> = []
+    for j in 0..to.len() {
+        let turn = rest_to[j].turn
+        if source[j] != NO_JOINT && !how.keep.contains(to.names[j]) {
+            let next = only_next(to, source, j.to_u32())
+            if next != NO_JOINT {
+                let ours = rest_to[next.to_u64()].at.sub(rest_to[j].at).normalize_or_zero()
+                let theirs = rest_from[source[next.to_u64()].to_u64()].at.sub(rest_from[source[j].to_u64()].at).normalize_or_zero()
+                if ours.length() > 0.5 && theirs.length() > 0.5 { turn = math.Quat.from_rotation_arc(ours, theirs).mul(turn) }
+            }
+        }
+        bearing.push(turn)
+    }
+    let out = artery.model.Clip { name: c.name.clone(), seconds: c.seconds, tracks: [] }
+    let track_at: Vec<u64> = Vec.filled(to.len(), 0)
+    for j in 0..to.len() {
+        if source[j] == NO_JOINT { continue }
+        track_at[j] = out.tracks.len()
+        out.tracks.push(artery.model.Track { node: j.to_u32(), channel: .Turn, curve: .Linear, times: [], values: [] })
+        if is_top(to, source, j) { out.tracks.push(artery.model.Track { node: j.to_u32(), channel: .At, curve: .Linear, times: [], values: [] }) }
+    }
+    let first_morph = out.tracks.len()
+    for m in to.morphs { out.tracks.push(artery.model.Track { node: m.node, channel: .Morphs, curve: .Linear, times: [], values: [] }) }
+
+    let count = (c.seconds * KEYS).ceil().to_u64()
+    let (still, base) = (Still { poses: [], weights: [] }, Still.rest(from))
+    let (theirs, ours): (Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], to.rest.clone())
+    for i in 0..count + 1 {
+        let t: f32 = if count > 0 { c.seconds * (i.to_f32() / count.to_f32()) } else { 0.0 }
+        read_clip(c, from, base, t, mut still.poses, mut still.weights)
+        from.to_model(still.poses, mut theirs)
+        for joint in to.order {
+            let j = joint.to_u64()
+            let up = if to.parents[j] == NO_JOINT { artery.world.Pose {} } else { ours[to.parents[j].to_u64()] }
+            if source[j] == NO_JOINT {
+                ours[j] = onto(up, to.rest[j])
+                continue
+            }
+            let s = source[j].to_u64()
+            let turn = theirs[s].turn.mul(rest_from[s].turn.conjugate()).mul(bearing[j])
+            let here = onto(up, to.rest[j])
+            here.turn = turn
+            let k = track_at[j]
+            if is_top(to, source, j) {
+                let grown: f32 = if rest_from[s].at.y > 0.01 && rest_to[j].at.y > 0.01 { rest_to[j].at.y / rest_from[s].at.y } else { 1.0 }
+                here.at = rest_to[j].at.add(theirs[s].at.sub(rest_from[s].at).scale(grown))
+                let at = under(up, here).at
+                out.tracks[k + 1].times.push(t)
+                for v in [at.x, at.y, at.z] { out.tracks[k + 1].values.push(v) }
+            }
+            let q = up.turn.conjugate().mul(turn).normalize_or_identity()
+            out.tracks[k].times.push(t)
+            for v in [q.x, q.y, q.z, q.w] { out.tracks[k].values.push(v) }
+            ours[j] = here
+        }
+        for m in 0..to.morphs.len() {
+            out.tracks[first_morph + m].times.push(t)
+            for x in 0..to.morphs[m].count {
+                let at = (to.morphs[m].first + x).to_u64()
+                let v = to.morph_rest[at]
+                for k in 0..from.morph_names.len() { if plain_name(from.morph_names[k]) == plain_name(to.morph_names[at]) { v = still.weights[k] } }
+                out.tracks[first_morph + m].values.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// For each joint of `to` its match in `from`, or none.
+fn match_joints(from: Skeleton, to: Skeleton, how: Match) -> Vec<u32> fails { Broken } {
+    let out: Vec<u32> = Vec.filled(to.len(), NO_JOINT)
+    let taken: Vec<bool> = Vec.filled(from.len(), false)
+    for p in how.names {
+        let (a, b) = (from.joint(p.0)?, to.joint(p.1)?.to_u64())
+        if taken[a.to_u64()] || out[b] != NO_JOINT { fail Broken { reason: "${p.0} or ${p.1} is matched twice" } }
+        out[b] = a
+        taken[a.to_u64()] = true
+    }
+    for k in how.keep { let _ = to.joint(k)? }
+    let names: Vec<str> = []
+    for n in from.names { names.push(plain_name(n)) }
+    let found: u64 = how.names.len()
+    for j in 0..to.len() {
+        if out[j] != NO_JOINT { continue }
+        let name = plain_name(to.names[j])
+        for i in 0..names.len() {
+            if taken[i] || names[i] != name { continue }
+            out[j] = i.to_u32()
+            taken[i] = true
+            found += 1
+            break
+        }
+    }
+    if found < 2 { fail Broken { reason: "the skeletons have no joints of the same names" } }
+    // A joint above another in one must not be below it in the other.
+    for j in 0..to.len() {
+        let up = above(to, out, j)
+        if out[j] != NO_JOINT && up != NO_JOINT && !from.within(out[j], out[up.to_u64()]) { fail Broken { reason: "${to.names[j]} hangs from ${to.names[up.to_u64()]}, but not in the source" } }
+    }
+    out
+}
+
+/// The nearest joint above that has a match.
+fn above(to: Skeleton, source: [u32], j: u64) -> u32 {
+    let up = to.parents[j]
+    while up != NO_JOINT && source[up.to_u64()] == NO_JOINT { up = to.parents[up.to_u64()] }
+    up
+}
+
+fn is_top(to: Skeleton, source: [u32], j: u64) -> bool { above(to, source, j) == NO_JOINT }
+
+/// The next matched joint below, when there is only one.
+fn only_next(to: Skeleton, source: [u32], j: u32) -> u32 {
+    let found = NO_JOINT
+    for i in 0..to.len() {
+        if source[i] == NO_JOINT || above(to, source, i) != j { continue }
+        if found != NO_JOINT { return NO_JOINT }
+        found = i.to_u32()
+    }
+    found
+}

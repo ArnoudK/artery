@@ -1,0 +1,373 @@
+/// Mouth shapes for speech, from the sound of a voice alone.
+///
+/// Loudness opens the mouth, and the voice's formants, the resonances that make one vowel sound
+/// unlike another, choose its shape. Two filter banks measure the voice and the hiss above it.
+/// Linear prediction finds the formants: the clip is brought down to about 12 kHz, where the
+/// first ones lie and an order-14 predictor fits a throat, and the predictor's roots are the
+/// throat's resonances.
+namespace artery.animate
+
+/// Frames of a track per second.
+const FRAMES_PER_SECOND: f32 = 100.0
+/// Each frame hears this many steps of a frame's length from its start.
+const FRAME_STEPS: u64 = 3
+/// How much each of those steps counts.
+const STEP_WEIGHTS: [f32; 3] = [0.2, 0.6, 0.2]
+/// Below this loudness under the clip's loudest frame, the mouth is closed; at the other end,
+/// fully open.
+const CLOSED_DB: f32 = -32.0
+const OPEN_DB: f32 = -6.0
+/// The loudest frame counts as at least this loud, so silence and faint noise move no mouth.
+const FAINT_DB: f32 = -45.0
+/// Speech rarely opens a mouth all the way.
+const WIDEST: f32 = 0.8
+/// Seconds for a mouth to open toward a louder frame, and to close toward a quieter one.
+const ATTACK_SECONDS: f32 = 0.02
+const RELEASE_SECONDS: f32 = 0.045
+/// Where voice ends and hiss begins, in hertz.
+const HISS_FROM: f32 = 3500.0
+
+/// First and second formants of the mouths A, I, U, E, and O for an adult with a longer throat.
+const VOWELS: [[f32; 2]; 5] = [[730.0, 1090.0], [290.0, 2250.0], [320.0, 900.0], [530.0, 1840.0], [570.0, 840.0]]
+/// That speaker's third formant, which barely moves between vowels and so measures the throat.
+const REFERENCE_THIRD: f32 = 2500.0
+
+/// What one frame sounds like: decibels, the share of hiss, and the first three formants. The
+/// third is zero when the voice shows only two.
+@derive(Copy)
+struct Heard { loudness: f32, hiss: f32, formants: [f32; 3] }
+
+fn speech_step(rate: f32) -> u64 { (rate / FRAMES_PER_SECOND + 0.5).to_u64() }
+
+/// The frames of a sound's track.
+fn frame_count(samples: u64, rate: f32) -> u64 requires rate >= 1000.0 {
+    let step = speech_step(rate)
+    (samples + step - 1) / step
+}
+
+/// Fills `out` with the mouth shapes of a sound with one channel.
+fn analyse(samples: [f32], rate: f32, mut out: [[f32; 5]]) requires rate >= 1000.0 {
+    assert out.len() == frame_count(samples.len(), rate)
+    let heard = listen(samples, rate, out.len())
+    let loudest: f32 = FAINT_DB
+    for h in heard { loudest = loudest.max(h.loudness) }
+
+    // A shorter throat raises every formant by the same factor. The middle third formant of the
+    // voiced frames says how long this speaker's is, within the voices of adults and children. A
+    // clip where it never shows is taken as the reference speaker's.
+    let thirds: Vec<f32> = []
+    for h in heard {
+        if openness(h.loudness - loudest) > 0.3 && h.hiss < 0.5 && h.formants[2] > 0.0 { thirds.push(h.formants[2]) }
+    }
+    sort_up(mut thirds)
+    let shift: f32 = if thirds.len() == 0 { 0.0 } else {
+        (thirds[thirds.len() / 2] / REFERENCE_THIRD).max(0.85).min(1.4).ln()
+    }
+    let known: [[f32; 2]; 5] = VOWELS
+    for vowel in 0..5 { for formant in 0..2 { known[vowel][formant] = VOWELS[vowel][formant].ln() } }
+
+    // Lips move with some weight: they open quickly and close more slowly.
+    let attack: f32 = 1.0 - (-1.0 / (FRAMES_PER_SECOND * ATTACK_SECONDS)).exp()
+    let release: f32 = 1.0 - (-1.0 / (FRAMES_PER_SECOND * RELEASE_SECONDS)).exp()
+    let now: [f32; 5] = [0.0; 5]
+    for i in 0..out.len() {
+        let target = mouth_of(heard[i], openness(heard[i].loudness - loudest), shift, known)
+        for s in 0..5 { now[s] += (target[s] - now[s]) * (if target[s] > now[s] { attack } else { release }) }
+        out[i] = now
+    }
+}
+
+/// How far a loudness against the loudest opens the mouth.
+fn openness(decibels: f32) -> f32 {
+    let x: f32 = ((decibels - CLOSED_DB) / (OPEN_DB - CLOSED_DB)).max(0.0).min(1.0)
+    x * x * (3.0 - 2.0 * x) * WIDEST
+}
+
+fn mouth_of(heard: Heard, open: f32, shift: f32, known: [[f32; 2]; 5]) -> [f32; 5] {
+    let out: [f32; 5] = [0.0; 5]
+    if open == 0.0 { return out }
+    let (first, second) = (heard.formants[0].ln() - shift, heard.formants[1].ln() - shift)
+    let total: f32 = 0.000001
+    for s in 0..5 {
+        let (a, b) = (first - known[s][0], second - known[s][1])
+        // The first formant follows the jaw, so it counts double.
+        out[s] = (-(2.0 * a * a + b * b) / 0.08).exp()
+        total += out[s]
+    }
+    for s in 0..5 { out[s] = out[s] * (1.0 - heard.hiss) / total * open }
+    // Hissing sounds show the teeth with the lips apart a little.
+    out[1] += heard.hiss * open * 0.4
+    out
+}
+
+fn sort_up(mut v: Vec<f32>) {
+    for i in 1..v.len() {
+        let x = v[i]
+        let at = i
+        while at > 0 && v[at - 1] > x {
+            v[at] = v[at - 1]
+            at -= 1
+        }
+        v[at] = x
+    }
+}
+
+fn listen(samples: [f32], rate: f32, frames: u64) -> Vec<Heard> {
+    let step = speech_step(rate)
+    let energy = band_energy(samples, rate, frames + FRAME_STEPS)
+    let throat = Throat.new(samples, rate)
+    // A frame whose resonances cannot be found keeps the last one's, from the neutral vowel on.
+    let formants: [f32; 3] = [500.0, 1500.0, 0.0]
+    let out: Vec<Heard> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let (voice, hiss) = (0.0f32, 0.0f32)
+        for s in 0..FRAME_STEPS {
+            voice += energy[i + s].voice * STEP_WEIGHTS[s]
+            hiss += energy[i + s].hiss * STEP_WEIGHTS[s]
+        }
+        let all: f32 = voice + hiss + 0.000000000001
+        if throat.resonances(i * step) { formants = throat.found }
+        out.push(Heard { loudness: 10.0 * all.log10(), hiss: hiss / all, formants: formants })
+    }
+    out
+}
+
+// Loudness
+
+@derive(Copy)
+struct Energy { voice: f32, hiss: f32 }
+
+/// Eight second-order filters that run side by side, each fed by the one before it a sample
+/// later. Three make up the voice band and four the hiss band.
+struct Bands {
+    b0: [f32; 8]
+    b1: [f32; 8]
+    b2: [f32; 8]
+    a1: [f32; 8]
+    a2: [f32; 8]
+}
+
+/// Sets a second-order filter that keeps what lies above or below `hz`. One no signal at this rate
+/// can reach passes everything or nothing.
+fn Bands.set(mut bands: Bands, i: u64, rate: f32, hz: f32, q: f32, above: bool) {
+    if hz >= rate * 0.49 {
+        bands.b0[i] = if above { 0.0 } else { 1.0 }
+        return
+    }
+    let turn: f32 = std.f32.TAU * hz / rate
+    let (cos, alpha) = (turn.cos(), turn.sin() / (2.0 * q))
+    let a0 = 1.0 + alpha
+    let edge = if above { (1.0 + cos) / a0 } else { (1.0 - cos) / a0 }
+    bands.b0[i] = edge * 0.5
+    bands.b1[i] = if above { -edge } else { edge }
+    bands.b2[i] = edge * 0.5
+    bands.a1[i] = -2.0 * cos / a0
+    bands.a2[i] = (1.0 - alpha) / a0
+}
+
+/// The mean square of the voice and of the hiss in each step of a frame's length.
+fn band_energy(samples: [f32], rate: f32, steps: u64) -> Vec<Energy> {
+    // The two halves of a fourth-order Butterworth filter.
+    let flat: f32 = 0.5411961
+    let peaked: f32 = 1.306563
+    let z: [f32; 8] = [0.0; 8]
+    let bands = Bands { b0: z, b1: z, b2: z, a1: z, a2: z }
+    bands.set(0, rate, 80.0, 0.70710677, true)
+    bands.set(1, rate, HISS_FROM, flat, false)
+    bands.set(2, rate, HISS_FROM, peaked, false)
+    bands.set(4, rate, HISS_FROM, flat, true)
+    bands.set(5, rate, HISS_FROM, peaked, true)
+    bands.set(6, rate, 8000.0, flat, false)
+    bands.set(7, rate, 8000.0, peaked, false)
+    let b0: simd<f32, 8> = std.simd.f32x8.from_array(bands.b0)
+    let b1: simd<f32, 8> = std.simd.f32x8.from_array(bands.b1)
+    let b2: simd<f32, 8> = std.simd.f32x8.from_array(bands.b2)
+    let a1: simd<f32, 8> = std.simd.f32x8.from_array(bands.a1)
+    let a2: simd<f32, 8> = std.simd.f32x8.from_array(bands.a2)
+    let y: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let s1: simd<f32, 8> = y
+    let s2: simd<f32, 8> = y
+    let step = speech_step(rate)
+    let out: Vec<Energy> = Vec.with_capacity(steps)
+    for i in 0..steps {
+        let sum: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+        for at in i * step..std.num.min((i + 1) * step, samples.len()) {
+            let v = samples[at]
+            let x: simd<f32, 8> = std.simd.f32x8.from_array([v, y.lane(0), y.lane(1), 0.0, v, y.lane(4), y.lane(5), y.lane(6)])
+            y = b0 * x + s1
+            s1 = b1 * x - a1 * y + s2
+            s2 = b2 * x - a2 * y
+            sum = sum + y * y
+        }
+        out.push(Energy { voice: sum.lane(2) / step.to_f32(), hiss: sum.lane(7) / step.to_f32() })
+    }
+    out
+}
+
+// Formants
+
+const ORDER: u64 = 14
+const LAGS: u64 = 15
+/// Wider resonances than this are the predictor filling in the spectrum, not the throat.
+const WIDEST_FORMANT: f32 = 600.0
+/// Samples on each side of the filter that brings a clip's rate down.
+const TAPS: u64 = 32
+
+@derive(Copy)
+struct Complex { re: f32, im: f32 }
+
+@inline fn Complex.mul(a: Complex, b: Complex) -> Complex { Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+@inline fn Complex.sub(a: Complex, b: Complex) -> Complex { Complex { re: a.re - b.re, im: a.im - b.im } }
+
+struct Throat {
+    /// The clip at a low rate, with the highs a voice's source rolls off lifted again.
+    low: Vec<f32>
+    rate: f32
+    /// Clip samples per sample of `low`.
+    every: u64
+    window: Vec<f32>
+    frame: Vec<f32>
+    /// The last frame's roots, where the next frame's search starts.
+    roots: [Complex; 14]
+    found: [f32; 3]
+}
+
+fn starting_roots() -> [Complex; 14] {
+    let out: [Complex; 14] = [Complex { re: 1.0, im: 0.0 }; 14]
+    let root = Complex { re: 1.0, im: 0.0 }
+    for i in 0..ORDER {
+        root = root.mul(Complex { re: 0.4, im: 0.9 })
+        out[i] = root
+    }
+    out
+}
+
+fn dot_of(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let sum: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let at: u64 = 0
+    while at + 8 <= a.len() {
+        sum = sum + std.simd.f32x8.load_slice(a, at) * std.simd.f32x8.load_slice(b, at)
+        at += 8
+    }
+    let total = sum.reduce_add()
+    while at < a.len() {
+        total += a[at] * b[at]
+        at += 1
+    }
+    total
+}
+
+fn Throat.new(samples: [f32], rate: f32) -> Throat {
+    let every = std.num.max((rate / 12000.0 + 0.5).to_u64(), 1)
+    let low_rate = rate / every.to_f32()
+    let pi: f32 = std.f32.PI
+    // A windowed-sinc low-pass under half the new rate.
+    let cutoff = 0.45 / every.to_f32()
+    let taps: Vec<f32> = []
+    for i in 0..TAPS * 2 {
+        let x: f32 = i.to_f32() - TAPS.to_f32()
+        let sinc = if x == 0.0 { 2.0 * cutoff } else { (2.0 * pi * cutoff * x).sin() / (pi * x) }
+        taps.push(sinc * (0.54 + 0.46 * (pi * x / TAPS.to_f32()).cos()))
+    }
+    let padded: Vec<f32> = Vec.with_capacity(samples.len() + TAPS * 2)
+    for _ in 0..TAPS { padded.push(0.0) }
+    for v in samples { padded.push(v) }
+    for _ in 0..TAPS { padded.push(0.0) }
+    let low: Vec<f32> = Vec.with_capacity(samples.len() / every)
+    let previous: f32 = 0.0
+    for i in 0..samples.len() / every {
+        let v = dot_of(padded[i * every..i * every + TAPS * 2], taps)
+        low.push(v - 0.95 * previous)
+        previous = v
+    }
+    let length = (FRAME_STEPS.to_f32() / FRAMES_PER_SECOND * low_rate + 0.5).to_u64()
+    let window: Vec<f32> = []
+    for i in 0..length { window.push(0.54 - 0.46 * (2.0 * pi * i.to_f32() / length.to_f32()).cos()) }
+    Throat { low: move low, rate: low_rate, every: every, window: move window, frame: Vec.filled(length, 0.0),
+        roots: starting_roots(), found: [0.0; 3] }
+}
+
+/// Finds the formants of the window from a sample of the clip on. Returns whether it could.
+fn Throat.resonances(mut t: Throat, sample: u64) -> bool {
+    let start = sample / t.every
+    for i in 0..t.frame.len() { t.frame[i] = if start + i < t.low.len() { t.low[start + i] * t.window[i] } else { 0.0 } }
+    let correlation: [f32; 15] = [0.0; 15]
+    let length = t.frame.len()
+    for lag in 0..LAGS { correlation[lag] = dot_of(t.frame[lag..length], t.frame[0..length - lag]) }
+    // Silence has no resonances.
+    if correlation[0] < 0.00000001 { return false }
+    let predictor = predict(correlation)
+    // The last frame's roots are usually close; when that does not settle, start afresh.
+    if !find_roots(predictor, mut t.roots) {
+        t.roots = starting_roots()
+        if !find_roots(predictor, mut t.roots) {
+            t.roots = starting_roots()
+            return false
+        }
+    }
+    let (count, low) = (0u64, [0.0f32; 3])
+    for root in t.roots {
+        if root.im <= 0.0 { continue }
+        let hz: f32 = root.im.atan2(root.re) * t.rate / std.f32.TAU
+        let width: f32 = -0.5 * (root.re * root.re + root.im * root.im).ln() * t.rate / std.f32.PI
+        if hz < 200.0 || hz >= 4200.0 || width >= WIDEST_FORMANT { continue }
+        // Keep the lowest three in order.
+        let at = count
+        while at > 0 && low[at - 1] > hz {
+            if at < 3 { low[at] = low[at - 1] }
+            at -= 1
+        }
+        if at < 3 { low[at] = hz }
+        count = std.num.min(count + 1, 3)
+    }
+    let first = if count > 0 { low[0] } else { 500.0 }
+    // Back vowels' first two formants can merge into one resonance.
+    t.found = [first, if count > 1 { low[1] } else { first + 300.0 }, if count > 2 { low[2] } else { 0.0 }]
+    true
+}
+
+/// The predictor `[1, a1, a2, ...]` whose filter best whitens a signal with these
+/// autocorrelations, by the Levinson-Durbin recursion.
+fn predict(correlation: [f32; 15]) -> [f32; 15] {
+    let out: [f32; 15] = [0.0; 15]
+    out[0] = 1.0
+    let error = correlation[0]
+    for n in 1..LAGS {
+        if error <= correlation[0] * 0.0000001 { break }
+        let reflection = correlation[n]
+        for i in 1..n { reflection += out[i] * correlation[n - i] }
+        reflection = -reflection / error
+        let before = out
+        for i in 1..n { out[i] = before[i] + reflection * before[n - i] }
+        out[n] = reflection
+        error = error * (1.0 - reflection * reflection)
+    }
+    out
+}
+
+/// Finds the roots of `z^14 + c1 z^13 + ... + c14` by the Durand-Kerner iteration from `roots`.
+/// Returns whether it settled.
+fn find_roots(predictor: [f32; 15], mut roots: [Complex; 14]) -> bool {
+    for _ in 0..200 {
+        let moved: f32 = 0.0
+        for i in 0..ORDER {
+            let z = roots[i]
+            let value = Complex { re: 1.0, im: 0.0 }
+            for c in 1..LAGS {
+                value = value.mul(z)
+                value.re += predictor[c]
+            }
+            let others = Complex { re: 1.0, im: 0.0 }
+            for j in 0..ORDER { if j != i { others = others.mul(z.sub(roots[j])) } }
+            let scale = 1.0 / (others.re * others.re + others.im * others.im)
+            let step = Complex { re: (value.re * others.re + value.im * others.im) * scale,
+                im: (value.im * others.re - value.re * others.im) * scale }
+            let size = step.re * step.re + step.im * step.im
+            if !size.is_finite() { return false }
+            roots[i] = z.sub(step)
+            moved = moved.max(size)
+        }
+        if moved < 0.00000001 { return true }
+    }
+    false
+}

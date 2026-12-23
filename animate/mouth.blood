@@ -1,0 +1,90 @@
+/// Mouths that move with speech, over whatever else a figure does.
+namespace artery.animate
+
+/// Mouth shapes over time, in the order A, I, U, E, O, each from 0 to 1.
+pub struct Speech { pub shapes: Vec<[f32; 5]>, pub rate: f32 }
+
+/// Works the shapes out from the sound of a voice, one channel at `rate` samples a second. It
+/// takes a while for long sounds, so do it while loading.
+pub fn Speech.from_sound(samples: [f32], rate: f32) -> Speech fails { Broken } {
+    if !(rate >= 1000.0) { fail Broken { reason: "speech at $rate samples a second cannot be heard" } }
+    for x in samples { if !x.is_finite() { fail Broken { reason: "the speech has a sample that is no number" } } }
+    let out: Vec<[f32; 5]> = Vec.filled(frame_count(samples.len(), rate), [0.0f32; 5])
+    analyse(samples, rate, mut out)
+    Speech { shapes: out, rate: rate / speech_step(rate).to_f32() }
+}
+
+/// Opens and closes the mouth by loudness alone, 0 to 1, at `rate` levels a second. Between an open
+/// and a round mouth it sways a little, so that it does not chew.
+pub fn Speech.from_loudness(levels: [f32], rate: f32) -> Speech fails { Broken } {
+    if !(rate > 0.0) { fail Broken { reason: "loudness needs a rate" } }
+    let out: Vec<[f32; 5]> = []
+    for i in 0..levels.len() {
+        if !(levels[i] >= 0.0 && levels[i] <= 1.0) { fail Broken { reason: "loudness $i is ${levels[i]}, outside 0 to 1" } }
+        let t: f32 = i.to_f32() / rate
+        let (round, wide): (f32, f32) = (0.5 + 0.5 * (t * 9.7).sin(), 0.5 + 0.5 * (t * 14.3 + 1.0).sin())
+        out.push([levels[i] * (1.0 - round * 0.6), levels[i] * wide * 0.25, 0.0, levels[i] * wide * 0.3 * (1.0 - round), levels[i] * round * 0.6])
+    }
+    Speech { shapes: out, rate: rate }
+}
+
+pub fn Speech.seconds(s: Speech) -> f32 { s.shapes.len().to_f32() / s.rate }
+
+/// The mouth at a time. Before and after the speech it is shut.
+pub fn Speech.at(s: Speech, seconds: f32) -> [f32; 5] {
+    let out: [f32; 5] = [0.0; 5]
+    let x: f32 = seconds * s.rate
+    if !(x > -1.0 && x < s.shapes.len().to_f32()) { return out }
+    let from = x.floor()
+    for k in 0..5u64 {
+        let a: f32 = if from < 0.0 { 0.0 } else { s.shapes[from.to_u64()][k] }
+        let next = (from + 1.0).to_u64()
+        let b: f32 = if next < s.shapes.len() { s.shapes[next][k] } else { 0.0 }
+        out[k] = a + (b - a) * (x - from)
+    }
+    out
+}
+
+/// What in a figure makes the five shapes.
+pub struct Mouth {
+    /// For each shape, morph weights to raise, by their place in the list, and how far.
+    pub morphs: [Vec<(u64, f32)>; 5]
+    /// A joint that opens the mouth, the turn in its own space that opens it wide, and how wide each shape is.
+    pub jaw: Option<(u32, math.Quat)> = .None
+    pub open: [f32; 5] = [1.0, 0.35, 0.3, 0.55, 0.65]
+}
+
+/// A mouth that raises one morph for each shape.
+pub fn Mouth.of(s: Skeleton, names: [str; 5]) -> Mouth fails { Broken } {
+    Mouth { morphs: [[(s.morph(names[0])?, 1.0)], [(s.morph(names[1])?, 1.0)], [(s.morph(names[2])?, 1.0)], [(s.morph(names[3])?, 1.0)], [(s.morph(names[4])?, 1.0)]] }
+}
+
+/// A mouth that only opens a jaw by an axis in model space and an angle.
+pub fn Mouth.jaw(s: Skeleton, joint: str, axis: math.Vec3, angle: f32) -> Mouth fails { Broken } {
+    let j = s.joint(joint)?
+    let turn = s.model_pose(s.rest, j).turn
+    Mouth { morphs: [[], [], [], [], []], jaw: .Some((j, math.Quat.from_axis_angle(turn.conjugate().mul_vec3(axis.normalize_or_zero()), angle))) }
+}
+
+/// The mouth of one figure as it speaks.
+@derive(Copy) pub struct Talk { shapes: [Eased; 5] }
+
+pub fn Talk.new() -> Talk { Talk { shapes: [Eased {}, Eased {}, Eased {}, Eased {}, Eased {}] } }
+
+/// Seconds a mouth takes to follow, so that speech can begin and be cut off anywhere.
+const LIP_SECONDS: f32 = 0.09
+
+/// Moves the mouth towards `shapes`, all 0 for silence, on top of the pose and weights.
+pub fn Talk.say(mut t: Talk, m: Mouth, shapes: [f32; 5], mut poses: [artery.world.Pose], mut weights: [f32], seconds: f32) {
+    let open: f32 = 0.0
+    for k in 0..5u64 {
+        t.shapes[k].toward(shapes[k], LIP_SECONDS, seconds)
+        let v: f32 = t.shapes[k].at.max(0.0).min(1.0)
+        open += v * m.open[k]
+        for x in m.morphs[k] { weights[x.0] = (weights[x.0] + v * x.1).min(1.0) }
+    }
+    if m.jaw is .Some(jaw) {
+        let i = jaw.0.to_u64()
+        poses[i].turn = poses[i].turn.mul(math.Quat.IDENTITY.slerp(jaw.1, open.min(1.0))).normalize_or_identity()
+    }
+}
