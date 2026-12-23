@@ -1,0 +1,126 @@
+/// Where a line strikes a solid.
+namespace artery.physics
+
+/// The share of `path` at which a line from `from` enters the solid, and which way its surface looks
+/// there, in the solid's own space. One that begins inside answers 0 and no direction.
+fn Solid.ray(s: Solid, hulls: [Hull], from: math.Vec3, path: math.Vec3, far: f32) -> Option<(f32, math.Vec3)> {
+    if s.kind == POINT { return ray_ball(from, path, s.round, far) }
+    if s.kind == LINE { return ray_capsule(from, path, s.size.y, s.round, far) }
+    if s.kind == BOX { return ray_box(from, path, s.size, far) }
+    if s.kind == DRUM { return ray_drum(from, path, s.size.x, s.size.y, far) }
+    if s.kind == HULL { return ray_planes(from, path, hulls[s.hull.to_u64()].faces, far) }
+    let .Some(t) = ray_facet(from, path, s.facet) else { return .None }
+    if t <= far { .Some((t, s.facet.normal)) } else { .None }
+}
+
+fn ray_ball(from: math.Vec3, path: math.Vec3, radius: f32, far: f32) -> Option<(f32, math.Vec3)> {
+    if from.length_sq() <= radius * radius { return .Some((0.0, math.Vec3.ZERO)) }
+    let long: f32 = path.length_sq()
+    // From the point of the line nearest the middle, which keeps its digits however far away it begins.
+    let near: f32 = -from.dot(path) / long
+    let room: f32 = radius * radius - along(from, path, near).length_sq()
+    if near <= 0.0 || room < 0.0 { return .None }
+    let t: f32 = most(near - (room / long).sqrt(), 0.0)
+    if t > far { return .None }
+    .Some((t, unit(along(from, path, t))))
+}
+
+fn ray_capsule(from: math.Vec3, path: math.Vec3, half: f32, radius: f32, far: f32) -> Option<(f32, math.Vec3)> {
+    let up: f32 = held(from.y, -half, half)
+    if v3(from.x, from.y - up, from.z).length_sq() <= radius * radius { return .Some((0.0, math.Vec3.ZERO)) }
+    if ray_tube(from, path, radius) is .Some(t) {
+        let y: f32 = from.y + path.y * t
+        if t >= 0.0 && y.abs() <= half { return if t <= far { .Some((t, unit(v3(from.x + path.x * t, 0.0, from.z + path.z * t)))) } else { .None } }
+    }
+    let best: Option<(f32, math.Vec3)> = .None
+    for end in [half, -half] {
+        let .Some(hit) = ray_ball(v3(from.x, from.y - end, from.z), path, radius, far) else { continue }
+        if best is .Some(b) { if b.0 <= hit.0 { continue } }
+        best = .Some(hit)
+    }
+    best
+}
+
+/// Where a line enters an endless upright tube, which may be before it begins.
+fn ray_tube(from: math.Vec3, path: math.Vec3, radius: f32) -> Option<f32> {
+    let long: f32 = path.x * path.x + path.z * path.z
+    if long < 1.0e-12 * path.length_sq() { return .None }
+    let near: f32 = -(from.x * path.x + from.z * path.z) / long
+    let (x, z): (f32, f32) = (from.x + path.x * near, from.z + path.z * near)
+    let room: f32 = radius * radius - x * x - z * z
+    if room < 0.0 { return .None }
+    .Some(near - (room / long).sqrt())
+}
+
+fn ray_drum(from: math.Vec3, path: math.Vec3, radius: f32, half: f32, far: f32) -> Option<(f32, math.Vec3)> {
+    if from.x * from.x + from.z * from.z <= radius * radius && from.y.abs() <= half { return .Some((0.0, math.Vec3.ZERO)) }
+    if from.y.abs() > half && from.y * path.y < 0.0 {
+        let t: f32 = (half - from.y.abs()) / -path.y.abs()
+        let (x, z): (f32, f32) = (from.x + path.x * t, from.z + path.z * t)
+        if x * x + z * z <= radius * radius { return if t <= far { .Some((t, v3(0.0, if from.y < 0.0 { -1.0 } else { 1.0 }, 0.0))) } else { .None } }
+    }
+    let .Some(t) = ray_tube(from, path, radius) else { return .None }
+    if t < 0.0 || t > far || (from.y + path.y * t).abs() > half { return .None }
+    .Some((t, unit(v3(from.x + path.x * t, 0.0, from.z + path.z * t))))
+}
+
+fn ray_box(from: math.Vec3, path: math.Vec3, half: math.Vec3, far: f32) -> Option<(f32, math.Vec3)> {
+    let (enter, leave, normal) = (-1.0f32, FAR, math.Vec3.ZERO)
+    for i in 0..3u64 {
+        let (p, d, h): (f32, f32, f32) = (part(from, i), part(path, i), part(half, i))
+        if d == 0.0 {
+            if p.abs() > h { return .None }
+            continue
+        }
+        let side: f32 = if d < 0.0 { 1.0 } else { -1.0 }
+        let t: f32 = (side * h - p) / d
+        if t > enter {
+            enter = t
+            normal = axis(i).scale(side)
+        }
+        leave = least(leave, (-side * h - p) / d)
+    }
+    if leave < 0.0 || enter > leave || enter > far { return .None }
+    if enter < 0.0 { return .Some((0.0, math.Vec3.ZERO)) }
+    .Some((enter, normal))
+}
+
+fn ray_planes(from: math.Vec3, path: math.Vec3, faces: [HullFace], far: f32) -> Option<(f32, math.Vec3)> {
+    let (enter, leave, normal) = (-1.0f32, FAR, math.Vec3.ZERO)
+    for f in faces {
+        let (over, speed): (f32, f32) = (f.normal.dot(from) - f.reach, f.normal.dot(path))
+        if speed == 0.0 {
+            if over > 0.0 { return .None }
+            continue
+        }
+        let t: f32 = -over / speed
+        if speed < 0.0 {
+            if t > enter {
+                enter = t
+                normal = f.normal
+            }
+        } else { leave = least(leave, t) }
+    }
+    if leave < 0.0 || enter > leave || enter > far { return .None }
+    if enter < 0.0 { return .Some((0.0, math.Vec3.ZERO)) }
+    .Some((enter, normal))
+}
+
+/// Triangles are struck from their front alone. Two that share a side leave no gap between them.
+fn ray_facet(from: math.Vec3, path: math.Vec3, f: Facet) -> Option<f32> {
+    if path.dot(f.normal) >= 0.0 { return .None }
+    let (a, b, c) = (f.a.sub(from), f.b.sub(from), f.c.sub(from))
+    // How much the line leaves each side to its left. A side seen from the other triangle gives the
+    // same number with the other sign, bit for bit.
+    let (u, v, w): (f32, f32, f32) = (left_of(b, c, path), left_of(c, a, path), left_of(a, b, path))
+    if u > 0.0 || v > 0.0 || w > 0.0 { return .None }
+    let all: f32 = u + v + w
+    if all == 0.0 { return .None }
+    let t: f32 = f.normal.dot(a) / f.normal.dot(path)
+    if t < 0.0 { .None } else { .Some(t) }
+}
+
+fn left_of(p: math.Vec3, q: math.Vec3, path: math.Vec3) -> f32 {
+    // Always worked out from the lower corner, so that both triangles of a side agree.
+    if place_order(p, q) is .Less { p.cross(q).dot(path) } else { -q.cross(p).dot(path) }
+}
