@@ -1,0 +1,114 @@
+/// Creator shapes from a `.shapes` file: sparse position and normal deltas by mesh primitive.
+namespace artery.character
+
+struct NamedShape { name: str, vertices: Vec<u32>, positions: Vec<math.Vec3>, normals: Vec<math.Vec3> }
+struct ShapeMesh { mesh: u32, primitive: u32, vertex_count: u32, shapes: Vec<NamedShape> }
+
+/// The creator shapes of one model, kept beside its model file.
+pub struct Shapes {
+    priv meshes: Vec<ShapeMesh>
+    priv hash: u64
+}
+
+struct Reading { at: u64 }
+
+fn read_u32(bytes: [u8], mut c: Reading, what: str) -> u32 fails { Broken } {
+    if c.at > bytes.len || 4 > bytes.len - c.at { fail bad("$what ends early") }
+    let v = std.bytes.load_u32_le(bytes, c.at)
+    c.at += 4
+    v
+}
+
+fn read_float(bytes: [u8], mut c: Reading, what: str) -> f32 fails { Broken } {
+    let v = std.f32.from_bits(read_u32(bytes, mut c, what)?)
+    if !v.is_finite() { fail bad("$what has a value that is not a number") }
+    v
+}
+
+/// Reads a `.shapes` file, checking its counts, names, vertex numbers and numbers.
+pub fn Shapes.read(bytes: [u8]) -> Shapes fails { Broken } {
+    let magic: [u8; 8] = [0x53, 0x48, 0x41, 0x50, 0x45, 0x53, 0x30, 0x31]
+    if bytes.len < 8 { fail bad("a shapes file is shorter than its header") }
+    for i in 0..8u64 { if bytes[i] != magic[i] { fail bad("not a shapes file") } }
+    let c = Reading { at: 8 }
+    let mesh_count = read_u32(bytes, mut c, "the shape file's mesh count")?.to_u64()
+    if mesh_count > bytes.len { fail bad("the shape file claims $mesh_count meshes") }
+    let out = Shapes { meshes: [], hash: hash_bytes(bytes) }
+    for _ in 0..mesh_count {
+        let mesh = read_u32(bytes, mut c, "a shapes mesh")?
+        let primitive = read_u32(bytes, mut c, "a shapes primitive")?
+        let vertex_count = read_u32(bytes, mut c, "a shapes vertex count")?
+        let shape_count = read_u32(bytes, mut c, "a shapes shape count")?.to_u64()
+        if shape_count > bytes.len { fail bad("mesh $mesh primitive $primitive claims $shape_count shapes") }
+        for old in out.meshes {
+            if old.mesh == mesh && old.primitive == primitive { fail bad("mesh $mesh primitive $primitive appears twice in the shapes file") }
+        }
+        let ms = ShapeMesh { mesh: mesh, primitive: primitive, vertex_count: vertex_count, shapes: [] }
+        for _ in 0..shape_count {
+            let length = read_u32(bytes, mut c, "a shape name length")?.to_u64()
+            if length > bytes.len - c.at { fail bad("a shape name ends early") }
+            let name = try { std.text.from_utf8_slice(bytes[c.at..c.at + length])? } catch { _ => fail bad("a shape name is not UTF-8") }
+            c.at += length
+            for old in ms.shapes { if old.name == name { fail bad("mesh $mesh primitive $primitive has two shapes named $name") } }
+            let count = read_u32(bytes, mut c, "shape $name's vertex count")?.to_u64()
+            if count > vertex_count.to_u64() { fail bad("shape $name moves $count vertices of ${vertex_count}") }
+            let vertices: Vec<u32> = []
+            for k in 0..count {
+                let v = read_u32(bytes, mut c, "shape $name's vertices")?
+                if v >= vertex_count { fail bad("shape $name moves vertex $v of $vertex_count") }
+                if k > 0 && v <= vertices[vertices.len() - 1] { fail bad("shape $name lists its vertices out of order") }
+                vertices.push(v)
+            }
+            let positions: Vec<math.Vec3> = []
+            let normals: Vec<math.Vec3> = []
+            for _ in 0..count {
+                let x = read_float(bytes, mut c, "shape $name's positions")?
+                let y = read_float(bytes, mut c, "shape $name's positions")?
+                let z = read_float(bytes, mut c, "shape $name's positions")?
+                positions.push(math.Vec3.new(x, y, z))
+            }
+            for _ in 0..count {
+                let x = read_float(bytes, mut c, "shape $name's normals")?
+                let y = read_float(bytes, mut c, "shape $name's normals")?
+                let z = read_float(bytes, mut c, "shape $name's normals")?
+                normals.push(math.Vec3.new(x, y, z))
+            }
+            ms.shapes.push(NamedShape { name: name.clone(), vertices: move vertices, positions: move positions, normals: move normals })
+        }
+        out.meshes.push(move ms)
+    }
+    if c.at != bytes.len { fail bad("the shapes file has bytes after its last mesh") }
+    out
+}
+
+/// How much of a soft stack's move beyond the largest one counts.
+const SOFT_SHARE: f32 = 0.5
+
+/// A soft stack's moves of one point: the largest counts in full and the rest at half,
+/// along their sum.
+fn soft_sum(sum: math.Vec3, largest: f32) -> math.Vec3 {
+    let length = sum.length()
+    if length <= largest || length == 0.0 { return sum }
+    sum.scale((largest + (length - largest) * SOFT_SHARE) / length)
+}
+
+@overflow(wrap)
+fn hash_mix(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 0x100000001B3
+}
+
+@overflow(wrap)
+fn hash_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001B3 }
+    h
+}
+
+/// How many vertices the mesh has in the model file's own numbering.
+fn source_count(p: artery.model.Part) -> u64 {
+    if p.source_vertices.len() == 0 { return p.positions.len() }
+    let most: u64 = 0
+    for v in p.source_vertices { if v.to_u64() + 1 > most { most = v.to_u64() + 1 } }
+    most
+}

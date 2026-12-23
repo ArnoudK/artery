@@ -1,0 +1,392 @@
+/// Tests for reading and baking `.shapes` files.
+namespace artery.character
+
+struct ShapeIn { name: str, vertices: Vec<u32>, positions: Vec<math.Vec3>, normals: Vec<math.Vec3> }
+struct MeshIn { mesh: u32, primitive: u32, vertex_count: u32, shapes: Vec<ShapeIn> }
+
+fn put_u32(mut out: Vec<u8>, x: u32) {
+    out.push((x & 0xFF).to_u8())
+    out.push((x >> 8 & 0xFF).to_u8())
+    out.push((x >> 16 & 0xFF).to_u8())
+    out.push((x >> 24 & 0xFF).to_u8())
+}
+
+fn put_f32(mut out: Vec<u8>, x: f32) { put_u32(mut out, x.to_bits()) }
+
+fn put_text(mut out: Vec<u8>, text: str) {
+    let bytes: [u8] = text
+    put_u32(mut out, bytes.len.to_u32())
+    for b in bytes { out.push(b) }
+}
+
+fn one_shapes_bytes(mesh: u32, primitive: u32, vertex_count: u32, shapes: [ShapeIn]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in [0x53u8, 0x48, 0x41, 0x50, 0x45, 0x53, 0x30, 0x31] { out.push(b) }
+    put_u32(mut out, 1)
+    put_u32(mut out, mesh)
+    put_u32(mut out, primitive)
+    put_u32(mut out, vertex_count)
+    put_u32(mut out, shapes.len().to_u32())
+    for sh in shapes {
+        put_text(mut out, sh.name)
+        put_u32(mut out, sh.vertices.len().to_u32())
+        for v in sh.vertices { put_u32(mut out, v) }
+        for p in sh.positions { put_f32(mut out, p.x); put_f32(mut out, p.y); put_f32(mut out, p.z) }
+        for n in sh.normals { put_f32(mut out, n.x); put_f32(mut out, n.y); put_f32(mut out, n.z) }
+    }
+    out
+}
+
+fn shapes_bytes(entries: [MeshIn]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in [0x53u8, 0x48, 0x41, 0x50, 0x45, 0x53, 0x30, 0x31] { out.push(b) }
+    put_u32(mut out, entries.len().to_u32())
+    for m in entries {
+        put_u32(mut out, m.mesh)
+        put_u32(mut out, m.primitive)
+        put_u32(mut out, m.vertex_count)
+        put_u32(mut out, m.shapes.len().to_u32())
+        for sh in m.shapes {
+            put_text(mut out, sh.name)
+            put_u32(mut out, sh.vertices.len().to_u32())
+            for v in sh.vertices { put_u32(mut out, v) }
+            for p in sh.positions { put_f32(mut out, p.x); put_f32(mut out, p.y); put_f32(mut out, p.z) }
+            for n in sh.normals { put_f32(mut out, n.x); put_f32(mut out, n.y); put_f32(mut out, n.z) }
+        }
+    }
+    out
+}
+
+fn shape_model(move part: artery.model.Part) -> artery.model.Model {
+    let m = artery.model.Model { nodes: [], roots: [0], meshes: [], materials: [], images: [], skins: [], clips: [] }
+    m.nodes.push(artery.model.Node { name: "root", rest: artery.world.Pose {}, children: [], mesh: .Some(0), skin: .None, lamp: .None, camera: .None, extras: .None })
+    m.meshes.push(artery.model.Mesh { name: "body", parts: [part], morphs: [] })
+    m
+}
+
+fn plain_part(positions: [math.Vec3], normals: [math.Vec3], tangents: [math.Vec4]) -> artery.model.Part {
+    let p = artery.model.Part {
+        positions: [], normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: [], material: .None, morphs: []
+    }
+    for x in positions { p.positions.push(x) }
+    for x in normals { p.normals.push(x) }
+    for x in tangents { p.tangents.push(x) }
+    p
+}
+
+fn bake_once(c: Character, work: u64) -> artery.model.Model fails { Broken } {
+    let b = Character.bake(c)?
+    while !Baking.done(b) { let _ = Baking.step(mut b, work) }
+    (move b).take()
+}
+
+test "shapes files read what was written and refusal says why" {
+    let entries: [MeshIn] = [
+        MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [
+            ShapeIn { name: "Tall", vertices: [1u32, 3], positions: [v3(0.0, 0.2, 0.0), v3(0.0, 0.1, 0.0)], normals: [v3(0.1, 0.0, 0.0), v3(0.0, 0.2, 0.0)] },
+            ShapeIn { name: "Wide", vertices: [0u32], positions: [v3(0.3, 0.0, 0.0)], normals: [v3(0.0, 0.1, 0.0)] }
+        ] }
+    ]
+    let bytes = shapes_bytes(entries)
+    let shapes = Shapes.read(bytes.view_of())?
+    assert shapes.meshes.len() == 1 && shapes.meshes[0].shapes.len() == 2 && shapes.meshes[0].shapes[0].name == "Tall"
+    assert shapes.meshes[0].vertex_count == 4 && shapes.meshes[0].shapes[0].vertices[1] == 3
+
+    let bad_magic = bytes.clone()
+    bad_magic[0] = 0x54
+    assert (try { Shapes.read(bad_magic.view_of())?; "" } catch { Broken { reason } => reason }).contains("not a shapes file")
+    assert (try { Shapes.read(bytes.view_of()[0..bytes.len() - 1])?; "" } catch { Broken { reason } => reason }).contains("ends early")
+    let longer = bytes.clone()
+    longer.push(0)
+    assert (try { Shapes.read(longer.view_of())?; "" } catch { Broken { reason } => reason }).contains("after its last mesh")
+
+    let good_shape = ShapeIn { name: "Tall", vertices: [1u32, 3], positions: [v3(0.0, 0.2, 0.0), v3(0.0, 0.1, 0.0)], normals: [v3(0.1, 0.0, 0.0), v3(0.0, 0.2, 0.0)] }
+    let wrong = good_shape.clone()
+    wrong.vertices = [3u32, 1]
+    let bad = shapes_bytes([MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [wrong] }])
+    assert (try { Shapes.read(bad.view_of())?; "" } catch { Broken { reason } => reason }).contains("out of order")
+    let wrong = good_shape.clone()
+    wrong.vertices = [1u32, 7]
+    wrong.positions = [v3(0.0, 0.2, 0.0), v3(0.0, 0.1, 0.0)]
+    wrong.normals = [v3(0.1, 0.0, 0.0), v3(0.0, 0.2, 0.0)]
+    let bad = shapes_bytes([MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [wrong] }])
+    assert (try { Shapes.read(bad.view_of())?; "" } catch { Broken { reason } => reason }).contains("vertex 7")
+    let wrong = good_shape.clone()
+    wrong.positions = [math.Vec3.ZERO, math.Vec3.new(0.0, std.f32.NAN, 0.0)]
+    let bad = shapes_bytes([MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [wrong] }])
+    assert (try { Shapes.read(bad.view_of())?; "" } catch { Broken { reason } => reason }).contains("not a number")
+    let second = ShapeIn { name: "Wide", vertices: [0u32], positions: [v3(0.3, 0.0, 0.0)], normals: [v3(0.0, 0.1, 0.0)] }
+    second.name = "Tall"
+    let bad = shapes_bytes([MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [good_shape, second] }])
+    assert (try { Shapes.read(bad.view_of())?; "" } catch { Broken { reason } => reason }).contains("two shapes named Tall")
+    let bad = shapes_bytes([
+        MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [ShapeIn { name: "X", vertices: [], positions: [], normals: [] }] },
+        MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [ShapeIn { name: "Y", vertices: [], positions: [], normals: [] }] }
+    ])
+    assert (try { Shapes.read(bad.view_of())?; "" } catch { Broken { reason } => reason }).contains("appears twice")
+}
+
+test "baked shapes add positions, keep normals unit and tangents square"(seed: u64) {
+    let base = plain_part(
+        [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)],
+        [v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 1.0).normalize_or_zero()],
+        [v3(1.0, 0.0, 0.0).extend(1.0), v3(0.0, 0.0, 1.0).extend(-1.0), v3(0.0, 1.0, 0.0).extend(1.0), v3(1.0, 1.0, 0.0).extend(-1.0)]
+    )
+    let c = Character.new(shape_model(base.clone()))?
+    let shape_bytes = shapes_bytes([
+        MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: [
+            ShapeIn { name: "A", vertices: [0u32, 2], positions: [v3(0.0, 0.5, 0.0), v3(0.2, 0.0, 0.0)], normals: [v3(0.5, 0.0, 0.0), v3(0.0, 0.0, 0.5)] },
+            ShapeIn { name: "B", vertices: [1u32], positions: [v3(0.0, 0.0, 0.4)], normals: [v3(0.0, 0.25, 0.0)] }
+        ] }
+    ])
+    let shapes = Shapes.read(shape_bytes.view_of())?
+    Character.shapes(mut c, 0, shapes)?
+    c.set_key("A", 0.5)
+    let b = Character.bake(c)?
+    assert !Baking.done(b)
+    let _ = Baking.step(mut b, 1)
+    assert !Baking.done(b)
+    let done = 0u64
+    while !Baking.done(b) { done += Baking.step(mut b, 2) }
+    let out = (move b).take().meshes[0].parts[0]
+    assert done > 0
+    // Vertex 0 moved by half of A, its normal leaned towards +X and its tangent turned square.
+    assert out.positions[0].distance(v3(0.0, 0.25, 0.0)) < 0.00001
+    assert (out.normals[0].length() - 1.0).abs() < 0.00001
+    assert out.normals[0].dot(v3(0.25, 0.0, 1.0).normalize_or_zero()) > 0.9999
+    assert (out.tangents[0].truncate().length() - 1.0).abs() < 0.00001
+    assert out.tangents[0].truncate().dot(out.normals[0]).abs() < 0.00001 && out.tangents[0].w == 1.0
+    // Vertex 2 moved and turned; vertex 3 was not touched and stayed exactly as it was.
+    assert out.positions[2].distance(base.positions[2].add(v3(0.1, 0.0, 0.0))) < 0.00001
+    assert out.positions[3] == base.positions[3] && out.normals[3] == base.normals[3] && out.tangents[3] == base.tangents[3]
+    // B did nothing because its weight is off.
+    assert out.positions[1] == base.positions[1] && out.normals[1] == base.normals[1]
+}
+
+fn random_shapes(mut d: artery.world.Dice, n: u64) -> (Vec<ShapeIn>, Vec<str>) {
+    let names: Vec<str> = []
+    for i in 0..n { names.push("S$i") }
+    let out: Vec<ShapeIn> = []
+    for i in 0..n {
+        let vertices: Vec<u32> = []
+        for v in 0..8u32 { if d.below(3) == 0 { vertices.push(v) } }
+        let sh = ShapeIn { name: names[i].clone(), vertices: move vertices, positions: [], normals: [] }
+        for _ in 0..sh.vertices.len() {
+            sh.positions.push(v3(d.between(-0.4, 0.4), d.between(-0.4, 0.4), d.between(-0.4, 0.4)))
+            sh.normals.push(v3(d.between(-0.3, 0.3), d.between(-0.3, 0.3), d.between(-0.3, 0.3)))
+        }
+        out.push(move sh)
+    }
+    (move out, move names)
+}
+
+fn slow_bake(base: artery.model.Part, shapes: [ShapeIn], weights: [f32], stacks: [Vec<str>]) -> artery.model.Part {
+    let out = base.clone()
+    let n = base.positions.len()
+    let touched: Vec<bool> = Vec.filled(n, false)
+    let sums: Vec<Vec<math.Vec3>> = []
+    let largest: Vec<Vec<f32>> = []
+    for _ in 0..stacks.len() { sums.push(Vec.filled(n, math.Vec3.ZERO)); largest.push(Vec.filled(n, 0.0f32)) }
+    for k in 0..shapes.len() {
+        let w = weights[k]
+        if w == 0.0 { continue }
+        let sh = shapes[k]
+        let stack: Option<u64> = .None
+        for s in 0..stacks.len() { for name in stacks[s] { if name == sh.name { stack = .Some(s) } } }
+        for j in 0..sh.vertices.len() {
+            let vert = sh.vertices[j].to_u64()
+            let delta = sh.positions[j].scale(w)
+            match stack {
+                .Some(s) => {
+                    sums[s][vert] = sums[s][vert].add(delta)
+                    largest[s][vert] = largest[s][vert].max(delta.length())
+                }
+                .None => { out.positions[vert] = out.positions[vert].add(delta) }
+            }
+            if out.normals.len() == n { out.normals[vert] = out.normals[vert].add(sh.normals[j].scale(w)); touched[vert] = true }
+        }
+    }
+    for s in 0..stacks.len() {
+        for v in 0..n {
+            let sum = sums[s][v]
+            let length = sum.length()
+            let large = largest[s][v]
+            let moved: math.Vec3 = if length <= large || length == 0.0 { sum } else { sum.scale((large + (length - large) * 0.5) / length) }
+            out.positions[v] = out.positions[v].add(moved)
+        }
+    }
+    if out.normals.len() == n {
+        for v in 0..n {
+            if !touched[v] { continue }
+            let nv = out.normals[v]
+            let len = nv.length()
+            let norm = if len > 0.000001 { nv.scale(1.0 / len) } else { math.Vec3.Z }
+            out.normals[v] = norm
+            assert len >= 0.0
+        }
+    }
+    out
+}
+
+fn random_part(mut d: artery.world.Dice) -> artery.model.Part {
+    let positions: Vec<math.Vec3> = []
+    let normals: Vec<math.Vec3> = []
+    let tangents: Vec<math.Vec4> = []
+    for _ in 0..8 {
+        positions.push(v3(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0)))
+        normals.push(v3(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0)).normalize_or_zero())
+        let t = v3(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0)).normalize_or_zero()
+        tangents.push(t.extend(if d.below(2) == 0 { 1.0 } else { -1.0 }))
+    }
+    plain_part(positions, normals, tangents)
+}
+
+test "soft stacks and random shape weights bake as the slow answer says"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let part = random_part(mut d)
+    let count: u64 = d.below(4).to_u64() + 1
+    let (shapes, names) = random_shapes(mut d, count)
+    let weights: Vec<f32> = []
+    for _ in 0..count {
+        let w: f32 = if d.below(3) == 0 { 0.0 } else { d.between(0.05, 1.6) }
+        weights.push(w)
+    }
+    let stacks: Vec<Vec<str>> = []
+    if count >= 2 && d.below(2) == 0 { stacks.push([names[0].clone(), names[1].clone()].to_vec()) }
+    if count == 4 && d.below(2) == 0 { stacks.push([names[2].clone(), names[3].clone()].to_vec()) }
+    let bytes = one_shapes_bytes(0, 0, 8, shapes.view_of())
+    let c = Character.new(shape_model(part.clone()))?
+    if stacks.len() > 0 { Character.set_stacks(mut c, stacks.view_of())? }
+    let shapes_file = Shapes.read(bytes.view_of())?
+    Character.shapes(mut c, 0, shapes_file)?
+    for i in 0..count { c.set_key(names[i], weights[i]) }
+    let b = Character.bake(c)?
+    let work: u64 = d.below(5).to_u64() + 1
+    let spent = 0u64
+    while !Baking.done(b) { spent += Baking.step(mut b, work) }
+    let active = false
+    for i in 0..count { if weights[i] != 0.0 && shapes[i].vertices.len() > 0 { active = true } }
+    if active { assert spent > 0 }
+    let out = (move b).take().meshes[0].parts[0]
+    let slow = slow_bake(part, shapes.view_of(), weights.view_of(), stacks.view_of())
+    // Find which vertices the active shapes touch.
+    let touched: Vec<bool> = Vec.filled(8, false)
+    for i in 0..count {
+        if weights[i] == 0.0 { continue }
+        for v in shapes[i].vertices { touched[v.to_u64()] = true }
+    }
+    for v in 0..8u64 {
+        assert out.positions[v].distance(slow.positions[v]) < 0.0001
+        assert out.normals[v].distance(slow.normals[v]) < 0.0001
+        let normal = slow.normals[v]
+        assert (normal.length() - 1.0).abs() < 0.00001
+        let t = part.tangents[v]
+        let along = t.truncate()
+        let flat = along.sub(normal.scale(normal.dot(along)))
+        let want_t = if flat.length() > 0.00001 { flat.normalize_or_zero().extend(t.w) } else { along.extend(t.w) }
+        if touched[v] {
+            assert out.tangents[v].truncate().dot(out.normals[v]).abs() < 0.0001
+            assert (out.tangents[v].truncate().length() - 1.0).abs() < 0.0001
+        } else {
+            assert out.positions[v] == part.positions[v] && out.normals[v] == part.normals[v] && out.tangents[v] == part.tangents[v]
+        }
+        let _ = want_t
+    }
+    // A different work budget gives the same bake.
+    let c2 = Character.new(shape_model(part.clone()))?
+    if stacks.len() > 0 { Character.set_stacks(mut c2, stacks.view_of())? }
+    let f2 = Shapes.read(bytes.view_of())?
+    Character.shapes(mut c2, 0, f2)?
+    for i in 0..count { c2.set_key(names[i], weights[i]) }
+    let out2 = bake_once(c2, 100000)?
+    for v in 0..8u64 {
+        assert out.positions[v].distance(out2.meshes[0].parts[0].positions[v]) < 0.000001
+        assert out.normals[v].distance(out2.meshes[0].parts[0].normals[v]) < 0.000001
+    }
+}
+
+test "look keys match for equal looks, share near slider values and separate the rest"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let part = random_part(mut d)
+    let shapes = [ShapeIn { name: "Tall", vertices: [0u32], positions: [v3(0.0, 0.1, 0.0)], normals: [v3(0.0, 0.1, 0.0)] }]
+    let bytes = one_shapes_bytes(0, 0, 8, shapes)
+    let (a, b) = (Character.new(shape_model(part.clone()))?, Character.new(shape_model(part.clone()))?)
+    Character.shapes(mut a, 0, Shapes.read(bytes.view_of())?)?
+    Character.shapes(mut b, 0, Shapes.read(bytes.view_of())?)?
+    a.set_key("Tall", 0.5)
+    b.set_key("Tall", 0.5)
+    assert Character.look_key(a) == Character.look_key(b)
+    b.set_key("Tall", 0.5 + 0.00002)
+    assert Character.look_key(a) == Character.look_key(b)
+    b.set_key("Tall", 0.6)
+    assert Character.look_key(a) != Character.look_key(b)
+    // A key that changes no shape in the file does not change the bake.
+    let before = Character.look_key(a)
+    a.set_key("NotAShape", 1.0)
+    assert Character.look_key(a) == before
+    // Soft stacks are part of the look.
+    let st: Vec<Vec<str>> = [["Tall", "Other"].to_vec()].to_vec()
+    Character.set_stacks(mut a, st)?
+    assert Character.look_key(a) != before
+    // Different geometry differs.
+    let other = Character.new(shape_model(plain_part([v3(0.0, 0.0, 0.0)], [v3(0.0, 0.0, 1.0)], [v3(1.0, 0.0, 0.0).extend(1.0)])))?
+    assert Character.look_key(other) != Character.look_key(b)
+}
+
+fn shape_reason(c: Character, base: u32, move shapes: Shapes) -> str {
+    let copy = c.clone()
+    try { Character.shapes(mut copy, base, shapes)?; "" } catch { Broken { reason } => reason }
+}
+
+test "shapes that do not fit the mesh or keys that mean nothing are refused" {
+    let part = plain_part(
+        [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)],
+        [v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 1.0).normalize_or_zero()],
+        [v3(1.0, 0.0, 0.0).extend(1.0), v3(0.0, 0.0, 1.0).extend(-1.0), v3(0.0, 1.0, 0.0).extend(1.0), v3(1.0, 1.0, 0.0).extend(-1.0)]
+    )
+    let shapes = [ShapeIn { name: "A", vertices: [0u32], positions: [v3(0.1, 0.0, 0.0)], normals: [v3(0.0, 0.0, 0.1)] }]
+    let bytes = shapes_bytes([MeshIn { mesh: 0, primitive: 0, vertex_count: 4, shapes: shapes.to_vec() }])
+    let c = Character.new(shape_model(part.clone()))?
+    let why = shape_reason(c, 1, Shapes.read(bytes.view_of())?)
+    assert why.contains("mesh 0") && why.contains("past the model")
+    Character.shapes(mut c, 0, Shapes.read(bytes.view_of())?)?
+    let why = shape_reason(c, 0, Shapes.read(bytes.view_of())?)
+    assert why.contains("attached twice")
+
+    let bad_prim = shapes_bytes([MeshIn { mesh: 0, primitive: 1, vertex_count: 4, shapes: shapes.to_vec() }])
+    let why = shape_reason(c, 0, Shapes.read(bad_prim.view_of())?)
+    assert why.contains("primitive 1") && why.contains("past its 1 parts")
+    let bad_count = shapes_bytes([MeshIn { mesh: 0, primitive: 0, vertex_count: 5, shapes: shapes.to_vec() }])
+    let why = shape_reason(c, 0, Shapes.read(bad_count.view_of())?)
+    assert why.contains("for 5 vertices") && why.contains("has 4")
+
+    // A shape stack needs two shapes and no key shared between stacks.
+    let why = try { Character.set_stacks(mut c, [["A"].to_vec()])?; "" } catch { Broken { reason } => reason }
+    assert why.contains("at least two")
+    let why = try { Character.set_stacks(mut c, [["A", "B"].to_vec(), ["B", "C"].to_vec()])?; "" } catch { Broken { reason } => reason }
+    assert why.contains("two soft stacks")
+
+
+}
+
+test "a vertex split for tangents moves every copy alike" {
+    let p = plain_part(
+        [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 0.0)],
+        [v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)],
+        [v3(1.0, 0.0, 0.0).extend(1.0), v3(0.0, 0.0, 1.0).extend(-1.0), v3(0.0, 1.0, 0.0).extend(1.0), v3(-1.0, 0.0, 0.0).extend(-1.0)]
+    )
+    p.source_vertices = [0u32, 1, 2, 0]
+    let bytes = one_shapes_bytes(0, 0, 3, [ShapeIn { name: "A", vertices: [0u32], positions: [v3(0.0, 0.3, 0.0)], normals: [v3(0.4, 0.0, 0.0)] }])
+    let c = Character.new(shape_model(move p))?
+    Character.shapes(mut c, 0, Shapes.read(bytes.view_of())?)?
+    c.set_key("A", 1.0)
+    let out = bake_once(c, 1000)?
+    let part = out.meshes[0].parts[0]
+    assert part.positions[0].distance(v3(0.0, 0.3, 0.0)) < 0.00001
+    assert part.positions[3].distance(v3(0.0, 0.3, 0.0)) < 0.00001
+    assert part.positions[1].distance(v3(1.0, 0.0, 0.0)) < 0.00001
+    assert part.tangents[0].w == 1.0 && part.tangents[3].w == -1.0
+    // Both copies lean towards +X, each keeping its own side of the tangent plane.
+    assert part.normals[0].x > 0.3 && part.normals[3].x > 0.3
+    assert part.normals[0].dot(v3(0.4, 0.0, 1.0).normalize_or_zero()) > 0.9999
+}

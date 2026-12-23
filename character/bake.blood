@@ -1,0 +1,214 @@
+/// Baking creator shapes into a character's own mesh, a little at a time with the work budget.
+namespace artery.character
+
+struct ActiveShape {
+    weight: f32
+    vertices: Vec<u32>
+    positions: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    stack: Option<u64>
+}
+
+struct BakePlan { mesh: u32, primitive: u32, active: Vec<ActiveShape> }
+enum Phase { Shapes, Finish }
+
+struct BakingPart {
+    plan: BakePlan
+    part: artery.model.Part
+    touched: Vec<bool>
+    sums: Vec<Vec<math.Vec3>>
+    largest: Vec<Vec<f32>>
+    phase: Phase
+    item: u64
+    at: u64
+    finish_at: u64
+    done: bool
+}
+
+/// A bake of a character's shapes in progress: step it with a work budget, and take the model
+/// when it is done.
+pub struct Baking {
+    priv model: artery.model.Model
+    priv queue: Vec<Option<BakePlan>>
+    priv next: u64
+    priv stack_count: u64
+    priv current: Option<BakingPart>
+}
+
+fn empty_part() -> artery.model.Part {
+    artery.model.Part {
+        positions: [], normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: [], material: .None, morphs: []
+    }
+}
+
+/// Begins baking a character's own mesh with the shape keys it has. Step it with `Baking.step`
+/// until `Baking.done`, then take the model. Nothing runs on another thread.
+pub fn Character.bake(c: Character) -> Baking fails { Broken } {
+    let queue: Vec<Option<BakePlan>> = []
+    for set in c.shapes {
+        for sm in set.shapes.meshes {
+            let mesh = set.mesh_base.to_u64() + sm.mesh.to_u64()
+            let part = c.model.meshes[mesh].parts[sm.primitive.to_u64()]
+            let active: Vec<ActiveShape> = []
+            for sh in sm.shapes {
+                let .Some(weight) = Character.key(c, sh.name) else { continue }
+                if weight == 0.0 || sh.vertices.len() == 0 { continue }
+                let stack: Option<u64> = .None
+                for i in 0..c.stacks.len() {
+                    for name in c.stacks[i] { if name == sh.name { stack = .Some(i) } }
+                }
+                // A vertex that normals or tangents split gets every copy moved alike.
+                let vertices: Vec<u32> = []
+                let positions: Vec<math.Vec3> = []
+                let normals: Vec<math.Vec3> = []
+                for j in 0..sh.vertices.len() {
+                    let source = sh.vertices[j]
+                    if part.source_vertices.len() == 0 {
+                        vertices.push(source)
+                        positions.push(sh.positions[j])
+                        normals.push(sh.normals[j])
+                    } else {
+                        for pv in 0..part.source_vertices.len() {
+                            if part.source_vertices[pv] == source {
+                                vertices.push(pv.to_u32())
+                                positions.push(sh.positions[j])
+                                normals.push(sh.normals[j])
+                            }
+                        }
+                    }
+                }
+                if vertices.len() == 0 { continue }
+                active.push(ActiveShape { weight: weight, vertices: move vertices, positions: move positions, normals: move normals, stack: stack })
+            }
+            if active.len() > 0 {
+                queue.push(.Some(BakePlan { mesh: mesh.to_u32(), primitive: sm.primitive, active: move active }))
+            }
+        }
+    }
+    Baking { model: c.model.clone(), queue: move queue, next: 0, stack_count: c.stacks.len(), current: .None }
+}
+
+/// Opens the next part to bake, taking its original part for a working copy.
+fn open_part(m: artery.model.Model, move plan: BakePlan, stack_count: u64) -> BakingPart {
+    let part = m.meshes[plan.mesh.to_u64()].parts[plan.primitive.to_u64()].clone()
+    let n = part.positions.len()
+    let touched: Vec<bool> = Vec.filled(n, false)
+    let sums: Vec<Vec<math.Vec3>> = []
+    let largest: Vec<Vec<f32>> = []
+    let uses_stack = false
+    for sh in plan.active { if sh.stack is .Some(_) { uses_stack = true } }
+    if uses_stack {
+        for _ in 0..stack_count {
+            sums.push(Vec.filled(n, math.Vec3.ZERO))
+            largest.push(Vec.filled(n, 0.0f32))
+        }
+    }
+    BakingPart { plan: move plan, part: part, touched: move touched, sums: move sums, largest: move largest, phase: .Shapes, item: 0, at: 0, finish_at: 0, done: false }
+}
+
+/// One step of a part's bake, up to `budget` vertices or sparse moves.
+fn step_part(mut cur: BakingPart, budget: u64) -> u64 {
+    let left = budget
+    let cost: u64 = 0
+    let n = cur.part.positions.len()
+    if cur.phase is .Shapes {
+        while left > 0 && cur.item < cur.plan.active.len() {
+            let shape = cur.plan.active[cur.item]
+            let total = shape.vertices.len()
+            let take = std.num.min(left, total - cur.at)
+            let w = shape.weight
+            let stack = shape.stack
+            for j in cur.at..cur.at + take {
+                let vert = shape.vertices[j].to_u64()
+                let delta = shape.positions[j].scale(w)
+                match stack {
+                    .Some(st) => {
+                        let s = st
+                        cur.sums[s][vert] = cur.sums[s][vert].add(delta)
+                        let length = delta.length()
+                        if length > cur.largest[s][vert] { cur.largest[s][vert] = length }
+                    }
+                    .None => { cur.part.positions[vert] = cur.part.positions[vert].add(delta) }
+                }
+                if cur.part.normals.len() == n {
+                    cur.part.normals[vert] = cur.part.normals[vert].add(shape.normals[j].scale(w))
+                    cur.touched[vert] = true
+                }
+            }
+            cur.at += take
+            cost += take
+            left -= take
+            if cur.at == total { cur.item += 1; cur.at = 0 }
+        }
+        if cur.item >= cur.plan.active.len() { cur.phase = .Finish }
+    }
+    if left > 0 && cur.phase is .Finish {
+        if cur.finish_at >= n {
+            cur.done = true
+        } else {
+            let take = std.num.min(left, n - cur.finish_at)
+            for i in cur.finish_at..cur.finish_at + take {
+                let v = i
+                for s in 0..cur.sums.len() {
+                    let sum = cur.sums[s][v]
+                    let large = cur.largest[s][v]
+                    cur.part.positions[v] = cur.part.positions[v].add(soft_sum(sum, large))
+                }
+                if cur.touched[v] {
+                    if cur.part.normals.len() == n {
+                        let norm = cur.part.normals[v].try_normalize() ?? math.Vec3.Z
+                        cur.part.normals[v] = norm
+                        if cur.part.tangents.len() == n {
+                            let t = cur.part.tangents[v]
+                            let along = t.truncate()
+                            let flat = along.sub(norm.scale(norm.dot(along)))
+                            let square = flat.try_normalize() ?? along
+                            cur.part.tangents[v] = square.extend(t.w)
+                        }
+                    }
+                }
+            }
+            cur.finish_at += take
+            cost += take
+            left -= take
+            if cur.finish_at >= n { cur.done = true }
+        }
+    }
+    if cost == 0 && !cur.done { cur.done = true }
+    cost + 0 * left
+}
+
+/// Whether the bake has finished all its parts.
+pub fn Baking.done(b: Baking) -> bool {
+    if b.current is .Some(_) { return false }
+    b.next >= b.queue.len()
+}
+
+/// Does about `work` sparse moves or vertices of baking, giving how many were done.
+pub fn Baking.step(mut b: Baking, work: u64) -> u64 {
+    let spent: u64 = 0
+    while spent < work && !b.done() {
+        if b.current is .None {
+            while b.next < b.queue.len() && b.queue[b.next] is .None { b.next += 1 }
+            if b.next >= b.queue.len() { break }
+            let .Some(plan) = std.mem.replace(mut b.queue[b.next], .None) else { break }
+            b.next += 1
+            b.current = .Some(open_part(b.model, plan, b.stack_count))
+            continue
+        }
+        let .Some(cur) = std.mem.replace(mut b.current, .None) else { break }
+        let cost = step_part(mut cur, work - spent)
+        spent += cost
+        if cur.done {
+            let mesh = cur.plan.mesh.to_u64()
+            let primitive = cur.plan.primitive.to_u64()
+            b.model.meshes[mesh].parts[primitive] = std.mem.replace(mut cur.part, empty_part())
+        } else {
+            b.current = .Some(move cur)
+        }
+    }
+    spent
+}
+
+/// The model with all its shapes baked in. Call only when `Baking.done`.
+pub fn Baking.take(move b: Baking) -> artery.model.Model { assert b.done(); b.model }
