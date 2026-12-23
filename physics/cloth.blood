@@ -1,0 +1,106 @@
+/// A sheet with stretch, shear and bending links. The world pushes the cloth one way.
+namespace artery.physics
+
+struct Thread {
+    a: u64
+    b: u64
+    rest: f32
+    compliance: f32
+    pull: f32 = 0.0
+}
+
+pub struct Cloth {
+    points: Vec<math.Vec3>
+    before: Vec<math.Vec3>
+    velocity: Vec<math.Vec3>
+    free: Vec<bool>
+    threads: Vec<Thread>
+    pub radius: f32
+    pub damping: f32 = 0.8
+    pub filter: Filter = Filter {}
+}
+
+/// Rows of equal mass particles. Compliance is extension per newton. Zero means rigid.
+/// Diagonals resist shear, and links across two cells resist folds.
+pub fn Cloth.sheet(points: [math.Vec3], columns: u64, radius: f32, stretch: f32, bend: f32) -> Cloth {
+    assert columns >= 2 && points.len % columns == 0 && points.len / columns >= 2
+    assert stretch >= 0.0 && bend >= 0.0 && radius > 0.0
+    let c = Cloth { points: [], before: [], velocity: Vec.filled(points.len, math.Vec3.ZERO), free: Vec.filled(points.len, true), threads: [], radius: radius }
+    for i in 0..points.len {
+        assert points[i].is_finite()
+        c.points.push(points[i])
+        c.before.push(points[i])
+        let x = i % columns
+        if x > 0 { c.link(i, i - 1, stretch) }
+        if x > 1 { c.link(i, i - 2, bend) }
+        if i >= columns {
+            c.link(i, i - columns, stretch)
+            if x > 0 {
+                c.link(i, i - columns - 1, stretch)
+                c.link(i - 1, i - columns, stretch)
+            }
+        }
+        if i >= 2 * columns { c.link(i, i - 2 * columns, bend) }
+    }
+    c
+}
+
+fn Cloth.link(mut c: Cloth, a: u64, b: u64, compliance: f32) {
+    let length = c.points[a].sub(c.points[b]).length()
+    assert length > 0.0
+    c.threads.push(Thread { a: a, b: b, rest: length, compliance: compliance })
+}
+
+/// Hold or release a particle. A pin can be moved before each step.
+pub fn Cloth.pin(mut c: Cloth, i: u64, at: Option<math.Vec3>) {
+    c.free[i] = at.is_none()
+    if at is .Some(p) {
+        assert p.is_finite()
+        c.points[i] = p
+        c.velocity[i] = math.Vec3.ZERO
+    }
+}
+
+pub fn Cloth.points(c: Cloth) -> [math.Vec3] { c.points }
+
+/// Integrate one short step with XPBD multipliers shared across iterations.
+pub fn Cloth.step(mut c: Cloth, s: Space, mut q: Query, dt: f32, mass: f32, iterations: u32) {
+    assert dt > 0.0 && mass > 0.0 && iterations > 0 && c.damping >= 0.0
+    for i in 0..c.points.len() {
+        if !c.free[i] { continue }
+        c.before[i] = c.points[i]
+        let v = along(c.velocity[i], s.rules.gravity, dt).scale(1.0 / (1.0 + c.damping * dt))
+        c.points[i] = along(c.before[i], v, dt)
+    }
+    for t in mut c.threads { t.pull = 0.0 }
+    for _ in 0..iterations {
+        for t in mut c.threads {
+            let a = if c.free[t.a] { 1.0f32 / mass } else { 0.0f32 }
+            let b = if c.free[t.b] { 1.0f32 / mass } else { 0.0f32 }
+            if a + b == 0.0 { continue }
+            let delta = c.points[t.b].sub(c.points[t.a])
+            let length = delta.length()
+            if length < 1.0e-8 { continue }
+            let soft = t.compliance / (dt * dt)
+            let change = (length - t.rest - soft * t.pull) / (a + b + soft)
+            t.pull += change
+            c.points[t.a] = along(c.points[t.a], delta, change * a / length)
+            c.points[t.b] = along(c.points[t.b], delta, -change * b / length)
+        }
+        for i in 0..c.points.len() {
+            if !c.free[i] { continue }
+            let path = c.points[i].sub(c.before[i])
+            if path.length_sq() > c.radius * c.radius {
+                if q.ray(s, c.before[i], path, c.filter) is .Some(h) {
+                    if h.normal.dot(path) < 0.0 { c.points[i] = along(h.point, h.normal, c.radius) }
+                }
+            }
+            if q.closest(s, c.points[i], c.radius, c.filter) is .Some(h) {
+                c.points[i] = along(c.points[i], h.normal, c.radius - h.distance)
+            }
+        }
+    }
+    for i in 0..c.points.len() {
+        if c.free[i] { c.velocity[i] = c.points[i].sub(c.before[i]).scale(1.0 / dt) }
+    }
+}
