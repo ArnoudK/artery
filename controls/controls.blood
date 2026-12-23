@@ -1,0 +1,305 @@
+/// Actions of a game, such as `jump`, and the controls that each player gives them.
+///
+/// Name the actions once with the controls they start with, add a player for each person, and call
+/// `step` with every frame's `Input`. Then ask by action and never by key, and players can choose.
+///
+/// Movement is four actions, one for each way, so that each can be chosen alone; `stick` puts them
+/// together again. `look` adds the mouse to that.
+namespace artery.controls
+
+@derive(Copy, Eq) pub struct Action { id: u32 }
+/// A part of the game that has actions of its own, such as walking, driving or a menu.
+@derive(Copy, Eq) pub struct Context { id: u32 }
+@derive(Copy, Eq) pub struct Player { id: u32 }
+
+/// The actions of a stick.
+@derive(Copy) pub struct Ways { pub left: Action, pub right: Action, pub down: Action, pub up: Action }
+
+@derive(Copy, Eq) pub enum Pads { None, All, One { id: u32 } }
+
+/// What a player has in hand.
+@derive(Copy, Eq) pub struct Devices { pub keyboard: bool = true, pub pads: Pads = .All }
+
+/// How the controls of one player feel.
+@derive(Copy, Eq) pub struct Feel {
+    /// How far a stick can lean before it counts, and where it counts as all the way.
+    pub dead_zone: f32 = 0.15
+    pub full_zone: f32 = 0.95
+    /// Radians that `look` gives for a count of the mouse, and for a second of a stick all the way.
+    pub mouse: f32 = 0.0022
+    pub turn: f32 = 3.0
+    /// Whether to look up by pulling back.
+    pub inverted: bool = false
+}
+
+struct Spec { name: str, context: u32, controls: Vec<Control> }
+
+@derive(Copy) struct Bind {
+    control: Control
+    /// Whether it counts as down. A stick must come back further than it went.
+    high: bool = false
+    /// It may have been down when the player's context changed, and presses nothing until it comes up.
+    muted: bool = false
+    /// The part of a notch that a smooth wheel has turned.
+    turned: f32 = 0.0
+}
+
+@derive(Copy) struct State {
+    value: f32 = 0.0
+    held: bool = false
+    pressed: bool = false
+    released: bool = false
+    held_for: f32 = 0.0
+    /// Seconds since a press that nobody took, or less than 0 when there is none.
+    waiting: f32 = -1.0
+}
+
+struct Listening { action: u32, family: Family, over: Option<Control> }
+
+struct Seat {
+    devices: Devices
+    feel: Feel = Feel {}
+    /// For each action, its controls and how it is.
+    binds: Vec<Vec<Bind>>
+    states: Vec<State>
+    /// The contexts it is in, or all.
+    contexts: Option<Vec<u32>> = .None
+    listening: Option<Listening> = .None
+    used: Family = .KeyboardAndMouse
+    kind: artery.app.PadKind = .Other
+    looked: math.Vec2 = math.Vec2.ZERO
+}
+
+pub struct Controls {
+    specs: Vec<Spec>
+    contexts: Vec<str>
+    seats: Vec<Seat>
+    seconds: f32 = 0.0
+}
+
+pub fn Controls.new() -> Controls { Controls { specs: [], contexts: [], seats: [] } }
+
+pub fn Controls.context(mut c: Controls, name: str) -> Context {
+    c.contexts.push(name.clone())
+    Context { id: (c.contexts.len() - 1).to_u32() }
+}
+
+/// Adds an action under a name of letters, digits and `_` that no other has.
+pub fn Controls.action(mut c: Controls, name: str, context: Context, controls: [Control]) -> Action {
+    assert is_name(name) && !c.specs.any({ s => s.name == name })
+    c.specs.push(Spec { name: name.clone(), context: context.id, controls: controls.to_vec() })
+    for s in mut c.seats {
+        s.binds.push([Bind { control: control } for control in controls])
+        s.states.push(State {})
+    }
+    Action { id: (c.specs.len() - 1).to_u32() }
+}
+
+fn is_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { return false }
+    }
+    true
+}
+
+/// Adds a player, who is in every context until `enter`.
+pub fn Controls.player(mut c: Controls, devices: Devices) -> Player {
+    let binds: Vec<Vec<Bind>> = [[Bind { control: control } for control in s.controls] for s in c.specs]
+    c.seats.push(Seat { devices: devices, binds: move binds, states: Vec.filled(c.specs.len(), State {}) })
+    Player { id: (c.seats.len() - 1).to_u32() }
+}
+
+pub fn Controls.give(mut c: Controls, player: Player, devices: Devices) {
+    for i in 0..c.seats.len() { if i == player.id.to_u64() { c.seats[i].devices = devices } }
+}
+
+pub fn Controls.feel(c: Controls, player: Player) -> Feel { c.seats[player.id.to_u64()].feel }
+pub fn Controls.set_feel(mut c: Controls, player: Player, feel: Feel) requires feel.dead_zone >= 0.0 && feel.dead_zone < feel.full_zone {
+    c.seats[player.id.to_u64()].feel = feel
+}
+
+/// Puts a player in these contexts alone, and the actions of all others rest. What is held down now
+/// is not `held` until it is pressed anew, so that the key that closes a menu does not also jump. Its
+/// `value` counts at once, so that who walks walks on.
+pub fn Controls.enter(mut c: Controls, player: Player, contexts: [Context]) {
+    let ids = [x.id for x in contexts]
+    let s = player.id.to_u64()
+    if (c.seats[s].contexts ?? []) == ids { return }
+    c.seats[s].contexts = .Some(ids)
+    c.mute(s)
+}
+
+fn Controls.mute(mut c: Controls, s: u64) {
+    for a in 0..c.specs.len() {
+        for b in 0..c.seats[s].binds[a].len() {
+            c.seats[s].binds[a][b].high = true
+            c.seats[s].binds[a][b].muted = true
+        }
+        c.seats[s].states[a] = State {}
+    }
+}
+
+fn Controls.active(c: Controls, s: u64, a: u64) -> bool {
+    let .Some(ids) = c.seats[s].contexts else { return true }
+    ids.contains(c.specs[a].context)
+}
+
+/// Takes in a frame. Call it once, before asking.
+pub fn Controls.step(mut c: Controls, input: artery.app.Input) {
+    c.seconds = input.seconds
+    for s in 0..c.seats.len() {
+        c.seats[s].notice(input)
+        if c.seats[s].listening is .Some(_) {
+            c.listen_on(s, input)
+            c.mute(s)
+            continue
+        }
+        let (devices, feel) = (c.seats[s].devices, c.seats[s].feel)
+        for a in 0..c.specs.len() {
+            let (active, before, now) = (c.active(s, a), c.seats[s].states[a], State {})
+            now.waiting = if before.waiting < 0.0 { -1.0 } else { before.waiting + input.seconds }
+            for i in 0..c.seats[s].binds[a].len() {
+                let b = c.seats[s].binds[a][i]
+                let (value, fresh) = b.read(input, devices, feel)
+                c.seats[s].binds[a][i] = b
+                if !active { continue }
+                now.value = now.value.max(value)
+                if b.muted { continue }
+                now.held = now.held || b.high
+                now.pressed = now.pressed || fresh
+            }
+            if now.pressed { now.waiting = 0.0 }
+            now.released = !now.held && (before.held || now.pressed)
+            now.held_for = if !now.held { 0.0 } else if now.pressed { input.seconds } else { before.held_for + input.seconds }
+            c.seats[s].states[a] = now
+        }
+    }
+}
+
+/// How far the control is, and whether it went down.
+fn Bind.read(mut b: Bind, input: artery.app.Input, d: Devices, feel: Feel) -> (f32, bool) {
+    let was = b.high
+    let (value, down, fresh): (f32, bool, bool) = match b.control {
+        .Key { usage } => if !d.keyboard { (0.0, false, false) } else { (0.0, input.key(usage), input.key_down(usage)) }
+        .Mouse { it } => if !d.keyboard { (0.0, false, false) } else { (0.0, input.button(it), input.button_down(it)) }
+        .Wheel { toward } => {
+            let by = if d.keyboard { toward_side(input.wheel, toward) } else { 0.0 }
+            // Turning back starts the notch again.
+            b.turned = if by < 0.0 || toward_side(input.wheel, opposite(toward)) > 0.0 { 0.0 } else { b.turned + by }
+            let notch = b.turned >= 0.999
+            if notch { b.turned = (b.turned - b.turned.round()).max(0.0) }
+            (by, false, notch)
+        }
+        _ => pad_value(b.control, input, d.pads, feel)
+    }
+    if b.control.family() == .Gamepad {
+        // Triggers and sticks go down past half way, and up again well before it.
+        down = down || value > 0.5 || was && value > 0.35
+        fresh = fresh || down && !was
+    } else if !(b.control is .Wheel { .. }) && (down || fresh) {
+        value = 1.0
+    }
+    if !down || fresh { b.muted = false }
+    b.high = down
+    (value, fresh)
+}
+
+fn opposite(s: Side) -> Side { match s { .Left => .Right, .Right => .Left, .Down => .Up, .Up => .Down } }
+
+/// How far a vector goes to a side.
+fn toward_side(v: math.Vec2, s: Side) -> f32 { (match s { .Left => -v.x, .Right => v.x, .Down => -v.y, .Up => v.y }).max(0.0) }
+
+/// The most that any of these gamepads does with a control: how far, whether it is down, and whether
+/// it went down.
+fn pad_value(c: Control, input: artery.app.Input, pads: Pads, feel: Feel) -> (f32, bool, bool) {
+    let (value, down, fresh): (f32, bool, bool) = (0.0, false, false)
+    for p in input.pads {
+        if !has_pad(pads, p.id) { continue }
+        let v: f32 = match c {
+            .Pad { it } => {
+                if p.button(it) { down = true }
+                if p.button_down(it) { fresh = true }
+                let pulled = if it == .L2 { p.triggers.x } else if it == .R2 { p.triggers.y } else { 0.0 }
+                if (it == .L2 || it == .R2) && pulled > 0.0 { pulled } else if p.button(it) || p.button_down(it) { 1.0 } else { 0.0 }
+            }
+            .LeftStick { toward } => toward_side(leaned(p.left, feel), toward)
+            .RightStick { toward } => toward_side(leaned(p.right, feel), toward)
+            _ => 0.0
+        }
+        value = value.max(v)
+    }
+    (value, down, fresh)
+}
+
+fn has_pad(pads: Pads, id: u32) -> bool { match pads { .None => false, .All => true, .One { id: own } => own == id } }
+
+/// A stick without its dead zone, which is round, so that no way is easier than another.
+fn leaned(v: math.Vec2, feel: Feel) -> math.Vec2 {
+    let length = v.length()
+    if length <= feel.dead_zone { return math.Vec2.ZERO }
+    v.scale(((length - feel.dead_zone) / (feel.full_zone - feel.dead_zone)).min(1.0) / length)
+}
+
+/// Notes what the player uses.
+fn Seat.notice(mut s: Seat, input: artery.app.Input) {
+    s.looked = math.Vec2.ZERO
+    if s.devices.keyboard {
+        s.looked = input.moved
+        let any = input.moved.length() > 3.0 || input.wheel != math.Vec2.ZERO
+        for b in BUTTONS { any = any || input.button_down(b) }
+        for usage in 4..232u32 { any = any || input.key_down(usage) }
+        if any { s.used = .KeyboardAndMouse }
+    }
+    for p in input.pads {
+        if !has_pad(s.devices.pads, p.id) { continue }
+        let any = p.left.length() > 0.5 || p.right.length() > 0.5
+        for b in PAD_BUTTONS { any = any || p.button_down(b) }
+        if any {
+            s.used = .Gamepad
+            s.kind = p.kind
+        }
+    }
+}
+
+fn Controls.state(c: Controls, player: Player, action: Action) -> State { c.seats[player.id.to_u64()].states[action.id.to_u64()] }
+
+pub fn Controls.held(c: Controls, player: Player, action: Action) -> bool { c.state(player, action).held }
+/// Whether it went down in this frame. A game in fixed steps asks `take` instead, since a frame can
+/// have no step.
+pub fn Controls.pressed(c: Controls, player: Player, action: Action) -> bool { c.state(player, action).pressed }
+pub fn Controls.released(c: Controls, player: Player, action: Action) -> bool { c.state(player, action).released }
+/// Seconds that it has been held.
+pub fn Controls.held_for(c: Controls, player: Player, action: Action) -> f32 { c.state(player, action).held_for }
+/// How far, from 0 to 1. The wheel gives the notches of this frame.
+pub fn Controls.value(c: Controls, player: Player, action: Action) -> f32 { c.state(player, action).value }
+
+/// Whether it went down at most `within` seconds ago and nobody has taken that press yet. A jump
+/// pressed just before landing still counts so, and one press never does two things.
+pub fn Controls.take(mut c: Controls, player: Player, action: Action, within: f32) -> bool {
+    let (s, a) = (player.id.to_u64(), action.id.to_u64())
+    let waiting = c.seats[s].states[a].waiting
+    if waiting < 0.0 || waiting > within { return false }
+    c.seats[s].states[a].waiting = -1.0
+    true
+}
+
+/// Four actions as a direction, right and up, never longer than 1.
+pub fn Controls.stick(c: Controls, player: Player, w: Ways) -> math.Vec2 {
+    let v = math.Vec2.new(c.value(player, w.right) - c.value(player, w.left), c.value(player, w.up) - c.value(player, w.down))
+    let length = v.length()
+    if length > 1.0 { v.scale(1.0 / length) } else { v }
+}
+
+/// Radians to turn in this frame, right and up: the mouse by how far it went, and the four actions
+/// by how long they lean. The mouse counts only while one of the actions could.
+pub fn Controls.look(c: Controls, player: Player, w: Ways) -> math.Vec2 {
+    let s = player.id.to_u64()
+    let feel = c.seats[s].feel
+    let moved = if c.active(s, w.left.id.to_u64()) && c.seats[s].listening is .None { c.seats[s].looked } else { math.Vec2.ZERO }
+    let lean = c.stick(player, w)
+    // A lean counts by its square, which makes small turns fine.
+    let v = math.Vec2.new(moved.x, -moved.y).scale(feel.mouse).add(lean.scale(lean.length() * feel.turn * c.seconds))
+    if feel.inverted { math.Vec2.new(v.x, -v.y) } else { v }
+}
