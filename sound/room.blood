@@ -1,0 +1,211 @@
+/// Rooms: early reflections and a feedback delay network, blended by zones.
+namespace artery.sound
+
+/// A room's sound: its size, how long sound rings, how dark it is, and how much of it is heard.
+@derive(Copy) pub struct Room {
+    /// Size of the room, 1 to 100; 10 is a small hall, 100 a cathedral.
+    pub size: f32 = 10.0
+    /// Seconds until the room falls by 60 dB.
+    pub decay: f32 = 1.2
+    /// Damping cutoff of the feedback paths in hertz.
+    pub damp: f32 = 6000.0
+    /// Loudness of the first reflections off the walls.
+    pub early: f32 = 0.5
+    /// Loudness of the dense tail.
+    pub late: f32 = 0.6
+    /// Seconds before any reflection is heard.
+    pub pre_delay: f32 = 0.018
+}
+
+/// A box of space with its own room. Close to it the room fades in over `fade` metres.
+@derive(Copy) pub struct Zone {
+    pub min: math.Vec3
+    pub max: math.Vec3
+    pub room: Room = Room {}
+    pub fade: f32 = 2.0
+    pub gain: f32 = 1.0
+}
+
+const LINES: u64 = 8
+const MAX_SCALE: f32 = 4.0
+const BASE_MS: [f32; 8] = [23.1, 29.7, 37.3, 41.9, 47.3, 53.9, 61.1, 71.3]
+const EARLY_MS: [f32; 6] = [7.0, 11.3, 16.1, 21.7, 28.3, 36.7]
+const EARLY_L: [f32; 6] = [0.8, 0.25, -0.55, 0.35, -0.3, 0.15]
+const EARLY_R: [f32; 6] = [0.25, 0.8, 0.3, -0.55, 0.25, -0.3]
+
+struct Reverb {
+    rate: f32
+    /// The input history, read for pre-delay and the first reflections.
+    input: Vec<f32>
+    in_write: u64
+    in_mask: u64
+    /// Eight lines of the feedback network, one after another.
+    lines: Vec<f32>
+    write: u64
+    mask: u64
+    /// Lowpass state of each line, for damping.
+    dark: [f32; 8]
+    /// Delays chosen by the room's size, in years of samples.
+    room: Room
+    gain: f32
+    size_now: f32
+    decay_now: f32
+    damp_now: f32
+    early_now: f32
+    late_now: f32
+    pre_now: f32
+    gain_now: f32
+    active: bool
+    quiet: u64
+}
+
+fn next_power_of_two(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n { p = p * 2 }
+    p
+}
+
+fn Reverb.new(rate: f32) -> Reverb {
+    let in_len = next_power_of_two((0.5 * rate).to_u64() + 8)
+    let line_len = next_power_of_two((BASE_MS[7] / 1000.0 * MAX_SCALE * rate).to_u64() + 8)
+    let room = Room { early: 0.0, late: 0.0 }
+    Reverb {
+        rate: rate, input: Vec.filled(in_len, 0.0), in_write: 0, in_mask: in_len - 1
+        lines: Vec.filled(LINES * line_len, 0.0), write: 0, mask: line_len - 1, dark: [0.0; 8]
+        room: room, gain: 1.0, size_now: room.size, decay_now: room.decay, damp_now: room.damp, early_now: 0.0, late_now: 0.0,
+        pre_now: room.pre_delay, gain_now: 1.0, active: false, quiet: 0
+    }
+}
+
+fn Reverb.targets(mut r: Reverb, room: Room, gain: f32) {
+    r.room = room
+    r.gain = gain
+}
+
+fn Reverb.settle(mut r: Reverb) {
+    let k: f32 = 1.0 - (-(BLOCK.to_f32()) / (r.rate * 0.12)).exp()
+    r.size_now += (r.room.size - r.size_now) * k
+    r.decay_now += (r.room.decay - r.decay_now) * k
+    r.damp_now += (r.room.damp - r.damp_now) * k
+    r.early_now += (r.room.early - r.early_now) * k
+    r.late_now += (r.room.late - r.late_now) * k
+    r.pre_now += (r.room.pre_delay - r.pre_now) * k
+    r.gain_now += (r.gain - r.gain_now) * k
+}
+
+/// Reads the input history `delay` samples back from now.
+@inline
+fn Reverb.tap(r: Reverb, delay: f32) -> f32 requires r.input.len() >= 4 {
+    let d = delay.max(0.0).min((r.input.len() - 4).to_f32())
+    let whole = d.to_u64()
+    let frac = d - whole.to_f32()
+    let a = r.input[(r.in_write + r.input.len() - 1 - whole) & r.in_mask]
+    let b = r.input[(r.in_write + r.input.len() - 2 - whole) & r.in_mask]
+    a * (1.0 - frac) + b * frac
+}
+
+/// Adds the room's answer to `in_l`/`in_r` into `out_l`/`out_r`. Returns whether any of it still sounds.
+fn Reverb.process(mut r: Reverb, in_l: [f32], in_r: [f32], mut out_l: [f32], mut out_r: [f32]) -> bool {
+    let n = in_l.len()
+    let input_peak: f32 = 0.0
+    for i in 0..n {
+        let x = (in_l[i] + in_r[i]) * 0.5
+        input_peak = input_peak.max(x.abs())
+    }
+    if input_peak > 0.0 { r.active = true; r.quiet = 0 } else if r.active { r.quiet = r.quiet + n }
+    if !r.active { return false }
+    r.settle()
+    let scale = (r.size_now / 10.0).max(0.2).min(MAX_SCALE)
+    let pre = r.pre_now.max(0.0).min(0.2) * r.rate
+    let decay = r.decay_now.max(0.05).min(10.0)
+    let damp_a = 1.0 - (-std.f32.TAU * r.damp_now.max(100.0).min(20000.0) / r.rate).exp()
+    let delays: [f64; 8] = [0.0; 8]
+    let gains: [f32; 8] = [1.0; 8]
+    for k in 0..8u64 {
+        let sec = BASE_MS[k] / 1000.0 * scale
+        let d = (sec * r.rate).max(1.0).min((r.line_len() - 4).to_f32())
+        delays[k] = d.to_f64()
+        gains[k] = 10.0f32.pow(-3.0 * sec / decay)
+    }
+    let out_peak: f32 = 0.0
+    let mask = r.mask
+    let len = r.lines.len() / LINES
+    for i in 0..n {
+        let input_now = (in_l[i] + in_r[i]) * 0.5
+        r.input[r.in_write] = input_now
+        r.in_write = (r.in_write + 1) & r.in_mask
+        let input = r.tap(pre)
+        let read: [f32; 8] = [0.0; 8]
+        let sum: f32 = 0.0
+        for k in 0..8u64 {
+            let d = delays[k]
+            let whole = d.floor().to_u64()
+            let frac = (d - whole.to_f64()).to_f32()
+            let base = k * len
+            let w = r.write
+            let a = r.lines[base + ((w + len - 1 - whole) & mask)]
+            let b = r.lines[base + ((w + len - 2 - whole) & mask)]
+            let v = a * (1.0 - frac) + b * frac
+            read[k] = v
+            sum += v
+        }
+        for k in 0..8u64 {
+            let v = read[k] - 0.25 * sum
+            let lp = r.dark[k] + (v - r.dark[k]) * damp_a
+            r.dark[k] = lp
+            r.lines[k * len + r.write] = lp * gains[k] + input * if k % 2 == 0 { 0.35 } else { -0.35 }
+        }
+        let el: f32 = 0.0
+        let er: f32 = 0.0
+        for k in 0..6u64 {
+            let d = pre + EARLY_MS[k] / 1000.0 * scale * r.rate
+            let v = r.tap(d)
+            el += v * EARLY_L[k]
+            er += v * EARLY_R[k]
+        }
+        let ll: f32 = 0.0
+        let lr: f32 = 0.0
+        for k in 0..8u64 {
+            let v = read[k]
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 }
+            let sides = if k % 4 < 2 { 0.75 } else { 0.35 }
+            ll += v * sign * sides
+            lr += v * (if k % 4 == 0 || k % 4 == 3 { 0.35 } else { 0.75 })
+        }
+        let g = r.gain_now
+        let wl = (el * r.early_now + ll * r.late_now * 0.35) * g
+        let wr = (er * r.early_now + lr * r.late_now * 0.35) * g
+        out_l[i] += wl
+        out_r[i] += wr
+        out_peak = out_peak.max(wl.abs().max(wr.abs()))
+        r.write = (r.write + 1) & mask
+    }
+    let tail = ((0.25 + r.decay_now.max(0.05) * 2.5) * r.rate).to_u64()
+    if input_peak == 0.0 && r.quiet > tail && out_peak < 1e-5 {
+        r.clear()
+        r.active = false
+        r.quiet = 0
+        return false
+    }
+    true
+}
+
+fn Reverb.line_len(r: Reverb) -> u64 { r.lines.len() / LINES }
+
+fn Reverb.clear(mut r: Reverb) {
+    for x in mut r.lines { x = 0.0 }
+    for x in mut r.input { x = 0.0 }
+    for k in 0..8u64 { r.dark[k] = 0.0 }
+    r.quiet = 0
+}
+
+/// How strongly the zones cover a point, each 0 to 1.
+fn Zone.weight(z: Zone, at: math.Vec3) -> f32 {
+    let dx = (z.min.x - at.x).max(0.0).max(at.x - z.max.x)
+    let dy = (z.min.y - at.y).max(0.0).max(at.y - z.max.y)
+    let dz = (z.min.z - at.z).max(0.0).max(at.z - z.max.z)
+    let d = (dx * dx + dy * dy + dz * dz).sqrt()
+    if z.fade <= 0.0 { return if d <= 0.0 { 1.0 } else { 0.0 } }
+    let t = (1.0 - d / z.fade).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}

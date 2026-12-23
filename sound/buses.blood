@@ -1,0 +1,183 @@
+/// Buses, their effects, ducking and snapshots.
+namespace artery.sound
+
+/// Settings of a compressor or limiter, in decibels and seconds.
+@derive(Copy) pub struct Compressor {
+    /// Below this level nothing is turned down.
+    pub threshold: f32 = 0.0
+    pub ratio: f32 = 1.0
+    pub attack: f32 = 0.01
+    pub release: f32 = 0.15
+    pub makeup_db: f32 = 0.0
+}
+
+/// Lets one bus push another down, as speech does to music.
+@derive(Copy) pub struct Duck {
+    /// The bus that pushes this one down.
+    pub source: u32 = NONE32
+    /// The most it lowers this bus, in decibels.
+    pub amount_db: f32 = 0.0
+    /// The source must be louder than this to push at all.
+    pub threshold: f32 = -30.0
+    pub attack: f32 = 0.04
+    pub release: f32 = 0.25
+}
+
+@derive(Copy) struct BusSettings {
+    gain: f32
+    low: f32
+    high: f32
+    eq: [f32; 3]
+    duck_db: f32
+}
+
+struct Snapshot { buses: Vec<BusSettings> }
+
+@derive(Copy)
+struct Bus {
+    parent: u32
+    gain: f32
+    gain_goal: f32
+    /// Gain change each sample, 0 to jump at once.
+    gain_step: f32
+    low: f32
+    low_goal: f32
+    high: f32
+    high_goal: f32
+    eq: [f32; 3]
+    eq_goal: [f32; 3]
+    duck_db: f32
+    duck_goal: f32
+    /// Seconds a tone control takes to reach its goal; 0 jumps.
+    tune_time: f32
+    low_shape: artery.signal.Shape
+    high_shape: artery.signal.Shape
+    eq_shape: [artery.signal.Shape; 3]
+    low_mem: [artery.signal.Memory; 2]
+    high_mem: [artery.signal.Memory; 2]
+    eq_mem: [[artery.signal.Memory; 2]; 3]
+    comp: Compressor
+    comp_env: f32
+    duck: Duck
+    duck_amount: f32
+}
+
+fn Bus.new(rate: f32, parent: u32, gain: f32) -> Bus {
+    let none = artery.signal.Filter.None.at(rate)
+    Bus {
+        parent: parent, gain: gain, gain_goal: gain, gain_step: 0.0
+        low: 0.0, low_goal: 0.0, high: 0.0, high_goal: 0.0, eq: [0.0; 3], eq_goal: [0.0; 3]
+        duck_db: 0.0, duck_goal: 0.0, tune_time: 0.0
+        low_shape: none, high_shape: none, eq_shape: [none; 3]
+        low_mem: [artery.signal.Memory {}; 2], high_mem: [artery.signal.Memory {}; 2], eq_mem: [[artery.signal.Memory {}; 2]; 3]
+        comp: Compressor {}, comp_env: 0.0, duck: Duck {}, duck_amount: 0.0
+    }
+}
+
+fn Bus.run(mut b: Bus, rate: f32, side: f32, mut left: [f32], mut right: [f32]) {
+    let n = left.len()
+    // Ease the controls a block at a time, and let the filters follow them without a jump.
+    let alpha: f32 = if b.tune_time <= 0.0 { 1.0 } else { 1.0 - (-(n.to_f32()) / (b.tune_time * rate)).exp() }
+    b.low += (b.low_goal - b.low) * alpha
+    b.high += (b.high_goal - b.high) * alpha
+    b.duck_db += (b.duck_goal - b.duck_db) * alpha
+    for i in 0..3 { b.eq[i] += (b.eq_goal[i] - b.eq[i]) * alpha }
+    let low_target = if b.low > 0.0 { artery.signal.Filter.HighPass { hz: b.low, q: artery.signal.FLAT } } else { artery.signal.Filter.None }
+    let high_target = if b.high > 0.0 { artery.signal.Filter.LowPass { hz: b.high, q: artery.signal.FLAT } } else { artery.signal.Filter.None }
+    let low_new = low_target.at(rate)
+    let high_new = high_target.at(rate)
+    if b.low_shape.same(low_new) { b.low_shape.run(mut b.low_mem[0], mut left); b.low_shape.run(mut b.low_mem[1], mut right) } else {
+        b.low_shape.glide(low_new, mut b.low_mem[0], mut left)
+        b.low_shape.glide(low_new, mut b.low_mem[1], mut right)
+        b.low_shape = low_new
+    }
+    if b.high_shape.same(high_new) { b.high_shape.run(mut b.high_mem[0], mut left); b.high_shape.run(mut b.high_mem[1], mut right) } else {
+        b.high_shape.glide(high_new, mut b.high_mem[0], mut left)
+        b.high_shape.glide(high_new, mut b.high_mem[1], mut right)
+        b.high_shape = high_new
+    }
+    let freqs = [250.0f32, 1000.0, 4000.0]
+    for band in 0..3 {
+        let db = b.eq[band]
+        let f = if db.abs() < 0.001 {
+            artery.signal.Filter.None
+        } else {
+            match band {
+                0 => artery.signal.Filter.LowShelf { hz: freqs[band], db: db }
+                1 => artery.signal.Filter.Peak { hz: freqs[band], q: 0.8, db: db }
+                _ => artery.signal.Filter.HighShelf { hz: freqs[band], db: db }
+            }
+        }
+        let new = f.at(rate)
+        let old = b.eq_shape[band]
+        if old.same(new) {
+            old.run(mut b.eq_mem[band][0], mut left)
+            old.run(mut b.eq_mem[band][1], mut right)
+        } else {
+            old.glide(new, mut b.eq_mem[band][0], mut left)
+            old.glide(new, mut b.eq_mem[band][1], mut right)
+            b.eq_shape[band] = new
+        }
+    }
+    // Compressor: a peak detector with separate attack and release, then ratio and makeup.
+    let compressing = b.comp.ratio > 1.0
+    let attack = 1.0 - (-1.0 / (b.comp.attack.max(0.0001) * rate)).exp()
+    let release = 1.0 - (-1.0 / (b.comp.release.max(0.0001) * rate)).exp()
+    let slope = 1.0 - 1.0 / b.comp.ratio.max(1.0)
+    let makeup = artery.signal.from_db(b.comp.makeup_db)
+    let side_db = if side > 1e-7 { artery.signal.to_db(side) } else { -1000.0 }
+    let duck_want: f32 = if side_db > b.duck.threshold { 1.0 } else { 0.0 }
+    let duck_speed = if duck_want > 0.5 {
+        1.0 - (-1.0 / (b.duck.attack.max(0.0001) * rate)).exp()
+    } else {
+        1.0 - (-1.0 / (b.duck.release.max(0.0001) * rate)).exp()
+    }
+    for i in 0..n {
+        let (l, r) = (left[i], right[i])
+        let peak = l.abs().max(r.abs())
+        if peak > b.comp_env { b.comp_env += (peak - b.comp_env) * attack } else { b.comp_env += (peak - b.comp_env) * release }
+        let gain = 1.0
+        if compressing {
+            let over = artery.signal.to_db(b.comp_env) - b.comp.threshold
+            if over > 0.0 { gain = artery.signal.from_db(-over * slope) }
+            gain *= makeup
+        }
+        if b.duck.source != NONE32 && b.duck_db > 0.0 {
+            b.duck_amount += (duck_want - b.duck_amount) * duck_speed
+            gain *= artery.signal.from_db(-b.duck_db * b.duck_amount)
+        }
+        if b.gain_step > 0.0 { b.gain = approach(b.gain, b.gain_goal, b.gain_step) }
+        else { b.gain = b.gain_goal }
+        let g = gain * b.gain
+        left[i] = l * g
+        right[i] = r * g
+    }
+}
+
+fn approach(value: f32, goal: f32, most: f32) -> f32 {
+    if goal > value { (value + most).min(goal) } else { (value - most).max(goal) }
+}
+
+/// A limiter that never lets a sample pass its ceiling.
+@derive(Copy)
+struct Limiter {
+    ceiling: f32
+    release: f32
+    gain: f32
+}
+
+fn Limiter.new() -> Limiter { Limiter { ceiling: 0.98, release: 0.08, gain: 1.0 } }
+
+fn Limiter.run(mut l: Limiter, rate: f32, mut left: [f32], mut right: [f32]) {
+    let release = 1.0 - (-1.0 / (l.release.max(0.001) * rate)).exp()
+    for i in 0..left.len() {
+        let peak = left[i].abs().max(right[i].abs())
+        let want = if peak > l.ceiling { l.ceiling / peak } else { 1.0 }
+        if want < l.gain { l.gain = want } else { l.gain += (want - l.gain) * release }
+        left[i] *= l.gain
+        right[i] *= l.gain
+        // Rounding can leave a hair above the ceiling at the instant after a hard attack.
+        if left[i] > l.ceiling { left[i] = l.ceiling } else if left[i] < -l.ceiling { left[i] = -l.ceiling }
+        if right[i] > l.ceiling { right[i] = l.ceiling } else if right[i] < -l.ceiling { right[i] = -l.ceiling }
+    }
+}

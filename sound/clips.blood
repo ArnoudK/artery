@@ -1,0 +1,115 @@
+/// Sounds ready to play: whole in memory, or read from their file as they sound.
+namespace artery.sound
+
+/// Frames decoded at once from a file.
+const WINDOW: u64 = 2048
+
+struct Clip {
+    rate: u32
+    frames: u64
+    loop_part: Option<(u64, u64)>
+    marks: Vec<artery.sound_files.Mark>
+    whole: bool
+    /// Whole: every frame. File: a window of recent frames.
+    left: Vec<f32>
+    right: Vec<f32>
+    file: Vec<artery.sound_files.File>
+    decoder: Vec<artery.sound_files.Decoder>
+    window_start: u64
+    window_len: u64
+    broken: bool
+}
+
+fn Clip.memory(rate: u32, move left: Vec<f32>, move right: Vec<f32>, loop_part: Option<(u64, u64)>) -> Clip {
+    Clip {
+        rate: rate, frames: left.len(), loop_part: loop_part, marks: [], whole: true, left: move left, right: move right
+        file: [], decoder: [], window_start: 0, window_len: 0, broken: false
+    }
+}
+
+fn Clip.stream(bytes: Vec<u8>) -> Clip fails { artery.sound_files.Error } {
+    let file = artery.sound_files.File.open(bytes)?
+    let decoder = file.decoder()
+    let rate = file.info.rate
+    let frames = file.info.frames
+    let loop_part = file.info.loop_part
+    let marks: Vec<artery.sound_files.Mark> = []
+    for m in file.info.marks { marks.push(artery.sound_files.Mark { name: m.name.clone(), at: m.at }) }
+    Clip {
+        rate: rate, frames: frames, loop_part: loop_part, marks: marks, whole: false
+        left: Vec.filled(WINDOW, 0.0), right: Vec.filled(WINDOW, 0.0), file: [file], decoder: [decoder]
+        window_start: 0, window_len: 0, broken: false
+    }
+}
+
+/// One frame of the clip. A file is decoded as the window moves.
+@inline
+fn Clip.sample(mut c: Clip, frame: u64) -> (f32, f32) {
+    if frame >= c.frames || c.broken { return (0.0, 0.0) }
+    if c.whole { return (c.left[frame], c.right[frame]) }
+    if frame < c.window_start || frame >= c.window_start + c.window_len {
+        c.refill(frame)
+        if c.broken || frame < c.window_start || frame >= c.window_start + c.window_len { return (0.0, 0.0) }
+    }
+    let at = frame - c.window_start
+    (c.left[at], c.right[at])
+}
+
+fn Clip.refill(mut c: Clip, frame: u64) {
+    // Keep going forward from the window when the sound is playing in order; otherwise jump.
+    let start: u64 = if frame >= c.window_start + c.window_len && frame < c.window_start + c.window_len + WINDOW {
+        c.window_start + c.window_len
+    } else {
+        frame
+    }
+    let file = c.file[0]
+    if c.decoder[0].at != start { file.seek(mut c.decoder[0], start) }
+    let made = try { file.next(mut c.decoder[0], mut c.left[0..WINDOW], mut c.right[0..WINDOW])? } catch {
+        artery.sound_files.Error.Broken { what } | artery.sound_files.Error.Unknown { what } => {
+            assert what != ""
+            0
+        }
+    }
+    c.window_start = start
+    c.window_len = made
+    if made == 0 && start < c.frames { c.broken = true }
+}
+
+/// Where a point of a voice's unwrapped timeline lies in the clip, or false when it is silence
+/// before the start or after the end.
+fn Clip.frame_at(c: Clip, x: f64, looping: bool, loop_start: u64, loop_end: u64, end_pos: f64) -> (bool, u64) {
+    if x < 0.0 || x >= end_pos { return (false, 0) }
+    let frame = x.floor()
+    if looping && x >= loop_end.to_f64() {
+        let l = loop_start.to_f64()
+        let e = loop_end.to_f64()
+        let range = (e - l).max(1.0)
+        let off = x - e
+        frame = l + off - (off / range).floor() * range
+    }
+    if frame < 0.0 || frame >= c.frames.to_f64() { return (false, 0) }
+    (true, frame.to_u64())
+}
+
+/// Fills `left` and `right` with a span of source frames around `pos`, flat zeros outside the
+/// sound and wrapped where it loops. `at` says where `pos` lies within the span.
+fn Clip.span(mut c: Clip, pos: f64, count: u64, step: f32, looping: bool, loop_start: u64, loop_end: u64, end_pos: f64,
+    before: u64, after: u64, mut left: [f32], mut right: [f32]) -> (f64, u64) {
+    let span_start = pos.floor() - before.to_f64()
+    let at = pos - span_start
+    let need = (at + (count - 1).to_f64() * step.to_f64()).floor().to_u64() + after + 1
+    let limit = std.num.min(need, std.num.min(left.len(), right.len()))
+    for k in 0..limit {
+        let x = span_start + k.to_f64()
+        let (inside, frame) = c.frame_at(x, looping, loop_start, loop_end, end_pos)
+        if inside {
+            let (l, r) = c.sample(frame)
+            left[k] = l
+            right[k] = r
+        } else {
+            left[k] = 0.0
+            right[k] = 0.0
+        }
+    }
+    (at, limit)
+}

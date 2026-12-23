@@ -1,0 +1,144 @@
+/// How a listener hears a voice in space: distance, direction, head, air, cone, obstruction and
+/// Doppler.
+namespace artery.sound
+
+/// What one block of a positional voice needs from the space around it.
+@derive(Copy) struct Spatial {
+    /// Left and right gains, including distance, cone, occlusion and panning or head shadow.
+    gain_l: f32
+    gain_r: f32
+    /// Lowpass cutoff of the direct sound after obstruction and air absorption; 20000 means open.
+    cutoff: f32
+    hrtf: bool
+    /// Interaural delays in samples.
+    delay_l: f32
+    delay_r: f32
+    /// Ear lowpass cutoffs for headphones, after the head's shadow.
+    cut_l: f32
+    cut_r: f32
+    /// Delay of the pinna's reflection in samples, 0 when there is none.
+    pinna: f32
+    /// A single loudness of the voice's place, for selection and meters.
+    loudness: f32
+    /// Pitch factor from Doppler.
+    doppler: f32
+}
+
+/// How loud sound is at `distance` by a voice's curve.
+fn Distance.gain(dist: Distance, distance: f32) -> f32 {
+    let at = distance.max(0.0)
+    if at <= dist.near { return 1.0 }
+    if at >= dist.far { return 0.0 }
+    let t = (at - dist.near) / (dist.far - dist.near).max(1e-6)
+    match dist.curve {
+        .Linear => 1.0 - t
+        .Exponential => {
+            let q = 1.0 - t
+            q * q * q
+        }
+        .Inverse => {
+            let near = dist.near.max(0.001)
+            let a = near / at
+            let b = near / dist.far.max(near + 0.001)
+            ((a - b) / (1.0 - b)).max(0.0)
+        }
+    }
+}
+
+fn Cone.gain(c: Cone, angle: f32) -> f32 {
+    let inner = c.inner.max(0.0).min(std.f32.PI)
+    let outer = c.outer.max(inner).min(std.f32.PI)
+    if angle <= inner { return 1.0 }
+    if angle >= outer { return c.outer_gain }
+    let t = (outer - angle) / (outer - inner).max(1e-6)
+    let s = t * t * (3.0 - 2.0 * t)
+    c.outer_gain + (1.0 - c.outer_gain) * s
+}
+
+/// Everything a listener hears of a voice's `space` at this moment.
+fn spatialize(listener: Listener, rate: f32, space: Space) -> Spatial {
+    let ray = space.position.sub(listener.position)
+    let distance = ray.length()
+    let away = if distance > 1e-5 { ray.scale(1.0 / distance) } else { listener.forward.normalize_or_zero().scale(-1.0) }
+    let forward = listener.forward.normalize_or_zero()
+    let up = listener.up.sub(forward.scale(listener.up.dot(forward))).normalize_or_zero()
+    let right = forward.cross(up).normalize_or_zero()
+    // A larger source spreads its sound, flattening direction cues.
+    let spread: f32 = (1.0 / (1.0 + space.size.max(0.0) * 0.6)).min(1.0)
+    let rightness = away.dot(right) * spread
+    let frontness = away.dot(forward)
+    let upwards = away.dot(up)
+
+    let reach = (distance - space.size.max(0.0)).max(0.0)
+    let far_gain = space.distance.gain(reach)
+    let facing = if distance > 1e-5 { space.forward.normalize_or_zero().scale(1.0).dot(away.scale(-1.0)) } else { 1.0 }
+    let cone_gain = space.cone.gain(facing.max(-1.0).min(1.0).acos())
+    let blocked = artery.signal.from_db(-60.0 * space.occlusion.max(0.0).min(1.0))
+    let direct = far_gain * cone_gain * blocked
+
+    // Obstruction and air both lower the cutoff of the direct path.
+    let cutoff: f32 = 20000.0
+    if space.obstruction > 0.0 {
+        cutoff = cutoff.min(20000.0 * 0.02f32.pow(space.obstruction.max(0.0).min(1.0)))
+    }
+    if space.air {
+        cutoff = cutoff.min(20000.0 / (1.0 + reach * 0.12))
+    }
+
+    // Doppler: closes the gap faster while rising in pitch.
+    let doppler: f32 = 1.0
+    if space.doppler {
+        let toward = listener.velocity.dot(away)
+        let from = space.velocity.dot(away)
+        let c: f32 = 343.0
+        doppler = ((c + toward) / (c + from).max(1.0)).max(0.5).min(2.0)
+    }
+
+    if listener.ears is .Speakers {
+        let pan = std.f32.atan2(rightness, frontness).sin()
+        let angle = (pan + 1.0) * std.f32.PI * 0.25
+        let l = direct * angle.cos()
+        let r = direct * angle.sin()
+        Spatial { gain_l: l, gain_r: r, cutoff: cutoff, hrtf: false, delay_l: 0.0, delay_r: 0.0,
+            cut_l: 20000.0, cut_r: 20000.0, pinna: 0.0, loudness: direct, doppler: doppler }
+    } else {
+        let azimuth = std.f32.atan2(rightness, frontness)
+        let side = azimuth.sin().max(-1.0).min(1.0)
+        let elevation = upwards.max(-1.0).min(1.0).asin()
+        let itd = 0.00065 * side.abs() * rate
+        let delay_l = if side > 0.0 { itd } else { 0.0 }
+        let delay_r = if side < 0.0 { itd } else { 0.0 }
+        let shadow_l = side.max(0.0)
+        let shadow_r = (-side).max(0.0)
+        let cut_l = 20000.0 - 18500.0 * shadow_l
+        let cut_r = 20000.0 - 18500.0 * shadow_r
+        let gain_l = direct * 0.70710677 * (1.0 - 0.38 * shadow_l)
+        let gain_r = direct * 0.70710677 * (1.0 - 0.38 * shadow_r)
+        let pinna = (0.00014 + 0.00032 * (elevation + std.f32.PI * 0.5) / std.f32.PI) * rate
+        Spatial { gain_l: gain_l, gain_r: gain_r, cutoff: cutoff, hrtf: true, delay_l: delay_l, delay_r: delay_r,
+            cut_l: cut_l, cut_r: cut_r, pinna: pinna, loudness: direct * 0.70710677, doppler: doppler }
+    }
+}
+
+/// A cheap estimate of a voice's loudness and Doppler for choosing which voices to play and
+/// keeping the rest in time, without the trigonometry of hearing them.
+fn spatial_quick(listener: Listener, space: Space) -> (f32, f32) {
+    let ray = space.position.sub(listener.position)
+    let distance = ray.length()
+    let away = if distance > 1e-5 { ray.scale(1.0 / distance) } else { listener.forward.normalize_or_zero().scale(-1.0) }
+    let reach = (distance - space.size.max(0.0)).max(0.0)
+    let far_gain = space.distance.gain(reach)
+    let cone_gain: f32 = 1.0
+    if space.cone.inner < std.f32.PI && distance > 1e-5 {
+        let facing = space.forward.normalize_or_zero().dot(away.scale(-1.0)).max(-1.0).min(1.0)
+        cone_gain = space.cone.gain(facing.acos())
+    }
+    let blocked = artery.signal.from_db(-60.0 * space.occlusion.max(0.0).min(1.0))
+    let direct = far_gain * cone_gain * blocked
+    let doppler: f32 = 1.0
+    if space.doppler {
+        let c: f32 = 343.0
+        doppler = ((c + listener.velocity.dot(away)) / (c + space.velocity.dot(away)).max(1.0)).max(0.5).min(2.0)
+    }
+    (direct, doppler)
+}

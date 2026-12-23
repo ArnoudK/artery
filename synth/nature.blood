@@ -1,0 +1,256 @@
+/// Continuous sound without files: wind, rain, fire, engines and hums.
+namespace artery.synth
+
+fn crossfade_loop(mut left: Vec<f32>, mut right: Vec<f32>, length: u64, fade: u64) {
+    for i in 0..fade {
+        let t = i.to_f32() / fade.to_f32()
+        left[i] = left[length + i] * (1.0 - t) + left[i] * t
+        right[i] = right[length + i] * (1.0 - t) + right[i] * t
+    }
+    left.truncate(length)
+    right.truncate(length)
+}
+
+fn scale_pair(mut left: [f32], mut right: [f32], peak: f32) {
+    let most: f32 = 0.0
+    for i in 0..left.len() { most = most.max(left[i].abs().max(right[i].abs())) }
+    if most <= 1e-9 { return }
+    let g = peak / most
+    for i in 0..left.len() {
+        left[i] *= g
+        right[i] *= g
+    }
+}
+
+/// Wind across open ground, `seconds` long and seamless when repeated.
+pub fn wind(seconds: f32, seed: u64, rate: f32) -> (Vec<f32>, Vec<f32>) {
+    let length = (seconds * rate).to_u64()
+    let fade = std.num.min((0.75 * rate).to_u64(), length / 3)
+    let total = length + fade
+    let out_l: Vec<f32> = Vec.filled(total, 0.0)
+    let out_r: Vec<f32> = Vec.filled(total, 0.0)
+    for ch in 0..2u64 {
+        let drift = if ch == 0 { 0.0f32 } else { 1.7 }
+        let noise = artery.signal.Noise.new(.Pink, seed * 31 + ch * 97 + 3)
+        let raw: Vec<f32> = Vec.filled(total, 0.0)
+        let air: Vec<f32> = Vec.filled(total, 0.0)
+        let air_noise = artery.signal.Noise.new(.White, seed * 31 + ch * 97 + 5)
+        for i in 0..total {
+            raw[i] = noise.next()
+            air[i] = air_noise.next()
+        }
+        let memory = artery.signal.Memory {}
+        let whistle_mem = artery.signal.Memory {}
+        let shape = artery.signal.Filter.LowPass { hz: 400.0, q: 0.707 }.at(rate)
+        let whistle = artery.signal.Filter.BandPass { hz: 900.0, q: 3.0 }.at(rate)
+        let at: u64 = 0
+        while at < total {
+            let n = std.num.min(64, total - at)
+            let t = at.to_f32() / length.to_f32()
+            let gust = 0.55 + 0.25 * (std.f32.TAU * (2.0 * t + drift)).sin() + 0.15 * (std.f32.TAU * (5.0 * t + 0.3)).sin()
+                + 0.05 * (std.f32.TAU * (13.0 * t + 0.7)).sin()
+            let g = gust.max(0.05)
+            let next = artery.signal.Filter.LowPass { hz: 220.0 + 780.0 * g, q: 0.75 }.at(rate)
+            shape.glide(next, mut memory, mut raw[at..at + n])
+            shape = next
+            let strong = ((g - 0.62) * 4.5).max(0.0).min(1.0)
+            let next_w = artery.signal.Filter.BandPass { hz: 700.0 + 430.0 * g, q: 4.0 }.at(rate)
+            whistle.glide(next_w, mut whistle_mem, mut air[at..at + n])
+            whistle = next_w
+            for k in 0..n {
+                let v = raw[at + k] * (0.55 + 0.65 * g) + air[at + k] * 0.11 * strong
+                if ch == 0 { out_l[at + k] = v } else { out_r[at + k] = v }
+            }
+            at += n
+        }
+    }
+    crossfade_loop(mut out_l, mut out_r, length, fade)
+    scale_pair(mut out_l[0..length], mut out_r[0..length], 0.62)
+    (out_l, out_r)
+}
+
+/// Rain falling on a roof or ground, `seconds` long and seamless when repeated.
+pub fn rain(seconds: f32, seed: u64, rate: f32) -> (Vec<f32>, Vec<f32>) {
+    let length = (seconds * rate).to_u64()
+    let fade = std.num.min((0.5 * rate).to_u64(), length / 3)
+    let total = length + fade
+    let left: Vec<f32> = Vec.filled(total, 0.0)
+    let right: Vec<f32> = Vec.filled(total, 0.0)
+    let rng = Rand.new(seed ^ 0xA17E)
+    for ch in 0..2u64 {
+        let noise = artery.signal.Noise.new(.Pink, seed + ch * 11 + 5)
+        for i in 0..total {
+            let t = i.to_f32() / length.to_f32()
+            let swell = 0.85 + 0.15 * (std.f32.TAU * 2.0 * t + if ch == 0 { 0.0 } else { 1.3 }).sin()
+            let w = noise.next() * swell
+            if ch == 0 { left[i] = w } else { right[i] = w }
+        }
+    }
+    // Bright hiss, with a slow swell, high-passed so the body is rain rather than wind.
+    for ch in 0..2u64 {
+        let memory = artery.signal.Memory {}
+        let shape = artery.signal.Filter.HighPass { hz: 1300.0, q: 0.6 }.at(rate)
+        if ch == 0 {
+            shape.run(mut memory, mut left[0..total])
+            for i in 0..total { left[i] *= 0.55 }
+        } else {
+            shape.run(mut memory, mut right[0..total])
+            for i in 0..total { right[i] *= 0.55 }
+        }
+    }
+    // Drops: short resonant pings, panned here and there.
+    let drops = (seconds * 220.0).to_u64() + 40
+    for _ in 0..drops {
+        let at = rng.between(0.0, total.to_f32() - 1.0).to_u64()
+        let hz = rng.between(700.0, 5200.0)
+        let tau = rng.between(0.0015, 0.006)
+        let amp = rng.between(0.06, 0.26)
+        let pan = rng.unit()
+        let len = (tau * rate * 6.0).max(4.0).to_u64()
+        let fall = (-1.0 / (tau * rate)).exp()
+        let angle = std.f32.TAU * hz / rate
+        let (c, s) = (angle.cos(), angle.sin())
+        let (re, im, env) = (1.0f32, 0.0f32, amp)
+        for j in 0..len {
+            let k = at + j
+            if k >= total { break }
+            let v = im * env
+            left[k] += v * (1.0 - pan)
+            right[k] += v * pan
+            env *= fall
+            let nr = re * c - im * s
+            let ni = re * s + im * c
+            re = nr
+            im = ni
+        }
+    }
+    // A gentle low-pass rounds the hiss and removes hiss above hearing.
+    for ch in 0..2u64 {
+        let memory = artery.signal.Memory {}
+        let shape = artery.signal.Filter.LowPass { hz: 7500.0, q: 0.7 }.at(rate)
+        if ch == 0 { shape.run(mut memory, mut left[0..total]) } else { shape.run(mut memory, mut right[0..total]) }
+    }
+    crossfade_loop(mut left, mut right, length, fade)
+    scale_pair(mut left[0..length], mut right[0..length], 0.55)
+    (left, right)
+}
+
+/// Fire crackling and breathing, `seconds` long and seamless when repeated.
+pub fn fire(seconds: f32, seed: u64, rate: f32) -> (Vec<f32>, Vec<f32>) {
+    let length = (seconds * rate).to_u64()
+    let fade = std.num.min((0.6 * rate).to_u64(), length / 3)
+    let total = length + fade
+    let left: Vec<f32> = Vec.filled(total, 0.0)
+    let right: Vec<f32> = Vec.filled(total, 0.0)
+    let rng = Rand.new(seed ^ 0xF14E)
+    for ch in 0..2u64 {
+        let noise = artery.signal.Noise.new(.Brown, seed + ch * 17 + 1)
+        for i in 0..total {
+            let t = i.to_f32() / length.to_f32()
+            let breath = 0.6 + 0.22 * (std.f32.TAU * (2.0 * t + if ch == 0 { 0.2 } else { 0.8 })).sin()
+                + 0.12 * (std.f32.TAU * (5.0 * t + 0.4)).sin()
+            let w = noise.next() * breath
+            if ch == 0 { left[i] = w } else { right[i] = w }
+        }
+    }
+    for ch in 0..2u64 {
+        let memory = artery.signal.Memory {}
+        let shape = artery.signal.Filter.LowPass { hz: 520.0, q: 0.8 }.at(rate)
+        if ch == 0 { shape.run(mut memory, mut left[0..total]) } else { shape.run(mut memory, mut right[0..total]) }
+    }
+    // Crackles: tiny bright bursts, some large pops, scattered in time and place.
+    let pops = (seconds * 38.0).to_u64() + 12
+    for _ in 0..pops {
+        let at = rng.between(0.0, total.to_f32() - 1.0).to_u64()
+        let big = rng.unit() > 0.78
+        let tau = if big { rng.between(0.004, 0.012) } else { rng.between(0.0008, 0.004) }
+        let amp = if big { rng.between(0.25, 0.7) } else { rng.between(0.06, 0.28) }
+        let pan = rng.between(0.15, 0.85)
+        let len = (tau * rate * 7.0).max(4.0).to_u64()
+        let fall = (-1.0 / (tau * rate)).exp()
+        let a_hi = 1.0 - (-std.f32.TAU * rng.between(1800.0, 6000.0) / rate).exp()
+        let a_lo = 1.0 - (-std.f32.TAU * 700.0 / rate).exp()
+        let (hp, lp, env) = (0.0f32, 0.0f32, amp)
+        for j in 0..len {
+            let k = at + j
+            if k >= total { break }
+            let w = rng.signed()
+            hp += (w - hp) * a_hi
+            lp += (w - lp) * a_lo
+            let v = (w - lp) * env
+            left[k] += v * (1.0 - pan)
+            right[k] += v * pan
+            env *= fall
+        }
+    }
+    crossfade_loop(mut left, mut right, length, fade)
+    scale_pair(mut left[0..length], mut right[0..length], 0.68)
+    (left, right)
+}
+
+/// A smooth mechanical hum at `hz` hertz with its harmonics and a fan's breath. It loops exactly.
+pub fn hum(hz: f32, seconds: f32, seed: u64, rate: f32) -> (Vec<f32>, Vec<f32>) {
+    let length = (seconds * rate).to_u64()
+    let fade = std.num.min((0.25 * rate).to_u64(), length / 3)
+    let total = length + fade
+    let cycles = ((hz * seconds * 0.5).round()).max(1.0) * 2.0
+    let base = cycles / seconds.max(1e-6)
+    let left: Vec<f32> = Vec.filled(total, 0.0)
+    let right: Vec<f32> = Vec.filled(total, 0.0)
+    let noise = artery.signal.Noise.new(.Pink, seed + 7)
+    let lp = 0.0f32
+    let a = 1.0 - (-std.f32.TAU * 480.0 / rate).exp()
+    for i in 0..total {
+        let t = i.to_f32() / rate
+        let v: f32 = 0.0
+        for k in 1..6u64 {
+            let amp = match k { 1 => 0.5f32, 2 => 0.34, 3 => 0.16, 4 => 0.09, _ => 0.05 }
+            v += amp * (std.f32.TAU * base * k.to_f32() * t + k.to_f32() * 0.37).sin()
+        }
+        let blades = 0.65 + 0.35 * (std.f32.TAU * (base * 0.5) * t).sin()
+        lp += (noise.next() - lp) * a
+        let width = 0.06 * (std.f32.TAU * base * t + 0.9).sin()
+        left[i] = v * 0.55 + lp * blades * 1.8
+        right[i] = v * 0.55 + lp * blades * 1.8 * (1.0 + width) - v * width
+    }
+    crossfade_loop(mut left, mut right, length, fade)
+    scale_pair(mut left[0..length], mut right[0..length], 0.55)
+    (left, right)
+}
+
+/// A pulse engine at firing rate `hz` hertz, with exhaust and uneven cylinders. It loops exactly.
+pub fn engine(hz: f32, seconds: f32, seed: u64, rate: f32) -> (Vec<f32>, Vec<f32>) {
+    let length = (seconds * rate).to_u64()
+    let fade = std.num.min((0.25 * rate).to_u64(), length / 3)
+    let total = length + fade
+    let cycles = ((hz * seconds * 0.5).round()).max(1.0) * 2.0
+    let base = cycles / seconds.max(1e-6)
+    let left: Vec<f32> = Vec.filled(total, 0.0)
+    let right: Vec<f32> = Vec.filled(total, 0.0)
+    let low_l = 0.0f32
+    let low_r = 0.0f32
+    let a = 1.0 - (-std.f32.TAU * 360.0 / rate).exp()
+    let ph = 0.0f32
+    let ph2 = 0.0f32
+    let rng = Rand.new(seed + 19)
+    for i in 0..total {
+        let t = i.to_f32() / rate
+        ph += base / rate
+        ph2 += base * 0.5 / rate
+        let pulse = (ph - ph.floor()) * 2.0 - 1.0
+        let v: f32 = pulse * 0.45
+        for k in 2..9u64 {
+            v += (std.f32.TAU * base * k.to_f32() * t + k.to_f32() * 0.73).sin() / k.to_f32()
+        }
+        let uneven = 0.7 + 0.3 * (std.f32.TAU * (ph2 - ph2.floor())).sin()
+        v *= uneven * 0.6
+        low_l += (rng.signed() - low_l) * a
+        low_r += (rng.signed() - low_r) * a
+        let breath = 0.32 * (ph - ph.floor()).sin()
+        left[i] = v * 0.7 + low_l * breath
+        right[i] = v * 0.7 + low_r * breath
+    }
+    crossfade_loop(mut left, mut right, length, fade)
+    scale_pair(mut left[0..length], mut right[0..length], 0.62)
+    (left, right)
+}

@@ -1,0 +1,340 @@
+/// Rendering a voice into its bus, and moving silent ones along their timelines.
+namespace artery.sound
+
+@inline
+fn ring_tap(ring: [f32], write: u32, delay: f32) -> f32 {
+    let len = ring.len()
+    let d = delay.max(0.0).min((len - 3).to_f32())
+    let whole = d.to_u64()
+    let frac = d - whole.to_f32()
+    let mask = len - 1
+    let w = write.to_u64()
+    let a = ring[(w + len - 1 - whole) & mask]
+    let b = ring[(w + len - 2 - whole) & mask]
+    a * (1.0 - frac) + b * frac
+}
+
+fn empty_spatial() -> Spatial {
+    Spatial { gain_l: 1.0, gain_r: 1.0, cutoff: 20000.0, hrtf: false, delay_l: 0.0, delay_r: 0.0,
+        cut_l: 20000.0, cut_r: 20000.0, pinna: 0.0, loudness: 1.0, doppler: 1.0 }
+}
+
+fn Mixer.timeline_events(mut m: Mixer, sound: u64, clip_id: u64, old: f64, new: f64, step: f64, block_at: u64, count: u64,
+    looping: bool, loop_start: u64, loop_end: u64, end_pos: f64) {
+    if new <= old || clip_id >= m.clips.len() { return }
+    let marks = m.clips[clip_id].marks
+    let frames = m.clips[clip_id].frames
+    let limit = if looping { loop_end } else { frames }
+    for k in 0..marks.len() {
+        let at = marks[k].at
+        if at < limit {
+            let t = at.to_f64()
+            if t > old && t <= new {
+                let rel = std.num.min(((t - old) / step).floor().to_u64(), count)
+                Mixer.emit(mut m, sound, .Marker { index: k.to_u32() }, block_at + rel)
+            }
+        }
+        if looping && at >= loop_start && at < loop_end {
+            let l = loop_start.to_f64()
+            let e = loop_end.to_f64()
+            let range = (e - l).max(1.0)
+            let t = e + (at.to_f64() - l)
+            let guard: u64 = 0
+            while t <= new && t < end_pos && guard < 1024 {
+                if t > old {
+                    let rel = std.num.min(((t - old) / step).floor().to_u64(), count)
+                    Mixer.emit(mut m, sound, .Marker { index: k.to_u32() }, block_at + rel)
+                }
+                t += range
+                guard = guard + 1
+            }
+        }
+    }
+}
+
+fn Mixer.render_voice(mut m: Mixer, i: u64, now: u64, n: u64, mut rev_l: [f32], mut rev_r: [f32]) {
+    let v = m.voices[i]
+    if !v.alive || v.start_at >= now + n { return }
+    let offset = if v.start_at > now { std.num.min(v.start_at - now, n) } else { 0u64 }
+    if offset >= n { return }
+    let count = n - offset
+    let block_at = now + offset
+    let ci = v.clip.to_u64()
+    if ci >= m.clips.len() { Mixer.drop_voice(mut m, i, block_at, true); return }
+    let clip_rate = m.clips[ci].rate
+    let sp = empty_spatial()
+    if v.spatial {
+        let li = v.space.listener.to_u64()
+        if li >= m.listeners.len() { Mixer.drop_voice(mut m, i, block_at, true); return }
+        sp = spatialize(m.listeners[li], m.rate, v.space)
+    }
+    let raw_step = clip_rate.to_f32() / m.rate * v.pitch * sp.doppler
+    let step = raw_step.max(0.0001).min(artery.signal.FASTEST.to_f32())
+    let width = m.reader.width(step.to_f64())
+    let (before, after) = m.reader.reach(width)
+    let src_l = [0.0f32; 768]
+    let src_r = [0.0f32; 768]
+    let dry_l = [0.0f32; 64]
+    let dry_r = [0.0f32; 64]
+    let (at, span_len) = m.clips[ci].span(v.pos, count, step, v.looping, v.loop_start, v.loop_end, v.end_pos, before, after, mut src_l, mut src_r)
+    m.reader.read(width, src_l[0..span_len], at, step.to_f64(), mut dry_l[0..count])
+    m.reader.read(width, src_r[0..span_len], at, step.to_f64(), mut dry_r[0..count])
+    if v.spatial {
+        for k in 0..count { dry_l[k] = (dry_l[k] + dry_r[k]) * 0.5 }
+    }
+
+    if v.spatial && sp.cutoff < 18000.0 && sp.cutoff > 0.0 {
+        let target = artery.signal.Filter.LowPass { hz: sp.cutoff, q: artery.signal.FLAT }.at(m.rate)
+        if v.filter_shape.same(target) {
+            v.filter_shape.run(mut v.filter_mem, mut dry_l[0..count])
+        } else {
+            v.filter_shape.glide(target, mut v.filter_mem, mut dry_l[0..count])
+            v.filter_shape = target
+        }
+    } else if v.spatial && v.filter_shape.same(artery.signal.Filter.None.at(m.rate)) == false {
+        let target = artery.signal.Filter.None.at(m.rate)
+        v.filter_shape.glide(target, mut v.filter_mem, mut dry_l[0..count])
+        v.filter_shape = target
+    }
+
+    let tail_out = v.release * m.rate
+    let kill_at = NEVER
+    let killed = false
+    let bus = v.bus.to_u64()
+    let bus_start = bus * BLOCK + offset
+
+    let heard: f32 = 0.0
+    if !v.spatial {
+        for k in 0..count {
+            let at_out = block_at + k
+            if v.stop_at != NEVER && at_out >= v.stop_at {
+                v.stop_at = NEVER
+                v.stopped = true
+                v.level_goal = 0.0
+                if v.stop_fade <= 0.0 { v.level = 0.0; v.level_step = 0.0 }
+                else { v.level_step = v.level.abs() / (v.stop_fade * m.rate).max(1.0) }
+            }
+            if v.level_step <= 0.0 { v.level = v.level_goal } else { v.level = toward(v.level, v.level_goal, v.level_step) }
+            if v.stopped && v.level <= 0.0 {
+                killed = true
+                kill_at = at_out
+                break
+            }
+            let tail: f32 = 1.0
+            if v.end_pos < 1e20 && tail_out > 0.0 {
+                let remaining = (v.end_pos - (v.pos + step.to_f64() * k.to_f64())) / step.to_f64()
+                if remaining < tail_out.to_f64() { tail = (remaining / tail_out.to_f64()).max(0.0).min(1.0).to_f32() }
+            }
+            let level = v.level * tail
+            let l = dry_l[k] * level
+            let r = dry_r[k] * level
+            heard = heard.max(l.abs().max(r.abs()))
+            m.bus_l[bus_start + k] += l
+            m.bus_r[bus_start + k] += r
+            if v.reverb > 0.0 {
+                rev_l[offset + k] += l * v.reverb
+                rev_r[offset + k] += r * v.reverb
+            }
+        }
+    } else {
+        if !v.sp_valid {
+            v.sp_gain_l = sp.gain_l
+            v.sp_gain_r = sp.gain_r
+            v.sp_delay_l = sp.delay_l
+            v.sp_delay_r = sp.delay_r
+            v.sp_cut_l = sp.cut_l
+            v.sp_cut_r = sp.cut_r
+            v.sp_pinna = sp.pinna
+            v.sp_valid = true
+        }
+        let gl = v.sp_gain_l
+        let gr = v.sp_gain_r
+        let dl = v.sp_delay_l
+        let dr = v.sp_delay_r
+        let cl = v.sp_cut_l
+        let cr = v.sp_cut_r
+        let pin = v.sp_pinna
+        let dgl = (sp.gain_l - gl) / count.to_f32()
+        let dgr = (sp.gain_r - gr) / count.to_f32()
+        let ddl = (sp.delay_l - dl) / count.to_f32()
+        let ddr = (sp.delay_r - dr) / count.to_f32()
+        let dcl = (sp.cut_l - cl) / count.to_f32()
+        let dcr = (sp.cut_r - cr) / count.to_f32()
+        let dpin = (sp.pinna - pin) / count.to_f32()
+        let acl0 = 1.0 - (-std.f32.TAU * cl.max(200.0).min(20000.0) / m.rate).exp()
+        let acr0 = 1.0 - (-std.f32.TAU * cr.max(200.0).min(20000.0) / m.rate).exp()
+        let acl1 = 1.0 - (-std.f32.TAU * sp.cut_l.max(200.0).min(20000.0) / m.rate).exp()
+        let acr1 = 1.0 - (-std.f32.TAU * sp.cut_r.max(200.0).min(20000.0) / m.rate).exp()
+        let al = acl0
+        let ar = acr0
+        let dal = (acl1 - acl0) / count.to_f32()
+        let dar = (acr1 - acr0) / count.to_f32()
+        let si = v.slot.to_u64()
+        let wr = if si < m.slots.len() { m.slots[si].write } else { 0u32 }
+        let lp_l = if si < m.slots.len() { m.slots[si].lp_l } else { 0.0f32 }
+        let lp_r = if si < m.slots.len() { m.slots[si].lp_r } else { 0.0f32 }
+        let can_hrtf = sp.hrtf && si < m.slots.len()
+        for k in 0..count {
+            let at_out = block_at + k
+            if v.stop_at != NEVER && at_out >= v.stop_at {
+                v.stop_at = NEVER
+                v.stopped = true
+                v.level_goal = 0.0
+                if v.stop_fade <= 0.0 { v.level = 0.0; v.level_step = 0.0 }
+                else { v.level_step = v.level.abs() / (v.stop_fade * m.rate).max(1.0) }
+            }
+            if v.level_step <= 0.0 { v.level = v.level_goal } else { v.level = toward(v.level, v.level_goal, v.level_step) }
+            if v.stopped && v.level <= 0.0 {
+                killed = true
+                kill_at = at_out
+                break
+            }
+            let tail: f32 = 1.0
+            if v.end_pos < 1e20 && tail_out > 0.0 {
+                let remaining = (v.end_pos - (v.pos + step.to_f64() * k.to_f64())) / step.to_f64()
+                if remaining < tail_out.to_f64() { tail = (remaining / tail_out.to_f64()).max(0.0).min(1.0).to_f32() }
+            }
+            let level = v.level * tail
+            gl += dgl
+            gr += dgr
+            al += dal
+            ar += dar
+            dl += ddl
+            dr += ddr
+            cl += dcl
+            cr += dcr
+            pin += dpin
+            let mono = dry_l[k]
+            let l = 0.0f32
+            let r = 0.0f32
+            if can_hrtf {
+                let ring = m.slots[si].ring
+                let len = ring.len()
+                let mask = len - 1
+                m.slots[si].ring[wr.to_u64()] = mono
+                let next = ((wr.to_u64() + 1) & mask).to_u32()
+                let sl = ring_tap(m.slots[si].ring, next, dl)
+                let sr = ring_tap(m.slots[si].ring, next, dr)
+                let pin_l = ring_tap(m.slots[si].ring, next, dl + pin)
+                let pin_r = ring_tap(m.slots[si].ring, next, dr + pin)
+                lp_l += (sl - lp_l) * al
+                lp_r += (sr - lp_r) * ar
+                wr = next
+                l = (lp_l - 0.25 * pin_l) * gl * level
+                r = (lp_r - 0.25 * pin_r) * gr * level
+            } else {
+                l = mono * gl * level
+                r = mono * gr * level
+            }
+            heard = heard.max(l.abs().max(r.abs()))
+            m.bus_l[bus_start + k] += l
+            m.bus_r[bus_start + k] += r
+            if v.reverb > 0.0 {
+                rev_l[offset + k] += l * v.reverb
+                rev_r[offset + k] += r * v.reverb
+            }
+        }
+        if si < m.slots.len() {
+            m.slots[si].write = wr
+            m.slots[si].lp_l = lp_l
+            m.slots[si].lp_r = lp_r
+        }
+        v.sp_gain_l = sp.gain_l
+        v.sp_gain_r = sp.gain_r
+        v.sp_delay_l = sp.delay_l
+        v.sp_delay_r = sp.delay_r
+        v.sp_cut_l = sp.cut_l
+        v.sp_cut_r = sp.cut_r
+        v.sp_pinna = sp.pinna
+    }
+
+    if killed {
+        m.voices[i] = v
+        Mixer.drop_voice(mut m, i, kill_at, true)
+        return
+    }
+    if v.pitch_step <= 0.0 { v.pitch = v.pitch_goal } else { v.pitch = toward(v.pitch, v.pitch_goal, v.pitch_step * count.to_f32()) }
+    let old_pos = v.pos
+    let new_pos = old_pos + step.to_f64() * count.to_f64()
+    let scan_end = new_pos.min(v.end_pos)
+    Mixer.timeline_events(mut m, v.handle, ci, old_pos, scan_end, step.to_f64(), block_at, count, v.looping, v.loop_start, v.loop_end, v.end_pos)
+    if new_pos >= v.end_pos {
+        let rel = std.num.min(((v.end_pos - old_pos) / step.to_f64()).floor().to_u64(), count)
+        v.pos = new_pos
+        m.voices[i] = v
+        Mixer.drop_voice(mut m, i, block_at + rel, true)
+        return
+    }
+    v.pos = new_pos
+    v.loudness = heard
+    m.voices[i] = v
+}
+
+fn Mixer.advance_virtual(mut m: Mixer, i: u64, now: u64, n: u64) {
+    if !m.voices[i].alive { return }
+    let v = m.voices[i]
+    if !v.alive || v.start_at >= now + n { return }
+    let offset = if v.start_at > now { std.num.min(v.start_at - now, n) } else { 0u64 }
+    if offset >= n { return }
+    let count = n - offset
+    let block_at = now + offset
+    let ci = v.clip.to_u64()
+    if ci >= m.clips.len() { Mixer.drop_voice(mut m, i, block_at, true); return }
+    let clip_rate = m.clips[ci].rate
+    let step = (clip_rate.to_f32() / m.rate * v.pitch * v.quick_doppler).max(0.0001).min(artery.signal.FASTEST.to_f32())
+    let live = count
+    let kill_at = NEVER
+    let killed = false
+    if v.stop_at != NEVER && v.stop_at < block_at + count {
+        let pre = std.num.min(v.stop_at.saturating_sub(block_at), count)
+        if v.level_step <= 0.0 { v.level = v.level_goal } else { v.level = toward(v.level, v.level_goal, v.level_step * pre.to_f32()) }
+        v.stop_at = NEVER
+        v.stopped = true
+        v.level_goal = 0.0
+        if v.stop_fade <= 0.0 { v.level = 0.0; v.level_step = 0.0 }
+        else { v.level_step = v.level.abs() / (v.stop_fade * m.rate).max(1.0) }
+        let left = count - pre
+        if v.level_step <= 0.0 {
+            v.level = 0.0
+            if left > 0 { killed = true; live = pre; kill_at = block_at + pre }
+        } else {
+            let steps = (v.level / v.level_step).ceil().to_u64()
+            if steps <= left {
+                v.level = 0.0
+                killed = true
+                live = pre + steps
+                kill_at = block_at + live
+            } else {
+                v.level = toward(v.level, 0.0, v.level_step * left.to_f32())
+            }
+        }
+    } else {
+        if v.level_step <= 0.0 { v.level = v.level_goal } else { v.level = toward(v.level, v.level_goal, v.level_step * count.to_f32()) }
+    }
+    if v.stopped && v.level <= 0.0 && !killed {
+        killed = true
+        live = 0
+        kill_at = block_at
+    }
+    if v.pitch_step <= 0.0 { v.pitch = v.pitch_goal } else { v.pitch = toward(v.pitch, v.pitch_goal, v.pitch_step * live.to_f32()) }
+    let old_pos = v.pos
+    let new_pos = old_pos + step.to_f64() * live.to_f64()
+    let scan_end = new_pos.min(v.end_pos)
+    Mixer.timeline_events(mut m, v.handle, ci, old_pos, scan_end, step.to_f64(), block_at, count, v.looping, v.loop_start, v.loop_end, v.end_pos)
+    if killed {
+        v.pos = new_pos
+        m.voices[i] = v
+        Mixer.drop_voice(mut m, i, kill_at, true)
+        return
+    }
+    if new_pos >= v.end_pos {
+        let rel = std.num.min(((v.end_pos - old_pos) / step.to_f64()).floor().to_u64(), count)
+        v.pos = new_pos
+        m.voices[i] = v
+        Mixer.drop_voice(mut m, i, block_at + rel, true)
+        return
+    }
+    v.pos = new_pos
+    v.loudness = v.level.abs() * v.quick_level
+    m.voices[i] = v
+}

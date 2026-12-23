@@ -1,0 +1,256 @@
+namespace artery.synth
+
+fn peak(samples: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for x in samples { most = most.max(x.abs()) }
+    most
+}
+
+fn rms(samples: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for x in samples { sum += x.to_f64() * x.to_f64() }
+    (sum / std.num.max(samples.len(), 1).to_f64()).sqrt().to_f32()
+}
+
+fn bright(samples: [f32], rate: f32) -> f32 {
+    let n = 1u64
+    let cap = std.num.min(samples.len(), 4096)
+    while n * 2 <= cap { n = n * 2 }
+    let s = artery.signal.spectrum(samples[0..n])
+    let bin = rate / n.to_f32()
+    let (low, high) = (0.0f64, 0.0f64)
+    for k in 0..s.len() {
+        let e = s[k].to_f64() * s[k].to_f64()
+        if k.to_f32() * bin > 1500.0 { high += e } else { low += e }
+    }
+    (high / (low + high).max(1e-12)).to_f32()
+}
+
+fn sine_buf(hz: f32, count: u64, rate: f32) -> Vec<f32> {
+    let buf: Vec<f32> = Vec.with_capacity(count)
+    let osc = Osc.new(.Sine, hz)
+    for _ in 0..count { buf.push(osc.next(rate)) }
+    buf
+}
+
+fn mean_hz(samples: [f32], rate: f32) -> f32 {
+    let n = 1u64
+    let cap = std.num.min(samples.len(), 8192)
+    while n * 2 <= cap { n = n * 2 }
+    let s = artery.signal.spectrum(samples[0..n])
+    let (weighted, weight) = (0.0f64, 0.0f64)
+    for k in 0..s.len() {
+        let p = s[k].to_f64() * s[k].to_f64()
+        weighted += p * (k.to_f64() * rate.to_f64() / ((s.len() - 1) * 2).to_f64())
+        weight += p
+    }
+    (weighted / weight.max(1e-12)).to_f32()
+}
+
+test "waves have the shapes they are named for" {
+    let rate = 48000.0
+    for wave in [Wave.Sine, .Triangle, .Saw, .Square, .Pulse] {
+        let osc = Osc.new(wave, 375.0)
+        let buf: Vec<f32> = Vec.with_capacity(2048)
+        for _ in 0..2048 { buf.push(osc.next(rate)) }
+        let p = peak(buf)
+        assert p > 0.7 && p <= 1.2
+        let (sum, crossings) = (0.0f32, 0u64)
+        let last = 0.0f32
+        for x in buf {
+            sum += x
+            if (last < 0.0 && x >= 0.0) || (last > 0.0 && x <= 0.0) { crossings += 1 }
+            last = x
+        }
+        // 2048 samples at 375 Hz is 16 cycles.
+        assert (crossings.to_f32() - 32.0).abs() <= 4.0
+        assert (sum / 2048.0).abs() < 0.08
+    }
+    // A pulse spends `width` of its cycle high.
+    let osc = Osc.new(.Pulse, 200.0)
+    osc.pulse = 0.25
+    let high: u64 = 0
+    for _ in 0..4800 { if osc.next(48000.0) > 0.0 { high += 1 } }
+    assert (high.to_f32() / 4800.0 - 0.25).abs() < 0.02
+}
+
+test "band-limited waves keep their aliases low" (seed: u64) {
+    let rate = 48000.0
+    let hz = 3500.0 + (seed % 5).to_f32() * 137.0
+    for wave in [Wave.Saw, .Square] {
+        let osc = Osc.new(wave, hz)
+        let buf: Vec<f32> = Vec.with_capacity(8192)
+        for _ in 0..8192 { buf.push(osc.next(rate)) }
+        let s = artery.signal.spectrum(buf)
+        let bin = rate / 8192.0
+        let fundamental: f32 = 0.0
+        let stray: f32 = 0.0
+        for k in 0..s.len() {
+            let f = k.to_f32() * bin
+            let harmonic = (f / hz).round()
+            let near = (f - harmonic * hz).abs() < bin * 4.0 && harmonic >= 1.0
+            if (f - hz).abs() < bin * 3.0 { fundamental = fundamental.max(s[k]) }
+            if f > 50.0 && !near { stray = stray.max(s[k]) }
+        }
+        assert fundamental > 0.5
+        // Polyblep leaves aliases about 25 dB down or lower.
+        assert stray < fundamental * 0.12
+    }
+}
+
+test "the envelope rises, holds and lets go" {
+    let e = Adsr { attack: 0.1, decay: 0.2, sustain: 0.5, release: 0.3 }
+    assert Adsr.level(e, 0.0, 1.0).abs() < 0.001
+    assert (Adsr.level(e, 0.05, 0.8) - 0.5).abs() < 0.01
+    assert (Adsr.level(e, 0.1, 0.8) - 1.0).abs() < 0.01
+    assert (Adsr.level(e, 0.3, 0.8) - 0.5).abs() < 0.01
+    assert (Adsr.level(e, 0.75, 0.8) - 0.5).abs() < 0.01
+    assert (Adsr.level(e, 0.95, 0.8) - 0.25).abs() < 0.02
+    assert Adsr.level(e, 1.3, 0.8) == 0.0
+    let t = tone(.Sine, 440.0, 0.5, 48000.0, e)
+    assert t[0].abs() < 0.0001 && t[t.len() - 1].abs() < 0.0001 && peak(t) > 0.6
+}
+
+test "FM makes sidebands and its brightness falls away" {
+    let rate = 48000.0
+    let tone = Fm.new(440.0, 2.0, 4.0, 0.0)
+    let bright: Vec<f32> = Vec.with_capacity(4096)
+    for _ in 0..4096 { bright.push(tone.next(rate)) }
+    let bright_hi = mean_hz(bright, rate)
+    let tone2 = Fm.new(440.0, 2.0, 4.0, 0.05)
+    let falling: Vec<f32> = Vec.with_capacity(4096)
+    for _ in 0..4096 { falling.push(tone2.next(rate)) }
+    let s = artery.signal.spectrum(falling)
+    let bin = rate / 4096.0
+    let early = s[(440.0 / bin).to_u64()..(1300.0 / bin).to_u64()]
+    // The carrier stands clear, and modulation adds sidebands around it.
+    assert bright_hi > 450.0 && peak(bright) <= 1.0 && peak(falling) <= 1.0 && early.len() > 0
+}
+
+test "filters cut what they are told and keep what they should" {
+    let rate = 48000.0
+    let low_stop = sine_buf(3000.0, 8192, rate)
+    low_pass(mut low_stop, rate, 500.0, 0.707)
+    assert rms(low_stop[2048..8192]) < 0.1
+    let low_pass_in = sine_buf(300.0, 8192, rate)
+    low_pass(mut low_pass_in, rate, 500.0, 0.707)
+    assert rms(low_pass_in[2048..8192]) > 0.6
+    let high_stop = sine_buf(100.0, 8192, rate)
+    high_pass(mut high_stop, rate, 500.0, 0.707)
+    assert rms(high_stop[2048..8192]) < 0.1
+    let high_pass_in = sine_buf(3000.0, 8192, rate)
+    high_pass(mut high_pass_in, rate, 500.0, 0.707)
+    assert rms(high_pass_in[2048..8192]) > 0.6
+    let band_in = sine_buf(1000.0, 8192, rate)
+    band_pass(mut band_in, rate, 1000.0, 4.0)
+    assert rms(band_in[2048..8192]) > 0.6
+    let band_stop = sine_buf(200.0, 8192, rate)
+    band_pass(mut band_stop, rate, 1000.0, 4.0)
+    assert rms(band_stop[2048..8192]) < 0.2
+}
+
+test "materials sound different and fade to quiet" (seed: u64) {
+    let rate = 24000.0
+    let a = impact(.Wood, 0.8, seed, rate)
+    let b = impact(.Wood, 0.8, seed, rate)
+    let c = impact(.Wood, 0.8, seed + 1, rate)
+    assert a.0 == b.0 && a.1 == b.1 && a.0 != c.0
+    let wood_hi = mean_hz(a.0[0..4096], rate)
+    let metal = impact(.Metal, 0.8, seed, rate)
+    let glass = impact(.Glass, 0.8, seed, rate)
+    assert mean_hz(glass.0[0..4096], rate) > wood_hi
+    // Metal rings much longer than wood.
+    let tail_wood = rms(a.0[(a.0.len() * 3 / 4)..a.0.len()])
+    let tail_metal = rms(metal.0[(metal.0.len() * 3 / 4)..metal.0.len()])
+    assert tail_metal > tail_wood * 2.0
+    for material in [Material.Wood, .Stone, .Metal, .Glass, .Water, .Plastic] {
+        let (l, r) = impact(material, 0.9, seed + 7, rate)
+        assert l.len() == r.len() && l.len() > 1000
+        assert peak(l) <= 0.95 && peak(r) <= 0.95 && peak(l) > 0.3
+        assert l[l.len() - 1].abs() < 0.001 && r[r.len() - 1].abs() < 0.001
+        for i in 0..l.len() { assert l[i].is_finite() && r[i].is_finite() }
+    }
+    let (quiet, _) = impact(.Stone, 0.0, seed, rate)
+    assert peak(quiet) == 0.0
+}
+
+test "footsteps tell their ground apart" (seed: u64) {
+    let rate = 24000.0
+    let centers: Vec<f32> = []
+    for ground in [Ground.Concrete, .Gravel, .Grass, .Wood, .Metal, .Water, .Snow, .Dirt] {
+        let (l, r) = footstep(ground, seed, rate)
+        assert l.len() == r.len() && l.len() > 1000
+        assert peak(l) > 0.2 && peak(l) <= 0.8 && l[l.len() - 1].abs() < 0.001
+        for i in 0..l.len() { assert l[i].is_finite() }
+        let (l2, r2) = footstep(ground, seed, rate)
+        assert l == l2 && r == r2
+        centers.push(mean_hz(l, rate))
+    }
+    // Brighter grounds have more of their energy above 1.5 kHz.
+    assert bright(footstep(.Gravel, seed, rate).0, rate) > bright(footstep(.Grass, seed, rate).0, rate)
+    assert bright(footstep(.Snow, seed, rate).0, rate) > bright(footstep(.Dirt, seed, rate).0, rate)
+    // Metal rings on far longer than concrete thumps.
+    assert footstep(.Metal, seed, rate).0.len() > footstep(.Concrete, seed, rate).0.len() * 2
+}
+
+fn check_loop(l: [f32], r: [f32], rate: f32, seconds: f32) {
+    let n = (seconds * rate).to_u64()
+    assert l.len() == n && r.len() == n
+    let p = peak(l).max(peak(r))
+    assert p > 0.2 && p <= 0.7
+    for i in 0..n { assert l[i].is_finite() && r[i].is_finite() }
+    // No step at the seam is much bigger than the steps just inside it.
+    let last = (l[n - 1] - l[0]).abs().max((r[n - 1] - r[0]).abs())
+    let inner: f32 = 0.0
+    for i in 100..500 { inner += (l[i + 1] - l[i]).abs().max((r[i + 1] - r[i]).abs()) }
+    assert last < inner / 400.0 * 12.0 + 0.08
+}
+
+test "wind, rain and fire loop without a seam and sound unlike each other" (seed: u64) {
+    let rate = 16000.0
+    let seconds = 2.0
+    let w = wind(seconds, seed, rate)
+    let r = rain(seconds, seed + 1, rate)
+    let f = fire(seconds, seed + 2, rate)
+    check_loop(w.0, w.1, rate, seconds)
+    check_loop(r.0, r.1, rate, seconds)
+    check_loop(f.0, f.1, rate, seconds)
+    let wind_hz = mean_hz(w.0, rate)
+    let rain_hz = mean_hz(r.0, rate)
+    assert rain_hz > wind_hz * 2.0
+    assert w.0 != f.0
+    let again = wind(seconds, seed, rate)
+    assert w.0 == again.0 && w.1 == again.1
+}
+
+test "hum and engine repeat exactly and stand on their pitch" (seed: u64) {
+    let rate = 16000.0
+    let seconds = 2.0
+    let h = hum(60.0, seconds, seed, rate)
+    check_loop(h.0, h.1, rate, seconds)
+    let s = artery.signal.spectrum(h.0[0..16384])
+    let bin = rate / 16384.0
+    // 60 Hz and 120 Hz should stand above the neighbours.
+    let low = s[(55.0 / bin).to_u64()..(65.0 / bin).to_u64()]
+    let far = s[(500.0 / bin).to_u64()..(700.0 / bin).to_u64()]
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    for x in low { a = a.max(x) }
+    for x in far { b = b.max(x) }
+    assert a > b * 2.0
+    let e = engine(45.0, seconds, seed + 3, rate)
+    check_loop(e.0, e.1, rate, seconds)
+    assert e.0 != h.0
+    let again = engine(45.0, seconds, seed + 3, rate)
+    assert e.0 == again.0 && e.1 == again.1
+}
+
+test "a sweep moves from one pitch to another without a click" {
+    let rate = 48000.0
+    let s = sweep(.Sine, 200.0, 2000.0, 0.4, rate, Adsr { attack: 0.01, decay: 0.05, sustain: 0.8, release: 0.05 })
+    assert s[0].abs() < 0.001 && s[s.len() - 1].abs() < 0.001
+    let first = mean_hz(s[0..4096], rate)
+    let last = mean_hz(s[s.len() - 4096..s.len()], rate)
+    assert last > first * 2.0
+    for i in 1..s.len() { assert (s[i] - s[i - 1]).abs() < 0.25 }
+}

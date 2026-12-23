@@ -1,0 +1,905 @@
+/// The mixer: a pool of voices, their buses and rooms, and the samples it makes.
+namespace artery.sound
+
+/// How many voices a mixer holds, played or virtual.
+const VOICES: u64 = 4096
+/// How many voices play at once unless changed.
+const PLAYING: u32 = 64
+/// The longest interaural and pinna delay kept for a playing voice, in seconds.
+const HRTF_SECONDS: f32 = 0.004
+
+struct Slot {
+    owner: u64 = 0
+    ring: Vec<f32>
+    write: u32 = 0
+    lp_l: f32 = 0.0
+    lp_r: f32 = 0.0
+}
+
+fn Slot.make(hrtf_len: u64) -> Slot { Slot { ring: Vec.filled(hrtf_len, 0.0) } }
+
+fn Slot.clear(mut s: Slot) {
+    for x in mut s.ring { x = 0.0 }
+    s.write = 0
+    s.lp_l = 0.0
+    s.lp_r = 0.0
+}
+
+@inline
+fn Slot.tap(s: Slot, delay: f32) -> f32 {
+    let len = s.ring.len()
+    let d = delay.max(0.0).min((len - 3).to_f32())
+    let whole = d.to_u64()
+    let frac = d - whole.to_f32()
+    let mask = len - 1
+    let w = s.write.to_u64()
+    let a = s.ring[(w + len - 1 - whole) & mask]
+    let b = s.ring[(w + len - 2 - whole) & mask]
+    a * (1.0 - frac) + b * frac
+}
+
+struct Bank {
+    clips: Vec<u32>
+    bag: Vec<u32>
+    at: u64
+    last: u32 = NONE32
+}
+
+pub struct Mixer {
+    rate: f32,
+    now: u64,
+    reader: artery.signal.Reader,
+    clips: Vec<Clip>,
+    voices: Vec<Voice>,
+    lookup: std.Map<u64, u32>,
+    next_handle: u64,
+    rng: u64,
+    listeners: Vec<Listener>,
+    max_playing: u32,
+    kind_limits: [u32; 16],
+    hrtf_len: u64,
+    slots: Vec<Slot>,
+    buses: Vec<Bus>,
+    bus_l: Vec<f32>,
+    bus_r: Vec<f32>,
+    bus_peak: Vec<f32>,
+    bus_meter: Vec<f32>,
+    reverb: Reverb,
+    zones: Vec<Zone>,
+    echo: Echo,
+    echo_taps: [EchoTap; 6],
+    echo_feedback: f32,
+    echo_on: bool,
+    limiter: Limiter,
+    work: Vec<(u64, u32)>,
+    chosen: Vec<u32>,
+    events: [Event; 256],
+    event_count: u64,
+    banks: Vec<Bank>,
+    snapshots: Vec<Snapshot>,
+    meter: f32,
+}
+
+/// A mixer at `rate` samples a second, with a seed for variation among takes.
+pub fn Mixer.new(rate: f32, seed: u64) -> Mixer requires rate > 0.0 {
+    let none = artery.signal.Filter.None.at(rate)
+    let template = Voice { filter_shape: none, filter_mem: artery.signal.Memory {} }
+    let voices = Vec.with_capacity(VOICES)
+    for _ in 0..VOICES { voices.push(template) }
+    let hrtf_len = next_power_of_two((HRTF_SECONDS * rate).to_u64() + 8)
+    let slots: Vec<Slot> = []
+    for _ in 0..PLAYING { slots.push(Slot.make(hrtf_len)) }
+    let ev = Event { sound: 0, kind: .Ended, at: 0 }
+    Mixer {
+        rate: rate, now: 0, reader: artery.signal.Reader.new(), clips: Vec.with_capacity(64), voices: move voices
+        lookup: std.Map.with_capacity<u64, u32>(VOICES), next_handle: 1, rng: seed ^ 0x9E3779B97F4A7C15
+        listeners: [Listener {}], max_playing: PLAYING, kind_limits: [0; 16], hrtf_len: hrtf_len, slots: move slots
+        buses: [Bus.new(rate, NONE32, 1.0)], bus_l: Vec.filled(BLOCK, 0.0), bus_r: Vec.filled(BLOCK, 0.0)
+        bus_peak: Vec.filled(1, 0.0), bus_meter: Vec.filled(1, 0.0)
+        reverb: Reverb.new(rate), zones: Vec.with_capacity(16), echo: Echo.new(rate)
+        echo_taps: [EchoTap { seconds: 0.1, left: 0.0, right: 0.0, cutoff_hz: 4000.0 }; 6], echo_feedback: 0.0, echo_on: false
+        limiter: Limiter.new(), work: Vec.with_capacity(VOICES), chosen: Vec.with_capacity(128), events: [ev; 256], event_count: 0
+        banks: Vec.with_capacity(32), snapshots: Vec.with_capacity(16), meter: 0.0
+    }
+}
+
+/// The output sample the mixer has reached.
+pub fn Mixer.time(m: Mixer) -> u64 { m.now }
+
+/// Samples a second that the mixer makes.
+pub fn Mixer.rate(m: Mixer) -> f32 { m.rate }
+
+fn Mixer.random(mut m: Mixer) -> u64 {
+    m.rng = m.rng.wrapping_add(0x9E3779B97F4A7C15)
+    let z = m.rng
+    let z = (z ^ z >> 30).wrapping_mul(0xBF58476D1CE4E5B9)
+    let z = (z ^ z >> 27).wrapping_mul(0x94D049BB133111EB)
+    z ^ z >> 31
+}
+
+/// A random number from -1 to 1.
+fn Mixer.bipolar(mut m: Mixer) -> f32 {
+    let bits = (Mixer.random(mut m) >> 40).to_u32()
+    bits.to_f32() / 8388608.0 - 1.0
+}
+
+/// Adds a sound held whole in memory.
+pub fn Mixer.add_clip(mut m: Mixer, rate: u32, move left: Vec<f32>, move right: Vec<f32>) -> u32 fails { Bad } {
+    if rate == 0 { fail Bad { what: "a clip needs a rate above zero" } }
+    if left.len() != right.len() { fail Bad { what: "a clip needs as many right samples as left" } }
+    if left.is_empty() { fail Bad { what: "a clip needs at least one frame" } }
+    let id = m.clips.len().to_u32()
+    m.clips.push(Clip.memory(rate, move left, move right, .None))
+    id
+}
+
+/// Adds a sound packed in a file of any kind `artery.sound_files` reads. Its frames are decoded
+/// as it plays.
+pub fn Mixer.add_file(mut m: Mixer, bytes: Vec<u8>) -> u32 fails { artery.sound_files.Error } {
+    let clip = Clip.stream(bytes)?
+    let id = m.clips.len().to_u32()
+    m.clips.push(move clip)
+    id
+}
+
+/// How many frames the clip holds.
+pub fn Mixer.clip_frames(m: Mixer, clip: u32) -> u64 fails { Bad } {
+    if clip.to_u64() >= m.clips.len() { fail Bad { what: "no such clip" } }
+    m.clips[clip.to_u64()].frames
+}
+
+/// The rate of the clip.
+pub fn Mixer.clip_rate(m: Mixer, clip: u32) -> u32 fails { Bad } {
+    if clip.to_u64() >= m.clips.len() { fail Bad { what: "no such clip" } }
+    m.clips[clip.to_u64()].rate
+}
+
+/// Names places in a clip, in order, for markers and music transitions.
+pub fn Mixer.set_clip_marks(mut m: Mixer, clip: u32, marks: [artery.sound_files.Mark]) fails { Bad } {
+    if clip.to_u64() >= m.clips.len() { fail Bad { what: "no such clip" } }
+    let list: Vec<artery.sound_files.Mark> = Vec.with_capacity(marks.len())
+    for mk in marks { list.push(artery.sound_files.Mark { name: mk.name.clone(), at: mk.at }) }
+    m.clips[clip.to_u64()].marks = list
+}
+
+/// How many frames have marks, for music and for games that read along.
+pub fn Mixer.clip_mark_count(m: Mixer, clip: u32) -> u64 fails { Bad } {
+    if clip.to_u64() >= m.clips.len() { fail Bad { what: "no such clip" } }
+    m.clips[clip.to_u64()].marks.len()
+}
+
+/// Where a mark lies, in frames from the clip's start.
+pub fn Mixer.clip_mark(m: Mixer, clip: u32, index: u64) -> (str, u64) fails { Bad } {
+    if clip.to_u64() >= m.clips.len() { fail Bad { what: "no such clip" } }
+    let c = m.clips[clip.to_u64()]
+    if index >= c.marks.len() { fail Bad { what: "no such mark" } }
+    (c.marks[index].name.clone(), c.marks[index].at)
+}
+
+/// Adds a listener and returns its number.
+pub fn Mixer.add_listener(mut m: Mixer, listener: Listener) -> u32 {
+    let id = m.listeners.len().to_u32()
+    m.listeners.push(listener)
+    id
+}
+
+/// Moves a listener.
+pub fn Mixer.set_listener(mut m: Mixer, index: u32, listener: Listener) fails { Bad } {
+    if index.to_u64() >= m.listeners.len() { fail Bad { what: "no such listener" } }
+    m.listeners[index.to_u64()] = listener
+}
+
+/// How many listeners there are.
+pub fn Mixer.listener_count(m: Mixer) -> u64 { m.listeners.len() }
+
+/// Starts a voice after the spec's delay.
+pub fn Mixer.play(mut m: Mixer, spec: Spec) -> u64 fails { Bad } {
+    let start = m.now + spec.delay
+    Mixer.play_voice(mut m, spec, start)?
+}
+
+/// Starts a voice at an exact output sample, or now if that has passed.
+pub fn Mixer.play_at(mut m: Mixer, spec: Spec, at: u64) -> u64 fails { Bad } {
+    let start = std.num.max(at, m.now)
+    Mixer.play_voice(mut m, spec, start)?
+}
+
+fn Mixer.play_voice(mut m: Mixer, spec: Spec, start: u64) -> u64 fails { Bad } {
+    if spec.clip.to_u64() >= m.clips.len() { fail Bad { what: "no such clip" } }
+    if spec.bus.to_u64() >= m.buses.len() { fail Bad { what: "no such bus" } }
+    if spec.kind.to_u64() >= KINDS { fail Bad { what: "no such kind of voice" } }
+    if spec.spatial && spec.space.listener.to_u64() >= m.listeners.len() { fail Bad { what: "no such listener" } }
+    if spec.pitch <= 0.0 { fail Bad { what: "pitch must be above zero" } }
+    let clip = m.clips[spec.clip.to_u64()]
+    if clip.frames == 0 { fail Bad { what: "the clip is empty" } }
+    let (default_start, default_end) = clip.loop_part ?? (0u64, clip.frames)
+    let (loop_start, loop_end) = spec.looping.part ?? (default_start, default_end)
+    let loops = match spec.looping.repeat { .Forever => true, .Times { total } => total >= 2, .Once => false }
+    if loops && (loop_start >= loop_end || loop_end > clip.frames) {
+        fail Bad { what: "the loop lies outside the clip" }
+    }
+    let end_pos: f64 = clip.frames.to_f64()
+    if loops {
+        match spec.looping.repeat {
+            .Forever => end_pos = 1e30
+            .Times { total } => end_pos = loop_end.to_f64() + (total - 1).to_f64() * (loop_end - loop_start).to_f64()
+            .Once => {}
+        }
+    }
+    if spec.reverb < 0.0 { fail Bad { what: "reverb send cannot be negative" } }
+    // Find a dead voice, or take the least important one.
+    let index = NONE32
+    let quietest: u64 = 0
+    let quiet_score: f32 = 1e30
+    for i in 0..m.voices.len() {
+        if !m.voices[i].alive { index = i.to_u32(); break }
+        let s = m.voices[i].priority.max(0.0).min(1e20)
+        if s < quiet_score { quiet_score = s; quietest = i }
+    }
+    if index == NONE32 {
+        index = quietest.to_u32()
+        let old = m.voices[quietest]
+        if old.alive { Mixer.drop_voice(mut m, quietest, m.now, true) }
+    }
+    let handle = m.next_handle
+    m.next_handle = m.next_handle + 1
+    let goal = spec.gain
+    if spec.gain_jitter_db != 0.0 {
+        goal *= artery.signal.from_db(Mixer.bipolar(mut m) * spec.gain_jitter_db)
+    }
+    let pitch_now = spec.pitch
+    if spec.pitch_jitter != 0.0 {
+        pitch_now *= 2.0f32.pow(Mixer.bipolar(mut m) * spec.pitch_jitter / 12.0)
+    }
+    let (level, level_goal, level_step) = if spec.fade_in > 0.0 {
+        (0.0f32, goal, goal.abs() / (spec.fade_in * m.rate).max(1.0))
+    } else {
+        (goal, goal, 0.0f32)
+    }
+    let voice = Voice {
+        alive: true, handle: handle, clip: spec.clip, bus: spec.bus, kind: spec.kind, priority: spec.priority
+        pos: 0.0, pitch: pitch_now, pitch_goal: pitch_now, pitch_step: 0.0
+        level: level, level_goal: level_goal, level_step: level_step
+        start_at: start, stop_at: NEVER, stop_fade: 0.0, stopped: false, release: spec.fade_out.max(0.0)
+        looping: loops, loop_start: loop_start, loop_end: loop_end, end_pos: end_pos, spatial: spec.spatial, space: spec.space
+        reverb: spec.reverb, filter_shape: artery.signal.Filter.None.at(m.rate), filter_mem: artery.signal.Memory {}
+    }
+    m.voices[index.to_u64()] = voice
+    m.lookup.insert(handle, index)
+    handle
+}
+
+fn Mixer.voice_index(m: Mixer, sound: u64) -> u64 fails { Bad } {
+    match m.lookup.lookup(sound) {
+        .Some(i) => i.to_u64()
+        .None => fail Bad { what: "no such voice" }
+    }
+}
+
+/// Adds a bank of takes. Each play of the bank picks one of its clips without repeating until
+/// all have been heard, and one bank's first pick after that is never the last of the old round.
+pub fn Mixer.add_bank(mut m: Mixer, clips: [u32]) -> u32 fails { Bad } {
+    if clips.is_empty() { fail Bad { what: "a bank needs at least one clip" } }
+    for c in clips { if c.to_u64() >= m.clips.len() { fail Bad { what: "a bank names a clip that is not there" } } }
+    let bag: Vec<u32> = Vec.with_capacity(clips.len())
+    let list: Vec<u32> = Vec.with_capacity(clips.len())
+    for c in clips { list.push(c) }
+    let id = m.banks.len().to_u32()
+    m.banks.push(Bank { clips: move list, bag: move bag, at: 0 })
+    id
+}
+
+/// Picks the next take of a bank and starts it with `spec`, whose clip is replaced by the one
+/// picked.
+pub fn Mixer.play_take(mut m: Mixer, bank: u32, mut spec: Spec) -> u64 fails { Bad } {
+    if bank.to_u64() >= m.banks.len() { fail Bad { what: "no such bank" } }
+    let bi = bank.to_u64()
+    if m.banks[bi].at >= m.banks[bi].bag.len() {
+        let n = m.banks[bi].clips.len()
+        m.banks[bi].bag.clear()
+        for i in 0..n { m.banks[bi].bag.push(m.banks[bi].clips[i]) }
+        let i = n
+        while i > 1 {
+            i -= 1
+            let j = Mixer.random(mut m) % (i + 1)
+            let a = m.banks[bi].bag[i]
+            m.banks[bi].bag[i] = m.banks[bi].bag[j]
+            m.banks[bi].bag[j] = a
+        }
+        let last = m.banks[bi].last
+        if n > 1 && m.banks[bi].bag[0] == last {
+            let t = m.banks[bi].bag[0]
+            m.banks[bi].bag[0] = m.banks[bi].bag[1]
+            m.banks[bi].bag[1] = t
+        }
+        m.banks[bi].at = 0
+    }
+    spec.clip = m.banks[bi].bag[m.banks[bi].at]
+    m.banks[bi].last = spec.clip
+    m.banks[bi].at += 1
+    Mixer.play(mut m, spec)?
+}
+
+fn Mixer.drop_voice(mut m: Mixer, i: u64, at: u64, tell: bool) {
+    let v = m.voices[i]
+    if !v.alive && v.handle == 0 { return }
+    if v.slot != NONE32 {
+        m.slots[v.slot.to_u64()].owner = 0
+        v.slot = NONE32
+    }
+    if v.handle != 0 {
+        let _gone = m.lookup.remove(v.handle)
+        if tell { Mixer.emit(mut m, v.handle, .Ended, at) }
+    }
+    v.alive = false
+    v.loudness = 0.0
+    v.score = 0.0
+    m.voices[i] = v
+}
+
+fn Mixer.emit(mut m: Mixer, sound: u64, kind: EventKinds, at: u64) {
+    if m.event_count < m.events.len() {
+        m.events[m.event_count] = Event { sound: sound, kind: kind, at: at }
+        m.event_count += 1
+    }
+}
+
+/// Stops a voice, fading it over `fade` seconds.
+pub fn Mixer.stop(mut m: Mixer, sound: u64, fade: f32) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    let v = m.voices[i]
+    if fade <= 0.0 {
+        Mixer.drop_voice(mut m, i, m.now, true)
+        return
+    }
+    v.stopped = true
+    v.stop_at = NEVER
+    v.level_goal = 0.0
+    v.level_step = v.level.abs() / (fade * m.rate).max(1.0)
+    m.voices[i] = v
+}
+
+/// Begins fading a voice out at an exact output sample.
+pub fn Mixer.stop_at(mut m: Mixer, sound: u64, at: u64, fade: f32) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    let v = m.voices[i]
+    v.stop_at = std.num.max(at, m.now)
+    v.stop_fade = fade.max(0.0)
+    m.voices[i] = v
+}
+
+/// Changes a voice's gain, gliding over `seconds`.
+pub fn Mixer.set_gain(mut m: Mixer, sound: u64, gain: f32, seconds: f32) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    let v = m.voices[i]
+    if seconds <= 0.0 {
+        v.level = gain
+        v.level_goal = gain
+        v.level_step = 0.0
+    } else if !v.stopped {
+        v.level_goal = gain
+        v.level_step = (gain - v.level).abs() / (seconds * m.rate).max(1.0)
+    }
+    m.voices[i] = v
+}
+
+/// Changes a voice's pitch ratio, gliding over `seconds`.
+pub fn Mixer.set_pitch(mut m: Mixer, sound: u64, pitch: f32, seconds: f32) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    let v = m.voices[i]
+    if pitch <= 0.0 { fail Bad { what: "pitch must be above zero" } }
+    if seconds <= 0.0 {
+        v.pitch = pitch
+        v.pitch_goal = pitch
+        v.pitch_step = 0.0
+    } else {
+        v.pitch_goal = pitch
+        v.pitch_step = (pitch - v.pitch).abs() / (seconds * m.rate).max(1.0)
+    }
+    m.voices[i] = v
+}
+
+/// Moves a voice in space. Its `space` also holds its distance, cone, obstruction and Doppler.
+pub fn Mixer.set_space(mut m: Mixer, sound: u64, space: Space) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    if space.listener.to_u64() >= m.listeners.len() { fail Bad { what: "no such listener" } }
+    let v = m.voices[i]
+    v.space = space
+    m.voices[i] = v
+}
+
+/// Changes just where a voice is and how fast it moves.
+pub fn Mixer.set_position(mut m: Mixer, sound: u64, position: math.Vec3, velocity: math.Vec3) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    let v = m.voices[i]
+    v.space.position = position
+    v.space.velocity = velocity
+    m.voices[i] = v
+}
+
+/// Changes how much of a voice reaches the room.
+pub fn Mixer.set_reverb(mut m: Mixer, sound: u64, send: f32) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    let v = m.voices[i]
+    v.reverb = send.max(0.0).min(1.0)
+    m.voices[i] = v
+}
+
+/// Changes how important a voice is when too many want to play.
+pub fn Mixer.set_priority(mut m: Mixer, sound: u64, priority: f32) fails { Bad } {
+    let i = Mixer.voice_index(m, sound)?
+    let v = m.voices[i]
+    v.priority = priority
+    m.voices[i] = v
+}
+
+/// How loud a voice would be now, from 0 to more if boosted.
+pub fn Mixer.loudness(m: Mixer, sound: u64) -> f32 {
+    match m.lookup.lookup(sound) {
+        .Some(i) => m.voices[i.to_u64()].loudness,
+        .None => 0.0,
+    }
+}
+
+/// The last block's peak on a bus.
+pub fn Mixer.level(m: Mixer, bus: u32) -> f32 {
+    if bus.to_u64() < m.bus_meter.len() { m.bus_meter[bus.to_u64()] } else { 0.0 }
+}
+
+/// The frame of its clip a voice has reached.
+pub fn Mixer.source_frame(m: Mixer, sound: u64) -> u64 {
+    match m.lookup.lookup(sound) {
+        .None => 0,
+        .Some(i) => {
+            let v = m.voices[i.to_u64()]
+            if v.clip.to_u64() >= m.clips.len() { return 0 }
+            let c = m.clips[v.clip.to_u64()]
+            let (inside, frame) = c.frame_at(v.pos, v.looping, v.loop_start, v.loop_end, v.end_pos)
+            if inside { frame } else { c.frames }
+        }
+    }
+}
+
+/// Whether a voice is still going.
+pub fn Mixer.playing(m: Mixer, sound: u64) -> bool {
+    match m.lookup.lookup(sound) {
+        .Some(i) => m.voices[i.to_u64()].alive,
+        .None => false,
+    }
+}
+
+/// The events since they were last cleared.
+pub fn Mixer.events(m: Mixer) -> [Event] {
+    let all: [Event] = m.events
+    all[0..m.event_count]
+}
+
+/// Forgets the events read so far.
+pub fn Mixer.clear_events(mut m: Mixer) { m.event_count = 0 }
+
+/// Adds a bus under `parent`, with its gain, and returns its number.
+pub fn Mixer.add_bus(mut m: Mixer, parent: u32, gain: f32) -> u32 fails { Bad } {
+    if parent.to_u64() >= m.buses.len() { fail Bad { what: "no such parent bus" } }
+    let id = m.buses.len().to_u32()
+    m.buses.push(Bus.new(m.rate, parent, gain))
+    let len = m.buses.len() * BLOCK
+    let l: Vec<f32> = Vec.filled(len, 0.0)
+    let r: Vec<f32> = Vec.filled(len, 0.0)
+    for i in 0..m.bus_l.len() { l[i] = m.bus_l[i]; r[i] = m.bus_r[i] }
+    m.bus_l = move l
+    m.bus_r = move r
+    m.bus_peak = Vec.filled(m.buses.len(), 0.0)
+    m.bus_meter = Vec.filled(m.buses.len(), 0.0)
+    id
+}
+
+/// Changes a bus's gain, gliding over `seconds`.
+pub fn Mixer.set_bus_gain(mut m: Mixer, bus: u32, gain: f32, seconds: f32) fails { Bad } {
+    if bus.to_u64() >= m.buses.len() { fail Bad { what: "no such bus" } }
+    let i = bus.to_u64()
+    m.buses[i].gain_goal = gain
+    m.buses[i].gain_step = if seconds <= 0.0 { 0.0 } else { (gain - m.buses[i].gain).abs() / (seconds * m.rate).max(1.0) }
+}
+
+/// Sets a bus's low and high pass corners in hertz; zero leaves that end open.
+pub fn Mixer.set_bus_filter(mut m: Mixer, bus: u32, low: f32, high: f32, seconds: f32) fails { Bad } {
+    if bus.to_u64() >= m.buses.len() { fail Bad { what: "no such bus" } }
+    let i = bus.to_u64()
+    m.buses[i].low_goal = low.max(0.0)
+    m.buses[i].high_goal = high.max(0.0)
+    m.buses[i].tune_time = seconds.max(0.0)
+}
+
+/// Sets the three bands of a bus equaliser, low shelf, middle peak and high shelf, in decibels.
+pub fn Mixer.set_bus_eq(mut m: Mixer, bus: u32, low_db: f32, mid_db: f32, high_db: f32, seconds: f32) fails { Bad } {
+    if bus.to_u64() >= m.buses.len() { fail Bad { what: "no such bus" } }
+    let i = bus.to_u64()
+    m.buses[i].eq_goal = [low_db, mid_db, high_db]
+    m.buses[i].tune_time = seconds.max(0.0)
+}
+
+/// Sets a bus's compressor.
+pub fn Mixer.set_bus_compressor(mut m: Mixer, bus: u32, comp: Compressor) fails { Bad } {
+    if bus.to_u64() >= m.buses.len() { fail Bad { what: "no such bus" } }
+    m.buses[bus.to_u64()].comp = comp
+}
+
+/// Lets one bus push another down.
+pub fn Mixer.duck(mut m: Mixer, target: u32, duck: Duck, seconds: f32) fails { Bad } {
+    if target.to_u64() >= m.buses.len() { fail Bad { what: "no such bus" } }
+    if duck.source != NONE32 && duck.source.to_u64() >= m.buses.len() { fail Bad { what: "no such sidechain bus" } }
+    let i = target.to_u64()
+    m.buses[i].duck = duck
+    m.buses[i].duck_goal = duck.amount_db.max(0.0)
+    m.buses[i].tune_time = seconds.max(0.0)
+}
+
+/// Keeps the present settings of every bus as a snapshot.
+pub fn Mixer.capture_snapshot(mut m: Mixer, id: u32) {
+    let list: Vec<BusSettings> = Vec.with_capacity(m.buses.len())
+    for i in 0..m.buses.len() {
+        let b = m.buses[i]
+        list.push(BusSettings { gain: b.gain_goal, low: b.low_goal, high: b.high_goal, eq: b.eq_goal, duck_db: b.duck_goal })
+    }
+    while m.snapshots.len() <= id.to_u64() { m.snapshots.push(Snapshot { buses: [] }) }
+    m.snapshots[id.to_u64()] = Snapshot { buses: move list }
+}
+
+/// Moves every bus toward a snapshot over `seconds`.
+pub fn Mixer.ease_to_snapshot(mut m: Mixer, id: u32, seconds: f32) fails { Bad } {
+    if id.to_u64() >= m.snapshots.len() { fail Bad { what: "no such snapshot" } }
+    let snap = m.snapshots[id.to_u64()]
+    if snap.buses.len() != m.buses.len() { fail Bad { what: "the snapshot belongs to another set of buses" } }
+    for i in 0..m.buses.len() {
+        let s = snap.buses[i]
+        let b = m.buses[i]
+        b.gain_goal = s.gain
+        b.gain_step = if seconds <= 0.0 { 0.0 } else { (s.gain - b.gain).abs() / (seconds * m.rate).max(1.0) }
+        b.low_goal = s.low
+        b.high_goal = s.high
+        b.eq_goal = s.eq
+        b.duck_goal = s.duck_db
+        b.tune_time = seconds.max(0.0)
+        m.buses[i] = b
+    }
+}
+
+/// Adds a reverb zone, which blends by where the first listener stands.
+pub fn Mixer.add_zone(mut m: Mixer, zone: Zone) -> u32 {
+    let id = m.zones.len().to_u32()
+    m.zones.push(zone)
+    id
+}
+
+/// Removes all reverb zones.
+pub fn Mixer.clear_zones(mut m: Mixer) {
+    m.zones.clear()
+    m.reverb.targets(Room { early: 0.0, late: 0.0 }, 1.0)
+}
+
+/// Sets up to six echoes from surfaces. Zero gains leave a tap unheard.
+pub fn Mixer.set_echo(mut m: Mixer, taps: [EchoTap; 6], feedback: f32) fails { Bad } {
+    if feedback < 0.0 || feedback > 0.9 { fail Bad { what: "echo feedback must lie from 0 to 0.9" } }
+    m.echo = Echo.new(m.rate)
+    m.echo_taps = taps
+    m.echo_feedback = feedback
+    let on = false
+    for t in taps { if t.left != 0.0 || t.right != 0.0 { on = true } }
+    m.echo_on = on
+}
+
+/// Turns echoes off and lets what is left ring out.
+pub fn Mixer.clear_echo(mut m: Mixer) {
+    for i in 0..6u64 { m.echo_taps[i].left = 0.0; m.echo_taps[i].right = 0.0 }
+    m.echo_feedback = 0.0
+    m.echo_on = false
+}
+
+/// Sets the limiter's ceiling, which no sample goes over.
+pub fn Mixer.set_limiter(mut m: Mixer, ceiling: f32) fails { Bad } {
+    if ceiling <= 0.0 || ceiling > 1.0 { fail Bad { what: "the limiter ceiling must lie from 0 to 1" } }
+    m.limiter.ceiling = ceiling
+}
+
+/// Sets how many voices play at once. The rest stay virtual and keep their place in time.
+pub fn Mixer.set_max_playing(mut m: Mixer, n: u32) fails { Bad } {
+    if n == 0 { fail Bad { what: "at least one voice must play" } }
+    m.max_playing = n
+    let slots: Vec<Slot> = []
+    for _ in 0..n { slots.push(Slot.make(m.hrtf_len)) }
+    for v in mut m.voices { v.slot = NONE32 }
+    m.slots = move slots
+    if m.chosen.cap() < n.to_u64() { m.chosen = Vec.with_capacity(n.to_u64()) }
+}
+
+/// Limits how many voices of a kind may play, or leaves it open with 0.
+pub fn Mixer.set_kind_limit(mut m: Mixer, kind: u32, max: u32) fails { Bad } {
+    if kind.to_u64() >= KINDS { fail Bad { what: "no such kind of voice" } }
+    m.kind_limits[kind.to_u64()] = max
+}
+
+/// Fills `samples` with the next stereo frames, left and right in turn. It allocates nothing.
+pub fn Mixer.fill(mut m: Mixer, mut samples: [f32]) {
+    let frames = samples.len() / 2
+    let out_l = [0.0f32; 64]
+    let out_r = [0.0f32; 64]
+    let done: u64 = 0
+    while done < frames {
+        let n = std.num.min(frames - done, BLOCK)
+        Mixer.block(mut m, n, mut out_l[0..n], mut out_r[0..n])
+        for k in 0..n {
+            samples[(done + k) * 2] = out_l[k]
+            samples[(done + k) * 2 + 1] = out_r[k]
+        }
+        done += n
+    }
+}
+
+fn Mixer.block(mut m: Mixer, n: u64, mut out_l: [f32], mut out_r: [f32]) {
+    let now = m.now
+    // Clear the bus buffers and the reverb's input.
+    for b in 0..m.buses.len() {
+        let start = b * BLOCK
+        for k in 0..n {
+            m.bus_l[start + k] = 0.0
+            m.bus_r[start + k] = 0.0
+        }
+        m.bus_peak[b] = 0.0
+        m.bus_meter[b] = 0.0
+    }
+    let rev_l = [0.0f32; 64]
+    let rev_r = [0.0f32; 64]
+    // Choose which voices play and leave the rest virtual but moving.
+    m.work.clear()
+    for i in 0..m.voices.len() {
+        if !m.voices[i].alive { continue }
+        let v = m.voices[i]
+        v.selected = false
+        if v.alive && v.start_at < now + n {
+            let (quick, dop): (f32, f32) = if v.spatial && v.space.listener.to_u64() < m.listeners.len() {
+                spatial_quick(m.listeners[v.space.listener.to_u64()], v.space)
+            } else { (1.0, 1.0) }
+            v.quick_level = quick
+            v.quick_doppler = dop
+            let loud = v.level.abs().max(v.level_goal.abs())
+            v.score = loud * v.priority.max(0.0) * quick
+            if v.score > 1e-9 {
+                let key = v.score.min(1.0e20).to_bits().to_u64()
+                m.work.push((0xFFFFFFFFu64 - key, i.to_u32()))
+            }
+        } else if v.alive {
+            v.score = 0.0
+        }
+        m.voices[i] = v
+    }
+    let work = m.work.view_of_mut()
+    sort_work(mut work)
+    m.chosen.clear()
+    let counts = [0u32; 16]
+    let w = 0u64
+    while w < m.work.len() && m.chosen.len() < m.max_playing.to_u64() {
+        let i = m.work[w].1.to_u64()
+        let v = m.voices[i]
+        let kind = v.kind.to_u64()
+        let limit = m.kind_limits[kind]
+        if limit == 0 || counts[kind] < limit {
+            counts[kind] += 1
+            m.voices[i].selected = true
+            m.chosen.push(m.work[w].1)
+        }
+        w += 1
+    }
+    // Slots follow the voices that play, keeping their delay lines between blocks.
+    for i in 0..m.voices.len() {
+        if !m.voices[i].alive { continue }
+        let v = m.voices[i]
+        if !v.alive || !v.selected {
+            if v.slot != NONE32 {
+                m.slots[v.slot.to_u64()].owner = 0
+                m.voices[i].slot = NONE32
+            }
+        }
+    }
+    for c in 0..m.chosen.len() {
+        let i = m.chosen[c].to_u64()
+        let v = m.voices[i]
+        if v.slot == NONE32 {
+            let free: u32 = NONE32
+            for s in 0..m.slots.len() {
+                if m.slots[s].owner == 0 { free = s.to_u32(); break }
+            }
+            if free == NONE32 { free = (c % m.slots.len()).to_u32() }
+            m.slots[free.to_u64()].owner = v.handle
+            m.slots[free.to_u64()].clear()
+            v.slot = free
+            m.voices[i] = v
+        }
+    }
+    for c in 0..m.chosen.len() {
+        let i = m.chosen[c].to_u64()
+        Mixer.render_voice(mut m, i, now, n, mut rev_l[0..n], mut rev_r[0..n])
+    }
+    for i in 0..m.voices.len() {
+        if m.voices[i].alive && !m.voices[i].selected { Mixer.advance_virtual(mut m, i, now, n) }
+    }
+    // Blend the room where the first listener stands.
+    if !m.zones.is_empty() {
+        let at = m.listeners[0].position
+        let wsum: f32 = 0.0
+        let room = Room { size: 0.0, decay: 0.0, damp: 0.0, early: 0.0, late: 0.0, pre_delay: 0.0 }
+        let gain: f32 = 0.0
+        for z in m.zones {
+            let w = Zone.weight(z, at)
+            if w <= 0.0 { continue }
+            wsum += w
+            room.size += z.room.size * w
+            room.decay += z.room.decay * w
+            room.damp += z.room.damp * w
+            room.early += z.room.early * w
+            room.late += z.room.late * w
+            room.pre_delay += z.room.pre_delay * w
+            gain += z.gain * w
+        }
+        if wsum > 0.0 {
+            room.size /= wsum
+            room.decay /= wsum
+            room.damp /= wsum
+            room.early /= wsum
+            room.late /= wsum
+            room.pre_delay /= wsum
+            gain /= wsum
+        }
+        m.reverb.targets(room, gain)
+    }
+    let wet_l = [0.0f32; 64]
+    let wet_r = [0.0f32; 64]
+    let heard: [f32] = rev_l
+    let heard_r: [f32] = rev_r
+    if m.reverb.process(heard[0..n], heard_r[0..n], mut wet_l[0..n], mut wet_r[0..n]) {
+        for k in 0..n {
+            m.bus_l[k] += wet_l[k]
+            m.bus_r[k] += wet_r[k]
+        }
+    }
+    // Measure the raw input of each bus for ducking.
+    for b in 0..m.buses.len() {
+        let start = b * BLOCK
+        let peak: f32 = 0.0
+        for k in 0..n {
+            peak = peak.max(m.bus_l[start + k].abs().max(m.bus_r[start + k].abs()))
+        }
+        m.bus_peak[b] = peak
+    }
+    // Buses run from their leaves up to the master.
+    let b = m.buses.len()
+    while b > 1 {
+        b -= 1
+        Mixer.process_bus(mut m, b, n)
+    }
+    let master_l = [0.0f32; 64]
+    let master_r = [0.0f32; 64]
+    for k in 0..n {
+        master_l[k] = m.bus_l[k]
+        master_r[k] = m.bus_r[k]
+    }
+    let mb = m.buses[0]
+    mb.run(m.rate, 0.0, mut master_l[0..n], mut master_r[0..n])
+    m.buses[0] = mb
+    if m.echo_on {
+        let send_l = master_l[0..n]
+        let send_r = master_r[0..n]
+        let echo_l = [0.0f32; 64]
+        let echo_r = [0.0f32; 64]
+        let silent = true
+        for k in 0..n {
+            if send_l[k] != 0.0 || send_r[k] != 0.0 { silent = false }
+        }
+        if m.echo.process(m.echo_taps, m.echo_feedback, silent, send_l, send_r, mut echo_l[0..n], mut echo_r[0..n]) {
+            for k in 0..n {
+                master_l[k] += echo_l[k]
+                master_r[k] += echo_r[k]
+            }
+        }
+    }
+    m.limiter.run(m.rate, mut master_l[0..n], mut master_r[0..n])
+    let peak: f32 = 0.0
+    for k in 0..n {
+        out_l[k] = master_l[k]
+        out_r[k] = master_r[k]
+        peak = peak.max(master_l[k].abs().max(master_r[k].abs()))
+    }
+    m.meter = peak
+    if !m.bus_meter.is_empty() { m.bus_meter[0] = peak }
+    m.now = now + n
+}
+
+fn Mixer.process_bus(mut m: Mixer, b: u64, n: u64) {
+    let bus = m.buses[b]
+    let l = [0.0f32; 64]
+    let r = [0.0f32; 64]
+    let start = b * BLOCK
+    for k in 0..n {
+        l[k] = m.bus_l[start + k]
+        r[k] = m.bus_r[start + k]
+    }
+    let side = if bus.duck.source != NONE32 && bus.duck.source.to_u64() < m.bus_peak.len() {
+        m.bus_peak[bus.duck.source.to_u64()]
+    } else { 0.0 }
+    let running = bus
+    running.run(m.rate, side, mut l[0..n], mut r[0..n])
+    m.buses[b] = running
+    let peak: f32 = 0.0
+    for k in 0..n {
+        peak = peak.max(l[k].abs().max(r[k].abs()))
+        let parent = bus.parent.to_u64() * BLOCK + k
+        m.bus_l[parent] += l[k]
+        m.bus_r[parent] += r[k]
+    }
+    m.bus_meter[b] = peak
+}
+
+/// How many output frames until a voice next reaches `frame` of its clip, if it ever will again.
+pub fn Mixer.frames_until(m: Mixer, sound: u64, frame: u64) -> Option<u64> {
+    let i = match m.lookup.lookup(sound) { .Some(i) => i.to_u64(), .None => return .None }
+    let v = m.voices[i]
+    let wait = if v.start_at > m.now { v.start_at - m.now } else { 0 }
+    if v.clip.to_u64() >= m.clips.len() { return .None }
+    let clip = m.clips[v.clip.to_u64()]
+    let step = (clip.rate.to_f32() / m.rate * v.pitch * v.quick_doppler).max(0.0001)
+    let f = frame.to_f64()
+    let when = 1e30
+    let in_loop = v.looping && frame >= v.loop_start && frame < v.loop_end
+    if f >= v.pos && f < v.end_pos && (!v.looping || f < v.loop_end.to_f64()) {
+        when = f
+    }
+    if in_loop {
+        let l = v.loop_start.to_f64()
+        let e = v.loop_end.to_f64()
+        let range = (e - l).max(1.0)
+        let t = e + (f - l)
+        while t < v.pos && t < 1e25 { t += range }
+        if t < when { when = t }
+    }
+    if when >= 1e30 || when >= v.end_pos { return .None }
+    let diff = when - v.pos
+    if diff <= 0.0 { return .Some(wait) }
+    .Some(wait + (diff / step.to_f64()).ceil().to_u64())
+}
+
+fn work_less(a: (u64, u32), b: (u64, u32)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+fn sift_down(mut a: [(u64, u32)], root: u64, end: u64) {
+    let r = root
+    loop {
+        let child = r * 2 + 1
+        if child >= end { break }
+        let swap = r
+        if work_less(a[swap], a[child]) { swap = child }
+        if child + 1 < end && work_less(a[swap], a[child + 1]) { swap = child + 1 }
+        if swap == r { break }
+        let t = a[r]
+        a[r] = a[swap]
+        a[swap] = t
+        r = swap
+    }
+}
+
+fn sort_work(mut a: [(u64, u32)]) {
+    let n = a.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down(mut a, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let t = a[0]
+        a[0] = a[end]
+        a[end] = t
+        sift_down(mut a, 0, end)
+    }
+}

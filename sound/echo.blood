@@ -1,0 +1,121 @@
+/// Echoes of a place: delayed, darkened copies of the sound, one from each surface that returns it.
+///
+/// Taps glide when their surface moves a little, which bends their pitch the way a moving listener
+/// hears it, and fade out and back in when they jump to another surface, so a changed room never
+/// clicks.
+namespace artery.sound
+
+/// Reflections an echo plays.
+pub const ECHO_TAPS: u64 = 6
+/// The longest echo, in seconds, from a surface about 200 m away.
+const LONGEST: f32 = 1.2
+/// A tap whose surface moves further than this, in seconds, jumps instead of gliding.
+const GLIDE_LIMIT: f32 = 0.02
+/// How fast a tap's delay may change while gliding, as a fraction of real time.
+const GLIDE_RATE: f32 = 0.02
+/// Seconds a tap takes to fade fully in or out, or its gains to change by one.
+const FADE: f32 = 0.04
+
+/// One reflection: its delay, its loudness in each ear, and how much its surface and the air
+/// darkened it.
+@derive(Copy, Eq)
+pub struct EchoTap { pub seconds: f32, pub left: f32, pub right: f32, pub cutoff_hz: f32 }
+
+@derive(Copy)
+struct Playing {
+    delay: f32
+    left: f32
+    right: f32
+    level: f32
+    jumping: bool
+    dark: f32
+}
+
+@derive(Copy)
+struct Goal { delay: f32, left: f32, right: f32, follow: f32 }
+
+pub struct Echo {
+    priv rate: f32
+    priv ring: Vec<f32>
+    priv write: u64
+    priv taps: [Playing; 6]
+    priv quiet: u64
+}
+
+pub fn Echo.new(rate: f32) -> Echo requires rate >= 1.0 {
+    let length: u64 = 4
+    while length < (LONGEST * rate).to_u64() + 2 { length = length * 2 }
+    let still = Playing { delay: 1.0, left: 0.0, right: 0.0, level: 1.0, jumping: false, dark: 0.0 }
+    Echo { rate: rate, ring: Vec.filled(length, 0.0), write: 0, taps: [still; 6], quiet: length * 4 }
+}
+
+fn Echo.goal(e: Echo, tap: EchoTap) -> Goal {
+    Goal {
+        delay: (tap.seconds.max(0.0).min(LONGEST) * e.rate).max(1.0),
+        left: tap.left,
+        right: tap.right,
+        follow: 1.0 - (-std.f32.TAU * tap.cutoff_hz.max(20.0).min(20000.0) / e.rate).exp(),
+    }
+}
+
+/// Plays one block. `silent` says the input holds no sound. Returns whether any echo still
+/// sounds; when none does, the outputs are left as they were.
+pub fn Echo.process(mut e: Echo, taps: [EchoTap], feedback: f32, silent: bool, in_left: [f32], in_right: [f32],
+    mut left: [f32], mut right: [f32]) -> bool
+    requires taps.len() == ECHO_TAPS && in_left.len() == in_right.len()
+    requires left.len() == in_left.len() && right.len() == in_left.len()
+{
+    let goals: [Goal; 6] = [Goal { delay: 1.0, left: 0.0, right: 0.0, follow: 0.0 }; 6]
+    for i in 0..ECHO_TAPS { goals[i] = e.goal(taps[i]) }
+    let over = e.ring.len() * 4
+    if silent {
+        e.quiet = std.num.min(e.quiet + in_left.len(), over)
+        if e.quiet == over { return false }
+    } else {
+        if e.quiet == over {
+            for i in 0..ECHO_TAPS {
+                e.taps[i] = Playing { delay: goals[i].delay, left: goals[i].left, right: goals[i].right,
+                    level: 1.0, jumping: false, dark: 0.0 }
+            }
+            for v in mut e.ring { v = 0.0 }
+        }
+        e.quiet = 0
+    }
+    let fade: f32 = 1.0 / (FADE * e.rate)
+    let limit: f32 = GLIDE_LIMIT * e.rate
+    let again: f32 = feedback.max(0.0).min(0.6) * 0.5
+    let mask = e.ring.len() - 1
+    for n in 0..in_left.len() {
+        let (l, r) = (0.0f32, 0.0f32)
+        for i in 0..ECHO_TAPS {
+            let goal = goals[i]
+            let t = e.taps[i]
+            if (goal.delay - t.delay).abs() > limit { t.jumping = true }
+            if t.jumping {
+                t.level = (t.level - fade).max(0.0)
+                if t.level == 0.0 {
+                    t.delay = goal.delay
+                    t.jumping = false
+                }
+            } else {
+                t.delay = toward(t.delay, goal.delay, GLIDE_RATE)
+                t.level = (t.level + fade).min(1.0)
+            }
+            t.left = toward(t.left, goal.left, fade)
+            t.right = toward(t.right, goal.right, fade)
+            let whole = t.delay.to_i32().to_u64()
+            let part: f32 = t.delay - whole.to_f32()
+            let at = e.write + e.ring.len() - whole
+            let heard: f32 = e.ring[at & mask] * (1.0 - part) + e.ring[(at - 1) & mask] * part
+            t.dark += (heard - t.dark) * goal.follow
+            l += t.dark * t.level * t.left
+            r += t.dark * t.level * t.right
+            e.taps[i] = t
+        }
+        e.ring[e.write] = (in_left[n] + in_right[n]) * 0.5 + (l + r) * again
+        e.write = (e.write + 1) & mask
+        left[n] = l
+        right[n] = r
+    }
+    true
+}

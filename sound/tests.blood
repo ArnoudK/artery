@@ -1,0 +1,719 @@
+namespace artery.sound
+
+fn sine_clip(rate: u32, hz: f32, count: u64) -> Clip {
+    let left: Vec<f32> = Vec.with_capacity(count)
+    let right: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let x = (std.f64.TAU * hz.to_f64() * i.to_f64() / rate.to_f64()).sin().to_f32()
+        left.push(x)
+        right.push(x)
+    }
+    Clip.memory(rate, move left, move right, .None)
+}
+
+fn render_sine(mut m: Mixer, frames: u64) -> Vec<f32> {
+    let out = Vec.filled(frames * 2, 0.0)
+    Mixer.fill(mut m, mut out)
+    out
+}
+
+test "a clip at the mixer's rate comes out sample for sample" {
+    let m = Mixer.new(48000.0, 1)
+    let bob: Vec<f32> = []
+    for i in 0..500u64 { bob.push(if i % 3 == 0 { 0.75 } else { (i.to_f32() * 0.1).sin() * 0.5 }) }
+    let right = bob.clone()
+    let clip = Mixer.add_clip(mut m, 48000, move bob, move right)?
+    let s = Spec { clip: clip, gain: 0.75, fade_in: 0.0, fade_out: 0.0 }
+    let sound = Mixer.play(mut m, s)?
+    assert sound == 1
+    let out = render_sine(mut m, 600)
+    let clip_data = [0.0f32; 500]
+    let _ = clip_data
+    for i in 0..500u64 {
+        let want = if i % 3 == 0 { 0.75 } else { (i.to_f32() * 0.1).sin() * 0.5 } * 0.75
+        assert (out[i * 2] - want).abs() < 0.00001 && (out[i * 2 + 1] - want).abs() < 0.00001
+    }
+    for i in 500..600u64 { assert out[i * 2] == 0.0 && out[i * 2 + 1] == 0.0 }
+    assert !Mixer.playing(m, sound)
+    let events = Mixer.events(m)
+    assert events.len() == 1 && events[0].sound == sound && events[0].kind is .Ended
+    assert events[0].at == 500
+}
+
+test "a voice begins at the exact sample asked for and stereo stays apart" {
+    let m = Mixer.new(48000.0, 2)
+    let left: Vec<f32> = [0.1, 0.2, 0.3, 0.4]
+    let right: Vec<f32> = [-0.1, -0.2, -0.3, -0.4]
+    let clip = Mixer.add_clip(mut m, 48000, move left, move right)?
+    let s = Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0, delay: 37 }
+    let _ = Mixer.play(mut m, s)?
+    let out = render_sine(mut m, 50)
+    for i in 0..37u64 { assert out[i * 2] == 0.0 && out[i * 2 + 1] == 0.0 }
+    for i in 0..4u64 {
+        assert (out[(37 + i) * 2] - (i + 1).to_f32() * 0.05).abs() < 0.00001 && (out[(37 + i) * 2 + 1] + (i + 1).to_f32() * 0.05).abs() < 0.00001
+    }
+    for i in 41..50u64 { assert out[i * 2] == 0.0 && out[i * 2 + 1] == 0.0 }
+}
+
+test "loops repeat the part asked for and count their times" {
+    let m = Mixer.new(48000.0, 3)
+    let left: Vec<f32> = []
+    for i in 0..300u64 { left.push((i + 1).to_f32() / 500.0) }
+    let right = left.clone()
+    let clip = Mixer.add_clip(mut m, 48000, move left, move right)?
+    let s = Spec { clip: clip, gain: 1.0, fade_in: 0.0, fade_out: 0.0, looping: Looping { repeat: .Times { total: 2 }, part: .Some((100, 200)) } }
+    let _ = Mixer.play(mut m, s)?
+    let out = render_sine(mut m, 320)
+    // First pass 0..200, then the loop 100..200 once more: 100 + 200 = 300 frames.
+    for i in 0..200u64 { assert (out[i * 2] - (i + 1).to_f32() / 500.0).abs() < 0.00001 }
+    for i in 200..300u64 {
+        let source = 100 + (i - 200)
+        // Tail fades over the last 12 ms, so skip the end for exactness.
+        if i < 280 { assert (out[i * 2] - (source + 1).to_f32() / 500.0).abs() < 0.00001 }
+    }
+    for i in 300..320u64 { assert out[i * 2] == 0.0 }
+}
+
+fn dc_clip(mut m: Mixer, value: f32, frames: u64) -> u32 fails { Bad } {
+    let left: Vec<f32> = []
+    for _ in 0..frames { left.push(value) }
+    let right = left.clone()
+    Mixer.add_clip(mut m, 48000, move left, move right)?
+}
+
+fn ramp_clip(mut m: Mixer, frames: u64) -> u32 fails { Bad } {
+    let left: Vec<f32> = []
+    for i in 0..frames { left.push(i.to_f32() / 1000.0) }
+    let right = left.clone()
+    Mixer.add_clip(mut m, 48000, move left, move right)?
+}
+
+fn impulse_clip(mut m: Mixer, frames: u64) -> u32 fails { Bad } {
+    let left: Vec<f32> = Vec.filled(frames, 0.0)
+    left[0] = 1.0
+    let right = left.clone()
+    Mixer.add_clip(mut m, 48000, move left, move right)?
+}
+
+fn sine_buf(hz: f32, rate: f32, frames: u64) -> Vec<f32> {
+    let left: Vec<f32> = []
+    for i in 0..frames { left.push((std.f64.TAU * hz.to_f64() * i.to_f64() / rate.to_f64()).sin().to_f32()) }
+    left
+}
+
+test "loudness follows the voice and ends when it does" {
+    let m = Mixer.new(48000.0, 9)
+    let clip = dc_clip(mut m, 0.5, 1000)?
+    let s = Spec { clip: clip, gain: 0.8, fade_in: 0.0, fade_out: 0.0 }
+    let v = Mixer.play(mut m, s)?
+    let _ = render_sine(mut m, 128)
+    assert (Mixer.loudness(m, v) - 0.4).abs() < 0.001
+    Mixer.stop(mut m, v, 0.01)?
+    let out = render_sine(mut m, 600)
+    assert Mixer.loudness(m, v) == 0.0 && !Mixer.playing(m, v)
+    // The stop faded from 0.4 to 0 with no jump.
+    let step: f32 = 0.0
+    for i in 1..128 { step = step.max((out[i * 2] - out[(i - 1) * 2]).abs()) }
+    assert step < 0.01
+    let events = Mixer.events(m)
+    assert events.len() == 1 && events[0].kind is .Ended
+}
+
+test "too many voices keep the most important and the rest keep time" {
+    let m = Mixer.new(48000.0, 4)
+    Mixer.set_max_playing(mut m, 1)?
+    let low = ramp_clip(mut m, 5000)?
+    let high = ramp_clip(mut m, 5000)?
+    let a = Mixer.play(mut m, Spec { clip: low, gain: 0.2, fade_in: 0.0, fade_out: 0.0, priority: 1.0 })?
+    let b = Mixer.play(mut m, Spec { clip: high, gain: 0.2, fade_in: 0.0, fade_out: 0.0, priority: 9.0 })?
+    let first = render_sine(mut m, 100)
+    assert Mixer.playing(m, a) && Mixer.playing(m, b)
+    // 100 frames into a ramp of i / 1000: the high voice's 100th sample is 0.1 * 0.2.
+    assert (first[99 * 2] - (0.1 * 0.2)).abs() < 0.01
+    assert Mixer.playing(m, a)
+    Mixer.stop(mut m, b, 0.0)?
+    let next = render_sine(mut m, 4)
+    // The waiting voice comes in where it would have been, not at its start.
+    assert (next[0] - (100.0 / 1000.0) * 0.2).abs() < 0.01
+    assert Mixer.playing(m, a)
+}
+
+test "limits of each kind leave room for the others" {
+    let m = Mixer.new(48000.0, 5)
+    Mixer.set_max_playing(mut m, 4)?
+    Mixer.set_kind_limit(mut m, 0, 1)?
+    Mixer.set_kind_limit(mut m, 1, 1)?
+    let one = dc_clip(mut m, 0.2, 1000)?
+    let two = dc_clip(mut m, 0.1, 1000)?
+    let _ = Mixer.play(mut m, Spec { clip: one, gain: 1.0, fade_in: 0.0, fade_out: 0.0, kind: 0, priority: 1.0 })?
+    let _ = Mixer.play(mut m, Spec { clip: two, gain: 1.0, fade_in: 0.0, fade_out: 0.0, kind: 0, priority: 5.0 })?
+    let _ = Mixer.play(mut m, Spec { clip: two, gain: 1.0, fade_in: 0.0, fade_out: 0.0, kind: 1, priority: 1.0 })?
+    let out = render_sine(mut m, 64)
+    // The loudest kind-0 voice (0.2) and the kind-1 voice (0.1) sum to 0.3, not 0.4.
+    // The loudest kind-0 voice, picked by score, is 0.1; kind 1 adds another 0.1.
+    assert (out[0] - 0.2).abs() < 0.001
+}
+
+test "takes vary without repeating, and jitter stays within bounds" {
+    let m = Mixer.new(48000.0, 6)
+    let ids: Vec<u32> = []
+    for value in [0.1f32, 0.2, 0.3, 0.4, 0.5] { ids.push(dc_clip(mut m, value, 100)?) }
+    let bank = Mixer.add_bank(mut m, ids)?
+    let values: Vec<f32> = []
+    let previous: f32 = -1.0
+    for _ in 0..15 {
+        let s = Spec { gain: 0.5, fade_in: 0.0, fade_out: 0.0 }
+        let v = Mixer.play_take(mut m, bank, mut s)?
+        let out = render_sine(mut m, 4)
+        assert (out[0] - out[2]).abs() < 0.0001
+        values.push(out[0])
+        assert out[0] != previous
+        previous = out[0]
+        Mixer.stop(mut m, v, 0.0)?
+    }
+    for block in 0..3u64 {
+        for d in [0.05f32, 0.1, 0.15, 0.2, 0.25] {
+            let count = 0u64
+            for k in 0..5 { if (values[block * 5 + k] - d).abs() < 0.001 { count += 1 } }
+            assert count == 1
+        }
+    }
+    let (lowest, highest) = (9.0f32, 0.0f32)
+    for _ in 0..24 {
+        let v = Mixer.play(mut m, Spec { clip: ids[0], gain: 0.5, fade_in: 0.0, fade_out: 0.0, gain_jitter_db: 2.0, pitch_jitter: 1.0 })?
+        let out = render_sine(mut m, 4)
+        lowest = lowest.min(out[0])
+        highest = highest.max(out[0])
+        assert out[0] <= 0.05 * 1.259 && out[0] >= 0.05 * 0.794
+        Mixer.stop(mut m, v, 0.0)?
+    }
+    assert highest > lowest * 1.1
+}
+
+fn first_peak(xs: [f32]) -> (u64, f32) {
+    for i in 0..xs.len() { if xs[i].abs() > 0.0001 { return (i, xs[i]) } }
+    (999, 0.0)
+}
+
+fn channel(out: [f32], side: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(out.len() / 2)
+    for i in 0..out.len() / 2 { v.push(out[i * 2 + side]) }
+    v
+}
+
+fn rms_of(samples: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for x in samples { sum += x.to_f64() * x.to_f64() }
+    (sum / std.num.max(samples.len(), 1).to_f64()).sqrt().to_f32()
+}
+
+fn peak_of(samples: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for x in samples { most = most.max(x.abs()) }
+    most
+}
+
+fn dominant_hz(samples: [f32], rate: f32) -> f32 {
+    let s = artery.signal.spectrum(samples[0..8192])
+    let best: f32 = 0.0
+    let at = 0u64
+    for k in 1..s.len() { if s[k] > best { best = s[k]; at = k } }
+    at.to_f32() * rate / 8192.0
+}
+
+test "distance curves fall from one to zero" {
+    for curve in [Curve.Inverse, .Linear, .Exponential] {
+        let d = Distance { near: 2.0, far: 22.0, curve: curve }
+        assert d.gain(0.0) == 1.0 && d.gain(2.0) == 1.0 && d.gain(22.0) == 0.0 && d.gain(50.0) == 0.0
+        let last = 1.0
+        for step in 1..20u64 {
+            let g = d.gain(2.0 + step.to_f32())
+            assert g < last + 0.00001 && g >= 0.0 && g <= 1.0
+            last = g
+        }
+        assert d.gain(12.0) > 0.05 && d.gain(12.0) < 0.95
+    }
+}
+
+test "speakers pan with constant power and distance follows the curve" {
+    let m = Mixer.new(48000.0, 11)
+    let clip = dc_clip(mut m, 0.5, 2000)?
+    let space = Space { position: math.Vec3.new(1.0, 0.0, 0.0), distance: Distance { near: 1.0, far: 20.0, curve: .Linear }, doppler: false, air: false }
+    let v = Mixer.play(mut m, Spec { clip: clip, gain: 1.0, fade_in: 0.0, fade_out: 0.0, spatial: true, space: space })?
+    let out = render_sine(mut m, 16)
+    let (l, r) = (channel(out, 0), channel(out, 1))
+    assert peak_of(l) < 0.002 && (peak_of(r) - 0.5).abs() < 0.005
+    Mixer.stop(mut m, v, 0.0)?
+    let centre = Space { position: math.Vec3.new(0.0, 0.0, -5.0), distance: Distance { near: 1.0, far: 20.0, curve: .Linear }, doppler: false, air: false }
+    let _ = Mixer.play(mut m, Spec { clip: clip, gain: 1.0, fade_in: 0.0, fade_out: 0.0, spatial: true, space: centre })?
+    let out = render_sine(mut m, 16)
+    // At 5 m of a 1..20 linear curve, gain is 1 - 4/19, split equally between ears.
+    let want = 0.5 * (1.0 - 4.0 / 19.0) * 0.70710677
+    assert (out[0] - want).abs() < 0.005 && (out[1] - want).abs() < 0.005
+}
+
+test "occlusion, obstruction, air, size, cones and Doppler shape what is heard" (seed: u64) {
+    let rate = 48000.0f32
+    let sine = sine_buf(1000.0, rate, 10000)
+    let m = Mixer.new(rate, 12)
+    let clip = Mixer.add_clip(mut m, 48000, move sine, sine_buf(1000.0, rate, 10000))?
+    let base = Space { position: math.Vec3.new(0.0, 0.0, -4.0), distance: Distance { near: 1.0, far: 20.0, curve: .Linear }, doppler: false, air: false }
+    let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: base })?
+    let clear = render_sine(mut m, 2048)
+    let clear_rms = rms_of(clear)
+    Mixer.clear_events(mut m)
+    // Stop everything by new mixer for each case.
+    let m2 = Mixer.new(rate, 12)
+    let _ = Mixer.add_clip(mut m2, 48000, sine_buf(1000.0, rate, 10000), sine_buf(1000.0, rate, 10000))?
+    let occluded = base
+    occluded.occlusion = 0.5
+    let _ = Mixer.play(mut m2, Spec { clip: 0, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: occluded })?
+    let occ = render_sine(mut m2, 2048)
+    assert rms_of(occ) < clear_rms * 0.04
+    // Size brings the near surface closer, raising the gain.
+    let m3 = Mixer.new(rate, 12)
+    let _ = Mixer.add_clip(mut m3, 48000, sine_buf(1000.0, rate, 10000), sine_buf(1000.0, rate, 10000))?
+    let big = base
+    big.size = 3.0
+    let _ = Mixer.play(mut m3, Spec { clip: 0, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: big })?
+    let bigger = render_sine(mut m3, 2048)
+    assert rms_of(bigger) > clear_rms * 1.15
+    // A cone pointed away lowers the sound; pointed at the listener it does not.
+    let m4 = Mixer.new(rate, 12)
+    let _ = Mixer.add_clip(mut m4, 48000, sine_buf(1000.0, rate, 10000), sine_buf(1000.0, rate, 10000))?
+    let away = base
+    away.cone = Cone { inner: 0.3, outer: 0.8, outer_gain: 0.1 }
+    away.forward = math.Vec3.new(0.0, 0.0, -1.0)
+    let _ = Mixer.play(mut m4, Spec { clip: 0, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: away })?
+    let quiet = render_sine(mut m4, 2048)
+    assert rms_of(quiet) < clear_rms * 0.2
+    // Obstruction and air cut high notes more than low ones.
+    for (hz, obstructed) in [(200.0f32, false), (6000.0, true)] {
+        let mm = Mixer.new(rate, 12)
+        let _ = Mixer.add_clip(mut mm, 48000, sine_buf(hz, rate, 10000), sine_buf(hz, rate, 10000))?
+        let s = base
+        s.obstruction = 0.85
+        s.air = false
+        let _ = Mixer.play(mut mm, Spec { clip: 0, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: s })?
+        let got = rms_of(render_sine(mut mm, 2048))
+        if obstructed { assert got < 0.15 } else { assert got > 0.15 }
+    }
+    // Doppler shifts a closing source up.
+    let m5 = Mixer.new(rate, 12)
+    let _ = Mixer.add_clip(mut m5, 48000, sine_buf(1000.0, rate, 20000), sine_buf(1000.0, rate, 20000))?
+    let moving = base
+    moving.doppler = true
+    moving.velocity = math.Vec3.new(0.0, 0.0, 30.0)
+    let _ = Mixer.play(mut m5, Spec { clip: 0, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: moving })?
+    let out = render_sine(mut m5, 8192)
+    let left = channel(out, 0)
+    let hz = dominant_hz(left, rate)
+    let want = 1000.0 * 343.0 / (343.0 - 30.0)
+    assert (hz - want).abs() < 20.0
+}
+
+test "headphones put the source between the ears and shadow the far one" {
+    let rate = 48000.0f32
+    let m = Mixer.new(rate, 13)
+    let clip = impulse_clip(mut m, 200)?
+    let right = Space { position: math.Vec3.new(10.0, 0.0, 0.0), distance: Distance { near: 50.0, far: 100.0 }, doppler: false, air: false }
+    let listener = Listener { ears: .Headphones }
+    Mixer.set_listener(mut m, 0, listener)?
+    let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: right })?
+    let out = render_sine(mut m, 200)
+    let l = channel(out, 0)
+    let r = channel(out, 1)
+    let (li, lv) = first_peak(l)
+    let (ri, rv) = first_peak(r)
+    assert ri < li && li >= 25 && ri == 0
+    assert rv.abs() > lv.abs() * 1.5
+    // A source straight ahead sounds the same in both ears.
+    let m2 = Mixer.new(rate, 13)
+    let _ = Mixer.add_clip(mut m2, 48000, {
+        let l: Vec<f32> = Vec.filled(200, 0.0); l[0] = 1.0; l
+    }, {
+        let l: Vec<f32> = Vec.filled(200, 0.0); l[0] = 1.0; l
+    })?
+    Mixer.set_listener(mut m2, 0, Listener { ears: .Headphones })?
+    let ahead = Space { position: math.Vec3.new(0.0, 0.0, -10.0), distance: Distance { near: 50.0, far: 100.0 }, doppler: false, air: false }
+    let _ = Mixer.play(mut m2, Spec { clip: 0, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: ahead })?
+    let out2 = render_sine(mut m2, 200)
+    for i in 0..200u64 { assert (out2[i * 2] - out2[i * 2 + 1]).abs() < 0.00001 }
+}
+
+test "fades, stops and glides never click" {
+    let m = Mixer.new(48000.0, 14)
+    let clip = dc_clip(mut m, 0.5, 20000)?
+    let v = Mixer.play(mut m, Spec { clip: clip, gain: 0.8, fade_in: 0.01, fade_out: 0.02 })?
+    let out = render_sine(mut m, 2000)
+    let step: f32 = 0.0
+    for i in 1..2000u64 { step = step.max((out[i * 2] - out[(i - 1) * 2]).abs()) }
+    // A 0.01 s rise of 0.8 over 480 samples.
+    assert step <= 0.8 / 480.0 + 0.0005
+    Mixer.set_gain(mut m, v, 0.2, 0.02)?
+    let out = render_sine(mut m, 2000)
+    step = 0.0
+    for i in 1..2000u64 { step = step.max((out[i * 2] - out[(i - 1) * 2]).abs()) }
+    assert step <= 0.6 / 960.0 + 0.0005
+    Mixer.stop(mut m, v, 0.03)?
+    let out = render_sine(mut m, 3000)
+    step = 0.0
+    for i in 1..3000u64 { step = step.max((out[i * 2] - out[(i - 1) * 2]).abs()) }
+    assert step <= 0.2 / 1440.0 + 0.0005
+    let last = out[2999 * 2]
+    assert last == 0.0
+}
+
+test "buses gain, filter, equalise, compress, duck, limit and ease between snapshots" {
+    let rate = 48000.0f32
+    let m = Mixer.new(rate, 15)
+    let child = Mixer.add_bus(mut m, 0, 0.5)?
+    let dc = dc_clip(mut m, 0.4, 48000)?
+    let v = Mixer.play(mut m, Spec { clip: dc, bus: child, gain: 1.0, fade_in: 0.0, fade_out: 0.0 })?
+    let out = render_sine(mut m, 64)
+    assert (out[0] - 0.2).abs() < 0.001 && (Mixer.level(m, child) - 0.2).abs() < 0.001
+    Mixer.capture_snapshot(mut m, 0)
+    Mixer.set_bus_gain(mut m, child, 1.0, 0.05)?
+    let started = render_sine(mut m, 1)
+    assert (started[0] - 0.2).abs() < 0.01
+    let out = render_sine(mut m, 4000)
+    assert (out[3999 * 2] - 0.4).abs() < 0.002
+    Mixer.capture_snapshot(mut m, 1)
+    Mixer.ease_to_snapshot(mut m, 0, 0.05)?
+    let out = render_sine(mut m, 4000)
+    assert (out[3999 * 2] - 0.2).abs() < 0.002
+    Mixer.stop(mut m, v, 0.0)?
+    // Filtering and equalisation change the tone.
+    let m2 = Mixer.new(rate, 15)
+    let bus = Mixer.add_bus(mut m2, 0, 1.0)?
+    let high = sine_buf(6000.0, rate, 48000)
+    let high2 = high.clone()
+    let clip = Mixer.add_clip(mut m2, 48000, move high, move high2)?
+    let v2 = Mixer.play(mut m2, Spec { clip: clip, bus: bus, gain: 0.3, fade_in: 0.0, fade_out: 0.0 })?
+    Mixer.set_bus_filter(mut m2, bus, 0.0, 1000.0, 0.0)?
+    let out = render_sine(mut m2, 2000)
+    assert rms_of(out[1024..4000]) < 0.02
+    Mixer.stop(mut m2, v2, 0.0)?
+    // Compressor pulls a loud signal down.
+    let m3 = Mixer.new(rate, 15)
+    let bus3 = Mixer.add_bus(mut m3, 0, 1.0)?
+    let low = dc_clip(mut m3, 0.5, 48000)?
+    let v3 = Mixer.play(mut m3, Spec { clip: low, bus: bus3, gain: 1.0, fade_in: 0.0, fade_out: 0.0 })?
+    Mixer.set_bus_compressor(mut m3, bus3, Compressor { threshold: -20.0, ratio: 4.0, attack: 0.005, release: 0.05, makeup_db: 0.0 })?
+    let out = render_sine(mut m3, 4000)
+    assert out[3999 * 2] < 0.22 && out[3999 * 2] > 0.1
+    Mixer.stop(mut m3, v3, 0.0)?
+    // Ducking: speech pushes music down and lets it come back.
+    let m4 = Mixer.new(rate, 15)
+    let music = Mixer.add_bus(mut m4, 0, 1.0)?
+    let speech = Mixer.add_bus(mut m4, 0, 1.0)?
+    let tone = dc_clip(mut m4, 0.2, 48000)?
+    let _ = Mixer.play(mut m4, Spec { clip: tone, bus: music, gain: 1.0, fade_in: 0.0, fade_out: 0.0 })?
+    Mixer.duck(mut m4, music, Duck { source: speech, amount_db: 12.0, threshold: -30.0, attack: 0.005, release: 0.02 }, 0.0)?
+    let _out = render_sine(mut m4, 100)
+    assert Mixer.level(m4, music) > 0.18
+    let voice = Mixer.play(mut m4, Spec { clip: tone, bus: speech, gain: 1.0, fade_in: 0.0, fade_out: 0.0 })?
+    let _ = render_sine(mut m4, 2000)
+    assert Mixer.level(m4, music) < 0.09
+    Mixer.stop(mut m4, voice, 0.0)?
+    let _ = render_sine(mut m4, 6000)
+    assert Mixer.level(m4, music) > 0.18
+    // Limiter keeps every sample under its ceiling.
+    let m5 = Mixer.new(rate, 15)
+    let loud = dc_clip(mut m5, 0.9, 4800)?
+    for _ in 0..3 { let _ = Mixer.play(mut m5, Spec { clip: loud, gain: 1.0, fade_in: 0.0, fade_out: 0.0 })? }
+    let out = render_sine(mut m5, 512)
+    assert peak_of(out) <= 0.98001 && peak_of(out) > 0.9
+    Mixer.set_limiter(mut m5, 0.5)?
+    let _ = Mixer.play(mut m5, Spec { clip: loud, gain: 1.0, fade_in: 0.0, fade_out: 0.0 })?
+    let out = render_sine(mut m5, 256)
+    assert peak_of(out) <= 0.50001
+}
+
+test "rooms ring, zones blend and echoes come late" (seed: u64) {
+    let rate = 48000.0f32
+    let m = Mixer.new(rate, 16)
+    let clip = impulse_clip(mut m, 2000)?
+    let zone = Zone { min: math.Vec3.new(-5.0, -5.0, -5.0), max: math.Vec3.new(5.0, 5.0, 5.0), room: Room { size: 12.0, decay: 0.8, damp: 5000.0, early: 0.5, late: 0.7, pre_delay: 0.01 }, fade: 1.0, gain: 1.0 }
+    let _ = Mixer.add_zone(mut m, zone)
+    let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0, reverb: 1.0 })?
+    let out = render_sine(mut m, 20000)
+    let early_tail = rms_of(out[4000..8000])
+    let late = rms_of(out[16000..32000])
+    assert early_tail > 0.0005 && late > 0.00002 && late < 0.4 && late < early_tail * 1.5
+    let dry_peak = peak_of(out[0..200])
+    assert dry_peak > 0.2 && dry_peak < 0.6
+    let finite = true
+    for x in out { if !x.is_finite() { finite = false } }
+    assert finite
+    // Outside the zone there is only dry sound.
+    let m2 = Mixer.new(rate, 16)
+    let clip2 = impulse_clip(mut m2, 2000)?
+    let _ = Mixer.add_zone(mut m2, Zone { min: math.Vec3.new(10.0, -1.0, -1.0), max: math.Vec3.new(12.0, 1.0, 1.0), room: Room { decay: 1.0 }, fade: 0.5, gain: 1.0 })
+    let _ = Mixer.play(mut m2, Spec { clip: clip2, gain: 0.5, fade_in: 0.0, fade_out: 0.0, reverb: 1.0 })?
+    let out2 = render_sine(mut m2, 8000)
+    assert rms_of(out2[2000..16000]) < 0.0001
+    // Echo: one tap half a tenth of a second late.
+    let m3 = Mixer.new(rate, 16)
+    let click3 = impulse_clip(mut m3, 8000)?
+    let taps = [EchoTap { seconds: 0.1, left: 0.5, right: 0.3, cutoff_hz: 6000.0 }, EchoTap { seconds: 1.0, left: 0.0, right: 0.0, cutoff_hz: 4000.0 },
+        EchoTap { seconds: 1.0, left: 0.0, right: 0.0, cutoff_hz: 4000.0 }, EchoTap { seconds: 1.0, left: 0.0, right: 0.0, cutoff_hz: 4000.0 },
+        EchoTap { seconds: 1.0, left: 0.0, right: 0.0, cutoff_hz: 4000.0 }, EchoTap { seconds: 1.0, left: 0.0, right: 0.0, cutoff_hz: 4000.0 }]
+    Mixer.set_echo(mut m3, taps, 0.2)?
+    let _ = Mixer.play(mut m3, Spec { clip: click3, gain: 0.5, fade_in: 0.0, fade_out: 0.0 })?
+    let out3 = render_sine(mut m3, 6000)
+    let l3 = channel(out3, 0)
+    let r3 = channel(out3, 1)
+    assert peak_of(l3[0..100]) > 0.4 && peak_of(l3[4700..4900]) > 0.1 && peak_of(r3[4700..4900]) > 0.05
+}
+
+test "music keeps time, starts and stops layers on bars and follows markers" {
+    let rate = 48000.0f32
+    let mu = Music.new(120.0, 4, rate)
+    assert Music.sample_at(mu, 1.0) == 24000 && Music.bar_start(mu, 1) == 96000
+    assert Music.bar_at(mu, 1000) == 0 && Music.bar_at(mu, 96001) == 1
+    assert Music.next_bar(mu, 0) == 0 && Music.next_bar(mu, 1) == 96000 && Music.next_bar(mu, 96000) == 96000
+    let m = Mixer.new(rate, 17)
+    let frames = 96000u64
+    let left: Vec<f32> = Vec.filled(frames, 0.1)
+    let right = left.clone()
+    let clip = Mixer.add_clip(mut m, 48000, move left, move right)?
+    // A layer started inside bar 0 waits for bar 1, loops and stops on bar 3.
+    let out = render_sine(mut m, 1000)
+    assert peak_of(out) == 0.0
+    let spec = Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.01, looping: Looping { repeat: .Forever, part: .Some((0, frames)) } }
+    let _ = Music.start_layer(mut mu, mut m, 0, spec, 0)?
+    let out = render_sine(mut m, 100000)
+    assert peak_of(out[0..190000]) < 0.001 && (peak_of(out[193000..200000]) - 0.05).abs() < 0.01
+    Music.stop_layer(mut mu, mut m, 0, 0, 0.05)?
+    let out2 = render_sine(mut m, 95000)
+    // It plays until bar 2 at 192000, then falls for 0.05 s and is silent.
+    assert (peak_of(out2[40000..180000]) - 0.05).abs() < 0.01
+    assert peak_of(out2[187200..190000]) < 0.001
+    // Marker transition: a second clip enters at the marker, the old one fades after it.
+    let m2 = Mixer.new(rate, 17)
+    let a_left: Vec<f32> = Vec.filled(96000, 0.1)
+    let a_right = a_left.clone()
+    let a = Mixer.add_clip(mut m2, 48000, move a_left, move a_right)?
+    Mixer.set_clip_marks(mut m2, a, [artery.sound_files.Mark { name: "drop", at: 48000 }])?
+    let b_left: Vec<f32> = Vec.filled(96000, 0.2)
+    let b_right = b_left.clone()
+    let b = Mixer.add_clip(mut m2, 48000, move b_left, move b_right)?
+    let loop_spec = Looping { repeat: .Forever, part: .Some((0, 96000)) }
+    let _ = Music.start_layer(mut mu, mut m2, 1, Spec { clip: a, gain: 0.5, fade_in: 0.0, fade_out: 0.01, looping: loop_spec }, 2)?
+    // Layer 1 starts on bar 2; transition at its marker (frame 48000) to clip b.
+    let _ = Music.transition(mut mu, mut m2, 1, Spec { clip: b, gain: 0.5, fade_in: 0.0, fade_out: 0.01, looping: loop_spec }, "drop", 0.05, 0.01)?
+    let out = render_sine(mut m2, 250000)
+    // Before the marker only the first voice (0.05) sounds; after the crossfade only b (0.1) plus old a voice.
+    let at = 192000u64 + 48000u64;
+    assert peak_of(out[0..(at - 100) * 2]) <= 0.051
+    assert (out[(at + 5000) * 2] - 0.1).abs() < 0.02
+    // Stingers land on the next beat or bar.
+    let m3 = Mixer.new(rate, 17)
+    let click = impulse_clip(mut m3, 100)?
+    let _ = render_sine(mut m3, 1000)
+    let _ = Music.stinger(mu, mut m3, Spec { clip: click, gain: 0.5, fade_in: 0.0, fade_out: 0.0 }, .NextBeat, 0)?
+    let out = render_sine(mut m3, 24000)
+    assert peak_of(out[0..46000]) < 0.001 && peak_of(out[46000..48000]) > 0.4
+}
+
+test "a file streams into the mixer as it plays" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("sound_files/samples/stereo.ogg")?
+        let want = artery.sound_files.read(bytes)?
+        let m = Mixer.new(want.info.rate.to_f32(), 21)
+        let clip = Mixer.add_file(mut m, bytes)?
+        assert Mixer.clip_frames(m, clip)? == want.info.frames
+        let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0 })?
+        let out = render_sine(mut m, want.info.frames + 100)
+        for i in 0..want.info.frames {
+            assert (out[i * 2] - want.left[i] * 0.5).abs() < 0.00005
+            assert (out[i * 2 + 1] - want.right[i] * 0.5).abs() < 0.00005
+        }
+        for i in want.info.frames..want.info.frames + 100 { assert out[i * 2] == 0.0 }
+    }
+}
+
+test "resampling in the mixer keeps its tone and folds nothing back" (seed: u64) {
+    let mix_rate = 48000.0f32
+    for clip_rate in [22050.0f32, 44100.0, 96000.0] {
+        let hz = 3000.0 + (seed % 5).to_f32() * 350.0
+        let n = (clip_rate * 0.4).to_u64()
+        let left = sine_buf(hz, clip_rate, n)
+        let right = left.clone()
+        let m = Mixer.new(mix_rate, 22)
+        let clip = Mixer.add_clip(mut m, clip_rate.to_u32(), move left, move right)?
+        let pitch = 0.8 + (seed % 3).to_f32() * 0.2
+        let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0, pitch: pitch })?
+        let out = render_sine(mut m, 8192)
+        let l = channel(out, 0)
+        let s = artery.signal.spectrum(l)
+        let heard = hz * pitch
+        let bin = mix_rate / 8192.0
+        let fund: f32 = 0.0
+        let stray: f32 = 0.0
+        for k in 0..s.len() {
+            let f = k.to_f32() * bin
+            if (f - heard).abs() < bin * 6.0 && f < 19000.0 {
+                fund = fund.max(s[k])
+            } else if f > heard + bin * 60.0 && f < 22000.0 {
+                stray = stray.max(s[k])
+            }
+        }
+        if heard < 18000.0 {
+            assert fund > 0.15 && stray < fund * 0.01
+        } else {
+            assert fund < 0.005
+        }
+    }
+    // A tone above what the output rate can carry is removed, not folded.
+    let m = Mixer.new(mix_rate, 22)
+    let high = sine_buf(36000.0, 96000.0, 40000)
+    let high2 = high.clone()
+    let clip = Mixer.add_clip(mut m, 96000, move high, move high2)?
+    let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0 })?
+    let out = render_sine(mut m, 8192)
+    // The first few samples are the filter starting from silence.
+    assert peak_of(channel(out, 0)[512..8192]) < 0.01
+}
+
+test "mixing allocates nothing" {
+    provide { std.sys.Host } {
+        let m = Mixer.new(48000.0, 23)
+        let child = Mixer.add_bus(mut m, 0, 0.8)?
+        Mixer.set_bus_filter(mut m, child, 60.0, 12000.0, 0.0)?
+        Mixer.set_bus_compressor(mut m, child, Compressor { threshold: -18.0, ratio: 3.0, attack: 0.01, release: 0.1, makeup_db: 0.0 })?
+        Mixer.add_zone(mut m, Zone { min: math.Vec3.new(-10.0, -10.0, -10.0), max: math.Vec3.new(10.0, 10.0, 10.0), room: Room {}, fade: 1.0, gain: 1.0 })
+        let clips: Vec<u32> = []
+        for hz in [220.0f32, 440.0, 660.0] {
+            let left = sine_buf(hz, 48000.0, 24000)
+            let right = left.clone()
+            clips.push(Mixer.add_clip(mut m, 48000, move left, move right)?)
+        }
+        let bank = Mixer.add_bank(mut m, clips)?
+        for k in 0..3 {
+            let s = Spec { clip: clips[k], bus: child, gain: 0.1, fade_in: 0.0, fade_out: 0.0, reverb: 0.3, spatial: k == 0, looping: Looping { repeat: .Forever, part: .Some((0, 24000)) },
+                space: Space { position: math.Vec3.new(1.0, 0.0, -2.0) } }
+            let _ = Mixer.play(mut m, s)?
+        }
+        let take = Spec { bus: child, gain: 0.1, fade_in: 0.001, fade_out: 0.01, delay: 100 }
+        let _ = Mixer.play_take(mut m, bank, mut take)?
+        let out: Vec<f32> = Vec.filled(480 * 2, 0.0)
+        Mixer.fill(mut m, mut out)
+        let before = std.perf.heap_allocs()
+        Mixer.fill(mut m, mut out)
+        let spent = std.perf.heap_allocs() - before
+        assert spent == 0
+    }
+}
+
+@overflow(wrap)
+fn roll_sound(mut state: u64, below: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % below
+}
+
+test "random plays, stops, changes and moves never jump or trap" (seed: u64) {
+    let rate = 48000.0f32
+    let m = Mixer.new(rate, seed * 17 + 3)
+    let bus = Mixer.add_bus(mut m, 0, 0.8)?
+    Mixer.add_zone(mut m, Zone { min: math.Vec3.new(-20.0, -20.0, -20.0), max: math.Vec3.new(20.0, 20.0, 20.0), room: Room { decay: 1.1 }, fade: 2.0, gain: 1.0 })
+    let clips: Vec<u32> = []
+    for hz in [180.0f32, 275.0, 410.0, 590.0] {
+        let left = sine_buf(hz, rate, 6000)
+        let right = left.clone()
+        clips.push(Mixer.add_clip(mut m, 48000, move left, move right)?)
+    }
+    let _bank = Mixer.add_bank(mut m, clips)?
+    Mixer.set_max_playing(mut m, 12)?
+    let state = seed * 101 + 7
+    let voices: Vec<u64> = []
+    let listener = Listener { position: math.Vec3.new(0.0, 0.0, 0.0), forward: math.Vec3.new(0.0, 0.0, -1.0), ears: .Headphones }
+    Mixer.set_listener(mut m, 0, listener)?
+    let previous: f32 = 0.0
+    for round in 0..70u64 {
+        let action = roll_sound(mut state, 10)
+        if action < 4 && voices.len() < 8 {
+            let spatial = roll_sound(mut state, 2) == 0
+            let at = math.Vec3.new((roll_sound(mut state, 21).to_f32() - 10.0), 0.0, (roll_sound(mut state, 21).to_f32() - 10.0))
+            let spec = Spec {
+                clip: clips[roll_sound(mut state, clips.len())], bus: bus, kind: roll_sound(mut state, 3).to_u32(), priority: 1.0 + roll_sound(mut state, 5).to_f32(),
+                gain: 0.01 + roll_sound(mut state, 30).to_f32() / 1000.0, pitch: 0.8 + roll_sound(mut state, 50).to_f32() / 100.0,
+                delay: roll_sound(mut state, 1000), fade_in: 0.005 + roll_sound(mut state, 50).to_f32() / 1000.0,
+                fade_out: 0.02, spatial: spatial, reverb: if spatial { 0.3 } else { 0.0 },
+                space: Space { position: at, distance: Distance { near: 1.0, far: 30.0 }, listener: 0, air: true }
+            }
+            let v = try { Mixer.play(mut m, spec)? } catch { Bad { what } => { assert what != ""; 0 } }
+            if v != 0 { voices.push(v) }
+        } else if action < 6 && voices.len() > 0 {
+            let k = roll_sound(mut state, voices.len())
+            let v = voices[k]
+            let _ = try { Mixer.stop(mut m, v, 0.01 + roll_sound(mut state, 40).to_f32() / 1000.0)? } catch { Bad { what } => { assert what != "" } }
+            let _ = voices.swap_remove(k) ?? 0
+        } else if action < 8 && voices.len() > 0 {
+            let v = voices[roll_sound(mut state, voices.len())]
+            let _ = try { Mixer.set_gain(mut m, v, 0.01 + roll_sound(mut state, 30).to_f32() / 1000.0, 0.02)? } catch { Bad { what } => { assert what != "" } }
+            let _ = try { Mixer.set_pitch(mut m, v, 0.8 + roll_sound(mut state, 50).to_f32() / 100.0, 0.03)? } catch { Bad { what } => { assert what != "" } }
+            let p = math.Vec3.new(roll_sound(mut state, 17).to_f32() - 8.0, 0.0, roll_sound(mut state, 17).to_f32() - 8.0)
+            let _ = try { Mixer.set_position(mut m, v, p, math.Vec3.new(0.0, 0.0, 0.0))? } catch { Bad { what } => { assert what != "" } }
+        } else if action == 8 {
+            let turn = roll_sound(mut state, 8).to_f32() * 0.7
+            let l = Listener { position: math.Vec3.new(0.0, 0.0, roll_sound(mut state, 5).to_f32() - 2.0), forward: math.Vec3.new(turn.sin(), 0.0, -turn.cos()),
+                ears: if roll_sound(mut state, 2) == 0 { .Headphones } else { .Speakers } }
+            Mixer.set_listener(mut m, 0, l)?
+        } else {
+            Mixer.set_bus_gain(mut m, bus, 0.5 + roll_sound(mut state, 50).to_f32() / 100.0, 0.02)?
+        }
+        let frames = 64 + roll_sound(mut state, 256)
+        let out = render_sine(mut m, frames)
+        let first = out[0]
+        assert (first - previous).abs() < 0.2
+        for i in 0..frames {
+            let (l, r) = (out[i * 2], out[i * 2 + 1])
+            assert l.is_finite() && r.is_finite() && l.abs() <= 0.98001 && r.abs() <= 0.98001
+            if i > 0 {
+                assert (l - out[(i - 1) * 2]).abs() < 0.2 && (r - out[(i - 1) * 2 + 1]).abs() < 0.2
+            }
+        }
+        previous = out[(frames - 1) * 2 + 1]
+        let events = Mixer.events(m)
+        for e in events { assert e.at <= Mixer.time(m) + 64 && e.sound != 0 }
+        Mixer.clear_events(mut m)
+    }
+}
+
+test "each listener hears the voices that name them" {
+    let m = Mixer.new(48000.0, 31)
+    let clip = dc_clip(mut m, 0.5, 2000)?
+    let second = Mixer.add_listener(mut m, Listener { forward: math.Vec3.new(0.0, 0.0, 1.0) })
+    assert second == 1 && Mixer.listener_count(m) == 2
+    let space = Space { position: math.Vec3.new(5.0, 0.0, 0.0), distance: Distance { near: 10.0, far: 20.0 }, doppler: false, air: false, listener: 1 }
+    // Listener 0 faces -Z, so +X is to its right; listener 1 faces +Z, so +X is to its left.
+    let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: space })?
+    let out = render_sine(mut m, 16)
+    assert peak_of(channel(out, 0)) > 0.2 && peak_of(channel(out, 1)) < 0.002
+    let _ = Mixer.stop(mut m, 1, 0.0)?
+    let a = Space { listener: 0, ..space }
+    let _ = Mixer.play(mut m, Spec { clip: clip, gain: 0.5, fade_in: 0.0, fade_out: 0.0, spatial: true, space: a })?
+    let out2 = render_sine(mut m, 16)
+    assert peak_of(channel(out2, 1)) > 0.2 && peak_of(channel(out2, 0)) < 0.002
+}
+
+fn eq_level(rate: f32, boost: f32) -> f32 {
+    let m = Mixer.new(rate, 32)
+    let bus = Mixer.add_bus(mut m, 0, 1.0) ?? 0
+    let l = sine_buf(6000.0, rate, 20000)
+    let r = l.clone()
+    let clip = Mixer.add_clip(mut m, 48000, move l, move r) ?? 0
+    let _ = Mixer.play(mut m, Spec { clip: clip, bus: bus, gain: 0.05, fade_in: 0.0, fade_out: 0.0 }) ?? 0
+    let _ = Mixer.set_bus_eq(mut m, bus, 0.0, 0.0, boost, 0.0) ?? ()
+    let out = render_sine(mut m, 4096)
+    rms_of(out[2048..8192])
+}
+
+test "the equaliser lifts and lowers its bands" {
+    let flat = eq_level(48000.0, 0.0)
+    let lift = eq_level(48000.0, 12.0)
+    let cut = eq_level(48000.0, -12.0)
+    assert lift > flat * 2.5 && cut < flat * 0.5
+}

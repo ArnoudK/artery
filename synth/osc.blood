@@ -1,0 +1,168 @@
+/// Oscillators, FM, envelopes and simple filters.
+namespace artery.synth
+
+/// A repeating wave.
+@derive(Copy, Eq) pub enum Wave { Sine, Triangle, Saw, Square, Pulse }
+
+/// A wave at a pitch, made one sample at a time.
+@derive(Copy)
+pub struct Osc {
+    pub wave: Wave
+    pub hz: f32
+    /// Width of `Pulse`.
+    pub pulse: f32 = 0.5
+    phase: f32 = 0.0
+}
+
+pub fn Osc.new(wave: Wave, hz: f32) -> Osc { Osc { wave: wave, hz: hz } }
+
+/// One cycle around the saw's fall, smoothed over two samples.
+@inline
+fn polyblep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let x = t / dt
+        x + x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt
+        x * x + x + x + 1.0
+    } else {
+        0.0
+    }
+}
+
+/// The next sample of the wave, from -1 to 1. Saw, square and pulse are band-limited with
+/// polyblep so that they do not fold back into hearing.
+pub fn Osc.next(mut o: Osc, rate: f32) -> f32 {
+    let dt = (o.hz / rate).max(0.0).min(0.45)
+    let t = o.phase
+    let out = match o.wave {
+        .Sine => (std.f32.TAU * t).sin()
+        .Triangle => {
+            let x = t * 4.0
+            if x < 1.0 { x } else if x < 3.0 { 2.0 - x } else { x - 4.0 }
+        }
+        .Saw => 2.0 * t - 1.0 - polyblep(t, dt)
+        .Square => {
+            let v = if t < 0.5 { 1.0 } else { -1.0 }
+            v + polyblep(t, dt) - polyblep(wrap(t + 0.5), dt)
+        }
+        .Pulse => {
+            let pw = o.pulse.max(0.01).min(0.99)
+            let v = if t < pw { 1.0 } else { -1.0 }
+            v + polyblep(t, dt) - polyblep(wrap(t + 1.0 - pw), dt) - (2.0 * pw - 1.0)
+        }
+    }
+    o.phase = wrap(t + dt)
+    out
+}
+
+@inline
+fn wrap(x: f32) -> f32 { x - x.floor() }
+
+/// Two operators and an optional second pair, making harmonics and bitten, bell-like tones.
+@derive(Copy)
+pub struct Fm {
+    pub hz: f32
+    pub ratio: f32 = 1.0
+    pub index: f32 = 2.0
+    pub ratio2: f32 = 0.0
+    pub index2: f32 = 0.0
+    /// Seconds for the modulation to fall away; zero keeps it steady.
+    pub decay: f32 = 0.2
+    carrier: f32 = 0.0
+    mod1: f32 = 0.0
+    mod2: f32 = 0.0
+    age: f32 = 0.0
+}
+
+pub fn Fm.new(hz: f32, ratio: f32, index: f32, decay: f32) -> Fm {
+    Fm { hz: hz, ratio: ratio, index: index, decay: decay }
+}
+
+pub fn Fm.next(mut f: Fm, rate: f32) -> f32 {
+    let fall = if f.decay > 0.0 { (-f.age / f.decay).exp() } else { 1.0 }
+    let mod_signal = (std.f32.TAU * f.mod1).sin() * f.index * fall
+    if f.ratio2 > 0.0 {
+        mod_signal += (std.f32.TAU * f.mod2).sin() * f.index2 * fall
+    }
+    let out = (std.f32.TAU * f.carrier + mod_signal).sin()
+    f.carrier = wrap(f.carrier + f.hz / rate)
+    f.mod1 = wrap(f.mod1 + f.hz * f.ratio / rate)
+    if f.ratio2 > 0.0 { f.mod2 = wrap(f.mod2 + f.hz * f.ratio2 / rate) }
+    f.age += 1.0 / rate
+    out
+}
+
+/// An attack, decay, sustain level and release, in seconds and from 0 to 1.
+@derive(Copy) pub struct Adsr {
+    pub attack: f32 = 0.01
+    pub decay: f32 = 0.1
+    pub sustain: f32 = 0.7
+    pub release: f32 = 0.2
+}
+
+/// The envelope's height at `t` seconds, with the note let go at `held` seconds.
+fn Adsr.direct(e: Adsr, t: f32) -> f32 {
+    if t < 0.0 { return 0.0 }
+    if t < e.attack { return if e.attack > 0.0 { t / e.attack } else { 1.0 } }
+    if t < e.attack + e.decay {
+        let x = (t - e.attack) / e.decay.max(1e-6)
+        return 1.0 - (1.0 - e.sustain) * x
+    }
+    e.sustain
+}
+
+pub fn Adsr.level(e: Adsr, t: f32, held: f32) -> f32 {
+    if t < 0.0 { return 0.0 }
+    if t < held { return e.direct(t) }
+    if e.release <= 0.0 || t >= held + e.release { return 0.0 }
+    e.direct(held.max(0.0)) * (1.0 - (t - held) / e.release)
+}
+
+/// Runs a filter over sound already made.
+pub fn low_pass(mut samples: [f32], rate: f32, hz: f32, q: f32) {
+    let shape = artery.signal.Filter.LowPass { hz: hz.max(1.0), q: q.max(0.1) }.at(rate)
+    let m = artery.signal.Memory {}
+    shape.run(mut m, mut samples)
+}
+
+pub fn high_pass(mut samples: [f32], rate: f32, hz: f32, q: f32) {
+    let shape = artery.signal.Filter.HighPass { hz: hz.max(1.0), q: q.max(0.1) }.at(rate)
+    let m = artery.signal.Memory {}
+    shape.run(mut m, mut samples)
+}
+
+pub fn band_pass(mut samples: [f32], rate: f32, hz: f32, q: f32) {
+    let shape = artery.signal.Filter.BandPass { hz: hz.max(1.0), q: q.max(0.1) }.at(rate)
+    let m = artery.signal.Memory {}
+    shape.run(mut m, mut samples)
+}
+
+/// A short tone shaped by an envelope, with `seconds` in all.
+pub fn tone(wave: Wave, hz: f32, seconds: f32, rate: f32, env: Adsr) -> Vec<f32> {
+    let count = (seconds * rate).max(1.0).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let osc = Osc.new(wave, hz)
+    let held = (seconds - env.release).max(0.0)
+    for i in 0..count {
+        let x = osc.next(rate) * Adsr.level(env, i.to_f32() / rate, held)
+        out.push(x)
+    }
+    out
+}
+
+/// A short frequency slide, as for a pick-up or a shot.
+pub fn sweep(wave: Wave, from_hz: f32, to_hz: f32, seconds: f32, rate: f32, env: Adsr) -> Vec<f32> {
+    let count = (seconds * rate).max(1.0).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let osc = Osc.new(wave, from_hz)
+    let held = (seconds - env.release).max(0.0)
+    for i in 0..count {
+        let t = i.to_f32() / rate
+        let part = (t / seconds.max(1e-6)).min(1.0)
+        osc.hz = from_hz * (to_hz / from_hz).pow(part)
+        let x = osc.next(rate) * Adsr.level(env, t, held)
+        out.push(x)
+    }
+    out
+}

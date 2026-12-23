@@ -1,0 +1,158 @@
+/// Music: tempo, bars, layers that enter and leave on bars, cues and marker transitions.
+namespace artery.sound
+
+/// When a one-shot cue should sound.
+@derive(Copy, Eq) pub enum When { Now, NextBeat, NextBar }
+
+@derive(Copy)
+struct MusicLayer {
+    voice: u64 = 0
+    clip: u32 = 0
+    active: bool = false
+}
+
+/// Keeps time for game music and which voice plays each layer.
+pub struct Music {
+    pub bpm: f32
+    pub beats_per_bar: u32
+    rate: f32
+    layers: Vec<MusicLayer>
+}
+
+/// Music at `bpm` beats a minute in bars of `beats_per_bar` beats, at `rate` samples a second.
+pub fn Music.new(bpm: f32, beats_per_bar: u32, rate: f32) -> Music requires bpm > 0.0 && beats_per_bar > 0 && rate > 0.0 {
+    Music { bpm: bpm, beats_per_bar: beats_per_bar, rate: rate, layers: Vec.with_capacity(16) }
+}
+
+/// The beats that have passed since the start at an output sample.
+pub fn Music.beats_at(m: Music, sample: u64) -> f64 {
+    sample.to_f64() / m.rate.to_f64() * m.bpm.to_f64() / 60.0
+}
+
+/// The output sample at a beat, counting from the start.
+pub fn Music.sample_at(m: Music, beat: f64) -> u64 {
+    if beat <= 0.0 { return 0 }
+    (beat * 60.0 / m.bpm.to_f64() * m.rate.to_f64()).round().to_u64()
+}
+
+/// The bar number that a sample lies in, from 0.
+pub fn Music.bar_at(m: Music, sample: u64) -> u64 {
+    let bpb = m.beats_per_bar.to_f64()
+    (Music.beats_at(m, sample) / bpb).floor().max(0.0).to_u64()
+}
+
+/// The sample at which bar `bar` starts.
+pub fn Music.bar_start(m: Music, bar: u64) -> u64 {
+    Music.sample_at(m, bar.to_f64() * m.beats_per_bar.to_f64())
+}
+
+/// The first bar boundary at or after a sample.
+pub fn Music.next_bar(m: Music, sample: u64) -> u64 {
+    let bar = Music.bar_at(m, sample)
+    while Music.bar_start(m, bar) < sample { bar += 1 }
+    while bar > 0 && Music.bar_start(m, bar - 1) >= sample { bar -= 1 }
+    Music.bar_start(m, bar)
+}
+
+/// The first bar boundary strictly after a sample.
+fn Music.bar_after(m: Music, sample: u64) -> u64 {
+    let bar = Music.bar_at(m, sample)
+    while Music.bar_start(m, bar) <= sample { bar += 1 }
+    Music.bar_start(m, bar)
+}
+
+/// The first beat boundary at or after a sample.
+fn Music.beat_at_or_after(m: Music, sample: u64) -> u64 {
+    let beat = Music.beats_at(m, sample)
+    let whole = beat.floor()
+    while Music.sample_at(m, whole) < sample { whole += 1.0 }
+    while whole > 0.0 && Music.sample_at(m, whole - 1.0) >= sample { whole -= 1.0 }
+    Music.sample_at(m, whole)
+}
+
+fn Music.ensure(mut m: Music, layer: u32) -> u64 {
+    while m.layers.len() <= layer.to_u64() { m.layers.push(MusicLayer {}) }
+    layer.to_u64()
+}
+
+/// Starts a looping or one-shot layer on the first bar at or after now, waited `bars_wait` more.
+pub fn Music.start_layer(mut m: Music, mut mixer: Mixer, layer: u32, spec: Spec, bars_wait: u32) -> u64 fails { Bad } {
+    let from = Music.next_bar(m, Mixer.time(mixer))
+    let when = if bars_wait == 0 { from } else { Music.bar_start(m, Music.bar_at(m, from) + bars_wait.to_u64()) }
+    let voice = Mixer.play_at(mut mixer, spec, when)?
+    let li = Music.ensure(mut m, layer)
+    m.layers[li] = MusicLayer { voice: voice, clip: spec.clip, active: true }
+    voice
+}
+
+/// Stops a layer on the next bar at or after now, waited `bars_wait` more, fading it out over `fade`.
+pub fn Music.stop_layer(mut m: Music, mut mixer: Mixer, layer: u32, bars_wait: u32, fade: f32) fails { Bad } {
+    if layer.to_u64() >= m.layers.len() || !m.layers[layer.to_u64()].active { fail Bad { what: "no such playing layer" } }
+    let li = layer.to_u64()
+    let voice = m.layers[li].voice
+    let bar = Music.bar_after(m, Mixer.time(mixer))
+    let at = Music.bar_start(m, Music.bar_at(m, bar) + bars_wait.to_u64())
+    Mixer.stop_at(mut mixer, voice, at, fade)?
+    m.layers[li].active = false
+    m.layers[li].voice = 0
+}
+
+/// The voice a layer plays through, or 0.
+pub fn Music.layer_voice(m: Music, layer: u32) -> u64 {
+    if layer.to_u64() < m.layers.len() && m.layers[layer.to_u64()].active { m.layers[layer.to_u64()].voice } else { 0 }
+}
+
+/// The clip a layer plays, or 0 when no layer plays.
+pub fn Music.layer_clip(m: Music, layer: u32) -> u32 {
+    if layer.to_u64() < m.layers.len() && m.layers[layer.to_u64()].active { m.layers[layer.to_u64()].clip } else { 0 }
+}
+
+/// Changes one layer to another clip at the named marker of the one playing, with `lead_in`
+/// seconds of crossfade after the marker and `fade` seconds for any older sound.
+pub fn Music.transition(mut m: Music, mut mixer: Mixer, layer: u32, next: Spec, marker: str, lead_in: f32, fade: f32) -> u64 fails { Bad } {
+    if layer.to_u64() >= m.layers.len() || !m.layers[layer.to_u64()].active { fail Bad { what: "no such playing layer" } }
+    let li = layer.to_u64()
+    let old = m.layers[li].voice
+    let clip = m.layers[li].clip
+    let count = Mixer.clip_mark_count(mixer, clip)?
+    let located = for k in 0..count {
+        let (name, frame) = Mixer.clip_mark(mixer, clip, k)?
+        if name == marker { break Option.Some(frame) }
+    } else { Option.None }
+    let at_frame = match located {
+        .Some(frame) => frame
+        .None => fail Bad { what: "no such marker in the layer's clip" },
+    }
+    let frames = match Mixer.frames_until(mixer, old, at_frame) {
+        .Some(n) => n,
+        .None => fail Bad { what: "the marker has already passed" },
+    }
+    let marker_at = Mixer.time(mixer) + frames
+    let voice = Mixer.play_at(mut mixer, next, marker_at)?
+    // The old take fades across the lead-in from the marker, while the new one begins on it.
+    if lead_in > 0.0 {
+        let _ = fade
+        Mixer.stop_at(mut mixer, old, marker_at, lead_in)?
+    } else {
+        Mixer.stop_at(mut mixer, old, marker_at, fade)?
+    }
+    m.layers[li] = MusicLayer { voice: voice, clip: next.clip, active: true }
+    voice
+}
+
+/// Plays a one-shot sound at the next beat or bar, or now.
+pub fn Music.stinger(m: Music, mut mixer: Mixer, spec: Spec, when: When, wait: u32) -> u64 fails { Bad } {
+    let now = Mixer.time(mixer)
+    let at = match when {
+        .Now => now
+        .NextBeat => {
+            let beat = Music.beat_at_or_after(m, now)
+            Music.sample_at(m, Music.beats_at(m, beat) + wait.to_f64())
+        }
+        .NextBar => {
+            let bar = Music.bar_at(m, Music.next_bar(m, now))
+            Music.bar_start(m, bar + wait.to_u64())
+        }
+    }
+    Mixer.play_at(mut mixer, spec, at)?
+}
