@@ -1,0 +1,170 @@
+namespace artery.crowd
+
+const TICK: f32 = 0.033333335
+
+priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Rooms in a square with doors between them, so that every room can be reached: a maze.
+priv fn maze(seed: u64, across: u32, room: f32, door: f32) -> artery.navigate.Land {
+    let l = artery.navigate.Land.new(0.2, [artery.navigate.Body { radius: 0.3, height: 1.8, step: 0.4, slope: 0.8 }])
+    let side = room * across.to_f32()
+    l.add(artery.navigate.Piece.Heights { at: math.Vec3.ZERO, spacing: side, across: 2, heights: [0.0, 0.0, 0.0, 0.0], area: artery.navigate.WALK })
+    let dice = artery.world.Dice { state: seed * 31 + 7 }
+    let joined: Vec<u32> = [i for i in 0..(across * across)]
+    let walls: Vec<(u32, u32)> = []
+    for i in 0..(across * across) {
+        if i % across + 1 < across { walls.push((i, i + 1)) }
+        if i / across + 1 < across { walls.push((i, i + across)) }
+    }
+    for i in 0..walls.len() {
+        let k = i + dice.below((walls.len() - i).to_u32()).to_u64()
+        let w = walls[k]
+        walls[k] = walls[i]
+        walls[i] = w
+        let (a, b) = (joined[w.0.to_u64()], joined[w.1.to_u64()])
+        let opens = a != b || dice.below(6) == 0
+        if a != b { for j in mut joined { if j == b { j = a } } }
+        // The wall lies between the two rooms, along Z when they are side by side.
+        let along_z = w.1 == w.0 + 1
+        let line = (if along_z { w.1 % across } else { w.1 / across }).to_f32() * room
+        let start = (if along_z { w.0 / across } else { w.0 % across }).to_f32() * room
+        let gap = start + dice.between(0.6, room - door - 0.6)
+        let parts = if opens { [(start, gap), (gap + door, start + room)] } else { [(start, start + room), (start, start)] }
+        for p in parts {
+            if p.1 - p.0 < 0.05 { continue }
+            let (low, high) = if along_z { (v3(line - 0.1, -1.0, p.0), v3(line + 0.1, 2.0, p.1)) } else { (v3(p.0, -1.0, line - 0.1), v3(p.1, 2.0, line + 0.1)) }
+            l.add(artery.navigate.Piece.Box { low: low, high: high, area: artery.navigate.BLOCKED })
+        }
+    }
+    while l.build(16, math.Vec3.ZERO) > 0 {}
+    l
+}
+
+/// The deepest that two of a crowd overlap, as a share of the room both need.
+priv fn deepest(c: Crowd) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..c.walkers.len() { for j in (i + 1)..c.walkers.len() {
+        let (a, b) = (c.walkers.rows[i].spot.at, c.walkers.rows[j].spot.at)
+        let both = c.walkers.rows[i].gait.radius + c.walkers.rows[j].gait.radius
+        if (a.y - b.y).abs() < 1.0 { worst = worst.max(1.0 - flat(a).distance(flat(b)) / both) }
+    } }
+    worst
+}
+
+priv fn person(i: u32) -> artery.world.Entity { artery.world.Entity { slot: i, age: 0 } }
+
+priv fn mark(c: Crowd) -> u64 {
+    let sum: u64 = 0
+    for w in c.walkers.rows { for v in [w.spot.at.x, w.spot.at.z, w.facing, w.velocity.x] { sum = sum.wrapping_mul(1099511628211).wrapping_add(v.to_bits().to_u64()) } }
+    sum
+}
+
+/// Sends everyone from room to room, and answers how many are still under way after `seconds`, and
+/// the deepest overlap seen.
+priv fn cross_maze(seed: u64, people: u32, seconds: f32, door: f32) -> (u32, f32, u64) {
+    let l = maze(seed, 4, 6.0, door)
+    let dice = artery.world.Dice { state: seed + 99 }
+    let c = Crowd.new()
+    for i in 0..people {
+        let at = l.meshes[0].random(mut dice) ?? artery.navigate.Spot { at: math.Vec3.ZERO, poly: 0 }
+        c.add(l.meshes[0], person(i), at.at, Gait { radius: dice.between(0.22, 0.3), speed: dice.between(1.0, 2.0) })
+        let to = l.meshes[0].random(mut dice) ?? at
+        c.go(person(i), to.at)
+    }
+    let worst: f32 = 0.0
+    let steps = (seconds / TICK).to_u32()
+    for step in 0..steps {
+        c.step(l.meshes[0], TICK)
+        // They may begin in each other.
+        if step > 60 && step % 5 == 0 { worst = worst.max(deepest(c)) }
+        for w in c.walkers.rows { assert l.meshes[0].holds(w.spot) || w.state is .Crossing { .. } }
+    }
+    let left: u32 = 0
+    for w in c.walkers.rows { if w.state != .Arrived { left += 1 } }
+    (left, worst, mark(c))
+}
+
+test "everyone arrives in a maze with narrow doors, and none walk through others" (seed: u64) {
+    let (left, worst, _) = cross_maze(seed, 60, 90.0, 1.2)
+    dbg(left)
+    dbg(worst)
+    assert left == 0
+    assert worst < 0.45
+}
+
+test "the same steps move a crowd the same way" (seed: u64) {
+    let (a, b) = (cross_maze(seed, 20, 8.0, 1.5), cross_maze(seed, 20, 8.0, 1.5))
+    assert a.2 == b.2
+}
+
+test "two streams get through one door against each other" (seed: u64) {
+    let l = artery.navigate.Land.new(0.2, [artery.navigate.Body { radius: 0.3, height: 1.8, step: 0.4, slope: 0.8 }])
+    l.add(artery.navigate.Piece.Heights { at: v3(-10.0, 0.0, -10.0), spacing: 20.0, across: 2, heights: [0.0, 0.0, 0.0, 0.0], area: artery.navigate.WALK })
+    l.add(artery.navigate.Piece.Box { low: v3(-0.1, -1.0, -10.0), high: v3(0.1, 2.0, -0.5), area: artery.navigate.BLOCKED })
+    l.add(artery.navigate.Piece.Box { low: v3(-0.1, -1.0, 0.5), high: v3(0.1, 2.0, 10.0), area: artery.navigate.BLOCKED })
+    while l.build(16, math.Vec3.ZERO) > 0 {}
+    let dice = artery.world.Dice { state: seed }
+    let c = Crowd.new()
+    let (.Some(east), .Some(west)) = (c.add_field(l.meshes[0], v3(8.0, 0.0, 0.0), 100.0), c.add_field(l.meshes[0], v3(-8.0, 0.0, 0.0), 100.0)) else {
+        assert false
+        return
+    }
+    for i in 0..40u32 {
+        let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        c.add(l.meshes[0], person(i), v3(side * dice.between(2.0, 9.0), 0.0, dice.between(-6.0, 6.0)), Gait { radius: 0.28 })
+        c.follow(person(i), if side < 0.0 { east } else { west })
+    }
+    let worst: f32 = 0.0
+    for step in 0..2700u32 {
+        c.step(l.meshes[0], TICK)
+        if step > 60 { worst = worst.max(deepest(c)) }
+    }
+    let through: u32 = 0
+    for i in 0..40u32 { if c.get(person(i)) is .Some(w) && (w.spot.at.x > 0.0) == (i % 2 == 0) { through += 1 } }
+    dbg(through)
+    dbg(worst)
+    assert through == 40
+    assert worst < 0.45
+}
+
+test "those who stand still stand still" {
+    let l = maze(3, 3, 6.0, 1.5)
+    let c = Crowd.new()
+    let dice = artery.world.Dice { state: 1 }
+    for i in 0..30u32 { if l.meshes[0].random(mut dice) is .Some(s) { c.add(l.meshes[0], person(i), s.at, Gait {}) } }
+    for step in 0..200u32 { c.step(l.meshes[0], TICK) }
+    let before = mark(c)
+    for step in 0..60u32 { c.step(l.meshes[0], TICK) }
+    let moving: f32 = 0.0
+    for w in c.walkers.rows { moving = moving.max(w.velocity.length()) }
+    dbg(moving)
+    assert moving < 0.02 && c.walkers.len() == 30
+}
+
+test "a band keeps its ranks and gets through a door" {
+    let l = maze(5, 3, 8.0, 2.4)
+    let c = Crowd.new()
+    let mesh = l.meshes[0]
+    let members: Vec<artery.world.Entity> = []
+    for i in 0..9u32 {
+        c.add(mesh, person(i), v3(3.0 + (i % 3).to_f32(), 0.0, 3.0 + (i / 3).to_f32()), Gait { speed: 1.8 })
+        members.push(person(i))
+    }
+    let start = mesh.nearest(v3(4.0, 0.0, 4.0), 1.0) ?? artery.navigate.Spot { at: math.Vec3.ZERO, poly: 0 }
+    let b = Band.new(move members, ranks(9, 3, 0.9), start, 1.3)
+    let s = artery.navigate.Search.new()
+    assert s.run(mesh, artery.navigate.Ask { from: start.at, to: v3(20.0, 0.0, 20.0) }, c.costs) == .Found
+    b.go(s.path)
+    let steps: u32 = 0
+    while !b.arrived && steps < 6000 {
+        b.step(mesh, mut c, TICK)
+        c.step(mesh, TICK)
+        steps += 1
+    }
+    for i in 0..200u32 {
+        b.step(mesh, mut c, TICK)
+        c.step(mesh, TICK)
+    }
+    assert b.arrived
+    for i in 0..9u64 { assert c.get(b.members[i]) is .Some(w) && flat(w.spot.at).distance(flat(b.place(mesh, i))) < 0.35 }
+}

@@ -1,0 +1,141 @@
+/// Narrow places. Where only one can pass at a time, those from one side go first and those from the
+/// other stand clear of the way, and after a while they change about. So nobody is stuck in a
+/// doorway face to face, and those who leave are let out before others come in.
+///
+/// Gates are found by walkers as they come to them, and forgotten when nobody uses them.
+namespace artery.crowd
+
+/// A narrow place, and the way through it.
+@derive(Copy) pub struct Gate {
+    pub at: math.Vec2
+    pub way: math.Vec2
+    /// The room between the walls for the middles of walkers.
+    pub width: f32
+    /// Who may pass now: 1 for those who go along `way`, -1 for the others, 0 for anyone.
+    pub open: f32
+    priv height: f32
+    /// Seconds since `open` changed.
+    priv since: f32
+    priv idle: f32
+    /// Those who wait and those inside, for each direction.
+    priv waiting: [u32; 2]
+    priv inside: [u32; 2]
+}
+
+/// The way ahead that is looked at for gates.
+const LOOK: f32 = 2.2
+/// How long one side goes first while the other waits.
+const TURN: f32 = 3.0
+/// Those this near the middle are inside.
+const INSIDE: f32 = 0.6
+/// Those who wait keep this far off.
+const CLEAR: f32 = 1.3
+
+/// Looks ahead of a walker for the narrowest place, and joins those at it.
+fn Crowd.look_for_gate(mut c: Crowd, mesh: artery.navigate.Mesh, mut w: Walker, near: f32) {
+    let at = flat(w.spot.at)
+    if w.gate != NONE {
+        let g = c.gates[w.gate.to_u64()]
+        // Through it, and clear of it.
+        let along = at.sub(g.at).dot(g.way) * w.side
+        if along < INSIDE && at.distance(g.at) < LOOK + 1.0 && w.wish.dot(g.at.sub(at)) > -0.2 { return }
+        w.gate = NONE
+    }
+    let way = w.wish.normalize_or_zero()
+    if way == math.Vec2.ZERO { return }
+    let across = math.Vec2.new(-way.y, way.x)
+    // Only one can pass where the middles of two do not fit side by side.
+    let (narrowest, place): (f32, math.Vec2) = (w.gait.radius * 2.0, math.Vec2.ZERO)
+    for i in 1..5u32 {
+        let far = i.to_f32() * LOOK * 0.25
+        if far > near + 0.6 { break }
+        let ahead = mesh.ray(w.spot, at.add(way.scale(far)))
+        if ahead.stopped { break }
+        let (left, right) = (mesh.ray(ahead.spot, flat(ahead.spot.at).sub(across)), mesh.ray(ahead.spot, flat(ahead.spot.at).add(across)))
+        if !left.stopped || !right.stopped { continue }
+        let width = flat(left.spot.at).distance(flat(right.spot.at))
+        if width < narrowest {
+            narrowest = width
+            place = flat(left.spot.at).add(flat(right.spot.at)).scale(0.5)
+        }
+    }
+    if place == math.Vec2.ZERO { return }
+    for i in 0..c.gates.len() {
+        let g = c.gates[i]
+        if g.at.distance(place) < 1.0 && (g.height - w.spot.at.y).abs() < 1.5 {
+            w.gate = i.to_u32()
+            w.side = if way.dot(g.way) >= 0.0 { 1.0 } else { -1.0 }
+            return
+        }
+    }
+    c.gates.push(Gate { at: place, way: way, width: narrowest, open: 0.0, height: w.spot.at.y, since: 0.0, idle: 0.0, waiting: [0; 2], inside: [0; 2] })
+    w.gate = (c.gates.len() - 1).to_u32()
+    w.side = 1.0
+}
+
+/// Lets walkers through gates, or has them wait.
+fn Crowd.pass_gates(mut c: Crowd, mut rows: [Walker], seconds: f32) {
+    if c.gates.len() == 0 { return }
+    for g in mut c.gates {
+        g.waiting = [0; 2]
+        g.inside = [0; 2]
+    }
+    for w in rows {
+        if w.gate == NONE { continue }
+        let g = c.gates[w.gate.to_u64()]
+        let k = if w.side > 0.0 { 0u64 } else { 1 }
+        let along = flat(w.spot.at).sub(g.at).dot(g.way) * w.side
+        if along.abs() < INSIDE { g.inside[k] += 1 } else if along < 0.0 { g.waiting[k] += 1 }
+        c.gates[w.gate.to_u64()] = g
+    }
+    for g in mut c.gates {
+        g.since += seconds
+        let used = g.waiting[0] + g.waiting[1] + g.inside[0] + g.inside[1] > 0
+        g.idle = if used { 0.0 } else { g.idle + seconds }
+        let (ours, theirs) = if g.open >= 0.0 { (0u64, 1u64) } else { (1u64, 0u64) }
+        if g.open == 0.0 {
+            g.open = if g.waiting[1] + g.inside[1] > g.waiting[0] + g.inside[0] { -1.0 } else { 1.0 }
+            g.since = 0.0
+        } else if g.inside[ours] == 0 && g.waiting[theirs] + g.inside[theirs] > 0 && (g.waiting[ours] == 0 || g.since > TURN) {
+            g.open = -g.open
+            g.since = 0.0
+        }
+    }
+    for w in mut rows {
+        if w.gate == NONE { continue }
+        let g = c.gates[w.gate.to_u64()]
+        let at = flat(w.spot.at)
+        let along = at.sub(g.at).dot(g.way) * w.side
+        let theirs = if w.side > 0.0 { 1u64 } else { 0 }
+        let late = g.since > TURN && g.waiting[theirs] > 0
+        if w.state == .Yielding { w.state = .Walking }
+        if along > -INSIDE || (g.open == w.side && !late) || g.waiting[theirs] + g.inside[theirs] == 0 {
+            // Through the middle.
+            if along < 0.0 && w.wish != math.Vec2.ZERO && at.distance(g.at) < LOOK {
+                let aim = g.at.add(g.way.scale(w.side * 0.5)).sub(at)
+                w.wish = aim.normalize_or_zero().scale(w.wish.length())
+            }
+            continue
+        }
+        w.state = .Yielding
+        // Beside the way out, on the right.
+        let right = math.Vec2.new(-g.way.y, g.way.x).scale(w.side)
+        let off = at.sub(g.at).dot(right)
+        let spot = g.at.sub(g.way.scale(w.side * CLEAR)).add(right.scale(off.max(0.7)))
+        let to = spot.sub(at)
+        w.wish = if along > -CLEAR || off.abs() < 0.6 { at_most(to.scale(1.5), w.gait.speed * 0.6) } else { math.Vec2.ZERO }
+        w.held = 0
+    }
+    // Forget what is not used, moving the last into its place.
+    let i: u64 = 0
+    while i < c.gates.len() {
+        if c.gates[i].idle < 3.0 {
+            i += 1
+            continue
+        }
+        let last = c.gates.len() - 1
+        c.gates[i] = c.gates[last]
+        c.gates.truncate(last)
+        for w in mut rows { if w.gate == i.to_u32() { w.gate = NONE } else if w.gate == last.to_u32() { w.gate = i.to_u32() } }
+    }
+}

@@ -1,0 +1,397 @@
+/// Walkers on a mesh. Each is given an aim, and each step the crowd works out how it should move:
+/// along its path, clear of the others, in turn through doors, and no faster than it can turn.
+///
+/// ```blood
+/// crowd.add(mesh, someone, at, Gait {})
+/// crowd.go(someone, to)
+/// // Each step of the world:
+/// crowd.step(mesh, clock.step)
+/// if crowd.get(someone) is .Some(w) { places.move_to(someone, w.pose()) }
+/// ```
+namespace artery.crowd
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// How someone walks.
+@derive(Copy) pub struct Gait {
+    pub radius: f32 = 0.3
+    /// Metres a second.
+    pub speed: f32 = 1.4
+    /// How fast speed changes, in metres a second squared.
+    pub push: f32 = 6.0
+    /// Radians a second.
+    pub turn: f32 = 7.0
+    /// Whoever has less weight than another gives way to it more.
+    pub weight: f32 = 1.0
+    /// Whether the crowd moves it. Otherwise something else does, by `velocity`, and says where it
+    /// came to with `place`.
+    pub carried: bool = true
+}
+
+@derive(Copy, Eq) pub enum Aim {
+    Nothing
+    /// Walk to a place by a path of its own.
+    Place { to: math.Vec3 }
+    /// Walk where a field of the crowd leads.
+    Along { field: u32 }
+    /// Keep to a point that may move each step, as in a formation.
+    Keep { to: math.Vec3 }
+}
+
+@derive(Copy, Eq) pub enum State {
+    Idle
+    /// Waits for its path to be found.
+    Asking
+    Walking
+    /// Lets others through a narrow place first.
+    Yielding
+    /// On a link of the mesh: `link`, and how far along from 0 to 1.
+    Crossing { link: u32, share: f32 }
+    Arrived
+    /// There is no way there. It stands as near as it could come.
+    Stranded
+}
+
+pub struct Walker {
+    pub spot: artery.navigate.Spot
+    pub velocity: math.Vec2
+    /// Turned about Y, so that at 0 it looks along +Z.
+    pub facing: f32
+    pub gait: Gait
+    pub aim: Aim
+    pub state: State
+    pub path: Vec<artery.navigate.Waypoint>
+    /// The next point of the path.
+    pub next: u64
+    /// The narrow place it is at or comes to, if any.
+    priv gate: u32
+    priv side: f32
+    priv near: bool
+    /// Where it stood when it arrived, to go back to when jostled.
+    priv post: math.Vec2
+    priv wish: math.Vec2
+    /// Steps it has hardly moved though it wished to.
+    priv held: u32
+    /// Where a link was entered.
+    priv from: math.Vec3
+}
+
+/// Where a walker stands and looks.
+pub fn Walker.pose(w: Walker) -> artery.world.Pose { artery.world.Pose { at: w.spot.at, turn: math.Quat.from_rotation_y(w.facing) } }
+
+/// What the crowd may spend in one step.
+@derive(Copy) pub struct Budget {
+    /// Nodes that searches for paths may look at.
+    pub nodes: u32 = 1500
+    /// Nodes for fields.
+    pub field_nodes: u32 = 2000
+}
+
+pub struct Crowd {
+    pub walkers: artery.world.Table<Walker>
+    pub costs: artery.navigate.Costs
+    pub budget: Budget
+    pub fields: Vec<artery.navigate.Field>
+    pub gates: Vec<Gate>
+    priv asking: Vec<artery.world.Entity>
+    priv searching: artery.world.Entity
+    priv search: artery.navigate.Search
+    priv others: Others
+    priv solver: Solver
+    priv chosen: Vec<math.Vec2>
+    priv tick: u32
+    priv version: u32
+}
+
+pub fn Crowd.new() -> Crowd {
+    Crowd {
+        walkers: artery.world.Table.new(), costs: artery.navigate.Costs.even(), budget: Budget {}, fields: [], gates: [], asking: [], searching: artery.world.NOBODY,
+        search: artery.navigate.Search.new(), others: Others.new(), solver: Solver.new(), chosen: [], tick: 0, version: 0
+    }
+}
+
+/// Sets someone down on the floor nearest to a place, or answers false when there is none.
+pub fn Crowd.add(mut c: Crowd, mesh: artery.navigate.Mesh, e: artery.world.Entity, at: math.Vec3, gait: Gait) -> bool {
+    let .Some(spot) = mesh.nearest(at, 2.0) else { return false }
+    c.walkers.put(e, Walker {
+        spot: spot, velocity: math.Vec2.ZERO, facing: 0.0, gait: gait, aim: .Nothing, state: .Idle, path: [], next: 0, gate: NONE, side: 0.0, near: false,
+        post: flat(spot.at), wish: math.Vec2.ZERO, held: 0, from: spot.at
+    })
+    true
+}
+
+pub fn Crowd.get(c: Crowd, e: artery.world.Entity) -> Option<view Walker> { if c.walkers.row(e) is .Some(row) { c.walkers.rows.get_view(row) } else { .None } }
+
+/// Sends someone to a place. The path is found within the next steps.
+pub fn Crowd.go(mut c: Crowd, e: artery.world.Entity, to: math.Vec3) { c.set(e, .Place { to: to }) }
+
+/// Sends someone where a field leads. `crowd.fields` holds the fields.
+pub fn Crowd.follow(mut c: Crowd, e: artery.world.Entity, field: u32) requires field < c.fields.len() { c.set(e, .Along { field: field }) }
+
+/// Has someone keep to a point. Give a new one each step to lead it about.
+pub fn Crowd.keep_to(mut c: Crowd, e: artery.world.Entity, to: math.Vec3) {
+    if c.walkers.row(e) is .Some(row) && c.walkers.rows[row].aim is .Keep(_) {
+        c.walkers.rows[row].aim = .Keep { to: to }
+        if c.walkers.rows[row].state is .Arrived | .Stranded { c.walkers.rows[row].state = .Walking }
+        return
+    }
+    c.set(e, .Keep { to: to })
+}
+
+pub fn Crowd.stop(mut c: Crowd, e: artery.world.Entity) { c.set(e, .Nothing) }
+
+fn Crowd.set(mut c: Crowd, e: artery.world.Entity, aim: Aim) {
+    let .Some(row) = c.walkers.row(e) else { return }
+    c.walkers.rows[row].aim = aim
+    c.walkers.rows[row].held = 0
+    c.walkers.rows[row].post = flat(c.walkers.rows[row].spot.at)
+    if c.walkers.rows[row].state is .Crossing { .. } { return }
+    c.begin(e, row)
+}
+
+/// Starts on the aim of a walker that stands on the mesh.
+fn Crowd.begin(mut c: Crowd, e: artery.world.Entity, row: u64) {
+    c.walkers.rows[row].path.clear()
+    c.walkers.rows[row].next = 0
+    c.walkers.rows[row].state = match c.walkers.rows[row].aim { .Nothing => .Idle, .Place { .. } => .Asking, _ => .Walking }
+    if c.walkers.rows[row].state == .Asking && !c.asking.contains(e) { c.asking.push(e) }
+}
+
+/// Puts someone elsewhere at once, or says where something else has moved it.
+pub fn Crowd.place(mut c: Crowd, mesh: artery.navigate.Mesh, e: artery.world.Entity, at: math.Vec3) -> bool {
+    let (.Some(row), .Some(spot)) = (c.walkers.row(e), mesh.nearest(at, 2.0)) else { return false }
+    let far = flat(spot.at).distance(flat(c.walkers.rows[row].spot.at))
+    c.walkers.rows[row].spot = spot
+    if far > 1.0 && !(c.walkers.rows[row].state is .Crossing { .. }) { c.begin(e, row) }
+    true
+}
+
+pub fn Crowd.sweep(mut c: Crowd, gone: [artery.world.Entity]) {
+    c.walkers.sweep(gone)
+    for g in gone { c.asking.retain { e => e != g } }
+}
+
+/// Adds a field that leads to a place, or answers nothing when there is no floor there.
+pub fn Crowd.add_field(mut c: Crowd, mesh: artery.navigate.Mesh, to: math.Vec3, widest: f32) -> Option<u32> {
+    let f = artery.navigate.Field.new()
+    if !f.begin(mesh, to, c.costs, widest) { return .None }
+    c.fields.push(move f)
+    .Some((c.fields.len() - 1).to_u32())
+}
+
+fn flat(v: math.Vec3) -> math.Vec2 { math.Vec2.new(v.x, v.z) }
+
+/// Moves everyone on by a step.
+pub fn Crowd.step(mut c: Crowd, mesh: artery.navigate.Mesh, seconds: f32) requires seconds > 0.0 {
+    c.tick += 1
+    c.mend(mesh)
+    c.find(mesh)
+    for f in mut c.fields { f.step(mesh, c.budget.field_nodes) }
+    let rows = std.mem.take(mut c.walkers.rows)
+    for i in 0..rows.len() { c.want(mesh, i, mut rows[i], seconds) }
+    c.pass_gates(mut rows, seconds)
+    c.others.index(rows)
+    c.chosen.clear()
+    for i in 0..rows.len() { c.chosen.push(c.solver.choose(c.others, rows, i, seconds)) }
+    for i in 0..rows.len() { move_on(mesh, mut rows[i], c.chosen[i], seconds) }
+    c.others.part(mesh, mut rows)
+    c.walkers.rows = move rows
+}
+
+/// Finds floors again for those whose polygon was built anew under them.
+fn Crowd.mend(mut c: Crowd, mesh: artery.navigate.Mesh) {
+    if c.version == mesh.version { return }
+    c.version = mesh.version
+    for w in mut c.walkers.rows {
+        if mesh.holds(w.spot) { continue }
+        if mesh.nearest(w.spot.at, 3.0) is .Some(spot) { w.spot = spot }
+    }
+}
+
+/// Works on the paths asked for, first come first served.
+fn Crowd.find(mut c: Crowd, mesh: artery.navigate.Mesh) {
+    let left = c.budget.nodes
+    let done: u64 = 0
+    while left > 0 && done < c.asking.len() {
+        let e = c.asking[done]
+        let row = c.walkers.row(e)
+        if row is .Some(r) && c.walkers.rows[r].state == .Asking && c.walkers.rows[r].aim is .Place(to) {
+            if c.searching != e {
+                c.search.begin(mesh, artery.navigate.Ask { from: c.walkers.rows[r].spot.at, to: to, reach: 3.0 }, c.costs)
+                c.searching = e
+            }
+            let before = c.search.looked
+            let outcome = c.search.step(mesh, left)
+            if outcome == .Working { break }
+            let spent = c.search.looked - before + 8
+            left -= if spent < left { spent } else { left }
+            c.walkers.rows[r].path.clear()
+            for p in c.search.path { c.walkers.rows[r].path.push(p) }
+            c.walkers.rows[r].next = 1
+            c.walkers.rows[r].state = if outcome is .Found | .Near && c.search.path.len() > 1 { .Walking } else { .Stranded }
+        }
+        c.searching = artery.world.NOBODY
+        done += 1
+    }
+    let kept: u64 = 0
+    for i in done..c.asking.len() {
+        c.asking[kept] = c.asking[i]
+        kept += 1
+    }
+    c.asking.truncate(kept)
+}
+
+/// Works out where a walker would go if it were alone.
+fn Crowd.want(mut c: Crowd, mesh: artery.navigate.Mesh, row: u64, mut w: Walker, seconds: f32) {
+    w.wish = math.Vec2.ZERO
+    let e = c.walkers.owners[row]
+    let at = flat(w.spot.at)
+    // Costly looks ahead are taken in turns.
+    let looks = (c.tick + row.to_u32()) % 8 == 0
+    match w.state {
+        .Idle | .Arrived | .Stranded | .Asking => {
+            // Back to its place, once those who jostled it have passed.
+            let away = w.post.sub(at)
+            if away.length() > w.gait.radius * 1.5 { w.wish = away.normalize_or_zero().scale(w.gait.speed * 0.4) }
+            w.gate = NONE
+            return
+        },
+        .Crossing { link, share } => {
+            let l = mesh.get_link(link)
+            let long = l.cost.max(0.1) / w.gait.speed
+            w.state = .Crossing { link: link, share: share + seconds / long }
+            return
+        },
+        _ => ()
+    }
+    let (to, far, link) = match w.aim {
+        .Along(field) => {
+            let .Some(lead) = c.fields[field.to_u64()].lead(mesh, w.spot) else {
+                if c.fields[field.to_u64()].done { w.settle(.Stranded) }
+                return
+            }
+            (lead.at, lead.far, lead.link)
+        },
+        .Keep(goal) => {
+            if looks && w.path.len() == 0 && !mesh.sees(w.spot, flat(goal)) {
+                // Round the corner by a path, looked for at once and only a little way.
+                c.search.begin(mesh, artery.navigate.Ask { from: w.spot.at, to: goal, most: 300 }, c.costs)
+                c.searching = artery.world.NOBODY
+                if c.search.step(mesh, 300) is .Found {
+                    for p in c.search.path { w.path.push(p) }
+                    w.next = 1
+                }
+            } else if looks && w.path.len() > 0 && mesh.sees(w.spot, flat(goal)) { w.path.clear() }
+            if w.path.len() > 0 { w.along_path(mesh, looks) } else { (goal, flat(goal).distance(at), artery.navigate.NO_LINK) }
+        },
+        _ => {
+            if looks && !mesh.clear_ahead(w.spot, w.path[w.next..], 1) {
+                // Pushed off the path, or the floor has changed.
+                w.state = .Asking
+                if !c.asking.contains(e) { c.asking.push(e) }
+                return
+            }
+            w.along_path(mesh, looks)
+        }
+    }
+    let way = flat(to).sub(at)
+    let near = way.length()
+    if link != artery.navigate.NO_LINK && near < w.gait.radius {
+        w.state = .Crossing { link: link, share: 0.0 }
+        w.from = w.spot.at
+        w.velocity = math.Vec2.ZERO
+        return
+    }
+    if far < 0.08 || (c.crowded_out(row, w, far)) {
+        if !(w.aim is .Keep(_)) { w.settle(.Arrived) }
+        return
+    }
+    // As fast as it can still stop from.
+    let speed = w.gait.speed.min((2.0 * w.gait.push * 0.5 * far).sqrt()).min(far / seconds)
+    if w.aim is .Keep(_) { speed = (w.gait.speed * 1.35).min(far * 2.0) }
+    w.wish = way.normalize_or_zero().scale(speed)
+    if looks { c.look_for_gate(mesh, mut w, near) }
+}
+
+/// Whether others who have arrived stand where it is going, so that it will come no nearer.
+fn Crowd.crowded_out(c: Crowd, row: u64, w: Walker, far: f32) -> bool {
+    if w.held < 12 || far > 12.0 { return false }
+    c.others.meets_arrived(row)
+}
+
+fn Walker.settle(mut w: Walker, state: State) {
+    w.state = state
+    w.post = flat(w.spot.at)
+    w.path.clear()
+}
+
+/// The next corner of a path and how far its end is.
+fn Walker.along_path(mut w: Walker, mesh: artery.navigate.Mesh, looks: bool) -> (math.Vec3, f32, u32) {
+    let at = flat(w.spot.at)
+    while w.next + 1 < w.path.len() {
+        let here = w.path[w.next]
+        let next = w.path[w.next + 1]
+        // Links are entered at their foot. Corners are cut as soon as the one after is in sight.
+        if next.link != artery.navigate.NO_LINK { return (here.at, 1.0, if flat(here.at).distance(at) < w.gait.radius { next.link } else { artery.navigate.NO_LINK }) }
+        let close = flat(here.at).distance(at)
+        if close > 0.05 && !((looks || close < 1.0) && mesh.sees(w.spot, flat(next.at))) { break }
+        w.next += 1
+    }
+    let far = flat(w.path[w.next].at).distance(at)
+    for i in (w.next + 1)..w.path.len() { far += flat(w.path[i].at).distance(flat(w.path[i - 1].at)) }
+    (w.path[w.next].at, far, artery.navigate.NO_LINK)
+}
+
+/// Turns and moves a walker by the velocity chosen for it.
+fn move_on(mesh: artery.navigate.Mesh, mut w: Walker, chosen: math.Vec2, seconds: f32) {
+    if w.state is .Crossing { link, share } {
+        let l = mesh.get_link(link)
+        let (a, b) = if l.from.distance_sq(w.from) <= l.to.distance_sq(w.from) { (l.from, l.to) } else { (l.to, l.from) }
+        w.turn_to(flat(b.sub(a)), seconds)
+        w.velocity = math.Vec2.ZERO
+        if share < 1.0 {
+            w.spot.at = w.from.lerp(b, share)
+            return
+        }
+        if mesh.nearest(b, l.reach) is .Some(spot) { w.spot = spot }
+        w.state = .Walking
+        while w.next < w.path.len() && w.path[w.next].link != link { w.next += 1 }
+        w.next += 1
+        if w.next >= w.path.len() && w.aim is .Place(_) { w.settle(.Arrived) }
+        if w.aim is .Nothing { w.settle(.Idle) }
+        return
+    }
+    let goes = chosen
+    let speed = goes.length()
+    if speed > 0.05 {
+        let off = w.turn_to(goes, seconds)
+        // Facing elsewhere it goes slower, and still steps aside.
+        goes = goes.scale((off.cos() * 0.5 + 0.5).max(0.35))
+    }
+    let change = at_most(goes.sub(w.velocity), w.gait.push * seconds)
+    w.velocity = w.velocity.add(change)
+    if w.velocity.length() < 0.01 && w.wish == math.Vec2.ZERO { w.velocity = math.Vec2.ZERO }
+    if w.wish.length() > 0.1 && w.velocity.dot(w.wish.normalize_or_zero()) < w.wish.length() * 0.15 { w.held += 1 } else { w.held = w.held / 2 }
+    if !w.gait.carried { return }
+    let before = flat(w.spot.at)
+    w.spot = mesh.slide(w.spot, w.velocity.scale(seconds))
+    w.velocity = at_most(flat(w.spot.at).sub(before).scale(1.0 / seconds), w.velocity.length())
+}
+
+/// Turns towards a direction as fast as it can, and answers how far off it still is.
+fn Walker.turn_to(mut w: Walker, way: math.Vec2, seconds: f32) -> f32 {
+    if way.length_sq() < 0.0001 { return 0.0 }
+    let off = way.x.atan2(way.y) - w.facing
+    if off > std.f32.PI { off -= std.f32.TAU }
+    if off < -std.f32.PI { off += std.f32.TAU }
+    let most = w.gait.turn * seconds
+    w.facing += off.max(-most).min(most)
+    if w.facing > std.f32.PI { w.facing -= std.f32.TAU }
+    if w.facing < -std.f32.PI { w.facing += std.f32.TAU }
+    (off.abs() - most).max(0.0)
+}
+
+fn at_most(v: math.Vec2, most: f32) -> math.Vec2 {
+    let size = v.length()
+    if size > most { v.scale(most / size) } else { v }
+}
