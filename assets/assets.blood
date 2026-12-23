@@ -3,6 +3,10 @@
 /// Ask for a thing by its path at any time, call `step` once a frame, and look whether it is
 /// there. Asking twice gives the same thing. What a file is short of or gets wrong comes back as
 /// a reason. Reading a file is spread over frames, `work` texels or vertices or so in each.
+///
+/// With `watch` on, the host tells when a file changes and the thing is loaded anew while the old
+/// one stays ready. The new one takes its place once it is whole, and `version` rises. Ids never
+/// change.
 namespace artery.assets
 
 @derive(Copy, Eq) pub struct ModelId { at: u64 }
@@ -14,17 +18,33 @@ namespace artery.assets
 
 /// Where a file has got to. `W` is how it is worked on.
 enum Load<W: std.Storable> {
+    /// Nothing is on its way. A whole value stays in its slot, if it has one.
+    Gone
     Asked { request: u32 }
     /// Working, short of these other files: request, which one it is to the model, and its path.
     Work { it: W, short_of: Vec<(u32, u64, str)> }
-    /// Where among the finished things of its table.
-    Ready { slot: u64 }
     Failed { why: str }
-    /// Given away or let go. The next to ask gets it anew.
-    Gone
 }
 
-struct Entry<W: std.Storable> { path: str, load: Load<W> }
+/// A file read for an entry, and whether the host was asked to watch it.
+struct Source { request: u32, path: str, watched: bool }
+
+struct Entry<W: std.Storable> {
+    path: str
+    /// Wanted until it is taken or forgotten.
+    wanted: bool
+    load: Load<W>
+    /// Where among the finished things of its table it is, once one has come.
+    slot: Option<u64>
+    /// How many whole values have taken the slot.
+    version: u64
+    /// A change came while an attempt was being loaded.
+    again: bool
+    sources: Vec<Source>
+    /// The latest reason it could not be loaded or swapped.
+    why: Option<str>
+}
+
 struct Table<W: std.Storable, T: std.Storable> { entries: Vec<Entry<W>>, ready: Vec<T> }
 
 pub struct Assets {
@@ -32,58 +52,134 @@ pub struct Assets {
     priv pictures: Table<artery.model.Decoding, artery.model.Picture>
     priv texts: Table<bool, str>
     priv files: Table<bool, Vec<u8>>
+    priv watching: bool
 }
 
-pub fn Assets.new() -> Assets { Assets { models: Table { entries: [], ready: [] }, pictures: Table { entries: [], ready: [] }, texts: Table { entries: [], ready: [] }, files: Table { entries: [], ready: [] } } }
+pub fn Assets.new() -> Assets {
+    Assets {
+        models: Table { entries: [], ready: [] }, pictures: Table { entries: [], ready: [] }, texts: Table { entries: [], ready: [] }, files: Table { entries: [], ready: [] }
+        watching: false
+    }
+}
 
-/// The place of `path` in a table, asked for unless it is there or on its way.
-fn want<W: std.Storable>(mut table: Vec<Entry<W>>, mut ask: artery.app.Requests, path: str) -> u64 {
+/// Starts watching the files that are wanted and every file asked for after. Turning it off stops
+/// new watches and ignores changes; files already loaded keep their place.
+pub fn Assets.watch(mut a: Assets, mut ask: artery.app.Requests, on: bool) {
+    a.watching = on
+    if !on { return }
+    for e in mut a.models.entries { e.watch_sources(mut ask) }
+    for e in mut a.pictures.entries { e.watch_sources(mut ask) }
+    for e in mut a.texts.entries { e.watch_sources(mut ask) }
+    for e in mut a.files.entries { e.watch_sources(mut ask) }
+}
+
+fn Entry.watch_sources<W: std.Storable>(mut e: Entry<W>, mut ask: artery.app.Requests) {
+    if !e.wanted { return }
+    for s in mut e.sources {
+        if !s.watched {
+            s.watched = true
+            ask.watch(s.request, s.path.clone())
+        }
+    }
+}
+
+fn start_load<W: std.Storable>(mut e: Entry<W>, mut ask: artery.app.Requests, watching: bool) {
+    let request = ask.read(e.path.clone())
+    if watching { ask.watch(request, e.path.clone()) }
+    e.sources = [Source { request: request, path: e.path.clone(), watched: watching }]
+    e.load = .Asked { request: request }
+}
+
+/// Begins loading a new thing of `path`, or answers where an entry of it already is.
+fn want<W: std.Storable>(mut table: Vec<Entry<W>>, mut ask: artery.app.Requests, path: str, watching: bool) -> u64 {
     let at = table.len()
     for i in 0..table.len() { if table[i].path == path { at = i } }
     if at == table.len() {
-        table.push(Entry { path: path.clone(), load: .Asked { request: ask.read(path) } })
-    } else if table[at].load is .Gone { table[at].load = .Asked { request: ask.read(path) } }
+        let request = ask.read(path.clone())
+        if watching { ask.watch(request, path.clone()) }
+        table.push(Entry {
+            path: path.clone(), wanted: true, load: .Asked { request: request }, slot: .None, version: 0, again: false
+            sources: [Source { request: request, path: path.clone(), watched: watching }], why: .None
+        })
+    } else if !table[at].wanted {
+        let request = ask.read(path.clone())
+        if watching { ask.watch(request, path.clone()) }
+        table[at].wanted = true
+        table[at].again = false
+        table[at].why = .None
+        table[at].sources = [Source { request: request, path: path.clone(), watched: watching }]
+        table[at].load = .Asked { request: request }
+    }
     at
 }
 
 /// A model from a `.glb` or `.gltf` file, with any other files that one names.
-pub fn Assets.model(mut a: Assets, mut ask: artery.app.Requests, path: str) -> ModelId { ModelId { at: want(mut a.models.entries, mut ask, path) } }
+pub fn Assets.model(mut a: Assets, mut ask: artery.app.Requests, path: str) -> ModelId {
+    ModelId { at: want(mut a.models.entries, mut ask, path, a.watching) }
+}
 /// A picture from a PNG, JPEG or WebP file.
-pub fn Assets.picture(mut a: Assets, mut ask: artery.app.Requests, path: str) -> PictureId { PictureId { at: want(mut a.pictures.entries, mut ask, path) } }
+pub fn Assets.picture(mut a: Assets, mut ask: artery.app.Requests, path: str) -> PictureId {
+    PictureId { at: want(mut a.pictures.entries, mut ask, path, a.watching) }
+}
 /// A text in UTF-8.
-pub fn Assets.text(mut a: Assets, mut ask: artery.app.Requests, path: str) -> TextId { TextId { at: want(mut a.texts.entries, mut ask, path) } }
+pub fn Assets.text(mut a: Assets, mut ask: artery.app.Requests, path: str) -> TextId {
+    TextId { at: want(mut a.texts.entries, mut ask, path, a.watching) }
+}
 /// The bytes of any file as they are, for sounds, fonts and what else has a reader of its own.
-pub fn Assets.file(mut a: Assets, mut ask: artery.app.Requests, path: str) -> FileId { FileId { at: want(mut a.files.entries, mut ask, path) } }
+pub fn Assets.file(mut a: Assets, mut ask: artery.app.Requests, path: str) -> FileId {
+    FileId { at: want(mut a.files.entries, mut ask, path, a.watching) }
+}
 
-fn state_of<W: std.Storable>(e: Entry<W>) -> State {
+fn Entry.state<W: std.Storable>(e: Entry<W>) -> State {
+    if e.slot is .Some(_) { return .Ready }
     match e.load {
-        .Asked { .. } | .Work { .. } | .Gone => .Waiting
-        .Ready { .. } => .Ready
-        .Failed { why } => .Failed { why: why.clone() }
+        .Failed { why } => .Failed { why: why.clone() },
+        _ => .Waiting
     }
 }
+
+fn state_of<W: std.Storable>(e: Entry<W>) -> State { e.state() }
 
 pub fn Assets.model_state(a: Assets, id: ModelId) -> State { state_of(a.models.entries[id.at]) }
 pub fn Assets.picture_state(a: Assets, id: PictureId) -> State { state_of(a.pictures.entries[id.at]) }
 pub fn Assets.text_state(a: Assets, id: TextId) -> State { state_of(a.texts.entries[id.at]) }
 pub fn Assets.file_state(a: Assets, id: FileId) -> State { state_of(a.files.entries[id.at]) }
 
+/// How many times a whole thing has taken its place, 0 before the first.
+pub fn Assets.model_version(a: Assets, id: ModelId) -> u64 { a.models.entries[id.at].version }
+pub fn Assets.picture_version(a: Assets, id: PictureId) -> u64 { a.pictures.entries[id.at].version }
+pub fn Assets.text_version(a: Assets, id: TextId) -> u64 { a.texts.entries[id.at].version }
+pub fn Assets.file_version(a: Assets, id: FileId) -> u64 { a.files.entries[id.at].version }
+
 fn on_their_way<W: std.Storable>(table: [Entry<W>]) -> u64 {
     let count: u64 = 0
-    for e in table { if e.load is .Asked { .. } || e.load is .Work { .. } { count += 1 } }
+    for e in table { if e.wanted && (e.load is .Asked { .. } || e.load is .Work { .. }) { count += 1 } }
     count
 }
 
 /// How many things are still on their way.
-pub fn Assets.waiting(a: Assets) -> u64 { on_their_way(a.models.entries) + on_their_way(a.pictures.entries) + on_their_way(a.texts.entries) + on_their_way(a.files.entries) }
+pub fn Assets.waiting(a: Assets) -> u64 {
+    on_their_way(a.models.entries) + on_their_way(a.pictures.entries) + on_their_way(a.texts.entries) + on_their_way(a.files.entries)
+}
 
-/// Everything that failed, as its path and the reason.
+/// Everything that could never be loaded, as its path and the reason.
 pub fn Assets.failures(a: Assets) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    for e in a.models.entries { if e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
-    for e in a.pictures.entries { if e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
-    for e in a.texts.entries { if e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
-    for e in a.files.entries { if e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    for e in a.models.entries { if e.slot is .None && e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    for e in a.pictures.entries { if e.slot is .None && e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    for e in a.texts.entries { if e.slot is .None && e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    for e in a.files.entries { if e.slot is .None && e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    out
+}
+
+/// Every reason a wanted file is not what its latest load made, including a broken change whose
+/// older value still stands.
+pub fn Assets.problems(a: Assets) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in a.models.entries { if e.why is .Some(why) { out.push((e.path.clone(), why.clone())) } }
+    for e in a.pictures.entries { if e.why is .Some(why) { out.push((e.path.clone(), why.clone())) } }
+    for e in a.texts.entries { if e.why is .Some(why) { out.push((e.path.clone(), why.clone())) } }
+    for e in a.files.entries { if e.why is .Some(why) { out.push((e.path.clone(), why.clone())) } }
     out
 }
 
@@ -94,7 +190,7 @@ pub fn Assets.look_text(a: Assets, id: TextId) -> view str from { a } { a.texts.
 pub fn Assets.look_file(a: Assets, id: FileId) -> view Vec<u8> from { a } { a.files.ready[slot_of(a.files.entries[id.at])] }
 
 fn slot_of<W: std.Storable>(e: Entry<W>) -> u64 {
-    let slot: u64 = match e.load { .Ready { slot } => slot, _ => NO_SLOT }
+    let slot: u64 = match e.slot { .Some(slot) => slot, .None => NO_SLOT }
     assert slot != NO_SLOT
     slot
 }
@@ -108,10 +204,14 @@ pub fn Assets.take_picture(mut a: Assets, id: PictureId) -> Option<artery.model.
 pub fn Assets.take_file(mut a: Assets, id: FileId) -> Option<Vec<u8>> { if a.file_state(id) is .Ready { a.files.take(id.at) } else { .None } }
 
 fn Table.take<W: std.Storable, T: std.Storable>(mut t: Table<W, T>, at: u64) -> Option<T> {
-    let was = std.mem.replace(mut t.entries[at].load, .Gone)
-    let .Ready { slot } = was else { return .None }
-    // The last one moves into its slot.
-    for e in mut t.entries { if e.load is .Ready { slot: other } { if other + 1 == t.ready.len() { e.load = .Ready { slot: slot } } } }
+    t.entries[at].wanted = false
+    t.entries[at].again = false
+    t.entries[at].load = .Gone
+    t.entries[at].why = .None
+    t.entries[at].sources.clear()
+    let was = std.mem.replace(mut t.entries[at].slot, .None)
+    let .Some(slot) = was else { return .None }
+    for e in mut t.entries { if e.slot is .Some(i) { if i > slot { e.slot = .Some(i - 1) } } }
     try { .Some(t.ready.swap_remove(slot)?) } catch { std.NotFound => .None }
 }
 
@@ -121,25 +221,84 @@ pub fn Assets.forget_picture(mut a: Assets, id: PictureId) { let _ = a.pictures.
 pub fn Assets.forget_text(mut a: Assets, id: TextId) { let _ = a.texts.take(id.at) }
 pub fn Assets.forget_file(mut a: Assets, id: FileId) { let _ = a.files.take(id.at) }
 
+/// Takes which read requests changed from `Input.changed`, and starts loading each wanted file
+/// again. A file already loaded keeps its old value until the new one is whole.
+pub fn Assets.changes(mut a: Assets, changed: [u32], mut ask: artery.app.Requests) {
+    if !a.watching || changed.len() == 0 { return }
+    let watching = a.watching
+    for e in mut a.models.entries { note_changes(mut e, changed, mut ask, watching) }
+    for e in mut a.pictures.entries { note_changes(mut e, changed, mut ask, watching) }
+    for e in mut a.texts.entries { note_changes(mut e, changed, mut ask, watching) }
+    for e in mut a.files.entries { note_changes(mut e, changed, mut ask, watching) }
+}
+
+fn note_changes<W: std.Storable>(mut e: Entry<W>, changed: [u32], mut ask: artery.app.Requests, watching: bool) {
+    if !e.wanted { return }
+    let hit = false
+    for s in e.sources { for c in changed { if c == s.request { hit = true } } }
+    if !hit { return }
+    if e.load is .Asked { .. } || e.load is .Work { .. } {
+        e.again = true
+    } else {
+        start_load(mut e, mut ask, watching)
+    }
+}
+
+fn Entry.fail<W: std.Storable>(mut e: Entry<W>, why: str) {
+    e.load = .Failed { why: why.clone() }
+    e.why = .Some(why.clone())
+}
+
+fn Entry.put_load<W: std.Storable>(mut e: Entry<W>, move load: Load<W>) {
+    e.load = move load
+    if e.load is .Failed { why } { e.why = .Some(why.clone()) }
+}
+
+fn Entry.done<W: std.Storable, T: std.Storable>(mut e: Entry<W>, mut ready: Vec<T>, move value: T) {
+    if e.slot is .Some(i) {
+        ready[i] = move value
+    } else {
+        ready.push(move value)
+        e.slot = .Some(ready.len() - 1)
+    }
+    e.version += 1
+    e.why = .None
+    e.load = .Gone
+}
+
+fn Entry.resume<W: std.Storable>(mut e: Entry<W>, mut ask: artery.app.Requests, watching: bool) {
+    if !e.wanted || !e.again { return }
+    if e.load is .Asked { .. } || e.load is .Work { .. } { return }
+    e.again = false
+    start_load(mut e, mut ask, watching)
+}
+
 /// Takes what arrived, and works on things in the order they were asked for: about `work` texels,
 /// vertices and the like. Gives how many were done.
 pub fn Assets.step(mut a: Assets, files: [artery.app.Arrival], mut ask: artery.app.Requests, work: u64) -> u64 {
+    let watching = a.watching
     for f in files {
-        for e in mut a.models.entries { take_model_file(mut e, f, mut ask) }
-        for e in mut a.pictures.entries { if is_for(e, f) { e.load = open_picture(f.bytes) } }
-        for e in mut a.texts.entries { if is_for(e, f) { take_text(mut e, mut a.texts.ready, f.bytes) } }
-        for e in mut a.files.entries { if is_for(e, f) { take_file(mut e, mut a.files.ready, f.bytes) } }
+        for e in mut a.models.entries { take_model_file(mut e, f, mut ask, watching) }
+        for e in mut a.pictures.entries { take_picture_file(mut e, f) }
+        for e in mut a.texts.entries { if is_for(e, f) { take_text(mut e, mut a.texts.ready, f.bytes.clone()) } }
+        for e in mut a.files.entries { if is_for(e, f) { take_file(mut e, mut a.files.ready, f.bytes.clone()) } }
     }
     let done: u64 = 0
     for e in mut a.models.entries { done += work_model(mut e, mut a.models.ready, work.saturating_sub(done)) }
     for e in mut a.pictures.entries { done += work_picture(mut e, mut a.pictures.ready, work.saturating_sub(done)) }
+    for e in mut a.models.entries { e.resume(mut ask, watching) }
+    for e in mut a.pictures.entries { e.resume(mut ask, watching) }
+    for e in mut a.texts.entries { e.resume(mut ask, watching) }
+    for e in mut a.files.entries { e.resume(mut ask, watching) }
     done
 }
 
 const MISSING: str = "there is no such file"
 
 /// Whether this is the file `e` asked for itself.
-fn is_for<W: std.Storable>(e: Entry<W>, f: artery.app.Arrival) -> bool { if e.load is .Asked { request } { request == f.request } else { false } }
+fn is_for<W: std.Storable>(e: Entry<W>, f: artery.app.Arrival) -> bool {
+    if e.wanted && e.load is .Asked { request } { request == f.request } else { false }
+}
 
 /// The folder a path lies in, with the slash after it.
 fn folder(path: str) -> str {
@@ -163,14 +322,21 @@ fn beside(path: str, name: str) -> Option<str> {
     .Some(out)
 }
 
-fn take_model_file(mut e: Entry<artery.gltf.Import>, f: artery.app.Arrival, mut ask: artery.app.Requests) {
+fn take_model_file(mut e: Entry<artery.gltf.Import>, f: artery.app.Arrival, mut ask: artery.app.Requests, watching: bool) {
     if is_for(e, f) {
-        e.load = open_model(f.bytes, e.path, mut ask)
+        let path = e.path.clone()
+        let (load, extra) = open_model(f.bytes.clone(), path, mut ask, watching)
+        for s in move extra { e.sources.push(move s) }
+        e.put_load(move load)
         return
     }
-    // Out, changed, and in again.
-    e.load = match std.mem.replace(mut e.load, .Gone) {
-        .Work { it, short_of } => given(move it, move short_of, f), other => move other
+    if e.load is .Work { .. } {
+        let was = std.mem.replace(mut e.load, .Gone)
+        let load = match was {
+            .Work { it, short_of } => given(move it, move short_of, f),
+            other => move other
+        }
+        e.put_load(move load)
     }
 }
 
@@ -179,8 +345,9 @@ fn given(move it: artery.gltf.Import, move short_of: Vec<(u32, u64, str)>, f: ar
     for i in 0..short_of.len() {
         if short_of[i].0 != f.request { continue }
         let (at, name) = (short_of[i].1, short_of[i].2.clone())
-        let .Some(bytes) = f.bytes else { return .Failed { why: "$name: $MISSING" } }
-        try { it.give(at, bytes.clone())? } catch { artery.gltf.Fault { what } => { return .Failed { why: "$name: $what" } } }
+        let bytes = f.bytes.clone()
+        let .Some(b) = bytes else { return .Failed { why: "$name: $MISSING" } }
+        try { it.give(at, b.clone())? } catch { artery.gltf.Fault { what } => { return .Failed { why: "$name: $what" } } }
         let left: Vec<(u32, u64, str)> = []
         for k in 0..short_of.len() { if k != i { left.push(short_of[k].clone()) } }
         return .Work { it: move it, short_of: move left }
@@ -188,74 +355,84 @@ fn given(move it: artery.gltf.Import, move short_of: Vec<(u32, u64, str)>, f: ar
     .Work { it: move it, short_of: move short_of }
 }
 
-fn open_model(bytes: Option<Vec<u8>>, path: str, mut ask: artery.app.Requests) -> Load<artery.gltf.Import> {
-    let .Some(b) = bytes else { return .Failed { why: MISSING } }
+fn open_model(bytes: Option<Vec<u8>>, path: str, mut ask: artery.app.Requests, watching: bool) -> (Load<artery.gltf.Import>, Vec<Source>) {
+    let extra: Vec<Source> = []
+    let .Some(b) = bytes else { return (.Failed { why: MISSING }, move extra) }
     try {
         let it = artery.gltf.Import.open(b.clone())?
         let short_of: Vec<(u32, u64, str)> = []
         for w in it.wanted() {
-            let .Some(whole) = beside(path, w.1) else { return .Failed { why: "it needs ${w.1}, which is outside the assets" } }
-            short_of.push((ask.read(whole), w.0, w.1.clone()))
+            let .Some(whole) = beside(path, w.1) else { return (.Failed { why: "it needs ${w.1}, which is outside the assets" }, move extra) }
+            let request = ask.read(whole.clone())
+            if watching { ask.watch(request, whole.clone()) }
+            extra.push(Source { request: request, path: whole.clone(), watched: watching })
+            short_of.push((request, w.0, w.1.clone()))
         }
-        .Work { it: move it, short_of: move short_of }
-    } catch { artery.gltf.Fault { what } => .Failed { why: what } }
+        (.Work { it: move it, short_of: move short_of }, move extra)
+    } catch { artery.gltf.Fault { what } => (.Failed { why: what }, move extra) }
 }
 
-fn open_picture(bytes: Option<Vec<u8>>) -> Load<artery.model.Decoding> {
-    let .Some(b) = bytes else { return .Failed { why: MISSING } }
-    try { .Work { it: artery.model.Decoding.open(b.clone())?, short_of: [] } } catch { artery.model.Unreadable { what } => .Failed { why: what } }
+fn take_picture_file(mut e: Entry<artery.model.Decoding>, f: artery.app.Arrival) {
+    if !is_for(e, f) { return }
+    let bytes = f.bytes.clone()
+    let .Some(b) = bytes else { e.fail(MISSING); return }
+    try { e.load = .Work { it: artery.model.Decoding.open(b.clone())?, short_of: [] } }
+    catch { artery.model.Unreadable { what } => e.fail(what) }
 }
 
 fn take_text(mut e: Entry<bool>, mut ready: Vec<str>, bytes: Option<Vec<u8>>) {
-    e.load = if bytes is .Some(b) {
-        try {
-            ready.push(str.from_utf8(b)?)
-            .Ready { slot: ready.len() - 1 }
-        } catch { _ => .Failed { why: "it is not UTF-8" } }
-    } else { .Failed { why: MISSING } }
+    let .Some(b) = bytes else { e.fail(MISSING); return }
+    try { let text = str.from_utf8(b.clone())?; e.done(mut ready, text) } catch { _ => e.fail("it is not UTF-8") }
 }
 
 fn take_file(mut e: Entry<bool>, mut ready: Vec<Vec<u8>>, bytes: Option<Vec<u8>>) {
-    e.load = if bytes is .Some(b) {
-        ready.push(b.clone())
-        .Ready { slot: ready.len() - 1 }
-    } else { .Failed { why: MISSING } }
+    let .Some(b) = bytes else { e.fail(MISSING); return }
+    e.done(mut ready, b.clone())
 }
 
 fn work_model(mut e: Entry<artery.gltf.Import>, mut ready: Vec<artery.model.Model>, work: u64) -> u64 {
     if work == 0 || !(e.load is .Work { .. }) { return 0 }
-    let done: u64 = 0
-    e.load = match std.mem.replace(mut e.load, .Gone) {
+    let spent: u64 = 0
+    let was = std.mem.replace(mut e.load, .Gone)
+    match was {
         .Work { it, short_of } => {
-            if short_of.len() > 0 { .Work { it: move it, short_of: move short_of } } else {
+            if short_of.len() > 0 {
+                e.load = .Work { it: move it, short_of: move short_of }
+            } else {
                 try {
-                    done = it.step(work)?
+                    spent = it.step(work)?
                     if it.is_done() {
-                        ready.push((move it).finish())
-                        .Ready { slot: ready.len() - 1 }
-                    } else { .Work { it: move it, short_of: [] } }
-                } catch { artery.gltf.Fault { what } => .Failed { why: what } }
+                        let made = (move it).finish()
+                        e.done(mut ready, move made)
+                    } else {
+                        e.load = .Work { it: move it, short_of: [] }
+                    }
+                } catch { artery.gltf.Fault { what } => { e.fail(what) } }
             }
         }
-        other => move other
+        other => { e.load = move other }
     }
-    done
+    spent
 }
 
 fn work_picture(mut e: Entry<artery.model.Decoding>, mut ready: Vec<artery.model.Picture>, work: u64) -> u64 {
     if work == 0 || !(e.load is .Work { .. }) { return 0 }
-    let done: u64 = 0
-    e.load = match std.mem.replace(mut e.load, .Gone) {
+    let spent: u64 = 0
+    let was = std.mem.replace(mut e.load, .Gone)
+    match was {
         .Work { it, .. } => {
+            let path = e.path.clone()
             try {
-                done = it.step(work)?
+                spent = it.step(work)?
                 if it.is_done() {
-                    ready.push((move it).finish(e.path))
-                    .Ready { slot: ready.len() - 1 }
-                } else { .Work { it: move it, short_of: [] } }
-            } catch { artery.model.Unreadable { what } => .Failed { why: what } }
+                    let made = (move it).finish(path)
+                    e.done(mut ready, move made)
+                } else {
+                    e.load = .Work { it: move it, short_of: [] }
+                }
+            } catch { artery.model.Unreadable { what } => { e.fail(what) } }
         }
-        other => move other
+        other => { e.load = move other }
     }
-    done
+    spent
 }

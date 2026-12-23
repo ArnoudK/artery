@@ -56,6 +56,37 @@ fn file(path: str) -> Option<Vec<u8>> {
     }
 }
 
+/// Requests in order: reads and watches, each with the request and its path.
+struct Asked { reads: Vec<(u32, str)>, watches: Vec<(u32, str)> }
+
+fn taken(mut r: artery.app.Requests) -> Asked {
+    let (reads, watches): (Vec<(u32, str)>, Vec<(u32, str)>) = ([], [])
+    let at: u64 = 0
+    while at < r.words.len() {
+        let kind = r.words[at]
+        assert kind == artery.app.ASK_READ || kind == artery.app.ASK_WATCH
+        let length = r.words[at + 3].to_u64()
+        let bytes: Vec<u8> = []
+        for i in 0..length { bytes.push(((r.words[at + 4 + i / 4] >> (i % 4 * 8).to_u32()) & 255).to_u8()) }
+        let path = str.from_utf8(bytes) catch { _ => "" }
+        if kind == artery.app.ASK_READ { reads.push((r.words[at + 2], path)) } else { watches.push((r.words[at + 2], path)) }
+        at += 2 + r.words[at + 1].to_u64()
+    }
+    r.words.clear()
+    Asked { reads: reads, watches: watches }
+}
+
+fn arrival(request: u32, move bytes: Option<Vec<u8>>) -> artery.app.Arrival { artery.app.Arrival { request: request, bytes: move bytes } }
+
+fn text_file(s: str) -> Option<Vec<u8>> { .Some(text_bytes(s)) }
+
+/// A picture PNG of a solid colour.
+fn solid_png(shade: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for i in 0..16u64 * 16 * 4 { pixels.push(if i % 4 == 3 { 255 } else { shade }) }
+    image.png_encode(image.Image { w: 16, h: 16, pixels: pixels }) ?? []
+}
+
 test "files in any order and any steps end the same" (seed: u64) {
     let dice = seed | 1
     let (a, ask) = (Assets.new(), artery.app.Requests.new())
@@ -122,4 +153,138 @@ test "a model taken too soon still comes" {
     a.step([artery.app.Arrival { request: asked(mut r)[0].0, bytes: file("bins/one.bin") }], mut r, 1000)
     for _ in 0..100 { a.step([], mut r, 1000) }
     assert a.take_model(id) is .Some(_)
+}
+
+test "watching asks for each read and ignores changes while off" {
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    let word = a.text(mut ask, "word.txt")
+    let none = taken(mut ask)
+    assert none.reads.len() == 1 && none.watches.len() == 0
+    // A change while off does nothing.
+    a.changes([none.reads[0].0], mut ask)
+    assert taken(mut ask).reads.len() == 0 && a.waiting() == 1
+    a.watch(mut ask, true)
+    let now = taken(mut ask)
+    assert now.reads.len() == 0 && now.watches.len() == 1 && now.watches[0].0 == none.reads[0].0 && now.watches[0].1 == "word.txt"
+    // Turned on twice, the same file is not watched twice.
+    a.watch(mut ask, true)
+    assert taken(mut ask).watches.len() == 0
+    let pic = a.picture(mut ask, "pic.png")
+    let asked = taken(mut ask)
+    assert asked.reads.len() == 1 && asked.watches.len() == 1 && asked.watches[0].0 == asked.reads[0].0
+    a.step([arrival(none.reads[0].0, text_file("old"))], mut ask, 100)
+    a.step([arrival(asked.reads[0].0, .Some(solid_png(40)))], mut ask, 100)
+    assert a.text_state(word) is .Ready && a.look_text(word) == "old"
+    assert a.picture_state(pic) is .Ready && a.look_picture(pic).width == 16
+}
+
+test "a changed text loads anew under the same id while the old one stands" {
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    a.watch(mut ask, true)
+    let id = a.text(mut ask, "word.txt")
+    let first = taken(mut ask)
+    a.step([arrival(first.reads[0].0, text_file("old"))], mut ask, 100)
+    assert a.text_state(id) is .Ready && a.look_text(id) == "old" && a.text_version(id) == 1
+    // Half written bytes leave the old text and say why.
+    a.changes([first.reads[0].0], mut ask)
+    let second = taken(mut ask)
+    assert second.reads.len() == 1 && second.watches.len() == 1 && second.watches[0].0 == second.reads[0].0
+    assert a.text_state(id) is .Ready && a.look_text(id) == "old" && a.waiting() == 1
+    a.step([arrival(second.reads[0].0, .Some([255]))], mut ask, 100)
+    assert a.text_state(id) is .Ready && a.look_text(id) == "old" && a.text_version(id) == 1 && a.waiting() == 0
+    assert a.failures().len() == 0 && a.problems().len() == 1 && a.problems()[0].0 == "word.txt" && a.problems()[0].1 == "it is not UTF-8"
+    // Gone and back.
+    a.changes([second.reads[0].0], mut ask)
+    let third = taken(mut ask)
+    a.step([arrival(third.reads[0].0, .None)], mut ask, 100)
+    assert a.text_state(id) is .Ready && a.look_text(id) == "old" && a.problems().len() == 1 && a.problems()[0].1 == "there is no such file"
+    a.changes([third.reads[0].0], mut ask)
+    let fourth = taken(mut ask)
+    a.step([arrival(fourth.reads[0].0, text_file("new"))], mut ask, 100)
+    assert a.text_state(id) is .Ready && a.look_text(id) == "new" && a.text_version(id) == 2 && a.problems().len() == 0
+    // The same id is the same entry for asking again.
+    assert a.text(mut ask, "word.txt") == id && taken(mut ask).reads.len() == 0
+}
+
+test "a changed model and its files load anew and a broken one leaves the old model" {
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    a.watch(mut ask, true)
+    let id = a.model(mut ask, "models/one.gltf")
+    let asked = taken(mut ask)
+    assert asked.reads.len() == 1 && asked.watches.len() == 1
+    a.step([arrival(asked.reads[0].0, file("models/one.gltf"))], mut ask, 100)
+    let more = taken(mut ask)
+    assert more.reads.len() == 1 && more.watches.len() == 1 && more.reads[0].1 == "bins/one.bin"
+    let bin_request = more.reads[0].0
+    a.step([arrival(bin_request, file("bins/one.bin"))], mut ask, 100)
+    for _ in 0..100 { a.step([], mut ask, 100) }
+    assert a.model_state(id) is .Ready && a.model_version(id) == 1 && a.look_model(id).meshes[0].parts[0].positions[0].x == 0.0
+    // The extra file changing loads the model again.
+    a.changes([bin_request], mut ask)
+    let again = taken(mut ask)
+    assert again.reads.len() == 1 && again.reads[0].1 == "models/one.gltf" && again.watches.len() == 1
+    assert a.model_state(id) is .Ready && a.model_version(id) == 1 && a.look_model(id).meshes[0].parts[0].positions.len() == 3
+    // Broken bytes for the main file keep the old model and give the reason.
+    a.step([arrival(again.reads[0].0, .Some(text_bytes("{")))], mut ask, 100)
+    assert a.model_state(id) is .Ready && a.model_version(id) == 1 && a.problems().len() == 1 && a.problems()[0].0 == "models/one.gltf"
+    // A fresh load of the whole thing swaps it.
+    a.changes([again.reads[0].0], mut ask)
+    let third = taken(mut ask)
+    a.step([arrival(third.reads[0].0, file("models/one.gltf"))], mut ask, 100)
+    let fourth = taken(mut ask)
+    a.step([arrival(fourth.reads[0].0, file("bins/one.bin"))], mut ask, 100)
+    for _ in 0..100 { a.step([], mut ask, 100) }
+    assert a.model_state(id) is .Ready && a.model_version(id) == 2 && a.problems().len() == 0
+}
+
+test "a changed picture and file follow their ids" {
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    a.watch(mut ask, true)
+    let pic = a.picture(mut ask, "one.png")
+    let f = a.file(mut ask, "sound.ogg")
+    let asked = taken(mut ask)
+    a.step([arrival(asked.reads[0].0, .Some(solid_png(40))), arrival(asked.reads[1].0, .Some([1u8, 2, 3]))], mut ask, 100)
+    a.step([], mut ask, 1000)
+    assert a.picture_state(pic) is .Ready && a.look_picture(pic).texels[0] == 40 && a.picture_version(pic) == 1
+    assert a.file_state(f) is .Ready && a.look_file(f).len() == 3 && a.file_version(f) == 1
+    a.changes([asked.reads[0].0, asked.reads[1].0], mut ask)
+    let again = taken(mut ask)
+    assert again.reads.len() == 2 && again.watches.len() == 2
+    a.step([arrival(again.reads[0].0, .Some(solid_png(90)))], mut ask, 100)
+    for _ in 0..10 { a.step([], mut ask, 1000) }
+    assert a.picture_version(pic) == 2 && a.look_picture(pic).texels[0] == 90
+    assert a.file_state(f) is .Ready && a.look_file(f).len() == 3 && a.file_version(f) == 1
+    a.step([arrival(again.reads[1].0, .Some([9u8]))], mut ask, 100)
+    assert a.look_file(f).len() == 1 && a.look_file(f)[0] == 9 && a.file_version(f) == 2
+}
+
+test "changes while a load is under way wait for it to be whole, then load once more" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    a.watch(mut ask, true)
+    let id = a.text(mut ask, "word.txt")
+    let asked = taken(mut ask)
+    let source = asked.reads[0].0
+    // A broken first file fails, then repairs when it changes.
+    a.step([arrival(source, .Some([0xFF]))], mut ask, 100)
+    assert a.text_state(id) is .Failed { .. } && a.failures().len() == 1
+    a.changes([source], mut ask)
+    let repaired = taken(mut ask)
+    a.step([arrival(repaired.reads[0].0, text_file("first"))], mut ask, 100)
+    assert a.text_state(id) is .Ready && a.look_text(id) == "first" && a.failures().len() == 0
+    // Several changes before the read comes start one load and one that waits.
+    let cur = repaired.reads[0].0
+    for _ in 0..1 + d.below(4) { a.changes([cur], mut ask) }
+    let next = taken(mut ask)
+    assert next.reads.len() == 1
+    a.changes([next.reads[0].0], mut ask)
+    let none = taken(mut ask)
+    assert none.reads.len() == 0 && a.text_state(id) is .Ready && a.look_text(id) == "first"
+    a.step([arrival(next.reads[0].0, text_file("second"))], mut ask, 100)
+    // The value is whole first, and then the change that waited asks for another load.
+    let after = taken(mut ask)
+    assert after.reads.len() == 1 && after.watches.len() == 1
+    assert a.text_state(id) is .Ready && a.look_text(id) == "second" && a.text_version(id) == 2
+    a.step([arrival(after.reads[0].0, text_file("third"))], mut ask, 100)
+    assert a.look_text(id) == "third" && a.text_version(id) == 3
 }
