@@ -1,0 +1,101 @@
+/// Colliders and bodies: the item's real shape in the world's physics space.
+namespace artery.play
+
+fn despawn_body(mut s: Set, row: u64, mut stage: artery.engine.Stage) {
+    let e = s.records[row].entity
+    if stage.body_of(e) is .Some(_) { stage.unbody(e) }
+    s.records[row].body = .None
+    s.records[row].shape = .None
+}
+
+fn locks_of(name: str) -> u32 {
+    match name {
+        "x" => artery.physics.LOCK_TURN_X
+        "y" => artery.physics.LOCK_TURN_Y
+        "z" => artery.physics.LOCK_TURN_Z
+        "xy" => artery.physics.LOCK_TURN_X | artery.physics.LOCK_TURN_Y
+        "xz" => artery.physics.LOCK_TURN_X | artery.physics.LOCK_TURN_Z
+        "yz" => artery.physics.LOCK_TURN_Y | artery.physics.LOCK_TURN_Z
+        "all" => artery.physics.LOCK_TURNS
+        _ => 0
+    }
+}
+
+fn collider_form(p: ColliderPart) -> Option<(artery.physics.Form, (math.Vec3, math.Vec3))> {
+    let (x, y, z) = (p.size[0], p.size[1], p.size[2])
+    if x <= 0.0 || y <= 0.0 || z <= 0.0 { return .None }
+    let offset = v3(p.offset[0], p.offset[1], p.offset[2])
+    let (form, half): (artery.physics.Form, math.Vec3) = if p.shape == "ball" {
+        let r = x * 0.5
+        (.Ball { radius: r }, v3(r, r, r))
+    } else if p.shape == "capsule" {
+        if y < x { return .None }
+        let r = x * 0.5
+        (.Capsule { half: y * 0.5 - r, radius: r }, v3(r, y * 0.5, r))
+    } else if p.shape == "cylinder" {
+        (.Cylinder { half: y * 0.5, radius: x * 0.5 }, v3(x * 0.5, y * 0.5, x * 0.5))
+    } else {
+        (.Box { half: v3(x * 0.5, y * 0.5, z * 0.5) }, v3(x * 0.5, y * 0.5, z * 0.5))
+    }
+    .Some((form, (offset.sub(half), offset.add(half))))
+}
+
+fn sync_physics(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let body_changed = part_changed(old, new, "body")
+    let collider_changed = part_changed(old, new, "collider")
+    if !body_changed && !collider_changed { return }
+    let id = s.records[row].id
+    let e = s.records[row].entity
+    despawn_body(mut s, row, mut stage)
+    s.records[row].has_collider = false
+    s.records[row].collider_low = math.Vec3.ZERO
+    s.records[row].collider_high = math.Vec3.ZERO
+    let collider: Option<ColliderPart> = read_part(new, "collider")
+    let body: Option<BodyPart> = read_part(new, "body")
+    let form_hit: Option<(artery.physics.Form, (math.Vec3, math.Vec3))> = .None
+    let has_collider = false
+    if collider is .Some(cp) {
+        if collider_form(cp) is .Some(pair) {
+            form_hit = .Some(pair)
+            let (lo, hi) = pair.1
+            s.records[row].collider_low = lo
+            s.records[row].collider_high = hi
+            s.records[row].has_collider = true
+            has_collider = true
+        } else {
+            s.add_fault(id, "collider", "needs a positive size, and a capsule at least as tall as it is wide")
+        }
+    }
+    if body is .None && !has_collider { refresh_bounds(mut s, row); return }
+    let motion: artery.physics.Motion = .Static
+    let spec = artery.physics.BodySpec {}
+    if body is .Some(bp) {
+        motion = match bp.motion { "moving" => .Dynamic, "carried" => .Kinematic, "fixed" => .Static, _ => .Static }
+        if bp.motion != "moving" && bp.motion != "carried" && bp.motion != "fixed" {
+            s.add_fault(id, "body", "motion must be moving, carried or fixed")
+        }
+        spec.motion = motion
+        if bp.mass > 0.0 { spec.mass = .Some(bp.mass) }
+        spec.damping = bp.damping
+        spec.spin_damping = bp.spin_damping
+        spec.gravity = bp.gravity
+        spec.locks = locks_of(bp.lock_turns)
+        spec.velocity = v3(bp.velocity[0], bp.velocity[1], bp.velocity[2])
+        spec.spin = v3(bp.spin[0], bp.spin[1], bp.spin[2])
+    }
+    let b = stage.body(e, spec)
+    s.records[row].body = .Some(b)
+    if collider is .Some(cp) && form_hit is .Some(pair) {
+        let (form, _) = pair
+        let layer: u32 = if cp.layer >= 0 && cp.layer <= 31 { 1u32 << cp.layer.to_u32() } else { 1u32 }
+        let touches: u32 = if cp.touches < 0 { 0 } else { cp.touches.to_u32() }
+        let one_way = v3(cp.one_way[0], cp.one_way[1], cp.one_way[2])
+        let frame = artery.physics.Frame.at(v3(cp.offset[0], cp.offset[1], cp.offset[2]))
+        let sh = stage.space.add_shape(b, artery.physics.ShapeSpec {
+            form: form, place: frame, friction: cp.friction, bounce: cp.bounce, rolling: cp.rolling,
+            layers: layer, touches: touches, sensor: cp.sensor, one_way: one_way, told: motion is .Dynamic
+        })
+        s.records[row].shape = .Some(sh)
+    }
+    refresh_bounds(mut s, row)
+}

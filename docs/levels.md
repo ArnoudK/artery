@@ -59,6 +59,38 @@ A rig file is JSON with `parameters`, `clips` and `layers`:
 - `clips` are `{"name": "Walk", "loops": true, "tolerance": 0.002, "marks": [{"name": "left", "at": 0.3, "beat": true}], "root": {"joint": "hips", "even": true, "turns": true}}`; `root` is `null` for a clip that stays in place.
 - `layers` are `{"name": "all", "states": { ... }, "mask": [{"joint": "spine", "weight": 1, "soft": 0}], "adds": false, "weight": null}`. A state machine has `first`, `states` and `changes`. Each state has `name`, `speed`, `speed_by` and `plays`: `null`, a clip name, `{"clip": "Walk"}`, `{"space": {"x": "speed", "y": null, "together": "beats"|"share", "points": [{"clip": "Survey", "x": 0}, {"clip": "Walk", "x": 1.4}]}}`, or `{"machine": {...}}`. Each change has `from`, `to`, `when` (`{"parameter": "speed", "is": "above"|"below"|"on"|"off"|"fired", "value": 0.5}`), `after`, `at`, `how` (`{"smooth": 0.3}` or `{"fade": 0.3}`), `start` (`"beginning"`, `"in_step"` or `{"at": 0.5}`), `priority`, `interrupt` (`always`, `by_higher`, `never`) and `again`.
 
+## collider
+
+A physics shape in the item's space. A collider without a `body` is fixed. Shapes use the real engine units: friction is a coefficient, bounce is the share of speed kept from 0 to 1, and layers are bits 0 to 31.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `shape` | `box`, `ball`, `capsule` or `cylinder` | | the collision shape |
+| `size` | 3 numbers | m | full size: box x y z; ball x diameter; capsule and cylinder x diameter, y height |
+| `offset` | 3 numbers | m | where the shape's middle lies from the item's origin |
+| `friction` | number | | coefficient of friction |
+| `bounce` | 0 to 1 | | share of speed kept when hitting something |
+| `rolling` | number | m | how hard it is to roll; the larger of two bodies counts |
+| `layer` | whole 0 to 31 | | the collision layer bit |
+| `touches` | 32-bit mask | | bits of layers it touches; 4294967295 touches all |
+| `sensor` | true/false | | feels what enters and touches nothing |
+| `one_way` | 3 numbers | direction | zero for none; otherwise only what comes against this direction is held |
+
+## body
+
+Makes the item and its colliders one physics body. `motion` is `fixed`, `carried` (kinematic, moved by a game) or `moving` (dynamic). A collider without a body gets a `fixed` body.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `motion` | `moving`, `carried` or `fixed` | | how the body moves |
+| `mass` | number | kg | 0 takes the mass from the colliders' volume and density |
+| `damping` | number | | share of speed lost a second |
+| `spin_damping` | number | | share of spin lost a second |
+| `gravity` | number | | share of the world's gravity, 1 as on earth |
+| `lock_turns` | `none`, `x`, `y`, `z`, `xy`, `xz`, `yz`, `all` | | turns the body may not make |
+| `velocity` | 3 numbers | m/s | initial speed |
+| `spin` | 3 numbers | rad/s | initial turn about world axes |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.
