@@ -1,5 +1,5 @@
 // Plays `artery.gpu` streams with the browser's WebGPU. `gpu/stream.blood` says what the words mean.
-const VERSION = 3, NONE = 0xffffffff;
+const VERSION = 4, NONE = 0xffffffff;
 const FORMATS = [null, "r8unorm", "rg8unorm", "rgba8unorm", "rgba8unorm-srgb", "rgb10a2unorm", "r16float", "rg16float", "rgba16float", "r32float",
     "rg32float", "rgba32float", "r32uint", "rg11b10ufloat", "depth32float", "bc1-rgba-unorm-srgb", "bc3-rgba-unorm-srgb", "bc4-r-unorm",
     "bc5-rg-unorm", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb", "bc6h-rgb-ufloat"];
@@ -34,6 +34,7 @@ export class Player {
         this.told = [];
         this.readings = [];
         this.canTime = device.features.has("timestamp-query");
+        this.checks = [];
         context.configure({ device, format: this.format, alphaMode: "opaque" });
     }
 
@@ -168,7 +169,24 @@ export class Player {
             }) };
             break;
         }
-        case 8: things[id] = { shader: device.createShaderModule({ code: this.text(w + 2, words[w + 1]) }) }; break;
+        case 8: {
+            const shader = device.createShaderModule({ code: this.text(w + 2, words[w + 1]) });
+            things[id] = { shader };
+            const check = this.checks[this.checks.length - 1];
+            if (check) {
+                check.shaders++;
+                shader.getCompilationInfo().then(info => {
+                    for (const m of info.messages) if (m.type === "error") check.why.push(`line ${m.lineNum}: ${m.message}`);
+                    check.shaders--;
+                    this.finishCheck(check);
+                }, e => {
+                    check.why.push(String(e?.message ?? e));
+                    check.shaders--;
+                    this.finishCheck(check);
+                });
+            }
+            break;
+        }
         case 9: {
             const entries = [];
             for (let i = 0; w + 1 + i * 3 < end; i++) {
@@ -194,8 +212,42 @@ export class Player {
             }) };
             break;
         case 17: this.startTiming(); break;
+        case 44: {
+            const check = { request: words[w], shaders: 0, scope: false, reported: false, why: [] };
+            this.checks.push(check);
+            device.pushErrorScope("validation");
+            break;
+        }
+        case 45: {
+            const check = this.checks.pop();
+            if (!check || check.request !== words[w]) throw new Error("a check ends that did not begin");
+            device.popErrorScope().then(error => {
+                if (error) check.why.push(error.message);
+                check.scope = true;
+                this.finishCheck(check);
+            }, e => {
+                check.why.push(String(e?.message ?? e));
+                check.scope = true;
+                this.finishCheck(check);
+            });
+            break;
+        }
         default: throw new Error(`the stream makes something its player does not know: ${op}`);
         }
+    }
+
+    // Tells the program how a check went once both its shaders and its pipelines have answered.
+    finishCheck(check) {
+        if (!check.scope || check.shaders > 0 || check.reported) return;
+        check.reported = true;
+        const text = check.why.join("\n");
+        const bytes = new TextEncoder().encode(text);
+        const payload = new Uint32Array(3 + Math.ceil(bytes.length / 4));
+        payload[0] = check.request;
+        payload[1] = bytes.length ? 0 : 1;
+        payload[2] = bytes.length;
+        new Uint8Array(payload.buffer, 12).set(bytes);
+        this.told.push([25, payload.length, ...payload]);
     }
 
     pipelineLayout(ids) {

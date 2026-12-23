@@ -55,3 +55,63 @@ test "the renderer names nothing that a surface might name too" {
     // The test reads what it means to.
     assert names > 2000
 }
+
+const CHANGEABLE: str = r"
+struct Vertex { @location(0) corner: vec2f }
+fn place(v: Vertex, i: u32) -> Placed {
+    var p = new_placed();
+    p.world = vec3f(v.corner.x, v.corner.y, 0.0);
+    p.normal = vec3f(0.0, 0.0, 1.0);
+    return p;
+}
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    s.color = vec3f(0.25, 0.5, 0.75);
+    return s;
+}
+"
+
+test "a changed shader takes its place only when the host says it is whole" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (gpu, c) = (artery.gpu.Stream.new(), artery.gpu.Checker.new())
+    let r = Renderer.new(mut gpu)
+    let own = r.add_surface(mut gpu, SurfaceSpec {
+        code: CHANGEABLE.clone(), layouts: [], vertices: [artery.gpu.VertexBuffer { parts: [.Float2] }], cull: .None
+    })
+    let corners = gpu.buffer(artery.gpu.VERTICES, 24)
+    gpu.write_floats(corners, 0, [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0])
+    let light = Light { to_sun: math.Vec3.Y, sun: math.Vec3.ZERO, zenith: math.Vec3.ONE, horizon: math.Vec3.ONE, ground: math.Vec3.ONE }
+    let camera = Camera { eye: v3(0.3, 0.3, 4.0), target: v3(0.3, 0.3, 0.0) }
+    let scene = Scene { light: light, draws: [Draw {
+        surface: own, vertices: [.Some(corners), .None], count: 3, center: v3(0.5, 0.5, 0.0), radius: 2.0
+    }] }
+    r.paint(mut gpu, 64, 64, 0.1, scene, [Picture { camera: camera }])
+    c.read(gpu)?
+    let before = c.draws
+    gpu.begin()
+    // A bad shader is only a check on the stream, and the old surface still draws.
+    let bad = "fn surface(p: Placed, front: bool) -> Surface {\n    return missing;\n}\n"
+    r.replace_shader(mut gpu, own, bad)
+    let request = r.next_check - 1
+    r.paint(mut gpu, 64, 64, 0.1, scene, [Picture { camera: camera }])
+    c.read(gpu)?
+    assert c.draws > 0 && before > 0
+    gpu.begin()
+    let why = "line 2: unknown name missing"
+    r.shader_report(mut gpu, request, why)
+    assert r.surface_error(own) == why && r.problems().len() == 1 && r.surfaces[own.at].spec.code == CHANGEABLE
+    r.paint(mut gpu, 64, 64, 0.1, scene, [Picture { camera: camera }])
+    c.read(gpu)?
+    gpu.begin()
+    // A good one is taken once the host says so, and the old pipelines are freed after.
+    let changed = CHANGEABLE.replace("0.25, 0.5, 0.75", "0.75, 0.5, 0.25")
+    r.replace_shader(mut gpu, own, changed)
+    let next = r.next_check - 1
+    assert next > request && r.surface_error(own) == why
+    r.shader_report(mut gpu, next, "")
+    assert r.surface_error(own) == "" && r.problems().len() == 0 && r.surfaces[own.at].spec.code == changed
+    r.paint(mut gpu, 64, 64, 0.1, scene, [Picture { camera: camera }])
+    c.read(gpu)?
+    gpu.begin()
+    let _ = d
+}

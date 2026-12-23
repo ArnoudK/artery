@@ -5,13 +5,14 @@
 #include <string.h>
 #include <wgpu.h>
 
-enum { VERSION = 3, NONE = 0xFFFFFFFFu, MAX_SLOTS = 24, MAX_COLORS = 8, MAX_BUFFERS = 8, MAX_PARTS = 16 };
+enum { VERSION = 4, NONE = 0xFFFFFFFFu, MAX_SLOTS = 24, MAX_COLORS = 8, MAX_BUFFERS = 8, MAX_PARTS = 16 };
 enum {
     OP_VERSION = 1, OP_BUFFER, OP_WRITE_BUFFER, OP_TEXTURE, OP_WRITE_TEXTURE, OP_VIEW, OP_SAMPLER, OP_SHADER, OP_LAYOUT,
     OP_BIND_GROUP, OP_PIPELINE, OP_COMPUTE_PIPELINE, OP_FREE, OP_COPY_BUFFER, OP_COPY_TEXTURE, OP_READ_BUFFER, OP_TIME,
     OP_LABEL = 19, OP_BEGIN_PASS, OP_SET_PIPELINE, OP_SET_BIND_GROUP, OP_SET_VERTICES, OP_SET_INDICES, OP_DRAW, OP_DRAW_INDEXED,
     OP_END_PASS, OP_DRAW_INDIRECT, OP_DRAW_INDEXED_INDIRECT, OP_SCISSOR, OP_VIEWPORT,
     OP_BEGIN_COMPUTE = 40, OP_DISPATCH, OP_DISPATCH_INDIRECT, OP_END_COMPUTE,
+    OP_CHECK_BEGIN = 44, OP_CHECK_END,
 };
 
 typedef enum { EMPTY, BUFFER, TEXTURE, SAMPLER, SHADER, LAYOUT, BIND_GROUP, PIPELINE, COMPUTE_PIPELINE } Kind;
@@ -647,6 +648,88 @@ static bool begin_pass(const uint32_t *w) {
     return (now.pass = wgpuCommandEncoderBeginRenderPass(now.encoder, &d)) != NULL;
 }
 
+// Checks of shaders and pipelines. Their messages come back as they are ready, and a failure is
+// reported to the program instead of ending it.
+typedef struct Check {
+    struct Check *next;
+    uint32_t request;
+    bool scope_done;
+    uint32_t shaders_pending;
+    char *why;
+    size_t why_len, why_room;
+} Check;
+
+static Check *checks, *open_check;
+
+static void check_add(Check *c, const char *text, size_t len) {
+    if (!len) return;
+    if (c->why_len && (c->why_len + 1 > c->why_room || c->why[c->why_len - 1] != '\n')) {
+        if (c->why_len + 2 > c->why_room) {
+            c->why_room = (c->why_len + 2) * 2;
+            c->why = realloc(c->why, c->why_room);
+            if (!c->why) abort();
+        }
+        c->why[c->why_len++] = '\n';
+    }
+    if (c->why_len + len + 1 > c->why_room) {
+        c->why_room = (c->why_len + len + 1) * 2;
+        c->why = realloc(c->why, c->why_room);
+        if (!c->why) abort();
+    }
+    memcpy(c->why + c->why_len, text, len);
+    c->why_len += len;
+    c->why[c->why_len] = 0;
+}
+
+static void check_finished(Check *c) {
+    if (!c->scope_done || c->shaders_pending > 0) return;
+    Check **at = &checks;
+    while (*at && *at != c) at = &(*at)->next;
+    if (*at) *at = c->next;
+    uint32_t bytes = (uint32_t)c->why_len;
+    uint32_t n = 3 + (bytes + 3) / 4;
+    uint32_t *w = tell(25, n);
+    w[0] = c->request;
+    w[1] = bytes == 0 ? 1 : 0;
+    w[2] = bytes;
+    memset(w + 3, 0, (n - 3) * 4);
+    if (bytes) memcpy(w + 3, c->why, bytes);
+    free(c->why);
+    free(c);
+}
+
+typedef struct ShaderCheck { Check *check; WGPUShaderModule shader; } ShaderCheck;
+
+static void on_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void *userdata1, void *userdata2) {
+    (void)userdata2;
+    Check *c = userdata1;
+    if ((status == WGPUPopErrorScopeStatus_Success && type != WGPUErrorType_NoError) || status != WGPUPopErrorScopeStatus_Success) {
+        if (message.data && message.length) check_add(c, message.data, message.length);
+    }
+    c->scope_done = true;
+    check_finished(c);
+}
+
+static void on_compiled(WGPUCompilationInfoRequestStatus status, WGPUCompilationInfo const *info, void *userdata1, void *userdata2) {
+    (void)userdata2;
+    ShaderCheck *sc = userdata1;
+    Check *c = sc->check;
+    if (status == WGPUCompilationInfoRequestStatus_Success && info) {
+        for (size_t i = 0; i < info->messageCount; i++) {
+            const WGPUCompilationMessage *m = &info->messages[i];
+            if (m->type != WGPUCompilationMessageType_Error) continue;
+            char head[64];
+            int n = snprintf(head, sizeof head, "line %llu: ", (unsigned long long)m->lineNum);
+            if (n > 0) check_add(c, head, (size_t)n);
+            check_add(c, m->message.data, m->message.length);
+        }
+    }
+    wgpuShaderModuleRelease(sc->shader);
+    free(sc);
+    c->shaders_pending--;
+    check_finished(c);
+}
+
 // Makes and writes things.
 static bool make_step(uint32_t op, const uint32_t *w, uint32_t n) {
     Thing *t;
@@ -712,7 +795,22 @@ static bool make_step(uint32_t op, const uint32_t *w, uint32_t n) {
         text.code = (WGPUStringView){(const char *)(w + 2), w[1]};
         WGPUShaderModuleDescriptor d = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
         d.nextInChain = &text.chain;
-        make(w[0], SHADER)->shader = wgpuDeviceCreateShaderModule(device, &d);
+        WGPUShaderModule module = wgpuDeviceCreateShaderModule(device, &d);
+        make(w[0], SHADER)->shader = module;
+        if (open_check) {
+            Check *c = open_check;
+            ShaderCheck *sc = malloc(sizeof *sc);
+            if (!sc) abort();
+            sc->check = c;
+            sc->shader = module;
+            wgpuShaderModuleAddRef(module);
+            c->shaders_pending++;
+            WGPUCompilationInfoCallbackInfo got = WGPU_COMPILATION_INFO_CALLBACK_INFO_INIT;
+            got.mode = WGPUCallbackMode_AllowProcessEvents;
+            got.callback = on_compiled;
+            got.userdata1 = sc;
+            wgpuShaderModuleGetCompilationInfo(module, got);
+        }
         return true;
     }
     case OP_LAYOUT:
@@ -723,6 +821,28 @@ static bool make_step(uint32_t op, const uint32_t *w, uint32_t n) {
     case OP_PIPELINE: return add_pipeline(w, w + n);
     case OP_COMPUTE_PIPELINE: return add_compute_pipeline(w, n);
     case OP_TIME: start_timing(); return true;
+    case OP_CHECK_BEGIN: {
+        if (open_check) return fail("a check begins inside another");
+        Check *c = calloc(1, sizeof *c);
+        if (!c) abort();
+        c->request = w[0];
+        c->next = checks;
+        checks = c;
+        open_check = c;
+        wgpuDevicePushErrorScope(device, WGPUErrorFilter_Validation);
+        return true;
+    }
+    case OP_CHECK_END: {
+        if (!open_check || open_check->request != w[0]) return fail("a check ends that did not begin");
+        Check *c = open_check;
+        open_check = NULL;
+        WGPUPopErrorScopeCallbackInfo got = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+        got.mode = WGPUCallbackMode_AllowProcessEvents;
+        got.callback = on_scope;
+        got.userdata1 = c;
+        wgpuDevicePopErrorScope(device, got);
+        return true;
+    }
     case OP_FREE:
         if (w[0] < things_len) let_go(&things[w[0]]);
         return true;
@@ -926,6 +1046,13 @@ void artery_close(void) {
         free(r);
     }
     free(told);
+    while (checks) {
+        Check *next = checks->next;
+        free(checks->why);
+        free(checks);
+        checks = next;
+    }
+    open_check = NULL;
     if (timing.times) {
         wgpuQuerySetRelease(timing.times);
         wgpuBufferRelease(timing.ticks);
