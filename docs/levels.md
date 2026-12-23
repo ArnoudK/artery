@@ -253,6 +253,15 @@ A sound played at the item's place. Files are WAV, FLAC, Ogg Vorbis, MP3 or QOA;
 | `reach` | number | m | metres at full volume; halves with each doubling beyond |
 | `channel` | `effects`, `ambience`, `voice` or `music` | | which bus it plays on |
 
+## springs
+
+Hanging strands of joints on a figure that swing like weights on springs: tails, hair, ears, straps and cloth. They apply to the `figure` part on the same item.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `strands` | list of groups | | `first` and `last` joint names, `swings`, `calm`, `air`, `gravity`, `radius`, `most` radians |
+| `capsules` | list of groups | | parts the strands stay out of: `joint`, `from` and `to` points in the joint's space, `radius` |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.
