@@ -178,7 +178,7 @@ A walker that walks to world points in order. It needs a `walker` part on the sa
 
 ## terrain
 
-Ground around the world origin, drawn with `artery.terrain.Terrain`. The item's own place does not move it. `source` is `country` (a seeded island made in pieces over frames) or `files` (tiles of `folder/<level>/<x>_<z>.ground`). A tile file begins with `AGT1` and holds zlib-compressed heights as 16-bit deviations from a predictor in steps of 0.03125 m from -512 m, a bit per sample for holes, and eight bytes a sample for layers 1 to 7 and wetness; `artery.terrain.Tile.write` makes one.
+Ground around the world origin, drawn with `artery.terrain.Terrain`, and each leaf tile gives the physics space a static field so bodies and walkers stand on it. The item's own place does not move it. `source` is `country` (a seeded island made in pieces over frames) or `files` (tiles of `folder/<level>/<x>_<z>.ground`). A tile file begins with `AGT1` and holds zlib-compressed heights as 16-bit deviations from a predictor in steps of 0.03125 m from -512 m, a bit per sample for holes, and eight bytes a sample for layers 1 to 7 and wetness; `artery.terrain.Tile.write` makes one.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |

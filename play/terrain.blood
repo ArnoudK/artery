@@ -16,6 +16,7 @@ struct TerrainState {
     snow: f32
     wetness: f32
     sea_level: f32
+    fields: Vec<(artery.terrain.Key, artery.physics.BodyId, artery.physics.FieldId, u64)>
 }
 
 struct PlantsState {
@@ -56,8 +57,10 @@ fn plant_rule_of(p: PlantRulePart) -> artery.scatter.Rule {
     }
 }
 
-fn drop_terrain(mut s: Set, row: u64) {
-    s.records[row].terrain = .None
+fn drop_terrain(mut s: Set, row: u64, mut stage: artery.engine.Stage) {
+    if std.mem.replace(mut s.records[row].terrain, .None) is .Some(ts) {
+        for f in ts.fields { if stage.space.has(f.1) { stage.space.remove_body(f.1) } }
+    }
 }
 
 fn make_terrain(mut s: Set, row: u64, t: TerrainPart, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
@@ -95,7 +98,7 @@ fn make_terrain(mut s: Set, row: u64, t: TerrainPart, mut stage: artery.engine.S
     s.records[row].terrain = .Some(TerrainState {
         item_id: id, source: t.source.clone(), folder: t.folder.clone(), at_once: std.num.max(t.files_at_once, 1).to_u64(), budget: std.num.max(t.budget, 1).to_u64()
         ground: ground, terrain: terrain, country: move country, maker: artery.terrain.Maker.new(), asked: [], failed: []
-        snow: t.snow, wetness: t.wetness, sea_level: t.sea_level
+        snow: t.snow, wetness: t.wetness, sea_level: t.sea_level, fields: []
     })
 }
 
@@ -108,7 +111,7 @@ fn is_folder(p: str) -> bool {
 
 fn sync_terrain(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
     if !part_changed(old, new, "terrain") { return }
-    drop_terrain(mut s, row)
+    drop_terrain(mut s, row, mut stage)
     let tp: Option<TerrainPart> = read_part(new, "terrain")
     if tp is .Some(t) { make_terrain(mut s, row, t, mut stage, mut out) }
 }
@@ -162,6 +165,7 @@ fn draw_terrains(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rend
             }
             ts.asked = move kept
         }
+        sync_terrain_fields(mut ts, mut stage)
         ts.terrain.snow = ts.snow
         ts.terrain.wetness = ts.wetness
         ts.terrain.sea_level = ts.sea_level
@@ -233,3 +237,72 @@ fn draw_plants(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render
     }
 }
 
+
+fn terrain_heights(tile: artery.terrain.Tile) -> (Vec<f32>, Vec<(u32, u32)>) {
+    let heights: Vec<f32> = Vec.with_capacity(257 * 257)
+    let holes: Vec<(u32, u32)> = []
+    for j in 0..257u64 {
+        for i in 0..257u64 {
+            let idx = (j + artery.terrain.BEFORE) * artery.terrain.ACROSS + i + artery.terrain.BEFORE
+            heights.push(artery.terrain.solid(tile.heights[idx]))
+        }
+    }
+    for j in 0..256u64 {
+        for i in 0..256u64 {
+            let idx = (j + artery.terrain.BEFORE) * artery.terrain.ACROSS + i + artery.terrain.BEFORE
+            if artery.terrain.is_hole(tile.heights[idx]) { holes.push((i.to_u32(), j.to_u32())) }
+        }
+    }
+    (move heights, move holes)
+}
+
+fn terrain_leaves(g: artery.terrain.Ground) -> Vec<artery.terrain.Key> {
+    let out: Vec<artery.terrain.Key> = []
+    for h in g.held {
+        let key = h.key
+        let leaf = true
+        if key.level > 0 {
+            for i in 0..4u32 {
+                let child = artery.terrain.Key { level: key.level - 1, x: key.x * 2 + i % 2, z: key.z * 2 + i / 2 }
+                if g.place_of(child) is .Some(_) { leaf = false }
+            }
+        }
+        if leaf { out.push(key) }
+    }
+    out
+}
+
+/// Gives each leaf tile of the ground a static field body, so bodies and walkers stand on it.
+fn sync_terrain_fields(mut ts: TerrainState, mut stage: artery.engine.Stage) {
+    let leaves = terrain_leaves(ts.ground)
+    let kept: Vec<(artery.terrain.Key, artery.physics.BodyId, artery.physics.FieldId, u64)> = []
+    for f in ts.fields {
+        let still = false
+        for k in leaves { if k == f.0 { still = true } }
+        if still { kept.push(f) } else if stage.space.has(f.1) { stage.space.remove_body(f.1) }
+    }
+    let out: Vec<(artery.terrain.Key, artery.physics.BodyId, artery.physics.FieldId, u64)> = []
+    for key in leaves {
+        let .Some(held_at) = ts.ground.place_of(key) else { continue }
+        let held = ts.ground.held[held_at]
+        let found: Option<(artery.physics.BodyId, artery.physics.FieldId, u64)> = .None
+        for f in kept { if f.0 == key { found = .Some((f.1, f.2, f.3)) } }
+        let (heights, holes) = terrain_heights(held.tile)
+        if found is .Some(old) {
+            if old.2 != held.version {
+                stage.space.change_field(old.1, 0, 0, 257, heights)
+            }
+            out.push((key, old.0, old.1, held.version))
+        } else {
+            let shape = ts.ground.shape
+            let (fx, fz) = key.first()
+            let spacing = shape.spacing * artery.terrain.doubled(1, key.level).to_f32()
+            let fid = stage.space.add_field(artery.physics.FieldSpec { columns: 257, rows: 257, spacing: spacing, heights: move heights, holes: move holes })
+            let body = stage.space.add_body(artery.physics.BodySpec { motion: .Static, at: v3(shape.at(fx), 0.0, shape.at(fz)) })
+            stage.space.add_shape(body, artery.physics.ShapeSpec { form: .Field { it: fid }, friction: 0.7 })
+            out.push((key, body, fid, held.version))
+        }
+    }
+    // The oldest fields that were not leaves are left to go, and the new list replaces them.
+    ts.fields = move out
+}
