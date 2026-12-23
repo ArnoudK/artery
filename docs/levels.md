@@ -301,6 +301,54 @@ Each change has `item` (the 16-digit id of an item in the nested level), `part` 
 | `file` | path ending `.level.json` | the nested level; empty means none chosen |
 | `changes` | list of groups | `item`, `part`, `field`, `place`, `value` |
 
+## Large levels
+
+`Set.follow` given the few ids an edit touched touches only those items; moving one item among 10,000 costs about 16 microseconds here and loads nothing again. A child follows its parent's move. `OnLevel` takes in at most 256 items a step (`LOAD_CHUNK`), so 10,000 items open over 40 steps, and files and GPU work are bounded by counts (`Stage.work` and `Figures.load`), not time. Changing a part changes only that part's meshes, bodies, lights or LODs.
+
+## Files
+
+- **Level files** are UTF-8 JSON with `version` 1 and `items`; the writer of `artery.level` is canonical, one part per line. An empty file field means none chosen; `Set.problems` gives the reason and the item shows a marker.
+- **Models** are glTF 2.0 `.glb` or `.gltf` files with their images and buffers beside them. Nodes are joints; a figure's skeleton is all nodes, its clips name tracks in the file, and morph targets are named in the mesh. A clothing model in `figure.pieces` rides the figure when its joint names match the figure's; joints with other names keep their rest pose. A model for a static `model` part shows in the item's space; a figure with `height` above zero is scaled with its feet at the item's origin. Levels of detail in `model.details` are separate model files shown from the given distance on.
+- **Pictures** are PNG, JPEG or WebP files decoded to RGBA8 sRGB, as `artery.assets` reads them. A paint's `texture` repeats once a metre over a shape; it multiplies the surface's light and its alpha is the surface alpha.
+- **Sounds** are WAV, FLAC, Ogg Vorbis, MP3 or QOA files, read as they play; `sound` makes a voice on the matching channel bus.
+- **Terrain files** are the compact `.ground` tiles of `artery.terrain.Files`: `folder/<level>/<x>_<z>.ground`, beginning with `AGT1` and followed by zlib-compressed heights (272 by 272 samples with a 7 sample border, quantised to 0.03125 m from -512 m and stored as 16-bit differences from a neighbour predictor), one hole bit per sample, then eight bytes per sample for layers 1 to 7 and wetness. `artery.terrain.Tile.write` writes them.
+- **Rig files** are UTF-8 JSON for `figure.rig`, described under `figure`.
+
+## From game2
+
+Game2's components are `core.*` documents in `crates/world`; this is where each goes. Both use metres and Y up; game2 stores distances in whatever units its scene uses (its primitive sizes and collider sizes are full extents), its angles in degrees for cameras and pitches and radians for physics, and its colours in sRGB; levels use metres, radians for angles, and linear colour.
+
+| game2 part | here | What changes |
+| --- | --- | --- |
+| `core.primitive_mesh` | `shape` | `size` is full extents as in game2; `form` maps cube/ball/cylinder/capsule/cone/plane to block/ball/cylinder/capsule/cone/plane |
+| `core.material` | `paint` | `base_color` sRGB becomes linear `color`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `alpha_mode` becomes `alpha` and `double_sided`; `base_color_texture` is `texture`; normal maps, shader properties and unlit have no counterpart yet |
+| `core.toon` | none | no cel bands, rim or ink surface in the engine yet |
+| `core.model` | `model`, `figure` | `model` is identical in meaning; a rigged/animated model uses `figure` with `height` and `rig`; details map to `details` files and distances |
+| `core.point_light` | `lamp` with `kind` = `ball` | `intensity` lumens is `lumens`, `range` is `reach`; colour becomes linear |
+| `core.spot_light` | `lamp` with `kind` = `spot` | angles in degrees become radians `inner`/`outer`; the entity's -Z aim becomes `toward` in the item's space |
+| `core.directional_light` | `sun` | illuminance in lux is `illuminance`; -Z becomes `to_sun` in world space; cascades have no counterpart |
+| `core.environment` | `surroundings` | sky colour/atmosphere, fog, exposure, tonemapping map to `sky`, `hour`/`day`/`latitude`, `haze` and `film`; screen-space AO, temperature, bloom and environment maps have no counterpart |
+| `core.environment_volume` | none | no volume components yet |
+| `core.camera` | `camera` | `fov_degrees` becomes radians `fov`; near is `near`; far has no counterpart (no far clip) |
+| `core.follow_camera` | `follow` | target item, distance limits and pivot map; pitch degrees become radians; orbit input is for the game to drive, not from `mouse_look` |
+| `core.character` | `walker` | radius, height and step height map to `radius`, `standing`, `stair`; slope degrees become `max_slope`; named layers become bit masks |
+| `core.collider` | `collider` | box/sphere/capsule/cylinder map; sphere/cylinder sizes use diameters like game2; named layer becomes a bit number and `layer`/`touches`; restitution and friction map |
+| `core.rigid_body` | `body` | dynamic/kinematic/static becomes moving/carried/fixed; mass, damping, gravity scale and lock rotation map; angular damping is `spin_damping` |
+| `core.bounce` | `springs` | global amount and per-bone spring settings have no direct counterpart; strands and capsules describe swinging joints directly |
+| `core.tags` | `tags` | identical words; `Set.tags` and `Set.items` expose them |
+| `core.terrain` | `terrain` | a `.terrain` asset becomes a `terrain` part with world shape, source (`country` or tile `files`) and layer rules; per-terrain layer textures are the engine's eight looks |
+| `core.foliage` | `plants`, `terrain` rules | grass/model layers become scatter `rules` with density, scale and reach; explicit paint maps need `density_map` files (not yet a kind field) |
+| `core.scatter` | `plants` | scatter rules map to `plants.rules`; prefab scattering has no counterpart |
+| `core.water` | `water` | ocean/size/colours/wave length and speed map to `sea`/`basin` and look fields; a `core.water` entity's transform becomes the water item's place |
+| `core.particle_emitter` | `effect` | ready presets replace per-field emitters; custom rate, burst and duration map, other fields have no counterpart yet |
+| `core.sound` | `sound` | clip, volume, pitch, looping, spatial and reach map; named channel becomes `channel`; play-on-start is `autoplay` |
+| `core.animator` / `core.appearance` / `core.shape_keys` | `figure` (partly) | `figure.rig` gives clips, parameters and layer state machines; fixed `morphs` weights by name; appearance templates, blendshape animation, and character helper bones are not here yet (see `artery.character`) |
+| `core.motion` | none | no spin/bob/orbit component |
+| `core.soft_body` | none | no soft bodies |
+| `core.prefab_instance` | none | no prefab instances; use nested `level` files |
+| `core.nav_agent` / `core.nav_link` | `path_walker` (partly) | waypoint walking on a `walker`; navmesh paths, links and profiles have no counterpart yet |
+| `core.world_streaming` | none | no streaming world cells |
+
 ## A full example
 
 ```json
@@ -311,7 +359,7 @@ Each change has `item` (the 16-digit id of an item in the nested level), `part` 
  "at": [0, 0, 0], "turn": [0, 0, 0, 1], "scale": [1, 1, 1],
  "parts": {
   "shape": {"form":"plane", "size":[20, 1, 20]},
-  "paint": {"color":[0.3, 0.32, 0.28], "roughness":0.9, "metal":0, "emission":[0,0,0], "alpha":1, "double_sided":false}
+  "paint": {"color":[0.3, 0.32, 0.28], "roughness":0.9, "metal":0, "emission":[0,0,0], "alpha":1, "double_sided":false, "texture":""}
  }},
 {"id": "0000000000000002", "name": "sun", "parent": null,
  "at": [0, 0, 0], "turn": [0, 0, 0, 1], "scale": [1, 1, 1],
@@ -321,3 +369,282 @@ Each change has `item` (the 16-digit id of an item in the nested level), `part` 
 ]
 }
 ```
+
+<!-- kinds:begin -->
+
+### shape — Geometry made from one simple form (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `form` | one of block, ball, cylinder, capsule, cone, plane | `"block"` | The form made |
+| `size` | 3 numbers m | `[1.0,1.0,1.0]` | Full size in the item's space: block x y z; ball x y z diameters; cylinder and cone x diameter, y height; capsule x diameter, y height; plane x z |
+
+### paint — The surface of the item's shapes (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `color` | linear colour | `[0.8,0.8,0.8]` | Linear reflectance of the surface |
+| `roughness` | number 0.0 to 1.0 | `0.6` | Roughness from 0 for a mirror to 1 for chalk |
+| `metal` | number 0.0 to 1.0 | `0.0` | How metallic the surface is, from 0 to 1 |
+| `emission` | linear colour | `[0.0,0.0,0.0]` | Linear light given off, in kilonits |
+| `alpha` | number 0.0 to 1.0 | `1.0` | Opacity from 0 to 1 |
+| `double_sided` | true/false | `false` | Whether both sides are drawn |
+| `texture` | path ending .png, .jpg, .jpeg, .webp | `""` | A picture to paint on the surface, sRGB; empty uses the colour alone |
+
+### model — A glTF model, with coarser ones for distance (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `file` | path ending .glb, .gltf | `""` | The model file; empty means none chosen |
+| `details` | list of group { file distance } | `[]` | Coarser models shown from a distance on |
+| `draw_distance` | number 0.0 to 100000000.0 m | `0.0` | Distance beyond which it is not drawn; 0 draws at any distance |
+
+### figure — A model that moves by clips, a state machine, morphs and layers of clothing (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `file` | path ending .glb, .gltf | `""` | The figure's model file; empty means none chosen |
+| `height` | number 0.0 to 1000.0 m | `0.0` | Metres from its feet to its top, or 0 for the model's own size |
+| `rig` | null or path ending .rig.json | `null` | A state machine and clips in a rig file; null plays one clip or rests |
+| `clip` | text | `""` | A clip of the model to loop when there is no rig; empty rests |
+| `speed` | number 0.0 to 100.0 | `1.0` | Playback speed of the figure's motion; 0 holds it still |
+| `start` | number 0.0 to 100000.0 s | `0.0` | Seconds into the motion at which it begins |
+| `morphs` | list of group { name weight } | `[]` | Morph weights by morph name |
+| `pieces` | list of path ending .glb, .gltf | `[]` | Clothing models that ride on the same skeleton |
+
+### collider — A shape that collides or senses, in the item's space (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `shape` | one of box, ball, capsule, cylinder | `"box"` | The collision shape |
+| `size` | 3 numbers m | `[1.0,1.0,1.0]` | Full size: box x y z; ball x diameter; capsule and cylinder x diameter, y height |
+| `offset` | 3 numbers m | `[0.0,0.0,0.0]` | Where the shape's middle is from the item's origin |
+| `friction` | number 0.0 to 100.0 | `0.5` | Roughness, 0 for ice |
+| `bounce` | number 0.0 to 1.0 | `0.0` | Share of speed it leaves with, 0 to 1 |
+| `rolling` | number 0.0 to 100.0 m | `0.0` | How hard it is to roll; the larger of two counts |
+| `layer` | whole 0 to 31 | `0` | The collision layer bit, 0 to 31 |
+| `touches` | whole 0 to 4294967295 | `4294967295` | Bits of the layers it touches |
+| `sensor` | true/false | `false` | Feels what enters and touches nothing |
+| `one_way` | 3 numbers direction | `[0.0,0.0,0.0]` | If not zero, a direction from which it holds; the rest passes |
+
+### body — How the item and its colliders move (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `motion` | one of moving, carried, fixed | `"moving"` | fixed never moves, carried moves by a game, moving falls and is pushed |
+| `mass` | number 0.0 to 1000000000.0 kg | `0.0` | Kilograms; 0 takes the mass from the colliders' volume |
+| `damping` | number 0.0 to 100.0 | `0.0` | Share of its speed it loses a second |
+| `spin_damping` | number 0.0 to 100.0 | `0.05` | Share of its spin it loses a second |
+| `gravity` | number -100.0 to 100.0 | `1.0` | Share of the world's gravity it feels |
+| `lock_turns` | one of none, x, y, z, xy, xz, yz, all | `"none"` | Turns it may not make |
+| `velocity` | 3 numbers m/s | `[0.0,0.0,0.0]` | Initial speed |
+| `spin` | 3 numbers rad/s | `[0.0,0.0,0.0]` | Initial turn, radians a second about each world axis |
+
+### surroundings — Sky, sun by time of day, fog, exposure and film of the scene (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `sky` | one of fade, air | `"fade"` | A faded sky, or the air of a real sky |
+| `hour` | number 0.0 to 24.0 h | `10.0` | Hour of the day, 0 to 24, at the start |
+| `day` | number 0.0 to 365.25 d | `172.0` | Day of the year, 0 to 365 |
+| `latitude` | number -90.0 to 90.0 deg | `50.0` | Latitude on earth |
+| `day_length` | number 0.0 to 10000000.0 s | `0.0` | Real seconds for one day; 0 keeps the time still |
+| `zenith` | linear colour | `[0.08,0.2,0.55]` | Sky overhead for a faded sky |
+| `horizon` | linear colour | `[0.55,0.68,0.82]` | Sky at the horizon for a faded sky |
+| `ground` | linear colour | `[0.16,0.15,0.12]` | Light bounced from the ground |
+| `dust` | number 0.0 to 10.0 | `1.0` | Dust and mist of the air; 1 clear, 5 hazy |
+| `clouds` | number 0.0 to 1.0 | `0.0` | Share of the sky under clouds |
+| `cloud_depth` | number 0.0 to 1.0 | `0.7` | How thick clouds are |
+| `cloud_height` | number 0.0 to 20.0 km | `2.0` | Kilometres up of the clouds |
+| `wind` | number 0.0 to 100.0 m/s | `8.0` | Metres a second that clouds drift |
+| `stars` | number 0.0 to 10.0 | `1.0` | Brightness of the stars |
+| `haze` | number 0.0 to 10.0 | `0.0` | Light a metre of fog takes away |
+| `fog_fall` | number 0.0 to 1.0 | `0.0` | Share by which fog thins with each metre up |
+| `fog_base` | number -10000.0 to 10000.0 m | `0.0` | Height at which the fog is thickest |
+| `fog_glow` | number 0.0 to 0.95 | `0.6` | How strongly the sun lights the fog, 0 to 0.95 |
+| `shafts` | number 0.0 to 10.0 | `1.0` | Strength of sun shafts in the fog |
+| `exposure` | number 0.0001 to 100.0 | `1.0` | Film exposure |
+| `contrast` | number 0.0 to 4.0 | `1.0` | Contrast, 1 unchanged |
+| `saturation` | number 0.0 to 4.0 | `1.0` | Colour strength, 1 unchanged |
+| `film` | one of agx, aces, neutral, none | `"agx"` | Tone mapping of the picture |
+| `auto_exposure` | true/false | `true` | Let the lens find its own exposure |
+| `glow` | number 0.0 to 5.0 | `0.04` | Share of light spread around bright things |
+
+### camera — A camera that looks along the item's -Z (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `fov` | number 0.01 to 3.14 rad | `0.8` | Field of view from top to bottom |
+| `near` | number 0.001 to 1000.0 m | `0.05` | Nearest distance it sees |
+
+### follow — A camera that follows another item and stays out of walls (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `target` | null or item id | `null` | The item it follows; null follows this item |
+| `distance` | number 0.1 to 1000.0 m | `6.0` | Metres behind the target |
+| `min_distance` | number 0.1 to 1000.0 m | `1.5` | Closest it comes to the target |
+| `max_distance` | number 0.1 to 1000.0 m | `14.0` | Farthest it goes from the target |
+| `pivot` | number -100.0 to 100.0 m | `1.5` | Height above the target's origin that it looks at |
+| `turn` | number -6.2832 to 6.2832 rad | `0.0` | Radians round the target; 0 looks from +Z |
+| `pitch` | number -1.4 to 1.5 rad | `0.35` | Radians it looks down |
+| `fov` | number 0.01 to 3.14 rad | `0.8` | Field of view from top to bottom |
+| `smoothing` | number 0.0 to 10.0 s | `0.0` | Seconds to cover most of the way back from a wall |
+
+### path_walker — A walker that goes along points, looping or stopping at the end (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `points` | list of 3 numbers m | `[]` | World points to walk to, in order |
+| `speed` | number 0.0 to 1000.0 m/s | `1.5` | Metres a second it walks |
+| `turn_rate` | number 0.0 to 1000.0 rad/s | `6.0` | Radians a second it turns towards its way |
+| `loop` | true/false | `false` | Start again at the first point after the last |
+| `reach` | number 0.0 to 100.0 m | `0.3` | How close it must come to a point to pass it |
+
+### walker — Someone who walks on the ground with an upright capsule (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `radius` | number 0.01 to 10.0 m | `0.3` | Radius of the capsule |
+| `standing` | number 0.1 to 100.0 m | `1.8` | Height standing |
+| `crouched` | number 0.1 to 100.0 m | `1.1` | Height crouched |
+| `stair` | number 0.0 to 10.0 m | `0.28` | Tallest ledge walked up without jumping |
+| `snap` | number 0.0 to 10.0 m | `0.15` | How far down it sticks to the ground |
+| `max_slope` | number 0.0 to 89.0 deg | `49.5` | Steepest slope it can stand on |
+| `push` | number 0.0 to 1000000.0 N | `300.0` | Newton force it can push a moving body with |
+| `layers` | whole 0 to 4294967295 | `4294967295` | Bits of the layers it walks through |
+| `water` | whole 0 to 4294967295 | `0` | Bits of sensor layers that count as water |
+
+### tags — Words that name what an item is, to find it by (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `tags` | list of text | `[]` | Single words of letters, digits, _ or - |
+
+### terrain — Ground around the world origin, made by a country or read from tile files (World)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `source` | one of country, files | `"country"` | Where the ground comes from |
+| `spacing` | number 0.05 to 100.0 m | `1.0` | Metres between ground samples at the finest level |
+| `levels` | whole 0 to 12 | `4` | Levels of tiles from the finest to the one covering the world |
+| `seed` | whole 0 to 4294967295 | `7` | Seed of a made-up country |
+| `nodes` | number 32.0 to 4096.0 nodes | `128.0` | Grid nodes of the country's first stage, a power of two |
+| `peaks` | number 0.0 to 10000.0 m | `640.0` | Metres of the highest mountains of a country |
+| `land` | number 0.0 to 1.0 | `0.8` | Share of a country that is land |
+| `steepest` | number 0.0 to 5.0 | `0.85` | Steepest loose ground a country stands |
+| `gullies` | number 0.0 to 10.0 | `1.0` | How deep gullies cut into slopes |
+| `terraces` | number 0.0 to 1.0 | `0.6` | How much rock steps in a country |
+| `spring` | number 1.0 to 100000000.0 m2 | `90000.0` | Square metres of land whose rain makes a stream |
+| `folder` | text | `"ground"` | Folder of tile files for the files source |
+| `files_at_once` | whole 1 to 64 | `4` | Tile files asked for at once |
+| `budget` | whole 1 to 100000 | `544` | Rows of ground made in a picture |
+| `snow` | number 0.0 to 1.0 | `0.0` | Snow on the ground, 0 to 1 |
+| `wetness` | number 0.0 to 1.0 | `0.0` | Wetness of the ground, 0 to 1 |
+| `sea_level` | number -10000.0 to 10000.0 m | `0.0` | Sea level for the ground's own look |
+| `rules` | list of group { layer height slope flow curve patches cover strength } | `[]` | Layers of ground paint, each over those before it |
+
+### plants — Grass, flowers, bushes, trees and rocks planted by rules on a terrain (World)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `ground` | null or item id | `null` | The terrain item to plant on; null takes the first terrain |
+| `seed` | whole 0 to 4294967295 | `1` | Seed that changes every plant's place |
+| `grass_reach` | number 0.0 to 10000.0 m | `110.0` | Metres from the eye that grass grows |
+| `grass_chunk` | number 1.0 to 1000.0 m | `36.0` | Metres along a grass chunk |
+| `grass_budget` | whole 0 to 1000 | `2` | Grass chunks grown in a picture |
+| `plant_reach` | number 0.0 to 100000.0 m | `620.0` | Metres from the eye that plants grow |
+| `plant_chunk` | number 1.0 to 10000.0 m | `96.0` | Metres along a plant chunk |
+| `plant_budget` | whole 0 to 1000 | `4` | Plant chunks grown in a picture |
+| `wind` | number 0.0 to 10.0 | `1.0` | How strongly grass bends in the wind |
+| `rules` | list of group { kind variant layer height slope flow curve density spacing cluster_scale cluster_cover low_size high_size } | `[]` | What grows where |
+
+### water — A body of water: sea, basin or river, with waves and how it looks (World)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `kind` | one of sea, basin, river | `"sea"` | The shape of the water body |
+| `level` | number -10000.0 to 10000.0 m | `0.0` | Water height in the world for a sea or basin |
+| `size` | 2 numbers m | `[64.0,64.0]` | Basin width and depth |
+| `points` | list of 3 numbers m | `[]` | River control points: x, water level, z, from source to mouth |
+| `half` | number 0.01 to 1000.0 m | `2.0` | Half width of a river |
+| `flow` | number 0.0 to 100.0 m/s | `1.0` | Metres a second that a river runs |
+| `waves` | one of calm, sea, lake, river | `"sea"` | The kind of waves |
+| `seed` | whole 0 to 4294967295 | `1` | Seed of the waves |
+| `wave_height` | number 0.0 to 100.0 m | `0.5` | Metres of the waves |
+| `shallow` | linear colour | `[0.02,0.075,0.082]` | What shallow water scatters back |
+| `deep` | linear colour | `[0.003,0.018,0.032]` | What deep water scatters back |
+| `murk` | linear colour | `[0.34,0.085,0.05]` | What a metre of water takes from light |
+| `foam` | linear colour | `[0.82,0.86,0.88]` | Colour of foam |
+| `roughness` | number 0.001 to 1.0 | `0.07` | Surface roughness of the water |
+| `shore_depth` | number 0.001 to 100.0 m | `0.1` | Metres of depth over which shore foam fades |
+| `distortion` | number 0.0 to 10.0 | `0.55` | How far the normal bends what is seen through water |
+| `caustic` | number 0.0 to 10.0 | `0.55` | Strength of light patterns on the bottom |
+| `ripple` | number 0.0 to 10.0 | `1.0` | Strength of fine ripples |
+| `foam_amount` | number 0.0 to 10.0 | `1.0` | How much foam shows |
+| `crest_foam` | number 0.0 to 1.0 | `0.35` | Foam on tall wave crests, 0 to 1 |
+| `flow_foam` | number 0.0 to 1.0 | `0.7` | Foam streaks in a running river |
+| `deep_distance` | number 0.01 to 1000.0 m | `12.0` | Metres at which water takes its deep colour |
+| `detail` | one of low, medium, high | `"high"` | How much work the water takes |
+
+### effect — A particle effect: fire, smoke, sparks, embers, dust, magic, rain, snow, splash or shockwave (Visual)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `preset` | one of fire, smoke, sparks, embers, explosion, explosion_sparks, explosion_smoke, dust, magic, rain, snow, splash, shockwave | `"fire"` | The ready-made effect |
+| `rate` | number 0.0 to 100.0 | `1.0` | Multiplier of the preset's birth rate |
+| `burst` | whole 0 to 100000 | `0` | Extra particles made at once when the effect starts |
+| `duration` | number 0.0 to 100000.0 s | `0.0` | Seconds the emitter lasts; 0 keeps the preset's own |
+
+### sound — A sound played at the item's place, once or looping (Audio)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `file` | path ending .wav, .ogg, .flac, .mp3, .qoa | `""` | The sound file; empty means none chosen |
+| `volume` | number 0.0 to 4.0 | `1.0` | Loudness as a factor of the file's own |
+| `pitch` | number 0.25 to 4.0 | `1.0` | Playback speed, which also raises or lowers pitch |
+| `looping` | true/false | `true` | Repeat for ever |
+| `autoplay` | true/false | `true` | Start playing when it is ready |
+| `spatial` | true/false | `true` | Heard from the item's place, fading with distance |
+| `reach` | number 0.1 to 1000.0 m | `4.0` | Metres within which a spatial sound plays at full volume |
+| `channel` | one of effects, ambience, voice, music | `"effects"` | Which kind of sound it is |
+
+### springs — Hair, tails, ears, straps and cloth that swing on a figure (Visual)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `strands` | list of group { first last swings calm air gravity radius most } | `[]` | Chains of joints that swing |
+| `capsules` | list of group { joint from to radius } | `[]` | Parts of the body that strands stay out of |
+
+### level — Another level file placed in this level, with changes applied to it (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `file` | path ending .level.json | `""` | The nested level file; empty means none chosen |
+| `changes` | list of group { item part field place value } | `[]` | Changes to items of the nested level |
+
+### lamp — A light that shines from the item (Light)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `kind` | one of ball, spot | `"ball"` | Shapes its light |
+| `color` | linear colour | `[1.0,1.0,1.0]` | Linear colour of the light |
+| `lumens` | number 0.0 to 1000000000.0 lm | `800.0` | Luminous power in lumens |
+| `reach` | number 0.01 to 1000000.0 m | `10.0` | Distance at which its light ends |
+| `radius` | number 0.0 to 10000.0 m | `0.03` | Size of its shining surface |
+| `shadows` | true/false | `false` | Whether it casts shadows |
+| `toward` | 3 numbers direction | `[0.0,-1.0,0.0]` | Direction a spot shines, in the item's space |
+| `inner` | number 0.0 to 3.1415927 rad | `0.4` | Half-angle of a spot's full cone |
+| `outer` | number 0.0 to 3.1415927 rad | `0.8` | Half-angle where a spot's cone ends |
+
+### sun — The sun that lights the scene (Light)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `to_sun` | 3 numbers direction | `[0.3,0.8,0.5]` | Unit vector in the world from the ground toward the sun |
+| `illuminance` | number 0.0 to 200000.0 lx | `9000.0` | Light falling on a surface facing the sun |
+| `color` | linear colour | `[1.0,1.0,1.0]` | Linear colour of the sunlight |
+| `shadows` | true/false | `true` | Whether the sun casts shadows |
+| `shadow_distance` | number 1.0 to 1000000.0 m | `40.0` | Distance that shadows cover |
+
+<!-- kinds:end -->

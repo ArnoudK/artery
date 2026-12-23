@@ -76,6 +76,8 @@ struct Record {
     springs_dirty: bool
     figure: Option<FigureState>
     model_fit: math.Transform
+    paint_picture: Option<u64>
+    paint_picture_done: bool
     had_sun: bool
     follow_now: f32
     low: math.Vec3
@@ -110,6 +112,8 @@ pub struct Set {
     sound_files: Map<str, u64>
     sound_assets: Vec<SoundAsset>
     sound_buses: Vec<(str, u32)>
+    pictures: Map<str, u64>
+    picture_assets: Vec<PictureAsset>
     kinds: Option<artery.level.Kinds>
     next_internal: u64
     owned_nested: Map<u64, Vec<u64>>
@@ -129,7 +133,7 @@ pub fn Set.new() -> Set {
         meshes: Map.new(), mesh_ids: [], materials: Map.new(), material_ids: []
         models: Map.new(), model_assets: [], texts: Map.new(), text_assets: [], figure_specs: [], figure_keys: []
         pending_figures: [], pending: [], env: .None, sun: .None, sun_item: .None, views: [], fx: .None
-        sound_files: Map.new(), sound_assets: [], sound_buses: []
+        sound_files: Map.new(), sound_assets: [], sound_buses: [], pictures: Map.new(), picture_assets: []
         kinds: .None, next_internal: 0x8000000000000000, owned_nested: Map.new(), children_nested: Map.new(), nested_containers: []
         kind_index: Map.new(), kind_rows: [], empty_items: [], empty_tags: [], marker_mesh: .None, marker_mat: .None
     }
@@ -186,11 +190,21 @@ pub fn Set.want(mut s: Set, l: artery.level.Level, kinds: artery.level.Kinds, id
                     }
                 }
             }
+            if p.kind == "paint" {
+                let pp: Option<PaintPart> = try { .Some(p.read<PaintPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if pp is .Some(pt) && pt.texture != "" { let _ = ensure_picture(mut s, mut stage, mut out, pt.texture.clone()); }
+            }
             if p.kind == "sound" {
                 let sp: Option<SoundPart> = try { .Some(p.read<SoundPart>()?) } catch { artery.level.Bad { .. } => .None }
                 if sp is .Some(snd) {
                     if snd.file == "" { s.add_fault(id, "sound", "no sound chosen") }
                     else { let _ = ensure_sound(mut s, mut stage, mut out, snd.file.clone()); }
+                }
+            }
+            if p.kind == "paint" {
+                let pp: Option<PaintPart> = try { .Some(p.read<PaintPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if pp is .Some(pt) && pt.texture != "" && s.pictures.lookup_str(pt.texture) is .Some(pa) && s.picture_assets[pa].state == 2 {
+                    s.add_fault(x.id, "paint", "${pt.texture}: ${s.picture_assets[pa].why}")
                 }
             }
             if p.kind == "sound" {
@@ -261,6 +275,12 @@ pub fn Set.ready(s: Set, stage: artery.engine.Stage) -> bool {
             _ => {}
         }
     }
+    for a in s.picture_assets {
+        match stage.assets.picture_state(a.asset) {
+            .Waiting => { return false }
+            _ => {}
+        }
+    }
     true
 }
 
@@ -298,6 +318,7 @@ pub fn Set.follow(mut s: Set, l: artery.level.Level, ids: [u64], mut stage: arte
     }
     resolve_models(mut s, mut stage, mut out)
     resolve_figures(mut s, mut stage, mut out)
+    resolve_pictures(mut s, mut stage, mut out)
     resolve_sounds(mut s, mut stage, mut out)
     resolve_nested(mut s, mut stage, mut out)
 }
@@ -416,7 +437,7 @@ fn update_record(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.e
             exposed: true, owner: 0, container: .None, base_local: math.Transform.IDENTITY, chain: [], nested_file: "", nested_version: 0, nested_plan_changes: [], nested_pending: false
             terrain: .None, plants: .None, water: .None, effect: .None
             sound_asset: .None, sound_voice: .None, sound_started: false, sound_at: math.Vec3.ZERO, body: .None, shape: .None, has_collider: false, collider_low: math.Vec3.ZERO, collider_high: math.Vec3.ZERO
-            tags: [], path_index: 0, marker: false, springs_dirty: true, figure: .None, model_fit: math.Transform.IDENTITY, had_sun: false, follow_now: 0.0, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
+            tags: [], path_index: 0, marker: false, springs_dirty: true, figure: .None, model_fit: math.Transform.IDENTITY, paint_picture: .None, paint_picture_done: false, had_sun: false, follow_now: 0.0, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
         })
         let _ = s.by_item.insert(id, r)
         let _ = s.by_entity.insert(entity_key(e), r)
@@ -427,7 +448,9 @@ fn update_record(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.e
     if moved {
         let e = s.records[row].entity
         stage.jump_to(e, pose)
-        if old_item.parent != new_item.parent {
+        if old_row is .None {
+            add_to_parent(mut s, id, new_item.parent)
+        } else if old_item.parent != new_item.parent {
             remove_from_parent(mut s, id, old_item.parent)
             add_to_parent(mut s, id, new_item.parent)
         }
@@ -524,7 +547,15 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
     }
     if paint_changed {
         let paint: Option<PaintPart> = read_part(new, "paint")
-        s.records[row].paint_mat = if paint is .Some(p) { .Some(paint_material(mut s, mut stage, mut out, p)) } else { .None }
+        s.records[row].paint_picture = .None
+        s.records[row].paint_picture_done = false
+        if paint is .Some(p) {
+            s.records[row].paint_mat = .Some(paint_material(mut s, mut stage, mut out, p))
+            if p.texture != "" {
+                let pa = ensure_picture(mut s, mut stage, mut out, p.texture.clone())
+                s.records[row].paint_picture = .Some(pa)
+            }
+        } else { s.records[row].paint_mat = .None }
     }
     if shape_changed || paint_changed {
         refresh_bounds(mut s, row)
@@ -718,9 +749,9 @@ fn resolve_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.ap
         let model: Option<ModelPart> = read_part(item, "model")
         let .Some(mp) = model else { continue }
         if mp.file == "" { continue }
-        let paths = model_part_paths(mp)
+        let lods_wanted = model_lods_of(mp)
         let all: Vec<u64> = []
-        for path in paths { all.push(ensure_model(mut s, mut stage, mut out, path.clone())) }
+        for x in lods_wanted { all.push(ensure_model(mut s, mut stage, mut out, x.0.clone())) }
         refresh_model_state(mut s, stage)
         let is_waiting = false
         let failed = false
@@ -752,7 +783,7 @@ fn resolve_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.ap
                 break
             }
             let .Some(fig) = s.model_assets[a].figure else { continue }
-            let dist: f32 = if i == 0 { 0.0 } else { mp.details[i - 1].distance }
+            let dist: f32 = lods_wanted[i].1
             let inst = stage.figures.spawn(fig, world)
             lods.push(LodInst { distance: dist, figure: fig, instance: inst })
         }
@@ -785,6 +816,7 @@ pub fn Set.draw(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rende
     resolve_figures(mut s, mut stage, mut out)
     draw_figures(mut s, mut stage, mut out, seconds)
     resolve_nested(mut s, mut stage, mut out)
+    resolve_pictures(mut s, mut stage, mut out)
     draw_terrains(mut s, mut stage, camera, seconds, mut out)
     draw_plants(mut s, mut stage, camera, mut out)
     draw_waters(mut s, mut stage, seconds, mut out)

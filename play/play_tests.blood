@@ -3,10 +3,10 @@ namespace artery.play
 fn solid_level() -> artery.level.Level {
     let k = kinds()
     let l = artery.level.Level.new()
-    let shape = k.list[0].fresh()
-    let paint = k.list[1].fresh()
-    let lamp = k.list[3].fresh()
-    let sun = k.list[4].fresh()
+    let shape = k.list[k.find("shape") ?? 0].fresh()
+    let paint = k.list[k.find("paint") ?? 0].fresh()
+    let lamp = k.list[k.find("lamp") ?? 0].fresh()
+    let sun = k.list[k.find("sun") ?? 0].fresh()
     l.put(artery.level.Item {
         id: 1, name: "block", parts: [shape, paint, lamp, sun]
         pose: artery.world.Pose { at: v3(0.0, 1.0, 0.0), scale: v3(2.0, 2.0, 2.0) }
@@ -82,3 +82,283 @@ test "grass grows on flat ground" {
     let n = gr.update(mut out.gpu, g, [rl], [], 3, math.Vec3.new(2.0, 2.0, 1.0), spheres)
     assert n > 0
 }
+
+test "docs list every kind and field as kinds() says" {
+    provide { std.sys.Host } {
+        let doc = std.sys.Fs.read_text("docs/levels.md")?
+        let want = kinds_markdown()
+        assert doc.contains(want)
+    }
+}
+
+
+
+fn motion_code(m: artery.physics.Motion) -> u64 {
+    match m { .Static => 1, .Kinematic => 2, .Dynamic => 3 }
+}
+
+fn snapshot(s: Set, stage: artery.engine.Stage, l: artery.level.Level, kinds: artery.level.Kinds) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in l.items() {
+        let id = x.id
+        let .Some(at) = s.by_item.lookup(id) else { out.push(0); continue }
+        let r = s.records[at]
+        out.push(id)
+        out.push(if r.exposed { 1 } else { 0 })
+        out.push(if stage.entities.has(r.entity) { 1 } else { 0 })
+        let tr = r.world
+        for f in [tr.translation.x, tr.translation.y, tr.translation.z, tr.x_axis.x, tr.y_axis.y, tr.z_axis.z] { out.push(f.to_bits().to_u64()) }
+        out.push(if r.bounded { 1 } else { 0 })
+        if r.bounded {
+            for f in [r.low.x, r.low.y, r.low.z, r.high.x, r.high.y, r.high.z] { out.push(f.to_bits().to_u64()) }
+        }
+        out.push(if r.marker { 1 } else { 0 })
+        out.push(if r.has_shape { 1 } else { 0 })
+        out.push(if r.paint_mat is .Some(_) { 1 } else { 0 })
+        out.push(if r.has_collider { 1 } else { 0 })
+        out.push(if r.has_model_box { 1 } else { 0 })
+        out.push(if r.figure is .Some(_) { 1 } else { 0 })
+        out.push(r.tags.len() * 1000 + r.path_index)
+        for t in r.tags { for i in 0..t.len() { out.push(t.byte(i).to_u64()) } }
+        if r.body is .Some(b) {
+            out.push(77)
+            let pl = stage.space.place(b)
+            for f in [pl.at.x, pl.at.y, pl.at.z, pl.turn.x, pl.turn.y, pl.turn.z, pl.turn.w] { out.push(f.to_bits().to_u64()) }
+            out.push(stage.space.mass(b).to_bits().to_u64())
+            out.push(motion_code(stage.space.motion(b)))
+            out.push(if r.shape is .Some(sh) { if stage.space.has_shape(sh) { 1 } else { 0 } } else { 0 })
+        } else { out.push(0) }
+        if stage.lamps.row(r.entity) is .Some(lr) {
+            let lamp = stage.lamps.rows[lr]
+            out.push(88)
+            for f in [lamp.at.x, lamp.at.y, lamp.at.z, lamp.color.x, lamp.color.y, lamp.color.z, lamp.lumens, lamp.reach, lamp.radius, lamp.toward.x, lamp.toward.y, lamp.toward.z] { out.push(f.to_bits().to_u64()) }
+            out.push(if lamp.shadows { 1 } else { 0 })
+            match lamp.kind {
+                .Ball => out.push(1)
+                .Spot { inner, outer } => { out.push(2); out.push(inner.to_bits().to_u64()); out.push(outer.to_bits().to_u64()) }
+                .Tube { .. } => out.push(3)
+            }
+        } else { out.push(0) }
+        if stage.walkers.row(r.entity) is .Some(wr) {
+            let w = stage.walkers.rows[wr]
+            out.push(99)
+            for f in [w.it.radius, w.it.standing, w.it.crouched, w.it.stair, w.it.snap, w.it.slope, w.it.push] { out.push(f.to_bits().to_u64()) }
+            out.push(w.turns.to_bits().to_u64())
+        } else { out.push(0) }
+    }
+    for n in [stage.entities.len(), stage.places.len(), stage.props.len(), stage.lamps.len(), stage.walkers.len(), stage.scene.lamps.len()] { out.push(n) }
+    let li = stage.scene.light
+    for f in [li.to_sun.x, li.to_sun.y, li.to_sun.z, li.sun.x, li.sun.y, li.sun.z, li.zenith.x, li.zenith.y, li.zenith.z, li.horizon.x, li.horizon.y, li.horizon.z, li.ground.x, li.ground.y, li.ground.z, li.haze, li.shadow_distance, li.exposure, li.contrast, li.saturation] {
+        out.push(f.to_bits().to_u64())
+    }
+    for k in kinds.list {
+        let ids: Vec<u64> = []
+        for id in s.items(k.name) { ids.push(id) }
+        ids.sort()
+        out.push(ids.len())
+        for id in ids { out.push(id) }
+    }
+    out
+}
+
+fn random_parts(mut d: artery.world.Dice, k: artery.level.Kinds) -> Vec<artery.level.Part> {
+    let parts: Vec<artery.level.Part> = []
+    let kinds_to_add = ["shape", "paint", "tags", "collider", "body", "walker", "lamp"]
+    for name in kinds_to_add {
+        if d.below(3) == 0 {
+            let .Some(ki) = k.find(name) else { continue }
+            parts.push(k.list[ki].fresh())
+        }
+    }
+    parts
+}
+
+fn random_item(l: artery.level.Level, k: artery.level.Kinds, mut d: artery.world.Dice) -> artery.level.Item {
+    let turn = math.Quat.from_axis_angle(v3(d.between(-1.0, 1.0), 1.0, d.between(-1.0, 1.0)).normalize_or_zero(), d.between(-3.1, 3.1))
+    let parent = if l.items().len() == 0 || d.below(3) == 0 { artery.level.NOTHING } else { l.items()[d.below(l.items().len().to_u32()).to_u64()].id }
+    artery.level.Item {
+        id: l.fresh(mut d), name: "item${d.below(9)}", parent: parent
+        pose: artery.world.Pose { at: v3(d.between(-10.0, 10.0), d.between(-5.0, 5.0), d.between(-10.0, 10.0)), turn: turn, scale: v3(d.between(0.5, 2.0), 1.0, 1.0) }
+        parts: random_parts(mut d, k)
+    }
+}
+
+fn edit_some(mut e: artery.level.Editing, k: artery.level.Kinds, mut d: artery.world.Dice) -> bool {
+    let n = e.look().items().len()
+    match d.below(10) {
+        0 | 1 => {
+            let x = random_item(e.look(), k, mut d)
+            try { e.change("add", [x], [], d.below(3).to_u64())? } catch { artery.level.Bad { .. } => return false }
+        }
+        2 | 3 | 4 => {
+            if n == 0 { return false }
+            let count = 1 + std.num.min(d.below(3).to_u64(), n)
+            let put: Vec<artery.level.Item> = []
+            for _ in 0..count {
+                let x = e.look().items()[d.below(n.to_u32()).to_u64()].clone()
+                x.pose.at = v3(d.between(-10.0, 10.0), d.between(-5.0, 5.0), d.between(-10.0, 10.0))
+                put.push(x)
+            }
+            try { e.change("move", put, [], d.below(4).to_u64())? } catch { artery.level.Bad { .. } => return false }
+        }
+        5 | 6 => {
+            if n == 0 { return false }
+            let x = e.look().items()[d.below(n.to_u32()).to_u64()].clone()
+            let pick = d.below(x.parts.len().to_u32() + 1).to_u64()
+            if pick < x.parts.len() {
+                let kind = x.parts[pick].kind.clone()
+                if kind == "shape" {
+                    x.parts[pick].value = artery.store.put(x.parts[pick].value.clone(), "size", artery.store.list([artery.store.number_f(d.between(0.2, 3.0).to_f64()), artery.store.number_f(1.5), artery.store.number_f(d.between(0.2, 3.0).to_f64())]))
+                    try { e.change("resize", [x], [], 0)? } catch { artery.level.Bad { .. } => return false }
+                } else if kind == "paint" {
+                    x.parts[pick].value = artery.store.put(x.parts[pick].value.clone(), "roughness", artery.store.number_f(d.between(0.1, 0.9).to_f64()))
+                    try { e.change("paint", [x], [], 0)? } catch { artery.level.Bad { .. } => return false }
+                } else if kind == "lamp" {
+                    x.parts[pick].value = artery.store.put(x.parts[pick].value.clone(), "lumens", artery.store.number_f(d.between(10.0, 900.0).to_f64()))
+                    try { e.change("lamp", [x], [], 0)? } catch { artery.level.Bad { .. } => return false }
+                } else if kind == "body" {
+                    x.parts[pick].value = artery.store.put(x.parts[pick].value.clone(), "motion", artery.store.text(if d.below(2) == 0 { "fixed" } else { "moving" }))
+                    try { e.change("body", [x], [], 0)? } catch { artery.level.Bad { .. } => return false }
+                } else {
+                    // Add or remove a whole part.
+                    try { let _ = x.parts.remove(pick)? } catch { std.NotFound { .. } => {} }
+                    try { e.change("part", [x], [], 0)? } catch { artery.level.Bad { .. } => return false }
+                }
+            } else {
+                let .Some(ki) = k.find("paint") else { return false }
+                x.parts.push(k.list[ki].fresh())
+                try { e.change("part", [x], [], 0)? } catch { artery.level.Bad { .. } => return false }
+            }
+        }
+        7 => {
+            if n == 0 { return false }
+            let top = e.look().items()[d.below(n.to_u32()).to_u64()].id
+            let gone: Vec<u64> = []
+            for x in e.look().items() { if e.look().within(x.id, top) { gone.push(x.id) } }
+            try { e.change("remove", [], gone, d.below(3).to_u64())? } catch { artery.level.Bad { .. } => return false }
+        }
+        8 => {
+            if e.undo() is .Some(_) { return true } else { return false }
+        }
+        _ => {
+            if e.redo() is .Some(_) { return true } else { return false }
+        }
+    }
+    true
+}
+
+struct Check { seed: u64 }
+
+impl artery.engine.Game for Check {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) {}
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
+        let k = kinds()
+        let seed: u64 = s.host.sound_rate.to_u64() - 48000
+        let d = artery.world.Dice { state: seed }
+        let base = artery.level.Level.new()
+        for i in 0..8u64 {
+            let x = random_item(base, k, mut d)
+            let x = artery.level.Item { id: 100 + i, name: "start$i", parent: if i % 3 == 0 { artery.level.NOTHING } else if i > 0 { 100 } else { artery.level.NOTHING }, parts: x.parts, pose: x.pose }
+            base.put(x, i)
+        }
+        let e = artery.level.Editing.new(base, 500)
+        let set = Set.new()
+        set.want(e.look(), k, [], mut s, mut out)
+        set.follow(e.look(), [], mut s, mut out)
+        for _ in 0..120 {
+            let _ = edit_some(mut e, k, mut d)
+            let touched = e.take_touched()
+            if touched.len() > 0 { set.follow(e.look(), touched, mut s, mut out) }
+        }
+        let final_level = e.look()
+        let a = snapshot(set, s, final_level, k)
+        // Take the stage back to empty, then build the same level anew on it.
+        set.follow(artery.level.Level.new(), [], mut s, mut out)
+        let limbs = s.entities.len() + s.places.len() + s.props.len() + s.lamps.len() + s.walkers.len()
+        let fresh = Set.new()
+        fresh.want(final_level, k, [], mut s, mut out)
+        fresh.follow(final_level, [], mut s, mut out)
+        let b = snapshot(fresh, s, final_level, k)
+        assert limbs == 0
+        assert a == b
+        Check { seed: seed }
+    }
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) {}
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {}
+}
+
+test "after any edits, undone or not, the stage equals one made anew" (seed: u64) {
+    let (input, out) = (artery.app.Input.new(), artery.app.Output.new())
+    let p = artery.app.Program.start<artery.engine.Engine<Check>>(artery.app.Host.read(0, 48000 + seed.to_u32()), mut out)
+    out.begin()
+    artery.app.Program.frame(mut p, input, mut out)
+    assert out.ask.words.len() == 0
+}
+
+struct RingProbe { set: Set, level: artery.level.Level, done: bool }
+
+impl artery.engine.Game for RingProbe {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) { let _ = s.assets.text(mut out.ask, "ring.level.json") }
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
+        let file = s.assets.text(mut out.ask, "ring.level.json")
+        let text = s.assets.look_text(file).to_owned()
+        let l = try { artery.level.Level.read(text)? } catch { artery.level.Bad { why } => { fail artery.engine.Broken { why: why } } }
+        RingProbe { set: Set.new(), level: l, done: false }
+    }
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) {
+        if g.set.ready(s) && !g.done {
+            g.set.want(g.level.clone(), kinds(), [], mut s, mut out)
+            g.set.follow(g.level, [], mut s, mut out)
+            g.done = true
+            let found = false
+            for f in g.set.problems() { if f.why.contains("includes itself") { found = true } }
+            assert found
+        }
+    }
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {}
+}
+
+test "a level that includes itself is refused with its reason" {
+    let (input, out) = (artery.app.Input.new(), artery.app.Output.new())
+    let p = artery.app.Program.start<artery.engine.Engine<RingProbe>>(artery.app.Host.read(0, 48000), mut out)
+    out.begin()
+    let bytes: Vec<u8> = []
+    for i in 0..RING_LEVEL.len { bytes.push(RING_LEVEL.byte(i)) }
+    input.files.push(artery.app.Arrival { request: 1, bytes: .Some(bytes) })
+    artery.app.Program.frame(mut p, input, mut out)
+    assert out.ask.words.len() == 0
+}
+
+test "a part with no file chosen shows a marker and says so" {
+    let (input, out) = (artery.app.Input.new(), artery.app.Output.new())
+    let p = artery.app.Program.start<artery.engine.Engine<EmptyProbe>>(artery.app.Host.read(0, 48000), mut out)
+    out.begin()
+    artery.app.Program.frame(mut p, input, mut out)
+    assert out.ask.words.len() == 0
+}
+
+struct EmptyProbe {}
+impl artery.engine.Game for EmptyProbe {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) {}
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
+        let k = kinds()
+        let l = artery.level.Level.new()
+        let part = k.list[k.find("model") ?? 0].fresh()
+        l.put(artery.level.Item { id: 9, name: "none", parts: [part] }, 0)
+        let set = Set.new()
+        set.want(l.clone(), k, [], mut s, mut out)
+        set.follow(l, [], mut s, mut out)
+        let ps = set.problems()
+        assert ps.len() == 1 && ps[0].item == 9 && ps[0].why == "no model chosen"
+        assert set.records[0].marker
+        assert set.bounds(9) is .Some(_)
+        let hit = set.pick(s, v3(0.0, 0.0, 5.0), v3(0.0, 0.0, -10.0))
+        if hit is .Some(h) { assert h.0 == 9 } else { assert false }
+        EmptyProbe {}
+    }
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) {}
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {}
+}
+
+const RING_LEVEL: str = "{\n\"version\": 1,\n\"items\": [\n{\"id\": \"0000000000000001\", \"name\": \"ring\", \"parent\": null,\n \"at\": [0, 0, 0], \"turn\": [0, 0, 0, 1], \"scale\": [1, 1, 1],\n \"parts\": {\"level\": {\"file\": \"ring.level.json\", \"changes\": []}}}\n]\n}\n"
+
