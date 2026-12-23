@@ -1,0 +1,124 @@
+/// Searches use their own memory, so a space can be read throughout.
+namespace artery.physics
+
+@derive(Copy) pub struct Filter {
+    pub layers: u32 = ALL_LAYERS
+    pub skip: BodyId = BodyId.NONE
+    pub sensors: bool = false
+}
+
+@derive(Copy) pub struct Hit {
+    pub body: BodyId
+    pub shape: ShapeId
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    /// Metres along the path, or signed separation for overlaps and closest points.
+    pub distance: f32
+}
+
+pub struct Query {
+    found: Vec<u32>
+    facets: Vec<u32>
+    pub hits: Vec<Hit>
+}
+
+pub fn Query.new() -> Query { Query { found: [], facets: [], hits: [] } }
+
+/// Each search replaces hits with one result per matching shape and returns the nearest.
+pub fn Query.ray(mut q: Query, s: Space, from: math.Vec3, path: math.Vec3, filter: Filter) -> Option<Hit> {
+    assert path.length_sq() > 0.0
+    q.search(s, Probe { line: true, from: Frame.at(from), path: path }, filter)
+}
+
+/// Sweep a convex form without rotating. Stops within six millimetres of contact.
+pub fn Query.cast(mut q: Query, s: Space, form: Form, from: Frame, path: math.Vec3, filter: Filter) -> Option<Hit> {
+    q.search(s, Probe { solid: s.solid_of(form), from: from, path: path }, filter)
+}
+
+/// Intersections with a convex form, deepest first in the return value.
+pub fn Query.overlap(mut q: Query, s: Space, form: Form, from: Frame, filter: Filter) -> Option<Hit> {
+    q.search(s, Probe { solid: s.solid_of(form), from: from }, filter)
+}
+
+/// Surface points within range, including the surfaces of enclosing solids.
+pub fn Query.closest(mut q: Query, s: Space, from: math.Vec3, range: f32, filter: Filter) -> Option<Hit> requires range >= 0.0 {
+    q.search(s, Probe { from: Frame.at(from), range: range }, filter)
+}
+
+struct Probe {
+    from: Frame
+    line: bool = false
+    solid: Solid = Solid { kind: POINT }
+    path: math.Vec3 = math.Vec3.ZERO
+    range: f32 = 0.0
+}
+
+fn Probe.box(p: Probe, hulls: [Hull]) -> Bounds {
+    let a = p.solid.bounds(hulls, p.from)
+    a.with(Bounds { low: a.low.add(p.path), high: a.high.add(p.path) }).grown(p.range + FEEL)
+}
+
+fn Query.search(mut q: Query, s: Space, p: Probe, filter: Filter) -> Option<Hit> {
+    assert p.solid.kind != FACET && p.path.is_finite() && p.from.at.is_finite()
+    q.found.clear()
+    q.hits.clear()
+    let box = p.box(s.hulls)
+    s.still.find(box, mut q.found)
+    s.loose.find(box, mut q.found)
+    let best: Option<Hit> = .None
+    for i in q.found {
+        let x = s.shapes[i.to_u64()]
+        if x.layers & filter.layers == 0 || x.sensor && !filter.sensors || s.id(x.body) == filter.skip { continue }
+        if p.line && !x.box.struck(p.from.at, one_over(p.path), 1.0) { continue }
+        let local = Probe { from: x.place.of(p.from), path: unturn(x.place.turn, p.path), ..p }
+        let hit: Option<Hit> = .None
+        if x.solid.kind != FACET {
+            hit = local.check(s, i, x.solid)
+        } else {
+            q.facets.clear()
+            let bounds = local.box(s.hulls)
+            match x.form {
+                .Mesh { it } => { s.meshes[it.at.to_u64()].find(bounds, mut q.facets) }
+                .Field { it } => { s.fields[it.at.to_u64()].find(bounds, mut q.facets) }
+                _ => { assert false }
+            }
+            for j in q.facets {
+                let f = s.facet_of(x.form, j)
+                let .Some(h) = local.check(s, i, Solid { kind: FACET, facet: f }) else { continue }
+                if hit is .Some(old) { if old.distance <= h.distance { continue } }
+                hit = .Some(h)
+            }
+        }
+        let .Some(h) = hit else { continue }
+        q.hits.push(h)
+        if best is .Some(old) { if old.distance <= h.distance { continue } }
+        best = hit
+    }
+    best
+}
+
+fn Probe.check(p: Probe, s: Space, i: u32, target: Solid) -> Option<Hit> {
+    let x = s.shapes[i.to_u64()]
+    let (a, n, d) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32)
+    if p.line {
+        let .Some(h) = target.ray(s.hulls, p.from.at, p.path, 1.0) else { return .None }
+        a = along(p.from.at, p.path, h.0)
+        n = h.1
+        d = h.0 * p.path.length()
+    } else if p.path.length_sq() > 0.0 {
+        if target.kind == FACET && target.facet.normal.dot(p.path) >= 0.0 { return .None }
+        let end = Frame { at: p.from.at.add(p.path), turn: p.from.turn }
+        let .Some(h) = strike(s.hulls, target, p.solid, p.from, end, 0.0) else { return .None }
+        a = h.1.a
+        n = h.1.normal
+        d = h.0 * p.path.length()
+    } else {
+        let pair = Pose2 { a: target, b: p.solid, f: p.from }
+        let h = pair.near(s.hulls, FAR).outside(pair)
+        if h.gap > p.range { return .None }
+        a = h.a
+        n = h.normal
+        d = h.gap
+    }
+    .Some(Hit { body: s.id(x.body), shape: s.shape_id(i), point: x.place.out(a), normal: turn(x.place.turn, n), distance: d })
+}
