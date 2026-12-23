@@ -14,20 +14,23 @@ pub fn Figures.draws(mut f: Figures, mut r: artery.render.Renderer, mut gpu: art
     let scale: f32 = height.to_f32() * 0.5 / (camera.fov * 0.5).tan()
     f.items.clear()
     f.keys.clear()
+    let any_toon = false
     for i in 0..f.instances.len() {
         let of = f.instances[i].figure.at.to_u64()
         if !f.instances[i].live || !f.instances[i].shown || !f.figures[of].ready || f.instances[i].box.is_empty() { continue }
         let (center, radius) = f.instances[i].box.ball()
         let away: f32 = (center.distance(camera.eye) - radius).max(camera.near)
         if radius * 2.0 * scale < 0.5 * away { continue }
+        if f.instances[i].toon is .Some(_) { any_toon = true }
         let pixel = away / scale
         let level = f.common_level(of, i, pixel)
         for p in 0..f.figures[of].pieces.len() { f.add_item(mut r, mut gpu, i, of, p, level) }
     }
     std.slice.sort_u64(mut f.keys)
     let first = f.moving.thing_count
-    f.write_things(mut gpu)
+    f.write_things(mut gpu, any_toon)
     let group = f.moving.group(mut gpu, f.shared.thing_layout)
+    let toon_group: Option<artery.gpu.BindGroup> = if any_toon { .Some(f.moving.toon_group(mut gpu, f.shared.toon_thing_layout)) } else { .None }
     let at: u64 = 0
     while at < f.keys.len() {
         let (item, end) = (f.items[f.keys[at] & INDEX], at + 1)
@@ -40,7 +43,8 @@ pub fn Figures.draws(mut f: Figures, mut r: artery.render.Renderer, mut gpu: art
             box = box.with(f.instances[next.instance.to_u64()].uses[use_at].box)
             end += 1
         }
-        out.push(f.draw_of(item, group, box, (first + at).to_u32(), (end - at).to_u32()))
+        let use_group = if f.kinds[item.kind.to_u64()].0.toon { toon_group ?? group } else { group }
+        out.push(f.draw_of(item, use_group, box, (first + at).to_u32(), (end - at).to_u32()))
         at = end
     }
 }
@@ -79,13 +83,15 @@ fn Figures.add_item(mut f: Figures, mut r: artery.render.Renderer, mut gpu: arte
     let now = f.instances[i].uses[u]
     if now.box.is_empty() { return }
     let side: u64 = if now.is_mirrored(piece.kind) { 1 } else { 0 }
-    if piece.kinds[side] is .None {
-        let k = piece.kind
-        if k.cull is .Back { k.cull = .Front }
-        piece.kinds[side] = .Some(f.kind(mut r, mut gpu, k))
-        f.figures[of].pieces[p].kinds[side] = piece.kinds[side]
+    let toon = f.instances[i].toon is .Some(_)
+    let slot = side + (if toon { 2u64 } else { 0u64 })
+    if piece.kinds[slot] is .None {
+        let k = Kind { toon: toon, ..piece.kind }
+        if side == 1 && k.cull is .Back { k.cull = .Front }
+        piece.kinds[slot] = .Some(f.kind(mut r, mut gpu, k))
+        f.figures[of].pieces[p].kinds[slot] = piece.kinds[slot]
     }
-    let kind = piece.kinds[side] ?? 0
+    let kind = piece.kinds[slot] ?? 0
     assert f.items.len() < INDEX
     // Those that stand in one cell of the world go together, so that what is out of sight as a whole is left out.
     let (middle, radius) = now.box.ball()
@@ -98,7 +104,7 @@ fn Figures.add_item(mut f: Figures, mut r: artery.render.Renderer, mut gpu: arte
 }
 
 /// Writes a `Thing` for each item in the order they are drawn.
-fn Figures.write_things(mut f: Figures, mut gpu: artery.gpu.Stream) {
+fn Figures.write_things(mut f: Figures, mut gpu: artery.gpu.Stream, any_toon: bool) {
     let (first, end) = (f.moving.thing_count, f.moving.thing_count + f.keys.len())
     if end > f.moving.thing_room {
         // What other cameras were given goes on with the old buffer until the frame is over.
@@ -106,6 +112,12 @@ fn Figures.write_things(mut f: Figures, mut gpu: artery.gpu.Stream) {
         gpu.free_buffer(f.moving.things)
         f.moving.thing_room = grown(f.moving.thing_room, end)
         f.moving.things = gpu.buffer(artery.gpu.STORAGE, f.moving.thing_room * THING_WORDS * 4)
+    }
+    if any_toon && end > f.moving.toon_room {
+        f.moving.forget_groups(mut gpu)
+        if f.moving.toons is .Some(b) { gpu.free_buffer(b) }
+        f.moving.toon_room = grown(f.moving.toon_room, end)
+        f.moving.toons = .Some(gpu.buffer(artery.gpu.STORAGE, f.moving.toon_room * 16 * 4))
     }
     f.words.clear()
     for k in f.keys {
@@ -121,6 +133,20 @@ fn Figures.write_things(mut f: Figures, mut gpu: artery.gpu.Stream) {
         for w in [u.joints, u.joints_before, active[0], active[1] | (if u.is_mirrored(piece.kind) { 0x80000000u32 } else { 0u32 })] { f.words.push(w) }
     }
     gpu.write(f.moving.things, first * THING_WORDS * 4, f.words)
+    if any_toon {
+        f.words.clear()
+        for k in f.keys {
+            let item = f.items[k & INDEX]
+            let inst = f.instances[item.instance.to_u64()]
+            if inst.toon is .Some(t) {
+                for w in artery.render.Toon.bits(t) { f.words.push(w) }
+            } else {
+                for _ in 0..16u64 { f.words.push(0u32) }
+            }
+        }
+        let toons = f.moving.toons ?? f.moving.things
+        gpu.write(toons, first * 16 * 4, f.words)
+    }
     f.moving.thing_count = end
 }
 

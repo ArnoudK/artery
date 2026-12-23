@@ -36,6 +36,10 @@ pub struct Renderer {
     priv free_surfaces: Vec<u64>
     /// The surfaces of `Material`, by how they are seen.
     priv standard: Vec<(See, bool, SurfaceId)>
+    priv standard_toon: Vec<(See, bool, SurfaceId)>
+    priv toon_layout: LayoutId
+    /// Surfaces drawn with toon lighting; a scene without any pays nothing for ink.
+    priv toon_surfaces: u32
     priv canvases: Vec<CanvasOnGpu>
     priv grades: Vec<artery.gpu.Texture>
     priv things: Things
@@ -93,11 +97,12 @@ pub fn Renderer.new(mut gpu: artery.gpu.Stream, quality: Quality = Quality {}) -
     let scene_layout = graph.layout(mut gpu, slots)
     let material_layout = graph.layout(mut gpu, slots_for([.Uniform, .Image, .Image, .Image], artery.gpu.FRAGMENT | artery.gpu.VERTEX))
     let rows_layout = graph.layout(mut gpu, slots_for([.Storage, .Storage, .Storage], artery.gpu.VERTEX))
+    let toon_layout = graph.layout(mut gpu, slots_for([.Uniform], artery.gpu.FRAGMENT))
     let boxes_layout = graph.layout(mut gpu, slots_for([.Storage], BOTH))
     let empty_layout = graph.layout(mut gpu, [])
     let empty_group = gpu.bind_group(graph.gpu_layout(empty_layout), [])
     let r = Renderer {
-        graph: graph, quality: quality, effects: [], meshes: [], materials: [], bends: [], surfaces: [], free_surfaces: [], standard: [], canvases: [], grades: []
+        graph: graph, quality: quality, effects: [], meshes: [], materials: [], bends: [], surfaces: [], free_surfaces: [], standard: [], standard_toon: [], toon_layout: toon_layout, toon_surfaces: 0, canvases: [], grades: []
         things: Things.new(mut gpu), items: [], shots: [], lamps: Lamps.new(mut gpu), skies: Skies.new(mut gpu), probes: Probes.new(), kept: [], sky_bind: .None
         scene_layout: scene_layout, depth_layout: depth_layout, material_layout: material_layout, rows_layout: rows_layout, boxes_layout: boxes_layout
         empty_group: empty_group, rows_group: empty_group, texels: gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat, anisotropy: quality.anisotropy })
@@ -342,7 +347,7 @@ fn Renderer.plan_picture(mut r: Renderer, mut gpu: artery.gpu.Stream, i: u64, pi
     } else { [] }
     Plan {
         view: view, camera: picture.camera, look: picture.look, light: light, into: picture.into, width: w, height: h, x: x, y: y, inner_width: iw, inner_height: ih
-        frame: 0, shots: 0, solid_from: 0, marks_from: 0, marks_to: 0, see_through: false, reads_color: false, effects: effects
+        frame: 0, shots: 0, solid_from: 0, marks_from: 0, marks_to: 0, ink_from: 0, ink_to: 0, ink_shot: 0, see_through: false, reads_color: false, effects: effects
         facts: openness || mirrored || steady || decals || picture.look.shutter > 0.0 && effects, fog: q.fog[0] > 0 && light.haze > 0.0 && effects
         openness: openness, mirrored: mirrored, decals: decals, cascades: cascades
     }
@@ -419,6 +424,25 @@ fn Renderer.shoot_picture(mut r: Renderer, i: u64, mut p: Plan, scene: Given, mi
             if r.bends[it.material.to_u64()] { p.reads_color = true }
         }
     }
+    // Toon objects that carry ink are drawn once more to say what ink and width each pixel has.
+    let ink_from = r.items.len().to_u32()
+    if r.toon_surfaces > 0 {
+        for n in from.to_u64()..to.to_u64() {
+            let it = r.items[n]
+            let keep = if it.draw != artery.gpu.NONE {
+                let d = scene.draws[it.draw.to_u64()]
+                let spec = r.surfaces[d.surface.at].spec
+                spec.lit is .Toon && !(spec.see is .Through)
+            } else {
+                let held = r.materials[it.material.to_u64()]
+                !held.through && held.ink
+            }
+            if keep { r.items.push(it) }
+        }
+    }
+    p.ink_from = ink_from
+    p.ink_to = r.items.len().to_u32()
+    if p.ink_to > p.ink_from { p.facts = true }
     let (lists, words) = r.lamps.list(scene.lamps, p.view)
     let told = Told.none(p.inner_width.to_f32(), p.inner_height.to_f32())
     told.before = if k.count > 0 { k.before } else { p.view.steady }
@@ -445,6 +469,11 @@ fn Renderer.shoot_picture(mut r: Renderer, i: u64, mut p: Plan, scene: Given, mi
     r.shots.push(Shot { way: if p.facts { .Facts } else { .Depth }, frame: p.frame, from: from, to: to })
     r.shots.push(Shot { way: .Light, frame: p.frame, from: from, to: to, sky: true })
     r.shots.push(Shot { way: .Light, frame: p.frame, from: from, to: to, through: true })
+
+    if p.ink_to > p.ink_from {
+        p.ink_shot = r.shots.len().to_u32()
+        r.shots.push(Shot { way: .Ink, frame: p.frame, from: p.ink_from, to: p.ink_to })
+    }
 
     p.marks_from = r.shots.len().to_u32()
     for mark in 1..9u32 {

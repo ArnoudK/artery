@@ -78,6 +78,21 @@ The surface of the item's shapes.
 | `alpha` | 0 to 1 | | opacity |
 | `double_sided` | true/false | | draw both sides |
 
+## toon
+
+A toon look for the item's shapes, model or figure: light falls in flat bands, the side no light reaches takes a shade tint, a flat highlight sits on smooth surfaces, a rim runs along edges that turn away from the eye, and an ink outline goes round silhouettes and along sharp creases inside them. Sun, lamps, shadows and the sky all take part, as in the rest of the scene. Ink keeps its width on screen, thins with distance after `outline_thin` metres, follows skinned and morphed figures and holes, and is hidden behind things in front of it (cloth over a body inks only the cloth). Ink is drawn after the solid picture and before time smoothing, so moving things keep calm edges. Without a toon part nothing extra is drawn or paid for.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `shade_color` | colour | linear | tint on the side light does not reach |
+| `bands` | 2, 3 or 4 | | flat bands of light, counting the shade |
+| `threshold` | 0 to 1 | | where the first band edge lies from facing away to facing the light |
+| `softness` | 0 to 1 | | blend across band edges; 0 keeps them one pixel wide |
+| `highlight` | number | | strength of the flat highlight; rough surfaces show it fainter |
+| `rim_color`, `rim_strength`, `rim_width` | colour, number, 0 to 1 | linear, multiple, share | rim colour, how bright it is, and how far it reaches in |
+| `outline_color`, `outline_width` | colour, number | linear, per mille of view height | ink colour and width; 0 draws no ink |
+| `outline_thin` | number | m | distance past which ink thins as distance divided by this; 0 keeps its width |
+
 ## model
 
 A glTF model (`.glb` or `.gltf`), with coarser models for distance. The model shows in the item's space. A missing or broken file shows a magenta marker and puts the reason in `Set.problems`.
@@ -324,7 +339,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | --- | --- | --- |
 | `core.primitive_mesh` | `shape` | `size` is full extents as in game2; `form` maps cube/ball/cylinder/capsule/cone/plane to block/ball/cylinder/capsule/cone/plane |
 | `core.material` | `paint` | `base_color` sRGB becomes linear `color`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `alpha_mode` becomes `alpha` and `double_sided`; `base_color_texture` is `texture`; normal maps, shader properties and unlit have no counterpart yet |
-| `core.toon` | none | no cel bands, rim or ink surface in the engine yet |
+| `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear, and `outline_thin` may be added |
 | `core.model` | `model`, `figure` | `model` is identical in meaning; a rigged/animated model uses `figure` with `height` and `rig`; details map to `details` files and distances |
 | `core.point_light` | `lamp` with `kind` = `ball` | `intensity` lumens is `lumens`, `range` is `reach`; colour becomes linear |
 | `core.spot_light` | `lamp` with `kind` = `spot` | angles in degrees become radians `inner`/`outer`; the entity's -Z aim becomes `toward` in the item's space |
@@ -392,6 +407,22 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `alpha` | number 0.0 to 1.0 | `1.0` | Opacity from 0 to 1 |
 | `double_sided` | true/false | `false` | Whether both sides are drawn |
 | `texture` | path ending .png, .jpg, .jpeg, .webp | `""` | A picture to paint on the surface, sRGB; empty uses the colour alone |
+
+### toon — Flat cel light bands, shade tint, highlight, rim and ink for the item's shapes, model or figure (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `shade_color` | linear colour | `[0.32,0.25,0.51]` | Linear tint on the side light does not reach |
+| `bands` | whole 2 to 4 | `2` | Flat bands of light, counting the shade |
+| `threshold` | number 0.0 to 1.0 | `0.5` | Share of light where the first band ends |
+| `softness` | number 0.0 to 1.0 | `0.03` | Width of the blend between bands |
+| `highlight` | number 0.0 to 10.0 | `0.6` | Strength of the flat highlight |
+| `rim_color` | linear colour | `[1.0,1.0,1.0]` | Linear colour of the rim |
+| `rim_strength` | number 0.0 to 10.0 | `0.5` | Brightness of the rim as a multiple of the light |
+| `rim_width` | number 0.0 to 1.0 | `0.3` | How far the rim reaches from the edge, 0 to 1 |
+| `outline_color` | linear colour | `[0.015,0.01,0.02]` | Linear colour of the ink |
+| `outline_width` | number 0.0 to 20.0 | `2.0` | Ink width in thousandths of the view height |
+| `outline_thin` | number 0.0 to 1000.0 m | `12.0` | Metres where ink begins to thin; 0 keeps its width |
 
 ### model — A glTF model, with coarser ones for distance (Look)
 
