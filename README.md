@@ -53,17 +53,17 @@ In the browser the files are in `assets`, beside the page.
 | `physics` | Rigid bodies, joints, terrain, queries, checkpoints, capsule movement and ray wheels |
 | `model` | 3D models as plain data, PNG, JPEG and WebP images, and coarser levels of a mesh |
 | `gltf` | Reads glTF 2.0 files into models, a little at a time |
-| `assets` | Loads models, pictures and texts over many frames, each once |
-| `figure` | Puts models on the GPU and draws many instances of them: skinned, morphing, tinted, and coarser far off |
+| `assets` | Loads models, pictures and texts over many frames, each once, and watches changed files to swap whole new ones under the same ids |
+| `figure` | Puts models on the GPU and draws many instances of them: skinned, morphing, tinted, coarser far off, and reloaded in place |
 | `gpu` | The streams of numbers that all GPU work is written as, and a checker that reads them without a GPU |
 | `texture` | Mip chains, and packing into the `Bc` formats |
-| `render` | Scenes in any number of pictures: materials and surfaces with shaders of one's own, sun, sky, lamps and their shadows, light that bounces, fog, decals, smoothing, lens and film |
+| `render` | Scenes in any number of pictures: materials and surfaces with shaders of one's own (replaced in place when changed), sun, sky, lamps and their shadows, light that bounces, fog, decals, smoothing, lens and film |
 | `fx` | Particles, trails, ribbons, beams and arcs as seeded fixed-step data, with a procedural atlas and ready effects |
 | `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
 | `text` | Reads OpenType fonts, shapes Latin, Greek and Cyrillic text, breaks lines and lays out paragraphs |
 | `paint` | Flat drawing in one batch: boxes, shadows, gradients, paths, pictures, tiles, tile maps, text and panels in the world |
 | `ui` | Immediate interfaces: layout, themes, widgets, focus for several players, text fields, localisation and accessibility |
-| `tools` | Developer overlay of frame times, a console of commands and an inspector for structures |
+| `tools` | Developer overlay of frame times, a console of commands, an inspector for structures and the last reasons things failed |
 | `net` | Playing together over WebSockets: quantised snapshots with distance interest and a byte budget, inputs, prediction, clocks and a sans-I/O server |
 | `app` | What a program is to its host: keys, input events, requests, saves, sound and recordings |
 | `signal` | Spectra, filters, resampling and noise |
@@ -76,6 +76,7 @@ In the browser the files are in `assets`, beside the page.
 | `first_light` | The scene, and its two thin programs |
 | `demos/fox` | A small game on `artery.engine`: a fox gathers lights at dusk and knocks down crates (`fox.main`, `fox_web`) |
 | `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
+| `demos/reload` | A fox and floor that follow shaders, models, pictures, fonts, texts and sounds changed on disk while running |
 | `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
 | `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw a ball, press B to throw a bean at the pointer, Space to hit the wall or R to swing the ropes |

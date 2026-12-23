@@ -1,0 +1,175 @@
+/// A small scene that follows files changed while it runs: the WGSL of its floor surface, a model
+/// on the GPU, a text, a picture, a font and a sound. Edit any file in `assets` and the picture or
+/// sound catches up without starting anew; a broken one keeps the last good one and says why.
+namespace artery.demo.reload
+
+const NEAR: f32 = 0.1
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub struct Reload {
+    model: artery.assets.ModelId
+    shade_file: artery.assets.FileId
+    label_file: artery.assets.TextId
+    picture_file: artery.assets.PictureId
+    font_file: artery.assets.FileId
+    sound_file: artery.assets.FileId
+    surface: artery.render.SurfaceId
+    ground: artery.gpu.Buffer
+    font: artery.text.FontId
+    pic: artery.paint.Picture
+    clip: u32
+    shader_version: u64
+    picture_version: u64
+    font_version: u64
+    sound_version: u64
+    font_issue: str
+    picture_issue: str
+    sound_issue: str
+    ui: artery.ui.Ui
+    notes: artery.tools.Reasons
+    time: f32
+}
+
+impl artery.engine.Game for Reload {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) {
+        s.reload = true
+        let _ = s.assets.model(mut out.ask, "Fox.glb")
+        let _ = s.assets.file(mut out.ask, "shade.wgsl")
+        let _ = s.assets.text(mut out.ask, "label.txt")
+        let _ = s.assets.picture(mut out.ask, "badge.png")
+        let _ = s.assets.file(mut out.ask, "font.ttf")
+        let _ = s.assets.file(mut out.ask, "tone.wav")
+    }
+
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
+        s.reload = true
+        let model = s.assets.model(mut out.ask, "Fox.glb")
+        let shade_file = s.assets.file(mut out.ask, "shade.wgsl")
+        let label_file = s.assets.text(mut out.ask, "label.txt")
+        let picture_file = s.assets.picture(mut out.ask, "badge.png")
+        let font_file = s.assets.file(mut out.ask, "font.ttf")
+        let sound_file = s.assets.file(mut out.ask, "tone.wav")
+
+        let cast = s.cast(model, 1.05, .None)?
+        let fox = s.spawn(artery.world.Pose { at: v3(0.0, 0.0, 0.0) })
+        s.act(fox, cast)
+        s.scene.light = artery.render.Light.at(10.5, 172.0, 0.87)
+
+        let bytes = s.assets.look_file(shade_file).to_owned()
+        let code = std.text.from_utf8_lossy(bytes.view_of())
+        let surface = s.renderer.add_surface(mut out.gpu, artery.render.SurfaceSpec {
+            code: code, layouts: [], vertices: [artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float2] }], cull: .None
+        })
+        let floats: Vec<f32> = []
+        // A square of ground in two triangles, with normals up and texture coordinates.
+        for (x, z) in [(-60.0f32, -60.0f32), (60.0, -60.0), (60.0, 60.0), (-60.0, -60.0), (60.0, 60.0), (-60.0, 60.0)] {
+            for f in [x, 0.0, z, 0.0, 1.0, 0.0, (x + 60.0) / 120.0, (z + 60.0) / 120.0] { floats.push(f) }
+        }
+        let ground = out.gpu.buffer(artery.gpu.VERTICES, floats.len() * 4)
+        out.gpu.write_floats(ground, 0, floats)
+
+        let ui = artery.ui.Ui.new(mut out.gpu)
+        let font = try { ui.fonts.add(s.assets.look_file(font_file).to_owned())? } catch { artery.text.BadFont { why } => { fail artery.engine.Broken { why: why } } }
+        ui.set_theme(artery.ui.Theme.dark(font, font, font))
+        let pic = {
+            let p = s.assets.look_picture(picture_file)
+            try { ui.painter.add_picture(p.width, p.height, p.texels.clone())? } catch {
+                artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => { fail artery.engine.Broken { why: "badge.png does not fit" } }
+            }
+        }
+        let clip = try { s.mixer.add_file(s.assets.look_file(sound_file).to_owned())? } catch {
+            artery.sound_files.Error.Broken { what } | artery.sound_files.Error.Unknown { what } => { fail artery.engine.Broken { why: what } }
+        }
+        Reload {
+            model: model, shade_file: shade_file, label_file: label_file, picture_file: picture_file, font_file: font_file, sound_file: sound_file
+            surface: surface, ground: ground, font: font, pic: pic, clip: clip
+            shader_version: s.assets.file_version(shade_file), picture_version: s.assets.picture_version(picture_file)
+            font_version: s.assets.file_version(font_file), sound_version: s.assets.file_version(sound_file)
+            font_issue: "", picture_issue: "", sound_issue: "", ui: ui, notes: artery.tools.Reasons.new(), time: 0.0
+        }
+    }
+
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) { let _ = g; let _ = s; let _ = out }
+
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {
+        g.time += input.seconds
+        let version = s.assets.file_version(g.shade_file)
+        if version != g.shader_version {
+            g.shader_version = version
+            let bytes = s.assets.look_file(g.shade_file).to_owned()
+            let code = std.text.from_utf8_lossy(bytes.view_of())
+            s.renderer.replace_shader(mut out.gpu, g.surface, code)
+        }
+        s.scene.draws.push(artery.render.Draw {
+            surface: g.surface, vertices: [.Some(g.ground), .None], count: 6, center: math.Vec3.ZERO, radius: 100.0, shadows: false
+        })
+        let eye = v3(g.time.sin() * 3.7, 1.65, g.time.cos() * 3.7 + 0.4)
+        let target = v3(0.0, 0.62, 0.0)
+        if input.button(.Left) {
+            // Dragging looks around a little without changing the orbit's height much.
+            eye = v3(eye.x + input.moved.x * 0.002, (eye.y - input.moved.y * 0.003).max(0.5).min(4.0), eye.z)
+        }
+        s.look_from(artery.render.Camera { eye: eye, target: target, fov: 0.88 })
+    }
+
+    fn over(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {
+        // A changed picture keeps its painter id.
+        let pv = s.assets.picture_version(g.picture_file)
+        if pv != g.picture_version {
+            g.picture_version = pv
+            let p = s.assets.look_picture(g.picture_file)
+            try {
+                g.ui.painter.replace_picture(g.pic, p.width, p.height, p.texels.clone())?
+                g.picture_issue = ""
+            } catch { artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => { g.picture_issue = "picture: does not fit" } }
+        }
+        // A changed font keeps its id and its fallbacks.
+        let fv = s.assets.file_version(g.font_file)
+        if fv != g.font_version {
+            g.font_version = fv
+            try {
+                g.ui.fonts.replace(g.font, s.assets.look_file(g.font_file).to_owned())?
+                g.font_issue = ""
+            } catch { artery.text.BadFont { why } => { g.font_issue = "font: $why" } }
+        }
+        // A changed sound file keeps its clip id, and plays once to show that it took.
+        let sv = s.assets.file_version(g.sound_file)
+        if sv != g.sound_version {
+            g.sound_version = sv
+            try {
+                s.mixer.set_file(g.clip, s.assets.look_file(g.sound_file).to_owned())?
+                g.sound_issue = ""
+                let _ = s.mixer.play(artery.sound.Spec { clip: g.clip, gain: 0.45, fade_in: 0.01, fade_out: 0.02 })?
+            } catch { artery.sound.Bad { what } => { g.sound_issue = "sound: $what" } }
+        }
+
+        g.ui.begin(input)
+        let t = g.ui.theme.clone()
+        let panel = artery.paint.Rect.new(24.0, 22.0, 520.0, 208.0)
+        g.ui.panel(panel, t.panel_radius, true)
+        g.ui.painter.image(artery.paint.Rect.new(panel.x + 16.0, panel.y + 16.0, 72.0, 72.0), g.pic, artery.paint.WHITE, false)
+        let _ = g.ui.label(0x7401, artery.paint.Rect.new(panel.x + 104.0, panel.y + 14.0, 380.0, 32.0), "LIVE RELOAD", artery.ui.Theme.title(t, t.text), .Start, 1, false, 1)
+        let label = s.assets.look_text(g.label_file).to_owned()
+        let _ = g.ui.label(0x7402, artery.paint.Rect.new(panel.x + 104.0, panel.y + 48.0, 390.0, 40.0), label, artery.text.Style { font: g.font, size: 17.0, ink: artery.paint.Ink.packed(t.text) }, .Start, 1, false, 2)
+        let m = s.assets.model_version(g.model)
+        let text_v = s.assets.text_version(g.label_file)
+        let clip_frames = try { s.mixer.clip_frames(g.clip)? } catch { artery.sound.Bad { .. } => 0 }
+        let line = "text v$text_v   picture v${g.picture_version}   font v${g.font_version}   sound v${g.sound_version}/$clip_frames   model v$m"
+        let _ = g.ui.label(0x7403, artery.paint.Rect.new(panel.x + 16.0, panel.y + 100.0, 488.0, 24.0), line, artery.ui.Theme.body(t, t.dim), .Start, 1, false, 1)
+        let key = "Edit assets/label.txt, badge.png, shade.wgsl, font.ttf, tone.wav or Fox.glb"
+        let _ = g.ui.label(0x7404, artery.paint.Rect.new(panel.x + 16.0, panel.y + 130.0, 488.0, 24.0), key, artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+        let _ = g.ui.label(0x7405, artery.paint.Rect.new(panel.x + 16.0, panel.y + 156.0, 488.0, 24.0), "The last good shader stays while a new one is broken; its reason is below.", artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+
+        let reasons: Vec<str> = []
+        for r in artery.engine.Stage.reasons(s) { reasons.push(r.clone()) }
+        if g.picture_issue != "" { reasons.push(g.picture_issue.clone()) }
+        if g.font_issue != "" { reasons.push(g.font_issue.clone()) }
+        if g.sound_issue != "" { reasons.push(g.sound_issue.clone()) }
+        g.notes.set(reasons)
+        if !g.notes.is_empty() {
+            let _ = g.notes.draw(mut g.ui, artery.paint.Rect.new(24.0, g.ui.height - 220.0, 1000.0, 190.0))
+        }
+        g.ui.finish(mut out, .None)
+    }
+}

@@ -1,0 +1,3 @@
+- `Fox.glb`: the Fox model from the Khronos glTF sample models, CC0 1.0. See demos/fox/assets/SOURCES.md.
+- `font.ttf`: Alegreya Sans Regular, SIL Open Font License 1.1, in `AlegreyaSans-OFL.txt` beside it.
+- `badge.png`, `tone.wav`: made for this demo.

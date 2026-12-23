@@ -134,6 +134,17 @@ particle and trail segment into those few draws, and clearing and rebuilding the
 nothing. The display only reads `Sim`, `Trails` and `Renderer`; no particle code touches paint, UI or the
 GPU stream.
 
+## Changing files while a program runs
+
+A live program asks its host to watch files with `Requests.watch(request, path)`, using the number `Requests.read` gave for a file. When one changes, disappears or comes back, the host puts `request` in `Input.changed`. Watching is off unless asked for, and hosts ignore it while recording, replaying or taking a `--shot`. On the desktop it uses inotify; in the browser `helper.js` asks with `HEAD` about each watched path, which any static file server answers.
+
+`Assets.watch(ask, on)` turns watching on for all its files, and `Assets.changes(input.changed, ask)` starts loading each changed wanted file again. The old value stays in place and its id does not change while the new one loads; `Assets.look_*` still gives the old one and its state stays `Ready`. When the new one is whole it takes the slot and `model_version` or its siblings rises. A failed load leaves the old one and gives its reason in `Assets.problems`; a file that never loaded fails in `Assets.failures`. Models on the GPU follow through `Figures.reload`, which keeps the figure and its instances while the old model stays drawn until the new one is whole. A picture follows through `Painter.replace_picture`, a font through `Fonts.replace` (whose version clears cached glyphs and layouts), and a sound file through `Mixer.set_file`, all under the same ids.
+
+`Renderer.replace_shader(gpu, surface, code)` builds all the pipelines of a surface under a stream check and keeps the old shader until the host answers. `Renderer.shader_report(gpu, request, why)` takes the answer from `Input.gpu_reports`: an empty reason swaps the new shader in and frees the old pipelines, and any other keeps the old one and records the reason with lines counted in the surface's own code. A checked shader joins `Stream.check_begin(request, line)` and `Stream.check_end(request)`; the host reports errors with their line instead of ending the program, using an error scope on wgpu and compilation info on WebGPU.
+
+`Stage.reload` is the one switch for a game on a stage: it watches its assets, reloads cast models in place with their fit, takes shader reports into its renderer, and `Stage.reasons` lists what is wrong for `artery.tools.Reasons` to draw over the picture.
+
+
 ## Terrain
 
 `artery.terrain` holds ground as tiles of a world square, each with a `Key` of level and place. `Ground.tend` takes any number of eyes and lists what is missing, coarse first, letting go of far tiles; a child only lives beside its three siblings. `Ground.give` takes a finished tile from a `Maker` (a generated `Country`) or from `Files`, which reads the compact tile files and the raw and PNG `HeightMap` imports. Changed tiles keep a new `version`; edits made by brushes, paths and pits stay in the ground while a tile is away.
