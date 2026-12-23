@@ -153,7 +153,7 @@ fn Joint.solve_slide(mut q: Joint, mut d: Duo, f: JointFrame, u: math.Vec3, h: f
         q.sprung += more
         d.push(u.scale(more), arm, f.rb)
     }
-    if q.kind == JointKind.Slider { q.run_drive(mut d, u, true, arm, f.rb, mass, at, h) }
+    if q.kind == JointKind.Slider { q.run_drive(mut d, u, true, arm, f.rb, u.dot(d.parting(arm, f.rb)), mass, at, h) }
     if limits is .Some(l) {
         for side in [1.0f32, -1.0] {
             let speed: f32 = u.dot(d.parting(arm, f.rb)) * side
@@ -173,8 +173,7 @@ fn Joint.limit(mut q: Joint, low: bool, room: f32, speed: f32, mass: f32, h: f32
     new - was
 }
 
-fn Joint.run_drive(mut q: Joint, mut d: Duo, u: math.Vec3, slides: bool, ra: math.Vec3, rb: math.Vec3, mass: f32, at: f32, h: f32) {
-    let speed: f32 = if slides { u.dot(d.parting(ra, rb)) } else { u.dot(d.b.w.sub(d.a.w)) }
+fn Joint.run_drive(mut q: Joint, mut d: Duo, u: math.Vec3, slides: bool, ra: math.Vec3, rb: math.Vec3, speed: f32, mass: f32, at: f32, h: f32) {
     let (p, limit): (f32, f32) = match q.drive {
         .None => return
         .Speed { target, most } => (-mass * (speed - target), most * h)
@@ -189,17 +188,54 @@ fn Joint.run_drive(mut q: Joint, mut d: Duo, u: math.Vec3, slides: bool, ra: mat
 /// An angle within half a turn either way.
 fn short_way(a: f32) -> f32 { a - std.f32.TAU * std.f32.floor(a / std.f32.TAU + 0.5) }
 
+/// How readily a joint turns when a twist acts on it: less than its bodies by themselves, since they
+/// must swing about where they are held. Without this, drives would be as weak as the limbs are long.
+struct Swing { hold: Tensor, d: Duo, ra: math.Vec3, rb: math.Vec3 }
+
+fn Swing.of(d: Duo, f: JointFrame) -> Swing {
+    let m: f32 = d.ma + d.mb
+    Swing { hold: d.ia.felt_at(f.ra).add(d.ib.felt_at(f.rb)).add(Tensor { xx: m, yy: m, zz: m }).eased(), d: d, ra: f.ra, rb: f.rb }
+}
+
+/// How a twist would tear the two apart where they are held.
+@inline fn Swing.tears(s: Swing, l: math.Vec3) -> math.Vec3 { s.d.ib.mul(l).cross(s.rb).add(s.d.ia.mul(l).cross(s.ra)) }
+
+/// The turning along `u` that a twist of one along it gives.
+fn Swing.about(s: Swing, u: math.Vec3) -> f32 {
+    let (free, c): (f32, math.Vec3) = (s.d.ia.mul(u).dot(u) + s.d.ib.mul(u).dot(u), s.tears(u))
+    // Never much less than free, or a pebble on a long arm would be spun faster than can be held.
+    most(free - s.hold.mul(c).dot(c), 0.005 * free)
+}
+
+/// How fast the second will turn against the first once both are held together again.
+fn Swing.speed(s: Swing, now: Duo) -> math.Vec3 {
+    let p = s.hold.mul(now.parting(s.ra, s.rb))
+    now.b.w.sub(now.a.w).sub(s.d.ib.mul(s.rb.cross(p))).sub(s.d.ia.mul(s.ra.cross(p)))
+}
+
+fn Swing.all(s: Swing) -> Tensor {
+    let (x, y, z) = (s.tears(math.Vec3.X), s.tears(math.Vec3.Y), s.tears(math.Vec3.Z))
+    let (hx, hy, hz) = (s.hold.mul(x), s.hold.mul(y), s.hold.mul(z))
+    let free = s.d.ia.add(s.d.ib)
+    let by: f32 = 0.995
+    Tensor {
+        xx: free.xx - by * hx.dot(x), yy: free.yy - by * hy.dot(y), zz: free.zz - by * hz.dot(z)
+        xy: free.xy - by * hx.dot(y), xz: free.xz - by * hx.dot(z), yz: free.yz - by * hy.dot(z)
+    }
+}
+
 /// The free turning of balls, hinges and wheels.
 fn Joint.solve_turn(mut q: Joint, mut d: Duo, f: JointFrame, h: f32, soft: Soft) {
     let turns = q.kind == JointKind.Ball || q.kind == JointKind.Hinge || q.kind == JointKind.Wheel
-    if !turns { return }
+    if !turns || q.pose is .None && q.drive == Drive.None && q.cone is .None && q.limits is .None { return }
+    let swing = Swing.of(d, f)
     if q.pose is .Some(p) {
-        let k = d.ia.add(d.ib).eased()
+        let k = swing.all().eased()
         // From where it should be to where it is, in the frame of the first.
         let off = f.fa.conjugate().mul(f.fb).mul(p.target.conjugate())
         let past = if p.hertz > 0.0 { turn(f.fa, turn_vector(off)) } else { math.Vec3.ZERO }
         let x = Soft.of(p.hertz, p.damping, h)
-        let more = k.mul(d.b.w.sub(d.a.w).add(past.scale(x.rate))).scale(-x.mass).sub(q.bend.scale(x.push))
+        let more = k.mul(swing.speed(d).add(past.scale(x.rate))).scale(-x.mass).sub(q.bend.scale(x.push))
         let new = q.bend.add(more)
         let size: f32 = new.length()
         if size > p.most * h { new = new.scale(p.most * h / size) }
@@ -208,14 +244,14 @@ fn Joint.solve_turn(mut q: Joint, mut d: Duo, f: JointFrame, h: f32, soft: Soft)
     }
     if q.drive != Drive.None || q.limits is .Some(_) && q.kind != JointKind.Wheel {
         let u = q.hinge(f)
-        let k: f32 = d.ia.mul(u).dot(u) + d.ib.mul(u).dot(u)
+        let k: f32 = swing.about(u)
         if k > 0.0 {
             let at = twist_of(f.fa.conjugate().mul(f.fb))
-            q.run_drive(mut d, u, false, f.ra, f.rb, 1.0 / k, at, h)
+            q.run_drive(mut d, u, false, f.ra, f.rb, u.dot(swing.speed(d)), 1.0 / k, at, h)
             if q.kind != JointKind.Wheel {
                 if q.limits is .Some(l) {
                     for side in [1.0f32, -1.0] {
-                        let speed: f32 = u.dot(d.b.w.sub(d.a.w)) * side
+                        let speed: f32 = u.dot(swing.speed(d)) * side
                         let more = q.limit(side > 0.0, if side > 0.0 { at - l.low } else { l.high - at }, speed, 1.0 / k, h, soft)
                         d.twist(u.scale(more * side))
                     }
@@ -233,9 +269,9 @@ fn Joint.solve_turn(mut q: Joint, mut d: Duo, f: JointFrame, h: f32, soft: Soft)
         return
     }
     let u = cross.scale(1.0 / size)
-    let k: f32 = d.ia.mul(u).dot(u) + d.ib.mul(u).dot(u)
+    let k: f32 = swing.about(u)
     if k <= 0.0 { return }
-    let (room, speed): (f32, f32) = (cone - std.f32.atan2(size, xa.dot(xb)), -u.dot(d.b.w.sub(d.a.w)))
+    let (room, speed): (f32, f32) = (cone - std.f32.atan2(size, xa.dot(xb)), -u.dot(swing.speed(d)))
     let p: f32 = if room > 0.0 { -(speed + room / h) / k } else { soft.solve(1.0 / k, speed, room, q.coned) }
     let new: f32 = most(q.coned + p, 0.0)
     d.twist(u.scale(q.coned - new))

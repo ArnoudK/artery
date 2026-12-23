@@ -1,0 +1,176 @@
+namespace artery.physics
+
+fn anchor(mut s: Space, at: math.Vec3) -> BodyId { s.add_body(BodySpec { motion: .Static, at: at }) }
+
+fn off_by(s: Space, j: JointId) -> f32 {
+    let (a, b) = s.joint_frames(j)
+    a.at.distance(b.at)
+}
+
+test "a pendulum swings in its time" {
+    for long in [0.5f32, 1.0, 4.0] {
+        let s = Space.new()
+        let (top, from) = (anchor(mut s, v3(0.0, 0.0, 0.0)), 0.2f32)
+        let ball = add_ball(mut s, v3(std.f32.sin(from) * long, -std.f32.cos(from) * long, 0.0), 0.05, 0.0)
+        s.add_joint(s.join_at(.Hinge, top, ball, math.Vec3.ZERO, math.Vec3.Z))
+        // Of a mass that is a small ball and not a point, for a swing that is not tiny.
+        let time: f32 = std.f32.TAU * ((long * long + 0.4 * 0.05 * 0.05) / (9.81 * long)).sqrt() * (1.0 + from * from / 16.0)
+        let (crossed, first, last, x, widest) = (0.0f32, 0.0f32, 0.0f32, s.middle(ball).x, 0.0f32)
+        for i in 1..1200u32 {
+            s.step(TICK)
+            let now: f32 = s.middle(ball).x
+            if i > 900 { widest = most(widest, now.abs()) }
+            if x < 0.0 && now >= 0.0 {
+                last = (i.to_f32() - now / (now - x)) * TICK
+                if crossed == 0.0 { first = last }
+                crossed += 1.0
+            }
+            x = now
+        }
+        let took: f32 = (last - first) / (crossed - 1.0)
+        assert (took - time).abs() < 0.01 * time
+        // Still swinging after twenty seconds, and never wider than at first.
+        assert widest > 0.8 * std.f32.sin(from) * long && widest < 1.01 * std.f32.sin(from) * long
+    }
+}
+
+test "a chain of twenty holds a weight far heavier than itself" {
+    // Times the weight of a link, and how much of its four metres it may stretch.
+    for load in [(10.0f32, 0.1f32), (100.0, 0.7)] {
+        let s = Space.new()
+        let (before, all) = (anchor(mut s, math.Vec3.ZERO), Vec.new<JointId>())
+        for i in 0..20 {
+            let b = s.add_body(BodySpec { at: v3(0.0, -0.1 - 0.2 * i.to_f32(), 0.0) })
+            s.add_shape(b, ShapeSpec { form: .Capsule { half: 0.06, radius: 0.04 } })
+            all.push(s.add_joint(s.join_at(.Ball, before, b, v3(0.0, -0.2 * i.to_f32(), 0.0), math.Vec3.Y)))
+            before = b
+        }
+        let w = s.add_body(BodySpec { at: v3(0.0, -4.5, 0.0), mass: .Some(load.0 * s.mass(before)), velocity: v3(2.0, 0.0, 0.0) })
+        s.add_shape(w, ShapeSpec { form: .Ball { radius: 0.4 } })
+        all.push(s.add_joint(s.join_at(.Ball, before, w, v3(0.0, -4.0, 0.0), math.Vec3.Y)))
+        for _ in 0..600 {
+            s.step(TICK)
+            let sum: f32 = 0.0
+            for j in all { sum += off_by(s, j) }
+            assert sum < load.1
+        }
+    }
+}
+
+test "every joint leaves free what it should and holds the rest"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for kind in [JointKind.Fixed, .Ball, .Hinge, .Slider, .Distance { rest: 1.0 }] {
+        let s = Space.new()
+        s.rules.gravity = some_vec(mut d, 10.0)
+        let a = if d.below(2) == 0 { anchor(mut s, math.Vec3.ZERO) } else { drop_box(mut s, math.Vec3.ZERO, v3(0.3, 0.3, 0.3)) }
+        let b = s.add_body(BodySpec { at: v3(0.0, 1.0, 0.0), turn: some_turn(mut d), velocity: some_vec(mut d, 3.0), spin: some_vec(mut d, 4.0) })
+        s.add_shape(b, some_spec(mut d))
+        let at = if kind is .Distance { .. } { math.Vec3.ZERO } else { some_vec(mut d, 0.5) }
+        let spec = s.join_at(kind, a, b, at, unit(some_vec(mut d, 1.0)))
+        if kind is .Distance { .. } { spec.on_b = Frame.HOME }
+        let j = s.add_joint(spec)
+        for t in 0..240 {
+            s.step(TICK)
+            // A start with all speeds wrong needs a moment to settle.
+            if t < 20 { continue }
+            let (x, y) = s.joint_frames(j)
+            let e = x.of(y)
+            let axis_x = turn(e.turn, math.Vec3.X)
+            let turned: f32 = turn_vector(e.turn).length()
+            match kind {
+                .Fixed => { assert e.at.length() < 0.05 && turned < 0.05 }
+                .Ball => { assert e.at.length() < 0.05 }
+                .Hinge => { assert e.at.length() < 0.05 && axis_x.distance(math.Vec3.X) < 0.05 }
+                .Slider => { assert v3(0.0, e.at.y, e.at.z).length() < 0.03 && turned < 0.05 }
+                _ => { assert (e.at.length() - 1.0).abs() < 0.03 }
+            }
+        }
+    }
+}
+
+test "limits hold and drives go where they are told" {
+    let s = Space.new()
+    let a = anchor(mut s, math.Vec3.ZERO)
+    let b = drop_box(mut s, v3(1.0, 0.0, 0.0), v3(0.5, 0.05, 0.05))
+    let j = s.add_joint(JointSpec { limits: .Some(Limits { low: -0.5, high: 0.25 }), ..s.join_at(.Hinge, a, b, math.Vec3.ZERO, math.Vec3.Z) })
+    run(mut s, 300)
+    assert (s.joint_value(j) + 0.5).abs() < 0.02
+    s.set_drive(j, .Speed { target: 2.0, most: 1000.0 })
+    run(mut s, 60)
+    assert (s.joint_value(j) - 0.25).abs() < 0.03
+    s.set_limits(j, .None)
+    run(mut s, 60)
+    assert (s.spin(b).z - 2.0).abs() < 0.02
+    s.set_drive(j, .Place { target: 1.0, hertz: 3.0, damping: 1.0, most: 10000.0 })
+    run(mut s, 240)
+    // It hangs a little under its own weight, by gravity over the square of the pace.
+    assert (s.joint_value(j) - 1.0).abs() < 0.03
+    // Too weak to lift it: it swings down to hang.
+    s.set_drive(j, .Speed { target: 2.0, most: 5.0 })
+    run(mut s, 1200)
+    assert s.middle(b).y < -0.9
+}
+
+test "a slider stops at its ends and is driven" {
+    let s = Space.new()
+    let a = anchor(mut s, math.Vec3.ZERO)
+    let b = drop_box(mut s, math.Vec3.ZERO, v3(0.2, 0.2, 0.2))
+    let j = s.add_joint(JointSpec { limits: .Some(Limits { low: -2.0, high: 1.0 }), ..s.join_at(.Slider, a, b, math.Vec3.ZERO, math.Vec3.Y) })
+    run(mut s, 120)
+    assert (s.joint_value(j) + 2.0).abs() < 0.01
+    s.set_drive(j, .Speed { target: 1.0, most: 5000.0 })
+    run(mut s, 60)
+    assert (s.velocity(b).y - 1.0).abs() < 0.01
+    run(mut s, 200)
+    assert (s.joint_value(j) - 1.0).abs() < 0.02
+    let (force, _) = s.joint_load(j)
+    // The drive's push against the end less the weight.
+    assert (force - (5000.0 - 9.81 * s.mass(b))).abs() < 100.0
+}
+
+test "a cone holds a limb and a twist turns no further" {
+    let s = Space.new()
+    let a = anchor(mut s, math.Vec3.ZERO)
+    let b = s.add_body(BodySpec { at: v3(0.0, 0.5, 0.0) })
+    s.add_shape(b, ShapeSpec { form: .Capsule { half: 0.4, radius: 0.1 } })
+    let j = s.add_joint(JointSpec { cone: .Some(0.6), limits: .Some(Limits { low: -0.3, high: 0.3 }), ..s.join_at(.Ball, a, b, math.Vec3.ZERO, math.Vec3.Y) })
+    s.set_velocity(b, v3(0.3, 0.0, 0.1))
+    for i in 0..300 {
+        s.twist(b, v3(0.0, 20.0, 0.0))
+        s.step(TICK)
+        let (x, y) = s.joint_frames(j)
+        if i > 30 {
+            assert turn(x.turn, math.Vec3.X).dot(turn(y.turn, math.Vec3.X)) > std.f32.cos(0.63)
+            assert s.joint_value(j).abs() < 0.35
+        }
+    }
+    assert (s.joint_value(j) - 0.3).abs() < 0.03
+}
+
+test "a spring swings in its time and rests where the weight is" {
+    let s = Space.new()
+    let a = anchor(mut s, math.Vec3.ZERO)
+    let b = add_ball(mut s, v3(0.0, -2.0, 0.0), 0.2, 0.0)
+    let spec = JointSpec { kind: .Distance { rest: 2.0 }, a: a, b: b, spring: .Some(Spring { hertz: 1.0, damping: 0.3 }) }
+    let j = s.add_joint(spec)
+    run(mut s, 900)
+    // Gravity over the square of the pace.
+    assert (s.joint_value(j) - 2.0 - 9.81 / (std.f32.TAU * std.f32.TAU)).abs() < 0.01
+}
+
+test "a joint breaks when it holds too much and says so" {
+    let s = Space.new()
+    let a = anchor(mut s, math.Vec3.ZERO)
+    let b = drop_box(mut s, v3(0.0, -1.0, 0.0), v3(0.2, 0.2, 0.2))
+    let j = s.add_joint(JointSpec { most_force: 9.81 * s.mass(b) * 2.0, ..s.join_at(.Ball, a, b, math.Vec3.ZERO, math.Vec3.Y) })
+    run(mut s, 60)
+    assert s.has_joint(j)
+    let told: u64 = 0
+    for _ in 0..60 {
+        s.push(b, v3(0.0, -9.81 * s.mass(b) * 1.5, 0.0))
+        s.step(TICK)
+        told += s.broken().len
+    }
+    assert told == 1 && !s.has_joint(j)
+    assert s.middle(b).y < -1.5
+}

@@ -1,0 +1,235 @@
+/// Whole scenes: grounds without bumps, fast things, sleep, sensors, and heaps of anything.
+namespace artery.physics
+
+fn add_flat_mesh(mut s: Space, cells: u64, size: f32) -> BodyId {
+    let (points, corners) = (Vec.new<math.Vec3>(), Vec.new<u32>())
+    let n = cells + 1
+    for z in 0..n { for x in 0..n { points.push(v3((x.to_f32() - cells.to_f32() * 0.5) * size, 0.0, (z.to_f32() - cells.to_f32() * 0.5) * size)) } }
+    for z in 0..cells {
+        for x in 0..cells {
+            let a = (z * n + x).to_u32()
+            let r = n.to_u32()
+            // Cut now one way and now the other.
+            if (x + z) % 2 == 0 { for c in [a, a + r, a + 1, a + 1, a + r, a + r + 1] { corners.push(c) } } else { for c in [a, a + r, a + r + 1, a, a + r + 1, a + 1] { corners.push(c) } }
+        }
+    }
+    let b = s.add_body(BodySpec { motion: .Static })
+    let .Some(m) = s.add_mesh(points, corners) else { assert false; return b }
+    s.add_shape(b, ShapeSpec { form: .Mesh { it: m }, friction: 0.0 })
+    b
+}
+
+fn add_flat_field(mut s: Space, cells: u32, size: f32) -> BodyId {
+    let far: f32 = -0.5 * cells.to_f32() * size
+    let b = s.add_body(BodySpec { motion: .Static, at: v3(far, 0.0, far) })
+    let f = s.add_field(FieldSpec { columns: cells + 1, rows: cells + 1, spacing: size, heights: Vec.filled(((cells + 1) * (cells + 1)).to_u64(), 0.0), holes: [] })
+    s.add_shape(b, ShapeSpec { form: .Field { it: f }, friction: 0.0 })
+    b
+}
+
+test "nothing trips over the seams of a flat ground"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for ground in 0..2 {
+        for kind in 0..4 {
+            let s = Space.new()
+            let _ = if ground == 0 { add_flat_mesh(mut s, 40, 1.0) } else { add_flat_field(mut s, 40, 1.0) }
+            let form: Form = match kind {
+                0 => .Ball { radius: 0.4 }
+                1 => .Capsule { half: 0.4, radius: 0.3 }
+                2 => .Cylinder { half: 0.4, radius: 0.4 }
+                _ => .Box { half: v3(0.4, 0.4, 0.3) }
+            }
+            let angle: f32 = d.between(0.0, 6.28)
+            let go = v3(std.f32.cos(angle) * 6.0, 0.0, std.f32.sin(angle) * 6.0)
+            let b = s.add_body(BodySpec { at: v3(d.between(-1.0, 1.0), if kind == 1 { 0.7 } else { 0.4 }, d.between(-1.0, 1.0)), velocity: go, locks: if kind == 1 { LOCK_TURNS } else { 0 }, spin_damping: 0.0 })
+            s.add_shape(b, ShapeSpec { form: form, friction: 0.0 })
+            let y: f32 = s.middle(b).y
+            for _ in 0..150 {
+                s.step(TICK)
+                assert (s.middle(b).y - y).abs() < 0.006
+                assert s.velocity(b).distance(go) < 0.05
+                assert s.spin(b).length() < 0.05
+            }
+        }
+    }
+}
+
+test "nothing goes through walls however fast"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = Space.new()
+    s.rules.gravity = math.Vec3.ZERO
+    // A closed room of thin plates, one side of it a mesh.
+    for i in 0..5u64 {
+        let way = axis(i / 2).scale(if i % 2 == 0 { 1.0 } else { -1.0 })
+        let half = v3(5.0, 5.0, 5.0).mul(math.Vec3.ONE.sub(way.abs())).add(way.abs().scale(0.02))
+        let p = s.add_body(BodySpec { motion: .Static, at: way.scale(5.0) })
+        s.add_shape(p, ShapeSpec { form: .Box { half: half }, bounce: 0.9 })
+    }
+    let .Some(m) = s.add_mesh([v3(-6.0, -6.0, -5.0), v3(6.0, -6.0, -5.0), v3(6.0, 6.0, -5.0), v3(-6.0, 6.0, -5.0)], [0u32, 1, 2, 0, 2, 3]) else { assert false; return }
+    let p = s.add_body(BodySpec { motion: .Static })
+    s.add_shape(p, ShapeSpec { form: .Mesh { it: m }, bounce: 0.9 })
+    let all: Vec<BodyId> = []
+    for i in 0..10 {
+        let speed: f32 = std.f32.exp(d.between(0.0, 6.5))
+        let b = s.add_body(BodySpec { at: some_vec(mut d, 3.0), turn: some_turn(mut d), velocity: unit(some_vec(mut d, 1.0)).scale(speed), spin: some_vec(mut d, 20.0), bullet: i % 2 == 0 })
+        let x = some_spec(mut d)
+        x.bounce = 0.8
+        s.add_shape(b, x)
+        all.push(b)
+    }
+    for _ in 0..180 {
+        s.step(TICK)
+        for b in all {
+            let p = s.middle(b)
+            assert p.is_finite() && most(p.x.abs(), most(p.y.abs(), p.z.abs())) < 5.0
+        }
+    }
+}
+
+test "heaps of anything settle without sinking in"(seed: u64) {
+    let (d, s) = (artery.world.Dice { state: seed }, with_floor(0.6))
+    let hull = Vec.new<math.Vec3>()
+    for _ in 0..16 { hull.push(some_vec(mut d, 0.5)) }
+    let .Some(h) = s.add_hull(hull) else { return }
+    let all: Vec<BodyId> = []
+    for i in 0..60 {
+        let b = s.add_body(BodySpec { at: v3(d.between(-1.0, 1.0), 1.0 + i.to_f32() * 0.5, d.between(-1.0, 1.0)), turn: some_turn(mut d) })
+        let x = some_spec(mut d)
+        if d.below(4) == 0 { x.form = .Hull { it: h } }
+        x.bounce = 0.0
+        x.rolling = 0.05
+        s.add_shape(b, x)
+        if d.below(5) == 0 {
+            let y = some_spec(mut d)
+            y.bounce = 0.0
+            y.rolling = 0.05
+            y.place = Frame { at: some_vec(mut d, 0.5), turn: some_turn(mut d) }
+            s.add_shape(b, y)
+        }
+        all.push(b)
+    }
+    let deep: f32 = 0.0
+    for t in 0..900 {
+        s.step(TICK)
+        for b in all { assert s.middle(b).is_finite() && s.middle(b).y > 0.0 }
+        if t < 700 { continue }
+        for p in s.pairs {
+            if p.b == NONE { continue }
+            let at = p.first
+            while at != NONE {
+                for k in 0..s.presses[at.to_u64()].count.to_u64() { deep = least(deep, s.presses[at.to_u64()].spots[k].gap) }
+                at = s.presses[at.to_u64()].next
+            }
+        }
+    }
+    assert deep > -0.03
+    let fast: f32 = 0.0
+    for b in all { if s.velocity(b).length() > 0.3 { dbg("kind ${s.shapes[s.bodies[b.slot.to_u64()].shapes.to_u64()].solid.kind} at ${s.middle(b).x} ${s.middle(b).y} ${s.middle(b).z} v ${s.velocity(b).x} ${s.velocity(b).y} ${s.velocity(b).z} w ${s.spin(b).length()} mass ${s.mass(b)} reach ${s.bodies[b.slot.to_u64()].reach}") } }
+    for b in all { fast = most(fast, s.velocity(b).length()) }
+    assert fast < 0.3
+}
+
+test "what sleeps wakes when it is struck or loses its ground" {
+    let s = with_floor(0.6)
+    let low = drop_box(mut s, v3(0.0, 0.5, 0.0), v3(0.5, 0.5, 0.5))
+    let high = drop_box(mut s, v3(0.0, 1.5, 0.0), v3(0.5, 0.5, 0.5))
+    run(mut s, 120)
+    assert s.count_awake() == 0
+    let ball = add_ball(mut s, v3(-5.0, 1.0, 0.0), 0.2, 0.0)
+    s.set_velocity(ball, v3(10.0, 2.0, 0.0))
+    run(mut s, 40)
+    assert s.is_awake(low) && s.is_awake(high)
+    s.remove_body(ball)
+    run(mut s, 300)
+    assert s.count_awake() == 0
+    s.remove_body(low)
+    run(mut s, 120)
+    assert (s.middle(high).y - 0.5).abs() < 0.02
+}
+
+test "a sensor tells of each that enters and leaves once" {
+    let s = with_floor(0.6)
+    let gate = s.add_body(BodySpec { motion: .Static, at: v3(0.0, 5.0, 0.0) })
+    let sensor = s.add_shape(gate, ShapeSpec { form: .Box { half: v3(1.0, 0.2, 1.0) }, sensor: true })
+    let (one, two) = (add_ball(mut s, v3(0.0, 8.0, 0.0), 0.3, 0.0), add_ball(mut s, v3(3.0, 8.0, 0.0), 0.3, 0.0))
+    let (came, went) = (0u32, 0u32)
+    for _ in 0..200 {
+        s.step(TICK)
+        for c in s.crossings() {
+            assert c.sensor == sensor && c.body == one
+            if c.entered { came += 1 } else { went += 1 }
+        }
+    }
+    assert came == 1 && went == 1 && s.has(two)
+    assert (s.middle(one).y - 0.3).abs() < 0.01
+}
+
+test "contacts are told of from beginning to end" {
+    let s = with_floor(0.6)
+    let b = s.add_body(BodySpec { at: v3(0.0, 1.5, 0.0), sleeps: false })
+    s.add_shape(b, ShapeSpec { form: .Box { half: v3(0.5, 0.5, 0.5) }, told: true })
+    let (began, stays, ended, speed, push) = (0u32, 0u32, 0u32, 0.0f32, 0.0f32)
+    for t in 0..240 {
+        if t == 200 { s.set_velocity(b, v3(0.0, 5.0, 0.0)) }
+        s.step(TICK)
+        for c in s.contacts() {
+            assert c.body_a == b || c.body_b == b
+            match c.stage {
+                .Began => {
+                    began += 1
+                    speed = c.speed
+                    assert c.at.is_finite() && c.normal.y.abs() > 0.99
+                }
+                .Stays => {
+                    stays += 1
+                    if t < 200 { push = c.push }
+                }
+                .Ended => { ended += 1 }
+            }
+        }
+    }
+    assert began == 1 && ended == 1 && stays > 150
+    // It fell a metre, and rests with its weight for a step.
+    assert (speed - 4.43).abs() < 0.3
+    assert (push - 9.81 * s.mass(b) * TICK).abs() < 0.05 * push
+}
+
+test "one-way ground lets through from below and holds from above" {
+    let s = with_floor(0.6)
+    let shelf = s.add_body(BodySpec { motion: .Static, at: v3(0.0, 2.0, 0.0) })
+    s.add_shape(shelf, ShapeSpec { form: .Box { half: v3(2.0, 0.1, 2.0) }, one_way: math.Vec3.Y })
+    let b = drop_box(mut s, v3(0.0, 0.5, 0.0), v3(0.25, 0.25, 0.25))
+    s.set_velocity(b, v3(0.0, 9.0, 0.0))
+    run(mut s, 240)
+    assert (s.middle(b).y - 2.35).abs() < 0.01
+}
+
+test "layers and joints keep things from touching" {
+    let s = with_floor(0.6)
+    let ghost = s.add_body(BodySpec { at: v3(0.0, 3.0, 0.0) })
+    let g = s.add_shape(ghost, ShapeSpec { form: .Ball { radius: 0.3 }, layers: 2, touches: 2 })
+    run(mut s, 120)
+    assert s.middle(ghost).y < -5.0
+    s.jump_to(ghost, Frame.at(v3(0.0, 3.0, 0.0)))
+    s.set_velocity(ghost, math.Vec3.ZERO)
+    s.set_layers(g, 1, ALL_LAYERS)
+    run(mut s, 120)
+    assert (s.middle(ghost).y - 0.3).abs() < 0.01
+}
+
+test "platforms carry what stands on them" {
+    let s = Space.new()
+    let p = s.add_body(BodySpec { motion: .Kinematic })
+    s.add_shape(p, ShapeSpec { form: .Box { half: v3(3.0, 0.25, 3.0) }, friction: 0.8 })
+    let b = drop_box(mut s, v3(1.0, 0.75, 0.0), v3(0.5, 0.5, 0.5))
+    run(mut s, 60)
+    for i in 0..240 {
+        let t: f32 = (i + 1).to_f32() * TICK
+        let turned = math.Quat.from_axis_angle(math.Vec3.Y, 0.4 * t)
+        s.carry_to(p, Frame { at: v3(0.0, 0.5 * t, 0.5 * t * t * 0.5), turn: turned }, TICK)
+        s.step(TICK)
+    }
+    let own = s.place(p).into(s.middle(b))
+    assert own.distance(v3(1.0, 0.75, 0.0)) < 0.05
+    assert (s.place(p).at.y - 2.0).abs() < 0.001
+}
