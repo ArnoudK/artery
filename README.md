@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, an interface demo, and sound. An editor is still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, physics, terrain and plants, crowds and their decisions, saving, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, an interface demo, and sound. An editor is still to come.
 
 ## Building
 
@@ -40,6 +40,7 @@ In the browser the files are in `assets`, beside the page.
 
 | Folder | What it does |
 | --- | --- |
+| `engine` | The standard parts joined into a stage, so that a small game is a short program |
 | `terrain` | Ground as tiles of heights and layers: files, a country generator, brushes, paths, queries and drawing |
 | `scatter` | Rules for planting, grass blades, instanced trees, bushes and rocks with levels of detail and impostors |
 | `world` | Entities and their data, places and what hangs from them, fixed steps, seeded chance |
@@ -69,6 +70,7 @@ In the browser the files are in `assets`, beside the page.
 | `desktop` | Plays streams with wgpu, and owns its Wayland or X11 window, input, gamepads, sound and files |
 | `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js`, `input.js`, `sound.js` and `helper.js` |
 | `first_light` | The scene, and its two thin programs |
+| `demos/fox` | A small game on `artery.engine`: a fox gathers lights at dusk and knocks down crates (`fox.main`, `fox_web`) |
 | `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
 | `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |

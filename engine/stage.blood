@@ -1,0 +1,309 @@
+/// Everything a game stands on, and how its parts keep in step with each other.
+namespace artery.engine
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// A mesh that goes with an entity.
+@derive(Copy) pub struct Prop {
+    pub mesh: artery.render.MeshId
+    pub material: artery.render.MaterialId
+    /// Where it is on the entity.
+    pub place: math.Transform = math.Transform.IDENTITY
+    pub mark: u32 = 0
+}
+
+/// Someone who walks. A step sets `wish`, `jump` and `crouch`, and the stage moves them.
+pub struct Walking {
+    pub it: artery.physics.Walker
+    /// Metres a second over the ground.
+    pub wish: math.Vec3 = math.Vec3.ZERO
+    /// The speed to leap up with. It counts for one step.
+    pub jump: f32 = 0.0
+    pub crouch: bool = false
+    /// Radians a second in which they turn to where they wish to go. At 0 they never turn by themselves.
+    pub turns: f32 = 10.0
+    /// Metres a second they went in the last step, whatever they wished.
+    pub went: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy) struct Held { body: artery.physics.BodyId, awake: bool }
+@derive(Copy) struct Actor { cast: CastId, instance: artery.figure.InstanceId }
+@derive(Copy) struct Voice { of: artery.world.Entity, sound: u64, at: math.Vec3 }
+
+/// The parts are open, and a game may use any of them directly. What an entity has, it gets from
+/// `prop`, `body`, `walk`, `act`, `lamp` and `sound`, and loses when it ends.
+pub struct Stage {
+    pub entities: artery.world.Entities
+    pub places: artery.world.Places
+    pub clock: artery.world.Clock
+    pub dice: artery.world.Dice
+    pub space: artery.physics.Space
+    pub query: artery.physics.Query
+    pub assets: artery.assets.Assets
+    pub figures: artery.figure.Figures
+    pub renderer: artery.render.Renderer
+    /// `light`, `decals`, `mirrors` and `grid` stay as they are set.
+    pub scene: artery.render.Scene
+    /// One for each player, or for a map. The first is the ear's too.
+    pub pictures: Vec<artery.render.Picture>
+    pub mixer: artery.sound.Mixer
+    pub controls: artery.controls.Controls
+    pub walkers: artery.world.Table<Walking>
+    pub motions: artery.world.Table<artery.animate.Motion>
+    pub props: artery.world.Table<Prop>
+    pub lamps: artery.world.Table<artery.render.Lamp>
+    /// Texels, vertices and the like to load in a frame.
+    pub work: u64 = 100000
+    held: artery.world.Table<Held>
+    actors: artery.world.Table<Actor>
+    casts: Vec<Cast>
+    voices: Vec<Voice>
+    blocks: Vec<(math.Vec3, artery.render.MeshId)>
+    balls: Vec<(f32, artery.render.MeshId)>
+    poses: Vec<artery.world.Pose>
+    weights: Vec<f32>
+    why: str
+}
+
+fn Stage.new(host: artery.app.Host, mut out: artery.app.Output) -> Stage {
+    let mixer = artery.sound.Mixer.new(host.sound_rate, 1)
+    mixer.add_listener(artery.sound.Listener {})
+    Stage {
+        entities: artery.world.Entities.new(), places: artery.world.Places.new(), clock: artery.world.Clock.new(60), dice: artery.world.Dice { state: 1 }
+        space: artery.physics.Space.new(), query: artery.physics.Query.new(), assets: artery.assets.Assets.new()
+        figures: artery.figure.Figures.new(mut out.gpu, host), renderer: artery.render.Renderer.new(mut out.gpu)
+        scene: artery.render.Scene { light: artery.render.Light.at(10.0, 172.0, 0.87) }
+        pictures: [artery.render.Picture { camera: artery.render.Camera { eye: v3(0.0, 2.0, 6.0), target: v3(0.0, 1.0, 0.0) }, look: artery.render.Look { exposure: .Auto { darkest: 0.0004, brightest: 30.0 } } }]
+        mixer: move mixer, controls: artery.controls.Controls.new(), walkers: artery.world.Table.new(), motions: artery.world.Table.new()
+        props: artery.world.Table.new(), lamps: artery.world.Table.new(), held: artery.world.Table.new(), actors: artery.world.Table.new()
+        casts: [], voices: [], blocks: [], balls: [], poses: [], weights: [], why: ""
+    }
+}
+
+/// Ends the game after this frame and shows the player why. The first reason stands.
+pub fn Stage.fail(mut s: Stage, why: str) { if s.why == "" { s.why = why.clone() } }
+
+/// A new entity at a place.
+pub fn Stage.spawn(mut s: Stage, pose: artery.world.Pose) -> artery.world.Entity {
+    let e = s.entities.spawn()
+    s.places.put(e, pose)
+    e
+}
+
+/// Ends an entity with all it has, at the end of the step.
+pub fn Stage.end(mut s: Stage, e: artery.world.Entity) { let _ = s.entities.despawn(e) }
+
+/// Where an entity is as of the last step, in its parent if it has one. It must have a place.
+pub fn Stage.pose(s: Stage, e: artery.world.Entity) -> artery.world.Pose {
+    let p = s.places.now(e)
+    assert p is .Some(_)
+    p ?? artery.world.Pose {}
+}
+
+/// Puts an entity, its body and its walker somewhere at once.
+pub fn Stage.jump_to(mut s: Stage, e: artery.world.Entity, pose: artery.world.Pose) {
+    s.places.jump_to(e, pose)
+    if s.body_of(e) is .Some(b) { s.space.jump_to(b, frame_of(pose)) }
+    if s.walkers.row(e) is .Some(row) {
+        s.walkers.rows[row].it.feet = pose.at
+        s.walkers.rows[row].it.vertical = 0.0
+        s.walkers.rows[row].it.ground = artery.physics.BodyId.NONE
+    }
+    if s.actors.row(e) is .Some(row) { s.figures.jump_to(s.actors.rows[row].instance, pose.transform().mul(s.casts[s.actors.rows[row].cast.at].fit)) }
+}
+
+/// Gives an entity a body where it is. Its shapes come next, with `Space.add_shape`. A body moves its
+/// entity from then on; move a kinematic one with `Space.carry_to`.
+pub fn Stage.body(mut s: Stage, e: artery.world.Entity, move spec: artery.physics.BodySpec) -> artery.physics.BodyId {
+    assert !s.held.has(e) && s.places.parent(e) == artery.world.NOBODY
+    let p = s.pose(e)
+    spec.at = p.at
+    spec.turn = p.turn
+    spec.user = name_of(e)
+    let b = s.space.add_body(spec)
+    s.held.put(e, Held { body: b, awake: true })
+    b
+}
+
+pub fn Stage.body_of(s: Stage, e: artery.world.Entity) -> Option<artery.physics.BodyId> {
+    if s.held.row(e) is .Some(row) { .Some(s.held.rows[row].body) } else { .None }
+}
+
+/// The entity that has a body, or `NOBODY` for one that was made without the stage.
+pub fn Stage.whose(s: Stage, b: artery.physics.BodyId) -> artery.world.Entity {
+    let user = s.space.user(b)
+    if user == 0 { artery.world.NOBODY } else { artery.world.Entity { slot: (user & 0xFFFFFFFF).to_u32() - 1, age: (user >> 32).to_u32() } }
+}
+
+/// An entity as the number its body carries. 0 is none.
+fn name_of(e: artery.world.Entity) -> u64 { e.slot.to_u64() + 1 | e.age.to_u64() << 32 }
+
+fn frame_of(p: artery.world.Pose) -> artery.physics.Frame { artery.physics.Frame { at: p.at, turn: p.turn } }
+
+/// Lets an entity walk from where it is. Say how large it is; its feet are set to its place.
+pub fn Stage.walk(mut s: Stage, e: artery.world.Entity, move who: artery.physics.Walker) {
+    who.feet = s.pose(e).at
+    s.walkers.put(e, Walking { it: move who })
+}
+
+/// Plays a sound from where an entity is, for as long as both last. Gives the mixer's number for it.
+pub fn Stage.sound(mut s: Stage, e: artery.world.Entity, move spec: artery.sound.Spec) -> u64 fails { artery.sound.Bad } {
+    let at = s.pose(e).at
+    spec.spatial = true
+    spec.space.position = at
+    let sound = s.mixer.play(spec)?
+    s.voices.push(Voice { of: e, sound: sound, at: at })
+    sound
+}
+
+/// A material of one colour, which is linear.
+pub fn Stage.paint_of(mut s: Stage, mut gpu: artery.gpu.Stream, color: math.Vec3, roughness: f32, metal: f32) -> artery.render.MaterialId {
+    s.renderer.add_material(mut gpu, artery.render.Material.plain(color, roughness, metal))
+}
+
+/// A box that is seen and touched. `Space.contacts` tells of it when it is dynamic.
+pub fn Stage.block(mut s: Stage, mut gpu: artery.gpu.Stream, pose: artery.world.Pose, size: math.Vec3, material: artery.render.MaterialId, move spec: artery.physics.BodySpec) -> artery.world.Entity {
+    let mesh: Option<artery.render.MeshId> = .None
+    for x in s.blocks { if x.0 == size { mesh = .Some(x.1) } }
+    if mesh is .None {
+        let made = s.renderer.add_mesh(mut gpu, artery.render.Mesh.block(size, 0.02f32.min(size.x.min(size.y).min(size.z) * 0.2)))
+        s.blocks.push((size, made))
+        mesh = .Some(made)
+    }
+    s.solid(pose, mesh ?? s.blocks[0].1, material, .Box { half: size.scale(0.5) }, move spec)
+}
+
+/// A ball that is seen and touched, told of as a box is.
+pub fn Stage.ball(mut s: Stage, mut gpu: artery.gpu.Stream, at: math.Vec3, radius: f32, material: artery.render.MaterialId, move spec: artery.physics.BodySpec) -> artery.world.Entity {
+    let mesh: Option<artery.render.MeshId> = .None
+    for x in s.balls { if x.0 == radius { mesh = .Some(x.1) } }
+    if mesh is .None {
+        let made = s.renderer.add_mesh(mut gpu, artery.render.Mesh.sphere(radius, 24))
+        s.balls.push((radius, made))
+        mesh = .Some(made)
+    }
+    s.solid(artery.world.Pose { at: at }, mesh ?? s.balls[0].1, material, .Ball { radius: radius }, move spec)
+}
+
+fn Stage.solid(mut s: Stage, pose: artery.world.Pose, mesh: artery.render.MeshId, material: artery.render.MaterialId, form: artery.physics.Form, move spec: artery.physics.BodySpec) -> artery.world.Entity {
+    let e = s.spawn(pose)
+    s.props.put(e, Prop { mesh: mesh, material: material })
+    let told = spec.motion is .Dynamic
+    let b = s.body(e, move spec)
+    s.space.add_shape(b, artery.physics.ShapeSpec { form: form, told: told })
+    e
+}
+
+/// The second half of a step: motions, walkers and bodies move, and places follow.
+fn Stage.move_all(mut s: Stage) {
+    let dt = s.clock.step
+    for i in 0..s.motions.len() {
+        if s.actors.row(s.motions.owners[i]) is .Some(row) { s.casts[s.actors.rows[row].cast.at].step(mut s.motions.rows[i], dt) }
+    }
+    for i in 0..s.walkers.len() {
+        let e = s.walkers.owners[i]
+        let from = s.walkers.rows[i].it.feet
+        let (wish, jump, crouch) = (s.walkers.rows[i].wish, s.walkers.rows[i].jump, s.walkers.rows[i].crouch)
+        s.walkers.rows[i].it.walk(mut s.space, mut s.query, wish, jump, crouch, dt)
+        s.walkers.rows[i].jump = 0.0
+        let to = s.walkers.rows[i].it.feet
+        s.walkers.rows[i].went = to.sub(from).scale(1.0 / dt)
+        let p = s.pose(e)
+        s.places.move_to(e, artery.world.Pose { at: to, turn: toward(p.turn, wish, s.walkers.rows[i].turns * dt), scale: p.scale })
+    }
+    s.space.step(dt)
+    for i in 0..s.held.len() {
+        let (b, was) = (s.held.rows[i].body, s.held.rows[i].awake)
+        let awake = s.space.is_awake(b)
+        // One that has just fallen asleep still moved in this step.
+        if awake || was {
+            let (f, e) = (s.space.place(b), s.held.owners[i])
+            s.places.move_to(e, artery.world.Pose { at: f.at, turn: f.turn, scale: s.pose(e).scale })
+        }
+        s.held.rows[i].awake = awake
+    }
+}
+
+/// Turns someone upright towards a way over the ground, by at most `most` radians.
+fn toward(turn: math.Quat, way: math.Vec3, most: f32) -> math.Quat {
+    if way.x * way.x + way.z * way.z < 0.0001 || most <= 0.0 { return turn }
+    let now = turn.mul_vec3(math.Vec3.Z)
+    let from: f32 = now.x.atan2(now.z)
+    let off: f32 = way.x.atan2(way.z) - from
+    if off > std.f32.PI { off -= std.f32.TAU }
+    if off < -std.f32.PI { off += std.f32.TAU }
+    math.Quat.from_rotation_y(from + off.max(-most).min(most))
+}
+
+/// Takes from those that ended all that they had.
+fn Stage.sweep(mut s: Stage) {
+    let gone = s.entities.gone().to_vec()
+    for e in gone {
+        if s.body_of(e) is .Some(b) { s.space.remove_body(b) }
+        if s.actors.row(e) is .Some(row) { s.figures.despawn(s.actors.rows[row].instance) }
+        for i in 0..s.voices.len() { if s.voices[i].of == e { s.quiet(s.voices[i].sound) } }
+    }
+    s.voices.retain({ v => !gone.contains(v.of) })
+    s.held.sweep(gone)
+    s.actors.sweep(gone)
+    s.motions.sweep(gone)
+    s.walkers.sweep(gone)
+    s.props.sweep(gone)
+    s.lamps.sweep(gone)
+    s.places.sweep(gone)
+    s.entities.forget()
+}
+
+fn Stage.quiet(mut s: Stage, sound: u64) { if s.mixer.playing(sound) { try { s.mixer.stop(sound, 0.05)? } catch { artery.sound.Bad { what } => s.fail(what) } } }
+
+/// Begins the lists of the picture with what entities have, `seconds` after the last.
+fn Stage.gather(mut s: Stage, seconds: f32) {
+    s.scene.things.clear()
+    s.scene.draws.clear()
+    s.scene.lamps.clear()
+    s.scene.lines.clear()
+    for i in 0..s.props.len() {
+        let e = s.props.owners[i]
+        let .Some(at) = s.places.world(e) else { continue }
+        let p = s.props.rows[i]
+        s.scene.things.push(artery.render.Thing { mesh: p.mesh, material: p.material, place: at.mul(p.place), id: e.slot + 1, mark: p.mark })
+    }
+    for i in 0..s.lamps.len() {
+        let e = s.lamps.owners[i]
+        let .Some(at) = s.places.world(e) else { continue }
+        let l = s.lamps.rows[i]
+        l.at = at.transform_point3(l.at)
+        l.toward = at.transform_vector3(l.toward).normalize_or_zero()
+        l.id = e.slot + 1
+        s.scene.lamps.push(l)
+    }
+    for i in 0..s.actors.len() {
+        let .Some(at) = s.places.world(s.actors.owners[i]) else { continue }
+        let a = s.actors.rows[i]
+        s.figures.move_to(a.instance, at.mul(s.casts[a.cast.at].fit))
+    }
+    if seconds <= 0.0 { return }
+    for i in 0..s.voices.len() {
+        let v = s.voices[i]
+        let .Some(world) = s.places.world(v.of) else { continue }
+        let at = world.transform_point3(math.Vec3.ZERO)
+        if s.mixer.playing(v.sound) { try { s.mixer.set_position(v.sound, at, at.sub(v.at).scale(1.0 / seconds))? } catch { artery.sound.Bad { what } => s.fail(what) } }
+        s.voices[i].at = at
+    }
+    let voices = std.mem.take(mut s.voices)
+    voices.retain({ v => s.mixer.playing(v.sound) })
+    s.voices = move voices
+}
+
+/// The camera of the first picture, which fills the screen unless `pictures` says otherwise.
+pub fn Stage.look_from(mut s: Stage, camera: artery.render.Camera) { s.pictures[0].camera = camera }
+
+fn Stage.paint(mut s: Stage, input: artery.app.Input, mut out: artery.app.Output) {
+    s.figures.load(mut s.renderer, mut out.gpu, s.work)
+    s.figures.settle(mut out.gpu)
+    let camera = s.pictures[0].camera
+    s.figures.draws(mut s.renderer, mut out.gpu, camera, input.height, mut s.scene.draws)
+    s.renderer.paint(mut out.gpu, input.width, input.height, input.seconds, s.scene, s.pictures)
+    let ears = artery.sound.Listener { position: camera.eye, forward: camera.target.sub(camera.eye), up: camera.up }
+    try { s.mixer.set_listener(0, ears)? } catch { artery.sound.Bad { what } => s.fail(what) }
+}

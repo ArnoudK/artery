@@ -25,6 +25,17 @@ its sounds with `artery.sound_files` or `artery.synth` and plays them through `a
 
 Files, saves and messages are asked for through `Output.ask` and arrive in a later `Input`. Code that loads is a state machine that is given arrivals.
 
+## A game on a stage
+
+`artery.engine.Engine<G>` is a `Program` made of a `Game`, and does all of the above in the right order. `demos/fox` is a whole game in one file. A `Stage` holds the standard parts, all open, and joins them by entity: `body`, `walk`, `act`, `sound`, and the tables `props` and `lamps` give an entity what it has, and `end` takes everything away again.
+
+- `want` asks for files. `begin` runs once all of them are there, so nothing else has to wait for anything. What fails gives its reason to `Stage.fail`, and the host shows it.
+- `step` moves the world and says what walkers, bodies and motions shall do. They do it right after, in this order: motions, walkers, bodies.
+- `draw` sets the cameras and adds to `scene` what the stage does not know of, such as terrain. `pose` has the last word on a figure, for looks and talk. `over` draws the interface.
+- `ended` is where a game sweeps its own tables.
+
+A program that cannot go on calls `Requests.fail` with the reason, with or without a stage.
+
 ## The world
 
 A game writes its own world: a structure with `Entities`, `Places` and a `Table` for each kind of data. Systems are functions over the tables they need. After despawning, give every table `sweep(entities.gone())`, then call `forget`.

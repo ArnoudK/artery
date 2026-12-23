@@ -1,0 +1,151 @@
+/// A fox in a yard at dusk gathers lights and knocks down whatever stands in the way. Walk with WASD
+/// or a stick, look with the mouse, run with Shift and jump with Space. Until someone does, the fox
+/// goes from light to light by itself.
+namespace artery.fox
+
+const TALL: f32 = 0.9
+/// Metres a second at which the clips look right on a fox this tall.
+const WALKS: f32 = 1.4
+const RUNS: f32 = 3.6
+const LIGHTS: u32 = 7
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub struct Fox {
+    fox: artery.world.Entity
+    speed: artery.animate.ParameterId
+    hands: artery.engine.Hands
+    eye: artery.engine.Follow
+    lights: Vec<artery.world.Entity>
+    glow: artery.render.MaterialId
+    chime: u32
+    knock: u32
+    played: bool
+}
+
+impl artery.engine.Game for Fox {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) { let _ = s.assets.model(mut out.ask, "Fox.glb") }
+
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
+        let model = s.assets.model(mut out.ask, "Fox.glb")
+        let rig = try { gaits(s.assets.look_model(model))? } catch { artery.animate.Broken { reason } => { fail artery.engine.Broken { why: reason } } }
+        let speed = try { rig.parameter("speed")? } catch { artery.animate.Broken { reason } => { fail artery.engine.Broken { why: reason } } }
+        let cast = s.cast(model, TALL, .Some(move rig))?
+
+        let fox = s.spawn(artery.world.Pose {})
+        s.act(fox, cast)
+        s.walk(fox, artery.physics.Walker { feet: math.Vec3.ZERO, radius: 0.3, standing: TALL, crouched: 0.7 })
+        yard(mut s, mut out.gpu)
+
+        let rate = s.mixer.rate()
+        let (bell, wood) = (artery.synth.impact(.Glass, 0.6, 3, rate), artery.synth.impact(.Wood, 0.8, 5, rate))
+        let g = Fox {
+            fox: fox, speed: speed, hands: s.hands(artery.controls.Devices {}), eye: artery.engine.Follow { turn: 0.6, down: 0.32, far: 4.6, high: 0.8 }, lights: []
+            glow: s.renderer.add_material(mut out.gpu, artery.render.Material { emission: v3(6.0, 3.4, 1.2), ..artery.render.Material.plain(v3(1.0, 0.8, 0.5), 0.4, 0.0) })
+            chime: 0, knock: 0, played: false
+        }
+        try {
+            g.chime = s.mixer.add_clip(rate.to_u32(), move bell.0, move bell.1)?
+            g.knock = s.mixer.add_clip(rate.to_u32(), move wood.0, move wood.1)?
+        } catch { artery.sound.Bad { what } => { fail artery.engine.Broken { why: what } } }
+        for _ in 0..LIGHTS { g.new_light(mut s, mut out.gpu) }
+        g
+    }
+
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) {
+        let at = s.pose(g.fox).at
+        let near = 0u64
+        for i in 0..g.lights.len() { if s.pose(g.lights[i]).at.distance(at) < s.pose(g.lights[near]).at.distance(at) { near = i } }
+        let to = s.pose(g.lights[near]).at.sub(at)
+        to.y = 0.0
+
+        let stick = s.controls.stick(g.hands.player, g.hands.go)
+        if stick.length() > 0.1 { g.played = true }
+        let way = if g.played { g.eye.way(stick) } else { to.normalize_or_zero() }
+        let fast = if g.played { s.controls.held(g.hands.player, g.hands.run) } else { to.length() > 3.0 }
+        let jumps = s.controls.take(g.hands.player, g.hands.jump, 0.1)
+        if s.walkers.row(g.fox) is .Some(row) {
+            let w = s.walkers.rows[row]
+            // Speeds up and slows down over a moment.
+            s.walkers.rows[row].wish = w.wish.lerp(way.scale(if fast { RUNS } else { WALKS }), 0.12)
+            if jumps && s.space.has(w.it.ground) { s.walkers.rows[row].jump = 4.6 }
+            s.set(g.fox, g.speed, math.Vec2.new(w.went.x, w.went.z).length())
+        }
+
+        if to.length() < 0.6 {
+            let _ = g.sound(mut s, g.fox, g.chime, 0.7)
+            let taken = g.lights[near]
+            s.end(taken)
+            g.lights.retain({ e => e != taken })
+            g.new_light(mut s, mut out.gpu)
+        }
+        let knocks: Vec<artery.world.Entity> = []
+        for c in s.space.contacts() { if c.stage is .Began && c.speed > 1.5 { knocks.push(s.whose(c.body_a)) } }
+        for e in knocks { if s.places.has(e) { let _ = g.sound(mut s, e, g.knock, 0.4) } }
+    }
+
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {
+        if input.button_down(.Left) { out.ask.capture(true) }
+        if g.played { g.eye.look(s.controls.look(g.hands.player, g.hands.look)) } else { g.eye.turn += input.seconds * 0.1 }
+        let feet = (s.places.world(g.fox) ?? math.Transform.IDENTITY).transform_point3(math.Vec3.ZERO)
+        s.look_from(g.eye.camera(mut s, feet, artery.physics.BodyId.NONE, input.seconds))
+    }
+}
+
+/// Standing, walking and running, by speed.
+fn gaits(m: artery.model.Model) -> artery.animate.Rig fails { artery.animate.Broken } {
+    let skeleton = artery.animate.Skeleton.of(m)?
+    let clips: Vec<(str, artery.animate.ClipSpec)> = []
+    // The model is made in centimetres.
+    // The marks are where the right forefoot lands.
+    let steps: [(str, Option<f32>); 3] = [("Survey", .None), ("Walk", .Some(0.33)), ("Run", .Some(0.22))]
+    for (name, lands) in steps {
+        let marks: Vec<artery.animate.Mark> = []
+        if lands is .Some(at) { marks.push(artery.animate.Mark { name: "right", at: at, beat: true }) }
+        clips.push((name.clone(), artery.animate.ClipSpec { loops: true, tolerance: 0.2, marks: move marks }))
+    }
+    let made = artery.engine.clips_of(m, skeleton, move clips)?
+    artery.animate.Rig.new(artery.animate.RigSpec {
+        skeleton: move skeleton, clips: move made, parameters: [artery.animate.Parameter { name: "speed", ease: 0.15 }]
+        layers: [artery.animate.LayerSpec { name: "all", states: artery.animate.MachineSpec { first: "goes", states: [artery.animate.StateSpec { name: "goes", plays: .Space {
+            it: artery.animate.SpaceSpec { x: "speed", points: [
+                artery.animate.SpacePoint { clip: "Survey", x: 0.0 }, artery.animate.SpacePoint { clip: "Walk", x: WALKS }, artery.animate.SpacePoint { clip: "Run", x: RUNS }
+            ] }
+        } }] } }]
+    })?
+}
+
+fn yard(mut s: artery.engine.Stage, mut gpu: artery.gpu.Stream) {
+    s.scene.light = artery.render.Light.at(20.55, 172.0, 0.87)
+    let (ground, wall, wood) = (s.paint_of(mut gpu, v3(0.16, 0.2, 0.09), 0.95, 0.0), s.paint_of(mut gpu, v3(0.42, 0.34, 0.28), 0.9, 0.0), s.paint_of(mut gpu, v3(0.5, 0.27, 0.11), 0.7, 0.0))
+    s.block(mut gpu, artery.world.Pose { at: v3(0.0, -0.5, 0.0) }, v3(60.0, 1.0, 60.0), ground, artery.physics.BodySpec { motion: .Static })
+    for side in [-1.0f32, 1.0] {
+        s.block(mut gpu, artery.world.Pose { at: v3(side * 12.0, 0.6, 0.0) }, v3(0.4, 1.2, 24.4), wall, artery.physics.BodySpec { motion: .Static })
+        s.block(mut gpu, artery.world.Pose { at: v3(0.0, 0.6, side * 12.0) }, v3(23.6, 1.2, 0.4), wall, artery.physics.BodySpec { motion: .Static })
+    }
+    for n in 0..5u32 {
+        let (x, z): (f32, f32) = (s.dice.between(-8.0, 8.0), s.dice.between(-9.0, -2.0) * (if n % 2 == 0 { 1.0 } else { -1.0 }))
+        for row in 0..4u32 { for i in 0..4 - row {
+            let at = v3(x + (i.to_f32() + row.to_f32() * 0.5) * 0.52, 0.25 + row.to_f32() * 0.5, z)
+            s.block(mut gpu, artery.world.Pose { at: at }, v3(0.5, 0.5, 0.5), wood, artery.physics.BodySpec { mass: .Some(6.0) })
+        } }
+    }
+}
+
+/// A light somewhere in the yard.
+fn Fox.new_light(mut g: Fox, mut s: artery.engine.Stage, mut gpu: artery.gpu.Stream) {
+    let at = v3(s.dice.between(-10.0, 10.0), 0.45, s.dice.between(-10.0, 10.0))
+    let e = s.ball(mut gpu, at, 0.12, g.glow, artery.physics.BodySpec { motion: .Kinematic })
+    s.lamps.put(e, artery.render.Lamp { at: math.Vec3.ZERO, color: v3(1.0, 0.62, 0.3), lumens: 600.0, reach: 7.0, radius: 0.13, shadows: true })
+    g.lights.push(e)
+}
+
+fn Fox.sound(g: Fox, mut s: artery.engine.Stage, e: artery.world.Entity, clip: u32, gain: f32) -> bool {
+    try {
+        s.sound(e, artery.sound.Spec { clip: clip, gain: gain, pitch_jitter: 0.06 })?
+        true
+    } catch { artery.sound.Bad { what } => {
+        s.fail(what)
+        false
+    } }
+}

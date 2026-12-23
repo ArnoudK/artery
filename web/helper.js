@@ -2,8 +2,11 @@
 
 import { real } from "./input.js";
 
+// What went wrong, in words for the player.
+export class Trouble extends Error {}
+
 const ASK = { READ: 1, STORE: 2, RECALL: 3, CAPTURE: 4, FULLSCREEN: 5, QUIT: 6, RUMBLE: 7, COPY: 8, CURSOR: 9, TYPING: 10, CONNECT: 11, SEND: 12,
-    HANG_UP: 13, FORGET: 14, VSYNC: 15, FRAME_LIMIT: 16, WINDOW_SIZE: 17 };
+    HANG_UP: 13, FORGET: 14, VSYNC: 15, FRAME_LIMIT: 16, WINDOW_SIZE: 17, FAIL: 18 };
 const CURSORS = ["default", "none", "pointer", "text", "crosshair", "move", "ew-resize", "ns-resize", "wait", "not-allowed"];
 
 const settled = request => new Promise((done, failed) => {
@@ -62,6 +65,7 @@ export class Helper {
             switch (words[at]) {
                 case ASK.READ: this.own.add(first); this.read(first, text(w + 1)); continue;
                 case ASK.QUIT: this.quit = true; continue;
+                case ASK.FAIL: throw new Trouble(text(w));
                 case ASK.RECALL: this.recall(first, text(w + 1)); continue;
             }
             if (!this.live) continue;

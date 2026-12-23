@@ -4,11 +4,10 @@
 // `app/input.blood` says what events hold, and `app/requests.blood` what a program asks for.
 import { Player } from "./play.js";
 import { Events, real } from "./input.js";
-import { Helper } from "./helper.js";
+import { Helper, Trouble } from "./helper.js";
 import { Speakers, SOUND_RATE } from "./sound.js";
 
-// Something that went wrong, in words for the player.
-export class Trouble extends Error {}
+export { Trouble };
 
 // A program's module, with room to pass it words.
 class Program {
