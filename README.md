@@ -6,7 +6,7 @@ So far it has the base: a renderer, a desktop host, a browser host, First Light,
 
 ## Building
 
-You need Linux on x86-64, Blood 0.0.19, Clang and SDL3. Put [wgpu-native 29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip) in `desktop/vendor/wgpu`, so that it holds `include/webgpu.h`, `include/wgpu.h` and `lib/libwgpu_native.a`. The zip's SHA-256 is `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`, and its headers sit in a folder deeper, `include/webgpu`.
+You need Linux on x86-64, Blood 0.0.19 and Clang. Put [wgpu-native 29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip) in `desktop/vendor/wgpu`, so that it holds `include/webgpu.h`, `include/wgpu.h` and `lib/libwgpu_native.a`. The zip's SHA-256 is `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`, and its headers sit in a folder deeper, `include/webgpu`.
 
 On the desktop:
 
@@ -50,20 +50,22 @@ In the browser the files are in `assets`, beside the page.
 | `texture` | Mip chains, and packing into the `Bc` formats |
 | `render` | Scenes in any number of pictures: materials and surfaces with shaders of one's own, sun, sky, lamps and their shadows, light that bounces, fog, decals, smoothing, lens and film |
 | `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
-| `app` | What a program is to its host: the input it gets, and what it can ask for |
-| `desktop` | Plays streams with wgpu, in a window or to a picture |
-| `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js` |
+| `app` | What a program is to its host: keys, input events, requests, saves, sound and recordings |
+| `controls` | Named actions and axes players bind to keys, buttons and sticks, with contexts, buffering and rebinding |
+| `desktop` | Plays streams with wgpu, and owns its Wayland or X11 window, input, gamepads, sound and files |
+| `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js`, `input.js`, `sound.js` and `helper.js` |
 | `first_light` | The scene, and its two thin programs |
 | `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
 | `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
 | `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw a ball, press B to throw a bean at the pointer, Space to hit the wall or R to swing the ropes |
+| `demos/devices` | Every key, stick, finger, typed text, clipboard, file, save and tone the hosts report, with actions bound to them |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 
 The engine never calls a graphics API. Each frame it fills an `artery.gpu.Stream`, and the host plays it: `desktop/play.c` or `web/play.js`. Those two are the only code that differs between desktop and browser. `gpu/stream.blood` defines every command; change it, both players and `VERSION` together.
 
-SDL opens the desktop window and reads the mouse and keyboard, and only `desktop/window.c` knows of it.
+The desktop host speaks Wayland natively and X11 when that is the display, reads keyboard, mouse, touch and gamepads without a library, writes sound through PipeWire, PulseAudio or ALSA, and makes its own files, saves, clipboard and crash reports. The browser host does the same in a page with WebGPU, fetch, IndexedDB, pointer lock, the Gamepad API, AudioWorklet, clipboard and WebSocket. Neither uses SDL.
 
 ## Checking
 
