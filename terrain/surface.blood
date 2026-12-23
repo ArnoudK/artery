@@ -1,0 +1,276 @@
+/// What a tile of ground is drawn with: a grid whose heights come from the tile's texture, morphing
+/// towards coarser spacing as it recedes, and layers blended by weight and height under the sun.
+namespace artery.terrain
+
+/// Squares a tile's grid has along each side. Every level uses the same grid, so a tile's even
+/// vertices fall on its parent's vertices and it can morph into the parent as it nears the edge.
+pub const GRID: u64 = 64
+
+const TERRAIN_WGSL: str = r"
+struct Vertex { @location(0) grid: vec3f }
+
+struct Weather {
+    // Snow, wetness, sea level and the lift of the eye off the ground.
+    amount: vec4f,
+    // Seconds and spare.
+    time: vec4f,
+}
+
+@group(1) @binding(0) var<uniform> weather: Weather;
+@group(1) @binding(1) var color_layers: texture_2d_array<f32>;
+@group(1) @binding(2) var surface_layers: texture_2d_array<f32>;
+
+struct Piece {
+    // Low corner on X and Z, side length and level.
+    origin: vec4f,
+    // Its lowest and highest height, and spare.
+    extent: vec4f,
+}
+
+@group(2) @binding(0) var<uniform> piece: Piece;
+// Heights, with the border samples on every side.
+@group(2) @binding(1) var heights: texture_2d<f32>;
+// Shares of layers 1 to 4, and 5 to 7 with wetness in alpha.
+@group(2) @binding(2) var paint_a: texture_2d<f32>;
+@group(2) @binding(3) var paint_b: texture_2d<f32>;
+
+const GRID_F: f32 = 64.0;
+const CELLS_F: f32 = 256.0;
+const BEFORE_F: f32 = 7.0;
+const TEX_F: f32 = 272.0;
+const LOOK_F: f32 = 7.0;
+
+fn load_height(cf: vec2f) -> f32 {
+    let p = clamp(cf, vec2f(0.0), vec2f(CELLS_F)) + vec2f(BEFORE_F);
+    let base = floor(p);
+    let f = p - base;
+    let big = textureDimensions(heights);
+    let most = vec2i(i32(big.x) - 1, i32(big.y) - 1);
+    let low = vec2i(i32(base.x), i32(base.y));
+    let i0 = clamp(low, vec2i(0), most);
+    let i1 = clamp(low + vec2i(1), vec2i(0), most);
+    let h00 = textureLoad(heights, vec2i(i0.x, i0.y), 0).r;
+    let h10 = textureLoad(heights, vec2i(i1.x, i0.y), 0).r;
+    let h01 = textureLoad(heights, vec2i(i0.x, i1.y), 0).r;
+    let h11 = textureLoad(heights, vec2i(i1.x, i1.y), 0).r;
+    return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+}
+
+fn place(v: Vertex, instance: u32) -> Placed {
+    var p = new_placed();
+    let origin = piece.origin;
+    let size = origin.z;
+    let eye = frame.eye.xyz;
+    let center = origin.xy + vec2f(0.5 * size);
+    let half = 0.5 * size;
+    // The same measure of distance from the eye to the tile that chooses which tiles are held.
+    let flat = max(max(abs(eye.x - center.x), abs(eye.z - center.y)) - half, 0.0);
+    let off = max(flat, weather.amount.w);
+    // As a tile nears the distance where its children take over, its odd vertices fold onto the
+    // even ones, which lie on its parent's grid. Swapping levels adds and removes no jump.
+    let morph = smoothstep(1.35 * size, 2.3 * size, off);
+    let grid = v.grid.xz;
+    let even = floor(grid * 0.5 + vec2f(0.5)) * 2.0;
+    let g = mix(grid, even, morph);
+    let cf = g * (CELLS_F / GRID_F);
+    let h = load_height(cf);
+    var world = vec3f(origin.x + g.x / GRID_F * size, h, origin.y + g.y / GRID_F * size);
+    // A second skin of the same edge hung down, to keep seams closed where levels meet.
+    let drop = select(0.0, max(4.0, size * 0.16), v.grid.y > 0.5);
+    world.y -= drop;
+    let step = size / CELLS_F;
+    let hl = load_height(cf + vec2f(-1.0, 0.0));
+    let hr = load_height(cf + vec2f(1.0, 0.0));
+    let hd = load_height(cf + vec2f(0.0, -1.0));
+    let hu = load_height(cf + vec2f(0.0, 1.0));
+    let n = normalize(vec3f((hl - hr) / (2.0 * step), 1.0, (hd - hu) / (2.0 * step)));
+    p.world = world;
+    p.before = world;
+    p.normal = n;
+    p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
+    p.uv = g / GRID_F;
+    p.uv2 = world.xz;
+    p.data = vec4f(h, 0.0, 0.0, 0.0);
+    return p;
+}
+
+fn hash_i(x: i32, y: i32) -> u32 {
+    var h = bitcast<u32>(x) * 0x27D4EB2Du ^ bitcast<u32>(y) * 0x9E3779B1u;
+    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12u)) * 0x297A2D39u;
+    return h ^ (h >> 15u);
+}
+
+fn hash_cell(c: vec2f) -> vec2f {
+    let h = hash_i(i32(c.x), i32(c.y));
+    return vec2f(f32(h & 0xFFFFu) / 65535.0, f32(h >> 16u) / 65535.0);
+}
+
+fn hash_one(c: vec2f) -> f32 {
+    return f32(hash_i(i32(c.x), i32(c.y)) & 0xFFFFu) / 65535.0;
+}
+
+fn noise2(p: vec2f) -> f32 {
+    let base = floor(p);
+    let f = p - base;
+    let t = f * f * (3.0 - 2.0 * f);
+    let a = hash_one(base);
+    let b = hash_one(base + vec2f(1.0, 0.0));
+    let c = hash_one(base + vec2f(0.0, 1.0));
+    let d = hash_one(base + vec2f(1.0, 1.0));
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// A layer's colour at a world place in a projection, cut into cells of one texture repeat, each
+// with its own turn of the texture and cross-faded into those beside it.
+fn tiled_color(layer: i32, at: vec2f, scale: f32, ddx: vec2f, ddy: vec2f) -> vec3f {
+    let q = at * scale;
+    let base = floor(q - vec2f(0.5));
+    let t = q - (base + vec2f(0.5));
+    let st = t * t * (3.0 - 2.0 * t);
+    var out = vec3f(0.0);
+    for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 2; x++) {
+            let cell = base + vec2f(f32(x), f32(y));
+            let local = q - (cell + vec2f(0.5));
+            let off = hash_cell(cell);
+            let uv = local + off;
+            let w = select(1.0 - st.x, st.x, x == 1) * select(1.0 - st.y, st.y, y == 1);
+            out += textureSampleGrad(color_layers, texels, uv, layer, ddx, ddy).rgb * w;
+        }
+    }
+    return out;
+}
+
+// The same for a layer's surface: X and Y of its normal, height, then roughness.
+fn tiled_surface(layer: i32, at: vec2f, scale: f32, ddx: vec2f, ddy: vec2f) -> vec4f {
+    let q = at * scale;
+    let base = floor(q - vec2f(0.5));
+    let t = q - (base + vec2f(0.5));
+    let st = t * t * (3.0 - 2.0 * t);
+    var out = vec4f(0.0);
+    for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 2; x++) {
+            let cell = base + vec2f(f32(x), f32(y));
+            let local = q - (cell + vec2f(0.5));
+            let off = hash_cell(cell);
+            let uv = local + off;
+            let w = select(1.0 - st.x, st.x, x == 1) * select(1.0 - st.y, st.y, y == 1);
+            out += textureSampleGrad(surface_layers, texels, uv, layer, ddx, ddy) * w;
+        }
+    }
+    let bump = out.xy * 2.0 - 1.0;
+    return vec4f(bump, out.z, out.w);
+}
+
+struct Detail { bump: vec3f, height: f32, rough: f32 }
+
+fn layer_color(layer: i32, world: vec3f, n: vec3f, ddx: vec3f, ddy: vec3f) -> vec3f {
+    let across_ddx = vec2f(ddx.x, ddx.z);
+    let across_ddy = vec2f(ddy.x, ddy.z);
+    let out = tiled_color(layer, world.xz, 1.0 / LOOK_F, across_ddx, across_ddy);
+    if (n.y > 0.86) { return out; }
+    let w = pow(abs(n), vec3f(4.0));
+    let sum = max(w.x + w.y + w.z, 0.0001);
+    let aside = tiled_color(layer, world.zy, 1.0 / LOOK_F, vec2f(ddx.z, ddx.y), vec2f(ddy.z, ddy.y));
+    let across = tiled_color(layer, world.xy, 1.0 / LOOK_F, vec2f(ddx.x, ddx.y), vec2f(ddy.x, ddy.y));
+    return (out * w.y + aside * w.x + across * w.z) / sum;
+}
+
+fn layer_relief(layer: i32, world: vec3f, n: vec3f, ddx: vec3f, ddy: vec3f) -> Detail {
+    let across_ddx = vec2f(ddx.x, ddx.z);
+    let across_ddy = vec2f(ddy.x, ddy.z);
+    let out = tiled_surface(layer, world.xz, 1.0 / LOOK_F, across_ddx, across_ddy);
+    let from_top = vec3f(out.x, 0.0, out.y);
+    if (n.y > 0.86) { return Detail(from_top, out.z, out.w); }
+    let w = pow(abs(n), vec3f(4.0));
+    let sum = max(w.x + w.y + w.z, 0.0001);
+    let aside = tiled_surface(layer, world.zy, 1.0 / LOOK_F, vec2f(ddx.z, ddx.y), vec2f(ddy.z, ddy.y));
+    let across = tiled_surface(layer, world.xy, 1.0 / LOOK_F, vec2f(ddx.x, ddx.y), vec2f(ddy.x, ddy.y));
+    let from_aside = vec3f(0.0, aside.y, aside.x);
+    let from_across = vec3f(across.x, across.y, 0.0);
+    let bump = (from_top * w.y + from_aside * w.x + from_across * w.z) / sum;
+    let height = (out.z * w.y + aside.z * w.x + across.z * w.z) / sum;
+    let rough = (out.w * w.y + aside.w * w.x + across.w * w.z) / sum;
+    return Detail(bump, height, rough);
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let n0 = normalize(p.normal);
+    let puv = (p.uv * CELLS_F + vec2f(BEFORE_F + 0.5)) / TEX_F;
+    let pa = textureSample(paint_a, texels_clamped, puv);
+    let pb = textureSample(paint_b, texels_clamped, puv);
+    let self_wet = pb.a;
+    let sum_other = pa.r + pa.g + pa.b + pa.a + pb.r + pb.g + pb.b;
+    var weights: array<f32, 8>;
+    weights[0] = max(1.0 - sum_other, 0.0);
+    weights[1] = pa.r;
+    weights[2] = pa.g;
+    weights[3] = pa.b;
+    weights[4] = pa.a;
+    weights[5] = pb.r;
+    weights[6] = pb.g;
+    weights[7] = pb.b;
+
+    // Derivatives are found here, where every pixel of a quad reaches them.
+    let ddx = dpdx(p.world);
+    let ddy = dpdy(p.world);
+    var bump = vec3f(0.0);
+    var total = 0.0;
+    var color = vec3f(0.0);
+    var rough = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let w = weights[i];
+        if (w < 0.004) { continue; }
+        let layer = i32(i);
+        let c = layer_color(layer, p.world, n0, ddx, ddy);
+        let detail = layer_relief(layer, p.world, n0, ddx, ddy);
+        // Higher layers reach up through lower ones at their edges.
+        let reach = w * exp((detail.height - 0.5) * 3.2);
+        total += reach;
+        color += c * reach;
+        bump += detail.bump * reach;
+        rough += detail.rough * reach;
+    }
+    if (total > 0.0) {
+        color /= total;
+        bump /= total;
+        rough /= total;
+    } else {
+        rough = 0.9;
+    }
+    // Broad patches of colour and dryness break up any scale of detail left over.
+    let broad = noise2(p.world.xz / 73.0) * 0.6 + noise2(p.world.xz / 211.0) * 0.4;
+    color *= 0.80 + 0.40 * broad;
+
+    var n = normalize(n0 + bump * 0.55);
+    // Wet ground darkens and turns glossy; snow settles on heights and gentler slopes.
+    let wet = clamp(weather.amount.y + self_wet * 0.75, 0.0, 1.0);
+    color *= mix(1.0, 0.52, wet);
+    rough = mix(rough, rough * 0.32 + 0.06, wet);
+
+    let snow_line = 720.0 - 640.0 * weather.amount.x;
+    let has_snow = select(0.0, 1.0, weather.amount.x > 0.001);
+    let snow = smoothstep(snow_line, snow_line + 130.0, p.world.y) * smoothstep(0.32, 0.78, n.y) * has_snow;
+    let snow_color = vec3f(0.82, 0.86, 0.92);
+    color = mix(color, snow_color, snow);
+    rough = mix(rough, 0.58, snow);
+    n = normalize(mix(n, n0, snow * 0.35));
+
+    // Under the sea the ground fades to deep blue-green and loses its relief.
+    let under = 1.0 - smoothstep(-2.5, 0.0, p.world.y);
+    color = mix(color, vec3f(0.025, 0.065, 0.060), under);
+    rough = mix(rough, 0.35, under);
+    n = normalize(mix(n, n0, under * 0.7));
+
+    s.color = color;
+    s.alpha = 1.0;
+    s.normal = n;
+    s.shape_normal = n0;
+    s.roughness = clamp(rough, 0.05, 1.0);
+    s.metal = 0.0;
+    s.occlusion = 1.0;
+    return s;
+}
+"

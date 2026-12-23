@@ -1,0 +1,179 @@
+/// The eight looks ground blends between: colour, relief and roughness, as repeating arrays.
+///
+/// Every layer is tileable, so it repeats without a seam. The shader breaks up the repeat with
+/// scales, turns and world-scale variation.
+namespace artery.terrain
+
+/// Texels along a side of each layer.
+pub const LOOK_SIDE: u64 = 128
+/// Metres one repeat of a layer covers in the world.
+pub const LOOK_SCALE: f32 = 7.0
+
+pub struct Looks { pub color: artery.gpu.Texture, pub surface: artery.gpu.Texture }
+
+/// A layer's colour, relief and roughness at one place, from 0 to 1.
+@derive(Copy) struct Shade { color: math.Vec3, height: f32, rough: f32 }
+
+fn byte(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_i32().to_u8() }
+
+fn to_srgb(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 } }
+
+fn wrap_i(i: i32, period: u32) -> u32 {
+    let p = period.to_i64()
+    (((i.to_i64() % p) + p) % p).to_u32()
+}
+
+/// Smooth noise that repeats every `period` steps of `u` and `v`, from 0 to 1.
+fn tile_noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+    let (x, y) = (u * period.to_f32(), v * period.to_f32())
+    let (fx, fy) = (x.floor(), y.floor())
+    let (tx, ty): (f32, f32) = (x - fx, y - fy)
+    let (ix, iy) = (fx.to_i32(), fy.to_i32())
+    let (x0, x1, y0, y1) = (wrap_i(ix, period), wrap_i(ix + 1, period), wrap_i(iy, period), wrap_i(iy + 1, period))
+    let h00 = share_of(scramble(x0, y0, seed))
+    let h10 = share_of(scramble(x1, y0, seed))
+    let h01 = share_of(scramble(x0, y1, seed))
+    let h11 = share_of(scramble(x1, y1, seed))
+    let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty))
+    mix(mix(h00, h10, sx), mix(h01, h11, sx), sy)
+}
+
+/// Four octaves of tileable noise, each half as tall as the one before, from 0 to 1.
+fn fbm(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+    let (sum, weight, total, p) = (0.0f32, 1.0f32, 0.0f32, period)
+    for o in 0..4u32 {
+        sum += weight * tile_noise(u, v, p, seed + o * 17)
+        total += weight
+        weight = weight * 0.5
+        p = p * 2
+    }
+    sum / total
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn mix3(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 { math.Vec3.new(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t)) }
+
+fn layer_shade(layer: u64, u: f32, v: f32) -> Shade {
+    let (a, b, c) = (fbm(u, v, 6, 101 + layer.to_u32() * 31), fbm(u, v, 18, 211 + layer.to_u32() * 13), tile_noise(u, v, 64, 307 + layer.to_u32()))
+    match layer {
+        // Meadow: short grass with lighter and darker tufts.
+        0 => {
+            let col = mix3(v3(0.055, 0.105, 0.025), v3(0.14, 0.20, 0.055), a)
+            let col = mix3(col, v3(0.19, 0.21, 0.07), (b - 0.45).max(0.0) * 1.4)
+            let col = mix3(col, v3(0.10, 0.13, 0.04), (c - 0.6).max(0.0) * 0.6)
+            Shade { color: col, height: 0.42 + 0.30 * b + 0.22 * c, rough: 0.93 }
+        }
+        // Heath: heather, bracken and dry earth, with purple blooms.
+        1 => {
+            let col = mix3(v3(0.085, 0.065, 0.035), v3(0.18, 0.14, 0.07), a)
+            let bloom = ease(0.62, 0.82, b)
+            let col = mix3(col, v3(0.16, 0.06, 0.12), bloom * 0.55)
+            let col = mix3(col, v3(0.20, 0.17, 0.08), (c - 0.55).max(0.0) * 0.8)
+            Shade { color: col, height: 0.40 + 0.32 * b + 0.18 * c, rough: 0.90 }
+        }
+        // Forest floor: dark earth, needles and patches of moss.
+        2 => {
+            let col = mix3(v3(0.045, 0.032, 0.020), v3(0.11, 0.075, 0.040), a)
+            let moss = ease(0.50, 0.72, b) * 0.55
+            let col = mix3(col, v3(0.035, 0.085, 0.025), moss)
+            let col = mix3(col, v3(0.16, 0.10, 0.045), (c - 0.70).max(0.0) * 1.6)
+            Shade { color: col, height: 0.38 + 0.25 * b + 0.28 * c, rough: 0.95 }
+        }
+        // Earth: bare soil with small stones.
+        3 => {
+            let col = mix3(v3(0.075, 0.048, 0.028), v3(0.17, 0.115, 0.068), a)
+            let stone = ease(0.76, 0.90, c)
+            let col = mix3(col, v3(0.25, 0.23, 0.20), stone * 0.65)
+            Shade { color: col, height: 0.35 + 0.30 * b + 0.30 * c, rough: 0.86 }
+        }
+        // Rock: strata and cracks in grey stone.
+        4 => {
+            let band = (a * 4.0 + b * 1.4 + v * 1.7).sin() * 0.5 + 0.5
+            let col = mix3(v3(0.065, 0.062, 0.058), v3(0.20, 0.18, 0.165), band * 0.65 + 0.35 * b)
+            let crack = ease(0.72, 0.88, 1.0 - (b * 2.0 - 1.0).abs())
+            let col = mix3(col, v3(0.055, 0.055, 0.058), crack * 0.6)
+            Shade { color: col, height: 0.25 + 0.5 * band * 0.6 + 0.35 * c, rough: 0.74 }
+        }
+        // Scree: broken stone and gravel.
+        5 => {
+            let stones = tile_noise(u, v, 28, 512)
+            let col = mix3(v3(0.11, 0.105, 0.095), v3(0.25, 0.235, 0.21), a)
+            let col = mix3(col, v3(0.26, 0.24, 0.20), ease(0.55, 0.78, stones) * 0.5)
+            let col = mix3(col, v3(0.09, 0.085, 0.08), ease(0.75, 0.92, 1.0 - stones) * 0.4)
+            Shade { color: col, height: 0.30 + 0.45 * stones + 0.22 * c, rough: 0.82 }
+        }
+        // Sand: pale grains and wind ripples.
+        6 => {
+            let ripple = ((u * 40.0 + v * 14.0 + a * 5.0).sin() * 0.5 + 0.5)
+            let col = mix3(v3(0.34, 0.285, 0.185), v3(0.52, 0.45, 0.31), a * 0.6 + ripple * 0.4)
+            Shade { color: col, height: 0.42 + 0.28 * ripple + 0.20 * c, rough: 0.80 }
+        }
+        // Track: packed dirt and gravel laid by feet and wheels.
+        _ => {
+            let col = mix3(v3(0.11, 0.075, 0.045), v3(0.22, 0.155, 0.095), a)
+            let gravel = ease(0.72, 0.88, c)
+            let col = mix3(col, v3(0.30, 0.27, 0.23), gravel * 0.55)
+            let rut = (v * 18.0 + a * 2.0).sin().abs()
+            let col = mix3(col, v3(0.075, 0.05, 0.03), (1.0 - rut) * 0.25)
+            Shade { color: col, height: 0.38 + 0.28 * b + 0.22 * c + 0.12 * rut, rough: 0.84 }
+        }
+    }
+}
+
+fn write_layer(mut gpu: artery.gpu.Stream, texture: artery.gpu.Texture, format: artery.gpu.Format, layer: u32, level: [u8], srgb: bool) {
+    let chain: Vec<u8> = Vec.filled(artery.texture.plain_bytes(LOOK_SIDE, LOOK_SIDE, artery.texture.level_count(LOOK_SIDE, LOOK_SIDE)), 0)
+    artery.texture.build_mips(level, LOOK_SIDE, LOOK_SIDE, srgb, .Color, mut chain)
+    let at: u64 = 0
+    let (w, h) = (LOOK_SIDE, LOOK_SIDE)
+    let levels = artery.texture.level_count(LOOK_SIDE, LOOK_SIDE)
+    for mip in 0..levels {
+        let bytes = w * h * 4
+        gpu.write_texture(texture, format, mip, layer, w.to_u32(), h.to_u32(), chain[at..at + bytes])
+        at += bytes
+        w = artery.texture.half(w)
+        h = artery.texture.half(h)
+    }
+}
+
+/// Builds the layer arrays on the GPU. Do this while loading.
+pub fn make_looks(mut gpu: artery.gpu.Stream) -> Looks {
+    let levels = artery.texture.level_count(LOOK_SIDE, LOOK_SIDE)
+    let side = LOOK_SIDE.to_u32()
+    let color = gpu.texture(artery.gpu.TextureSpec {
+        format: .Rgba8Srgb, width: side, height: side, layers: LAYERS.to_u32(), mips: levels, shape: .Array
+    })
+    let surface = gpu.texture(artery.gpu.TextureSpec {
+        format: .Rgba8, width: side, height: side, layers: LAYERS.to_u32(), mips: levels, shape: .Array
+    })
+    for layer in 0..LAYERS {
+        let albedo: Vec<u8> = Vec.with_capacity(LOOK_SIDE * LOOK_SIDE * 4)
+        let mirror: Vec<u8> = Vec.with_capacity(LOOK_SIDE * LOOK_SIDE * 4)
+        let rough: Vec<u8> = Vec.with_capacity(LOOK_SIDE * LOOK_SIDE)
+        let heights: Vec<f32> = Vec.with_capacity(LOOK_SIDE * LOOK_SIDE)
+        for j in 0..LOOK_SIDE {
+            for i in 0..LOOK_SIDE {
+                let u: f32 = (i.to_f32() + 0.5) / LOOK_SIDE.to_f32()
+                let v: f32 = (j.to_f32() + 0.5) / LOOK_SIDE.to_f32()
+                let s = layer_shade(layer, u, v)
+                for c in [to_srgb(s.color.x), to_srgb(s.color.y), to_srgb(s.color.z), 1.0] { albedo.push(byte(c)) }
+                rough.push(byte(s.rough))
+                heights.push(s.height)
+            }
+        }
+        // Bump from how the height changes round each texel, so relief follows the layers.
+        for j in 0..LOOK_SIDE {
+            for i in 0..LOOK_SIDE {
+                let at = j * LOOK_SIDE + i
+                let (l, r) = (heights[j * LOOK_SIDE + (i + LOOK_SIDE - 1) % LOOK_SIDE], heights[j * LOOK_SIDE + (i + 1) % LOOK_SIDE])
+                let (d, u) = (heights[((j + LOOK_SIDE - 1) % LOOK_SIDE) * LOOK_SIDE + i], heights[((j + 1) % LOOK_SIDE) * LOOK_SIDE + i])
+                let n = v3((l - r) * 6.0, (u - d) * 6.0, 1.0).normalize_or_zero()
+                for b in [n.x, n.y] { mirror.push(byte(b * 0.5 + 0.5)) }
+                mirror.push(byte(heights[at]))
+                mirror.push(rough[at])
+            }
+        }
+        write_layer(mut gpu, color, .Rgba8Srgb, layer.to_u32(), albedo, true)
+        write_layer(mut gpu, surface, .Rgba8, layer.to_u32(), mirror, false)
+    }
+    Looks { color: color, surface: surface }
+}

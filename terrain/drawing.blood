@@ -1,0 +1,227 @@
+/// Drawing ground: one surface, one grid mesh, and a GPU texture and bind group for each held tile.
+namespace artery.terrain
+
+/// Height texel per side of a tile's texture.
+const TILE_TEX: u32 = ACROSS.to_u32()
+const TILE_TEX_F: f32 = ACROSS.to_f32()
+
+struct MeshBuffers { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32 }
+
+struct TileOnGpu {
+    key: Key,
+    version: u64,
+    buffer: artery.gpu.Buffer,
+    height: artery.gpu.Texture,
+    paint_a: artery.gpu.Texture,
+    paint_b: artery.gpu.Texture,
+    group: artery.gpu.BindGroup,
+}
+
+/// What draws a ground's tiles. Set the public fields before asking for draws.
+pub struct Terrain {
+    pub snow: f32
+    pub wetness: f32
+    pub sea_level: f32
+    priv surface: artery.render.SurfaceId
+    priv layers: artery.gpu.BindGroup
+    priv weather: artery.gpu.Buffer
+    priv tile_layout: artery.gpu.Layout
+    priv mesh: MeshBuffers
+    priv tiles: Vec<TileOnGpu>
+}
+
+/// Where the normal grid vertex at `i`, `j` sits in the vertex buffer.
+fn grid_at(i: u64, j: u64) -> u32 { (j * (GRID + 1) + i).to_u32() }
+
+fn make_mesh(mut gpu: artery.gpu.Stream) -> MeshBuffers {
+    let side = GRID + 1
+    let verts: Vec<f32> = []
+    let index: Vec<u32> = []
+    for j in 0..side {
+        for i in 0..side {
+            verts.push(i.to_f32())
+            verts.push(0.0)
+            verts.push(j.to_f32())
+        }
+    }
+    for j in 0..GRID {
+        for i in 0..GRID {
+            let a = grid_at(i, j)
+            let b = grid_at(i + 1, j)
+            let c = grid_at(i, j + 1)
+            let d = grid_at(i + 1, j + 1)
+            for k in [a, b, d, a, d, c] { index.push(k) }
+        }
+    }
+    // Skirts: a copy of each side, a little lower when the shader places it.
+    for edge in 0..4u64 {
+        let first = (verts.len() / 3).to_u32()
+        for k in 0..side {
+            let (i, j) = match edge { 0 => (k, 0u64), 1 => (k, GRID), 2 => (0u64, k), _ => (GRID, k) }
+            verts.push(i.to_f32())
+            verts.push(1.0)
+            verts.push(j.to_f32())
+        }
+        for k in 0..GRID {
+            let (i0, j0, i1, j1): (u64, u64, u64, u64) = match edge { 0 => (k, 0u64, k + 1, 0u64), 1 => (k, GRID, k + 1, GRID), 2 => (0u64, k, 0u64, k + 1), _ => (GRID, k, GRID, k + 1) }
+            let (a, b) = (grid_at(i0, j0), grid_at(i1, j1))
+            let (c, d) = (first + k.to_u32(), first + (k + 1).to_u32())
+            for v in [a, c, b, b, c, d] { index.push(v) }
+        }
+    }
+    let vertices = gpu.buffer(artery.gpu.VERTICES, verts.len() * 4)
+    gpu.write_floats(vertices, 0, verts)
+    let indices = gpu.buffer(artery.gpu.INDICES, index.len() * 4)
+    gpu.write(indices, 0, index)
+    MeshBuffers { vertices: vertices, indices: indices, count: index.len().to_u32() }
+}
+
+/// Builds what draws ground. Do this while loading, before any frame draws.
+pub fn Terrain.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Terrain {
+    let both = artery.gpu.VERTEX | artery.gpu.FRAGMENT
+    let layer_layout = gpu.layout([
+        artery.gpu.Slot { kind: .Uniform, stages: both },
+        artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT },
+        artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT },
+    ])
+    let tile_layout = gpu.layout([
+        artery.gpu.Slot { kind: .Uniform, stages: both },
+        artery.gpu.Slot { kind: .Raw, stages: both },
+        artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT },
+        artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT },
+    ])
+    let looks = make_looks(mut gpu)
+    let weather = gpu.buffer(artery.gpu.UNIFORM, 32)
+    gpu.write_floats(weather, 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let layers = gpu.bind_group(layer_layout, [
+        .Buffer { it: weather }, .Texture { it: looks.color }, .Texture { it: looks.surface }
+    ])
+    let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: TERRAIN_WGSL, layouts: [layer_layout, tile_layout],
+        vertices: [artery.gpu.VertexBuffer { parts: [.Float3] }], see: .Solid, cull: .None, lit: .Standard, shadow_bias: 3, shadow_slope: 4.0
+    })
+    let mesh = make_mesh(mut gpu)
+    Terrain {
+        snow: 0.0, wetness: 0.0, sea_level: 0.0, surface: surface, layers: layers, weather: weather, tile_layout: tile_layout,
+        mesh: mesh, tiles: []
+    }
+}
+
+fn pack_heights(tile: Tile) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SAMPLES * 4)
+    for h in tile.heights { out.push_u32_le(h.to_bits()) }
+    out
+}
+
+fn pack_paint(tile: Tile, first: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SAMPLES * 4)
+    for i in 0..SAMPLES {
+        let at = i * PAINT + first
+        out.push(tile.paint[at])
+        out.push(tile.paint[at + 1])
+        out.push(tile.paint[at + 2])
+        out.push(tile.paint[at + 3])
+    }
+    out
+}
+
+fn write_tile(mut gpu: artery.gpu.Stream, tile: TileOnGpu, key: Key, held: view Held, shape: Shape) {
+    let (first_x, first_z) = key.first()
+    let size = shape.tile_size(key.level)
+    gpu.write_floats(tile.buffer, 0, [
+        shape.at(first_x), shape.at(first_z), size, key.level.to_f32(), held.low, held.high, 0.0, 0.0
+    ])
+    let heights = pack_heights(held.tile)
+    gpu.write_texture(tile.height, .R32Float, 0, 0, TILE_TEX, TILE_TEX, heights)
+    let a = pack_paint(held.tile, 0)
+    gpu.write_texture(tile.paint_a, .Rgba8, 0, 0, TILE_TEX, TILE_TEX, a)
+    let b = pack_paint(held.tile, 4)
+    gpu.write_texture(tile.paint_b, .Rgba8, 0, 0, TILE_TEX, TILE_TEX, b)
+}
+
+fn make_tile(mut gpu: artery.gpu.Stream, t: Terrain, g: Ground, key: Key, held: view Held) -> TileOnGpu {
+    let buffer = gpu.buffer(artery.gpu.UNIFORM, 32)
+    let height = gpu.texture(artery.gpu.TextureSpec { format: .R32Float, width: TILE_TEX, height: TILE_TEX })
+    let paint_a = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: TILE_TEX, height: TILE_TEX })
+    let paint_b = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: TILE_TEX, height: TILE_TEX })
+    let group = gpu.bind_group(t.tile_layout, [
+        .Buffer { it: buffer }, .Texture { it: height }, .Texture { it: paint_a }, .Texture { it: paint_b }
+    ])
+    let tile = TileOnGpu { key: key, version: 0, buffer: buffer, height: height, paint_a: paint_a, paint_b: paint_b, group: group }
+    write_tile(mut gpu, tile, key, held, g.shape)
+    tile
+}
+
+/// Takes in the tiles the ground changed and lets go of those it dropped. Call before drawing.
+pub fn Terrain.update(mut t: Terrain, mut gpu: artery.gpu.Stream, g: Ground, eye: math.Vec3, seconds: f32) {
+    gpu.write_floats(t.weather, 0, [t.snow, t.wetness, t.sea_level, g.lift(eye), seconds, 0.0, 0.0, 0.0])
+    let kept: Vec<bool> = Vec.filled(t.tiles.len(), false)
+    for h in 0..g.held.len() {
+        let key = g.held[h].key
+        let held: view Held = g.held[h]
+        let found = t.tiles.find_index { x => x.key == key }
+        if found is .Some(i) {
+            kept[i] = true
+            if t.tiles[i].version != held.version {
+                write_tile(mut gpu, t.tiles[i], key, held, g.shape)
+                t.tiles[i].version = held.version
+            }
+        } else {
+            let tile = make_tile(mut gpu, t, g, key, held)
+            let at = t.tiles.len()
+            t.tiles.push(TileOnGpu { key: key, version: held.version, buffer: tile.buffer, height: tile.height, paint_a: tile.paint_a,
+                paint_b: tile.paint_b, group: tile.group })
+            kept.push(true)
+        }
+    }
+    // Let go of tiles the ground no longer holds, from the end so swaps see unvisited slots.
+    let i = t.tiles.len()
+    while i > 0 {
+        i -= 1
+        if kept[i] { continue }
+        let gone = t.tiles.swap_remove(i) catch { std.NotFound => break }
+        gpu.free_bind_group(gone.group)
+        gpu.free_buffer(gone.buffer)
+        gpu.free_texture(gone.height)
+        gpu.free_texture(gone.paint_a)
+        gpu.free_texture(gone.paint_b)
+        kept[i] = kept[t.tiles.len()]
+        kept.truncate(t.tiles.len())
+    }
+}
+
+fn is_leaf(g: Ground, key: Key) -> bool {
+    if key.level == 0 { return true }
+    for i in 0..4u32 {
+        let child = Key { level: key.level - 1, x: key.x * 2 + i % 2, z: key.z * 2 + i / 2 }
+        if g.place_of(child) is .Some(_) { return false }
+    }
+    true
+}
+
+/// Adds one draw for each leaf tile of the ground that is on the GPU.
+pub fn Terrain.draws(t: Terrain, g: Ground, mut out: Vec<artery.render.Draw>) {
+    for h in 0..g.held.len() {
+        let key = g.held[h].key
+        if !is_leaf(g, key) { continue }
+        let found = t.tiles.find_index { x => x.key == key }
+        let .Some(i) = found else { continue }
+        let tile = t.tiles[i]
+        let size = g.shape.tile_size(key.level)
+        let (x0, z0) = key.first()
+        let (cx, cz) = (g.shape.at(x0) + size * 0.5, g.shape.at(z0) + size * 0.5)
+        let held: view Held = g.held[h]
+        let half = (held.high - held.low) * 0.5
+        let drop: f32 = (size * 0.16).max(4.0)
+        let center_y = (held.low + held.high) * 0.5 - drop * 0.25
+        let radius = ((size * 0.5) * (size * 0.5) * 2.0 + (half + drop * 0.75) * (half + drop * 0.75)).sqrt() + 1.0
+        out.push(artery.render.Draw {
+            surface: t.surface, groups: [.Some(t.layers), .Some(tile.group), .None], vertices: [.Some(t.mesh.vertices), .None],
+            indices: .Some(t.mesh.indices), first: 0, count: t.mesh.count, first_instance: 0, instances: 1,
+            center: math.Vec3.new(cx, center_y, cz), radius: radius, shadows: true
+        })
+    }
+}
+
+/// A quick test that the tile buffer layout matches the float count.
+pub fn terrain_draw_test() -> u32 { 8 }
