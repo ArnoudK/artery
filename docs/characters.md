@@ -252,3 +252,10 @@ with the desktop one.
   characters or soft bodies, and there is no distance at which secondary springs sleep.
 - `artery.character` does not read game2's `.character.ron` templates. Callers pass garment
   tuck keys to `Character.dress`.
+
+### Skin materials
+
+Set `"extras": {"skin_wrap": 0.58}` on the glTF material for a warm transition into
+shade, a little sheen and light through thin parts. The value runs from 0 to 1.
+Leave it out for ordinary surfaces. On ears, a value near 1 lets more red light
+through. The toon look keeps its bands and narrows the bright rim on skin.
