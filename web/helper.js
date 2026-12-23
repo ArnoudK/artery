@@ -142,7 +142,7 @@ export class Helper {
     async read(request, path) {
         this.waiting++;
         try {
-            const answer = await fetch(this.url(path), { cache: "no-store" });
+            const answer = await fetch(this.url(path), { cache: this.watched.has(request) ? "no-store" : "default" });
             const it = this.watched.get(request);
             if (it && it.mark === undefined) it.mark = this.markOf(answer);
             this.bring(request, answer.ok ? new Uint8Array(await answer.arrayBuffer()) : null);

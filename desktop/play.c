@@ -749,6 +749,9 @@ static void on_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStr
     Check *c = userdata1;
     if ((status == WGPUPopErrorScopeStatus_Success && type != WGPUErrorType_NoError) || status != WGPUPopErrorScopeStatus_Success) {
         if (message.data && message.length) check_report(c, message.data, message.length);
+        // A failure is never told as a success, even when nothing of its message was understood.
+        if (!c->why_len && message.data) check_add(c, message.data, message.length);
+        if (!c->why_len) check_add(c, "refused without a reason", 24);
     }
     c->scope_done = true;
     check_finished(c);
