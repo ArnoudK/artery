@@ -16,6 +16,8 @@ enum { RATE = 48000, RING = 65536, SOFT = RATE / 200, FRAME = 8 };
 static float ring[RING * 2];
 static atomic_uint_fast64_t filled, played;
 static atomic_uint enough = RATE / 20, dry_spells, state;
+// Set when a device begins, so that it begins softly.
+static atomic_bool begins;
 enum { SILENT, OPENING, PLAYING, BROKEN };
 
 // What the ring's end sounds like is made here. When it runs dry the last sample dies away and
@@ -23,6 +25,10 @@ enum { SILENT, OPENING, PLAYING, BROKEN };
 static void pull(float *out, size_t frames) {
     static float last[2], rise = 0;
     static bool dry = true;
+    if (atomic_exchange(&begins, false)) {
+        dry = true;
+        rise = last[0] = last[1] = 0;
+    }
     uint64_t at = atomic_load_explicit(&played, memory_order_relaxed), end = atomic_load_explicit(&filled, memory_order_acquire);
     if (dry && end - at >= atomic_load_explicit(&enough, memory_order_relaxed)) dry = false;
     for (size_t i = 0; i < frames; i++) {
@@ -235,6 +241,7 @@ uint32_t artery_sound_open(const uint8_t *name, size_t name_len, const uint8_t *
     snprintf(where, sizeof where, "%.*s", (int)path_len, (const char *)path);
     atomic_store(&stopping, false);
     atomic_store(&state, OPENING);
+    atomic_store(&begins, true);
     if (path_len == 0 && how == 0) {
         if (open_pulse()) return 1;
         atomic_store(&state, BROKEN);
