@@ -107,7 +107,7 @@ export class Player {
                 const seconds = Math.max(0, Number(ticks[i * 2 + 1] - ticks[i * 2]) * 1e-9);
                 words.push(...new Uint32Array(new Float32Array([seconds]).buffer), bytes.length, ...new Uint32Array(padded.buffer));
             });
-            this.told.push([17, words.length, ...words]);
+            this.told.push([23, words.length, ...words]);
         });
         this.encoder.resolveQuerySet(this.times, 0, labels.length * 2, this.ticks, 0);
         this.encoder.copyBufferToBuffer(this.ticks, 0, into, 0, size);
@@ -247,7 +247,7 @@ export class Player {
         case 16: {
             const request = id, size = words[w + 3];
             encoder.copyBufferToBuffer(things[words[w + 1]].buffer, words[w + 2], this.reading(size, buffer => {
-                this.told.push([16, 1 + size / 4, request, ...new Uint32Array(buffer)]);
+                this.told.push([22, 1 + size / 4, request, ...new Uint32Array(buffer)]);
             }), 0, size);
             break;
         }

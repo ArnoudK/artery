@@ -217,6 +217,11 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
             return next;
         }
     };
+    // What the GPU said since the last frame is for the program's next one.
+    const hearGpu = () => {
+        const said = player.told.splice(0);
+        if (!played) for (const words of said) events.add(words);
+    };
     const step = (now, all) => {
         kept?.add(all, helper.own);
         const [making, drawing, freeing, asked] = program.frame(all);
@@ -231,6 +236,7 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
     if (shot !== null) {
         const wait = () => new Promise(done => setTimeout(done, 1));
         for (let i = 0; i <= shot * 60 && !helper.quit; i++) {
+            hearGpu();
             const all = await gather(i === 0 ? 0 : 1 / 60, wait);
             if (!all) break;
             step(performance.now(), all);
@@ -254,6 +260,7 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
             const free = !played && least * pacer.refresh < 1030;
             let now;
             do now = await picture(); while (!free && now < began + least - 2);
+            hearGpu();
             // Before the clock is read, so that a wait for files is no part of it.
             const all = await gather(free ? pacer.step(now, false) : pacer.step(now, true), picture);
             if (!all) break;

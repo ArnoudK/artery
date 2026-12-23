@@ -525,7 +525,7 @@ static void on_read(WGPUMapAsyncStatus s, WGPUStringView message, void *it, void
     Reading *r = it;
     const void *data = s == WGPUMapAsyncStatus_Success ? wgpuBufferGetConstMappedRange(r->buffer, 0, r->bytes) : NULL;
     if (data && !r->labels) {
-        uint32_t *w = tell(16, 1 + r->bytes / 4);
+        uint32_t *w = tell(22, 1 + r->bytes / 4);
         w[0] = r->request;
         memcpy(w + 1, data, r->bytes);
     } else if (data) {
@@ -534,7 +534,7 @@ static void on_read(WGPUMapAsyncStatus s, WGPUStringView message, void *it, void
         uint32_t words = 0, passes = r->bytes / 16;
         const char *label = r->labels;
         for (uint32_t i = 0; i < passes; i++, label += strlen(label) + 1) words += 2 + ((uint32_t)strlen(label) + 3) / 4;
-        uint32_t *w = tell(17, words);
+        uint32_t *w = tell(23, words);
         memset(w, 0, words * 4);
         label = r->labels;
         for (uint32_t i = 0; i < passes; i++, label += strlen(label) + 1) {
