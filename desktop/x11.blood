@@ -25,7 +25,7 @@ struct X11 {
     focused: bool = false
     at: math.Vec2 = math.Vec2.ZERO
     /// The axes that scroll: which, whether across, how much a notch is, and where it was.
-    wheels: Vec<(u32, bool, f64, Option<f64>)>
+    wheels: Vec<(u32, bool, f64, f64)>
     fingers: Vec<(u32, u32)>
     copied: Vec<u8>
     owns: bool = false
@@ -183,20 +183,27 @@ fn X11.open(title: str, id: str, width: u32, height: u32) -> Option<X11> needs {
     .Some(x)
 }
 
-/// Learns which axes of the pointer scroll.
+/// Learns which axes of the pointer scroll, and where they are, which changes while the pointer is elsewhere.
 fn X11.find_wheels(mut x: X11) needs { Native } {
     x.wheels.clear()
-    let a = ask(request(x.input, 48, [1]))
+    let a = ask(request(x.input, 48, [0]))
     if a.len() < 32 { return }
-    let at: u64 = 32
+    // A master pointer names its axes, and the device behind it knows where they are.
+    let (at, places, sources): (u64, Vec<(u32, u32, f64)>, Vec<u32>) = (32, [], [])
     for _ in 0..u16_at(a, 8) {
-        let (classes, name) = (u16_at(a, at + 6), u16_at(a, at + 8).to_u64())
+        let (master, classes, name) = (u16_at(a, at + 2) == 1, u16_at(a, at + 6), u16_at(a, at + 8).to_u64())
         at += 12 + (name + 3) / 4 * 4
         for _ in 0..classes {
-            if u16_at(a, at) == 3 { x.wheels.push((u16_at(a, at + 6), u16_at(a, at + 8) == 2, fixed32_at(a, at + 16), .None)) }
+            let (kind, source, axis) = (u16_at(a, at), u16_at(a, at + 4), u16_at(a, at + 6))
+            if kind == 2 && !master { places.push((source, axis, fixed32_at(a, at + 28))) }
+            if kind == 3 && master {
+                x.wheels.push((axis, u16_at(a, at + 8) == 2, fixed32_at(a, at + 16), 0.0))
+                sources.push(source)
+            }
             at += u16_at(a, at + 2).to_u64() * 4
         }
     }
+    for i in 0..x.wheels.len() { for (source, axis, place) in places { if source == sources[i] && axis == x.wheels[i].0 { x.wheels[i].3 = place } } }
 }
 
 fn X11.wait(mut x: X11, microseconds: u32) needs { Native } { if Native.x11_wait(microseconds) == 0 { x.closed = true } }
@@ -297,7 +304,7 @@ fn X11.input_event(mut x: X11, e: [u8], now: u64, mut events: Vec<u32>) needs { 
         }
         7 => {
             x.at = at
-            for w in mut x.wheels { w.3 = .None }
+            x.find_wheels()
             if !x.held { put_move(mut events, at, math.Vec2.ZERO) }
         }
         18 | 19 | 20 => {
@@ -345,11 +352,9 @@ fn X11.scroll(mut x: X11, e: [u8], mut events: Vec<u32>) {
         for w in mut x.wheels {
             if w.0 != axis || w.2 == 0.0 { continue }
             let now = fixed32_at(e, at)
-            if w.3 is .Some(before) {
-                let notches = ((now - before) / w.2).to_f32()
-                turned = turned.add(if w.1 { math.Vec2.new(notches, 0.0) } else { math.Vec2.new(0.0, -notches) })
-            }
-            w.3 = .Some(now)
+            let notches = ((now - w.3) / w.2).to_f32()
+            turned = turned.add(if w.1 { math.Vec2.new(notches, 0.0) } else { math.Vec2.new(0.0, -notches) })
+            w.3 = now
         }
     }
     if turned != math.Vec2.ZERO { put(mut events, artery.app.EVENT_WHEEL, [turned.x.to_bits(), turned.y.to_bits()]) }
