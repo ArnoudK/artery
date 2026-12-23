@@ -1,0 +1,120 @@
+/// The same painter on a rectangle in the 3D world: labels, signs and screens on objects, drawn
+/// through the renderer's `Draw` list so they are lit, occluded and sorted with everything else.
+namespace artery.paint
+
+const WORLD_WGSL: str = r"
+struct Vertex { @location(0) uv: vec2f }
+
+struct PanelData {
+    origin: vec4f,
+    // World edge vectors for the whole width and height of the panel.
+    across: vec4f,
+    down: vec4f,
+    // Size in units, and how many items follow.
+    size: vec4f,
+}
+
+@group(1) @binding(0) var<uniform> panel: PanelData;
+@group(1) @binding(1) var<storage, read> items: array<Item>;
+@group(1) @binding(2) var<storage, read> extras: array<u32>;
+@group(1) @binding(3) var<storage, read> curves: array<u32>;
+@group(1) @binding(4) var picture: texture_2d<f32>;
+@group(1) @binding(5) var picture_filter: sampler;
+
+fn behind(at: vec2f, blur: f32) -> vec3f { return vec3f(0.0); }
+
+fn place(v: Vertex, i: u32) -> Placed {
+    var p = new_placed();
+    p.world = panel.origin.xyz + panel.across.xyz * v.uv.x + panel.down.xyz * v.uv.y;
+    p.before = vec3f(1e30);
+    p.normal = normalize(cross(panel.across.xyz, panel.down.xyz));
+    p.tangent = vec4f(normalize(panel.across.xyz), 1.0);
+    p.data = vec4f(v.uv.x * panel.size.x, v.uv.y * panel.size.y, v.uv.x * 97.0 + v.uv.y * 53.0, 0.0);
+    return p;
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let canvas = p.data.xy;
+    var out = vec4f(0.0);
+    let count = u32(panel.size.z);
+    for (var i = 0u; i < count; i++) {
+        let c = painted(items[i], canvas, canvas, p.data.zw);
+        out = vec4f(c.rgb + out.rgb * (1.0 - c.a), c.a + out.a * (1.0 - c.a));
+    }
+    let straight = out.rgb / max(out.a, 1e-5);
+    let linear = select(pow((straight + 0.055) / 1.055, vec3f(2.4)), straight / 12.92, straight <= vec3f(0.04045));
+    s.color = vec3f(0.0);
+    s.emission = linear;
+    s.alpha = out.a;
+    s.occlusion = 0.0;
+    s.roughness = 1.0;
+    s.metal = 0.0;
+    return s;
+}
+"
+
+/// A panel in the world that holds a painter's current frame. Make one while loading, then each
+/// frame fill the painter and call `show` for a `Draw` to add to the renderer's list.
+pub struct Panel {
+    surface: artery.render.SurfaceId
+    layout: artery.gpu.Layout
+    uniform: artery.gpu.Buffer
+    quad: artery.gpu.Buffer
+    group: artery.gpu.BindGroup
+    keys: [u32; 4]
+    width: f32
+    height: f32
+}
+
+const BOTH: u32 = artery.gpu.VERTEX | artery.gpu.FRAGMENT
+
+/// Binds `painter` to a surface that can be put anywhere in the world, `width` by `height` units.
+pub fn Painter.panel(mut p: Painter, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, width: f32, height: f32) -> Panel {
+    let layout = gpu.layout([
+        artery.gpu.Slot { kind: .Uniform, stages: BOTH }
+        artery.gpu.Slot { kind: .Storage, stages: artery.gpu.FRAGMENT }
+        artery.gpu.Slot { kind: .Storage, stages: artery.gpu.FRAGMENT }
+        artery.gpu.Slot { kind: .Storage, stages: artery.gpu.FRAGMENT }
+        artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }
+        artery.gpu.Slot { kind: .Filter, stages: artery.gpu.FRAGMENT }
+    ])
+    let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: "$PAINT_WGSL$WORLD_WGSL", layouts: [layout], vertices: [artery.gpu.VertexBuffer { parts: [.Float2] }]
+        see: .Through, cull: .None
+    })
+    let uniform = gpu.buffer(artery.gpu.UNIFORM, 64)
+    let corners = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+    let quad = gpu.buffer(artery.gpu.VERTICES, corners.len() * 4)
+    gpu.write_floats(quad, 0, corners)
+    let keys = [p.item_buf.id, p.extra_buf.id, p.curve_buf.id, p.atlas_tex.id]
+    let group = gpu.bind_group(layout, [
+        .Buffer { it: uniform }, .Buffer { it: p.item_buf }, .Buffer { it: p.extra_buf }, .Buffer { it: p.curve_buf }
+        .Texture { it: p.atlas_tex }, .Sampler { it: p.sampler }
+    ])
+    Panel { surface: surface, layout: layout, uniform: uniform, quad: quad, group: group, keys: keys, width: width, height: height }
+}
+
+/// Sends the painter's frame and places the panel with `origin` at its top left, its top edge
+/// reaching by `across` and its left edge going down by `down`, both in world units.
+pub fn Panel.show(mut panel: Panel, mut gpu: artery.gpu.Stream, mut p: Painter, origin: math.Vec3, across: math.Vec3, down: math.Vec3) -> artery.render.Draw {
+    p.upload(mut gpu)
+    let floats = [origin.x, origin.y, origin.z, 0.0, across.x, across.y, across.z, 0.0, down.x, down.y, down.z, 0.0,
+        panel.width, panel.height, p.count.to_f32(), 0.0]
+    gpu.write_floats(panel.uniform, 0, floats)
+    let keys = [p.item_buf.id, p.extra_buf.id, p.curve_buf.id, p.atlas_tex.id]
+    if keys != panel.keys {
+        gpu.free_bind_group(panel.group)
+        panel.group = gpu.bind_group(panel.layout, [
+            .Buffer { it: panel.uniform }, .Buffer { it: p.item_buf }, .Buffer { it: p.extra_buf }, .Buffer { it: p.curve_buf }
+            .Texture { it: p.atlas_tex }, .Sampler { it: p.sampler }
+        ])
+        panel.keys = keys
+    }
+    let center = origin.add(across.scale(0.5)).add(down.scale(0.5))
+    let radius = across.length().max(down.length()) * 0.55
+    artery.render.Draw {
+        surface: panel.surface, groups: [.Some(panel.group), .None, .None], vertices: [.Some(panel.quad), .None], indices: .None
+        count: 6, center: center, radius: radius, shadows: false
+    }
+}
