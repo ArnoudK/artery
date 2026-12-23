@@ -196,7 +196,7 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
     const player = new Player(device, canvas.getContext("webgpu"));
     const program = new Program(module.instance.exports, features);
     const live = shot === null && !played;
-    const events = new Events(canvas, live, device.limits.maxTextureDimension2D), helper = new Helper(events, live);
+    const events = new Events(canvas, live, device.limits.maxTextureDimension2D), helper = new Helper(events, live, live && !record);
     events.replaying = !!played;
     const times = { program: 0, play: 0, wait: 0 };
 

@@ -25,6 +25,10 @@ struct Session {
     quit: bool = false
     cores: u64
     lanes: Vec<artery.app.Lane>
+    /// Whether the host may watch files at all. Off for recordings, replays and shots.
+    may_watch: bool = false
+    /// Whether the inotify reader is open.
+    watching: bool = false
 }
 
 fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: str, move replay: Option<Recording>) -> u8
@@ -33,9 +37,10 @@ fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: st
     let first = w.state()
     if Screen.open(first.width, first.height, 1) == 0 { return failed() }
     let features = if replay is .Some(r) { r.words[2] } else { Screen.features() }
+    let may_watch = o.record == "" && replay is .None
     let s = Session {
         out: artery.app.Output.new(), input: artery.app.Input.new(), events: [], pads: Pads { all: [] }, speakers: Speakers.open(title, o.sound), own: [], coming: []
-        arrived: Map.new(), replay: move replay, cores: o.cores, lanes: []
+        arrived: Map.new(), replay: move replay, cores: o.cores, lanes: [], may_watch: may_watch
     }
     if s.replay is .Some(_) {
         // A replay goes by the recording's clock and not by the screen's.
@@ -76,11 +81,16 @@ fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: st
                         s.quit = true
                         code = complain(text_at(a))
                     }
+                    artery.app.ASK_WATCH => {
+                        if s.may_watch && !s.watching { s.watching = Native.changes_open() >= 0 }
+                        if s.watching { let _ = Native.changes_add(a[0], "${o.assets}/${text_at(a[1..a.len()])}") }
+                    }
                     _ => { if s.replay is .None { s.answer(kind, a, mut w, keeps, lines) } }
                 }
             }
             s.out.begin()
         }
+        if s.watching { Native.changes_close() }
         Native.sound_close()
         reads.close()
         keeps.close()
@@ -166,6 +176,7 @@ fn Session.begin<P: artery.app.Program>(mut s: Session, mut program: P, mut w: W
     loop {
         w.take(mut s.events)
         s.pads.take(std.sys.Clock.now(), mut s.events)
+        s.poll_changes()
         while done.try_recv() is .Ok(words) {
             if s.replay is .Some(_) { s.arrived.insert(words[2], move words) } else { for word in words { s.events.push(word) } }
         }
@@ -189,6 +200,14 @@ fn Session.begin<P: artery.app.Program>(mut s: Session, mut program: P, mut w: W
         }
         w.wait((if still { 50_000u64 } else if ready { std.num.min((due - std.num.min(now, due)) / 1000, 2000) } else { 2000 }).to_u32())
     }
+}
+
+/// Takes what changed among the watched files into the next frame's events.
+fn Session.poll_changes(mut s: Session) needs { Player } {
+    if !s.watching { return }
+    let ids: [u32; 256] = [0; 256]
+    let n = Native.changes_take(mut ids, 256).to_u64()
+    for i in 0..n { put(mut s.events, artery.app.EVENT_CHANGED, [ids[i]]) }
 }
 
 /// Runs one frame and shows its picture.

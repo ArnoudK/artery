@@ -6,7 +6,7 @@ import { real } from "./input.js";
 export class Trouble extends Error {}
 
 const ASK = { READ: 1, STORE: 2, RECALL: 3, CAPTURE: 4, FULLSCREEN: 5, QUIT: 6, RUMBLE: 7, COPY: 8, CURSOR: 9, TYPING: 10, CONNECT: 11, SEND: 12,
-    HANG_UP: 13, FORGET: 14, VSYNC: 15, FRAME_LIMIT: 16, WINDOW_SIZE: 17, FAIL: 18 };
+    HANG_UP: 13, FORGET: 14, VSYNC: 15, FRAME_LIMIT: 16, WINDOW_SIZE: 17, FAIL: 18, WATCH: 19 };
 const CURSORS = ["default", "none", "pointer", "text", "crosshair", "move", "ew-resize", "ns-resize", "wait", "not-allowed"];
 
 const settled = request => new Promise((done, failed) => {
@@ -42,9 +42,11 @@ class Saves {
 }
 
 export class Helper {
-    // A program that is not `live` gets its files and nothing else.
-    constructor(events, live) {
-        Object.assign(this, { events, live, waiting: 0, quit: false, limit: 0, own: new Set(), files: new Map(), saves: new Saves(), lines: new Map(), wanted: {} });
+    // A program that is not `live` gets its files and nothing else. Only a program that is asked to
+    // watch gets its files looked at again.
+    constructor(events, live, watch = false) {
+        Object.assign(this, { events, live, canWatch: watch, waiting: 0, quit: false, limit: 0, own: new Set(), files: new Map(), saves: new Saves(), lines: new Map(), wanted: {},
+            marks: new Map(), watched: new Map(), poll: 0, polling: false });
         // What browsers grant only on a click or a key is asked for again with the next.
         this.touched = () => { for (const again of Object.values(this.wanted)) again?.(); };
         if (live) for (const e of ["pointerup", "keyup"]) addEventListener(e, this.touched);
@@ -67,6 +69,7 @@ export class Helper {
                 case ASK.QUIT: this.quit = true; continue;
                 case ASK.FAIL: throw new Trouble(text(w));
                 case ASK.RECALL: this.recall(first, text(w + 1)); continue;
+                case ASK.WATCH: if (this.canWatch) this.watch(first, text(w + 1)); continue;
             }
             if (!this.live) continue;
             switch (words[at]) {
@@ -101,13 +104,57 @@ export class Helper {
         this.files.clear();
     }
 
+    url(path) { return `assets/${path.split("/").map(encodeURIComponent).join("/")}`; }
+
+    // What says whether a file changed, from what any static file server tells on HEAD.
+    markOf(answer) {
+        if (!answer.ok) return "missing";
+        return [answer.headers.get("etag"), answer.headers.get("last-modified"), answer.headers.get("content-length")].join("|");
+    }
+
+    watch(request, path) {
+        if (this.watched.has(request)) return;
+        const url = this.url(path), known = this.marks.get(request);
+        this.watched.set(request, { path, url, mark: known?.path === path ? known.mark : undefined });
+        if (!this.poll) this.poll = setInterval(() => this.look(), 250);
+    }
+
+    // Asks the server about each watched file with HEAD, which every static file server answers.
+    async look() {
+        if (this.polling) return;
+        this.polling = true;
+        try {
+            await Promise.all([...this.watched].map(async ([request, it]) => {
+                if (it.mark === undefined) return;
+                let mark;
+                try {
+                    mark = this.markOf(await fetch(it.url, { method: "HEAD", cache: "no-store" }));
+                } catch { mark = "missing"; }
+                if (mark === it.mark) return;
+                it.mark = mark;
+                this.marks.set(request, { path: it.path, url: it.url, mark });
+                this.events.put(24, request);
+            }));
+        } finally {
+            this.polling = false;
+        }
+    }
+
     async read(request, path) {
         this.waiting++;
+        const url = this.url(path);
         try {
-            const answer = await fetch(`assets/${path.split("/").map(encodeURIComponent).join("/")}`);
+            const answer = await fetch(url, { cache: "no-store" });
+            if (this.canWatch) {
+                const mark = this.markOf(answer);
+                this.marks.set(request, { path, url, mark });
+                const it = this.watched.get(request);
+                if (it && it.mark === undefined) it.mark = mark;
+            }
             this.bring(request, answer.ok ? new Uint8Array(await answer.arrayBuffer()) : null);
         } catch (e) {
             console.warn(`${path} did not come: ${e.message}`);
+            if (this.canWatch && this.watched.has(request)) this.watched.get(request).mark ??= "missing";
             this.bring(request, null);
         }
         this.waiting--;
@@ -205,6 +252,9 @@ export class Helper {
         document.removeEventListener("pointerlockchange", this.held);
         document.removeEventListener("fullscreenchange", this.filled);
         for (const { line } of this.lines.values()) line.close();
+        if (this.poll) clearInterval(this.poll);
+        this.poll = 0;
+        this.watched.clear();
         if (document.pointerLockElement) document.exitPointerLock();
         if (document.fullscreenElement) document.exitFullscreen();
         this.events.canvas.style.cursor = "";
