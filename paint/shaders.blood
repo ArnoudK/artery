@@ -84,12 +84,12 @@ fn blurred_box(p: vec2f, half: vec2f, corners: vec4f, blur: f32) -> f32 {
     let side = select(corners.xw, corners.yz, p.x > 0.0);
     let r = min(select(side.x, side.y, p.y > 0.0), min(half.x, half.y));
     let s = max(blur, 0.01);
-    let from = clamp(-3.0 * s, p.y - half.y, p.y + half.y);
-    let to = clamp(3.0 * s, p.y - half.y, p.y + half.y);
-    let step = (to - from) / 8.0;
+    let low_y = clamp(-3.0 * s, p.y - half.y, p.y + half.y);
+    let high_y = clamp(3.0 * s, p.y - half.y, p.y + half.y);
+    let step = (high_y - low_y) / 8.0;
     var sum = 0.0;
     for (var i = 0; i < 8; i++) {
-        let y = from + step * (f32(i) + 0.5);
+        let y = low_y + step * (f32(i) + 0.5);
         let over = max(abs(p.y - y) - half.y + r, 0.0);
         let wide = half.x - r + sqrt(max(r * r - over * over, 0.0));
         sum += (below((p.x + wide) / s) - below((p.x - wide) / s)) * exp(-0.5 * y * y / (s * s));
@@ -181,15 +181,15 @@ fn gradient(g: u32, p: vec2f) -> vec4f {
         t = dot(p - line.xy, way) / max(dot(way, way), 1e-12);
     } else if (kind == 1u) { t = length((p - line.xy) / line.zw); }
     else { t = fract(atan2(p.y - line.y, p.x - line.x) / 6.28318531 - line.z + 1.0); }
-    var from = g + 6u;
-    var to = from;
+    var lo = g + 6u;
+    var hi = lo;
     for (var i = 1u; i < count; i++) {
-        to = g + 6u + i * 5u;
-        if (t <= real(to)) { break; }
-        from = to;
+        hi = g + 6u + i * 5u;
+        if (t <= real(hi)) { break; }
+        lo = hi;
     }
-    let s = saturate((t - real(from)) / max(real(to) - real(from), 1e-6));
-    let c = mix(real4(from + 1u), real4(to + 1u), s);
+    let s = saturate((t - real(lo)) / max(real(hi) - real(lo), 1e-6));
+    let c = mix(real4(lo + 1u), real4(hi + 1u), s);
     let l = vec3f(c.x + 0.3963377774 * c.y + 0.2158037573 * c.z, c.x - 0.1055613458 * c.y - 0.0638541728 * c.z, c.x - 0.0894841775 * c.y - 1.2914855480 * c.z);
     let cube = l * l * l;
     let light = vec3f(dot(cube, vec3f(4.0767416621, -3.3077115913, 0.2309699292)), dot(cube, vec3f(-1.2684380046, 2.6097574011, -0.3413193965)),
@@ -227,11 +227,11 @@ fn pattern(kind: u32, p: vec2f, size: f32, share: f32, turn: f32, pixel: f32) ->
 }
 
 // A part of a ring: its middle, inner and outer edge, where it begins and how far it goes, in turns.
-fn ring_distance(p: vec2f, inner: f32, outer: f32, from: f32, sweep: f32, gap: f32, round_ends: bool) -> f32 {
+fn ring_distance(p: vec2f, inner: f32, outer: f32, start: f32, sweep: f32, gap: f32, round_ends: bool) -> f32 {
     let r = length(p);
     let band = abs(r - (inner + outer) * 0.5) - (outer - inner) * 0.5;
     if (sweep >= 1.0 && gap <= 0.0) { return band; }
-    let middle = (from + sweep * 0.5) * 6.28318531;
+    let middle = (start + sweep * 0.5) * 6.28318531;
     // The point as seen from the middle of the part, folded onto one end.
     let q = vec2f(cos(middle) * p.x + sin(middle) * p.y, abs(cos(middle) * p.y - sin(middle) * p.x));
     let end = sweep * 3.14159265;
@@ -410,10 +410,12 @@ fn smooth_scene(uv: vec2f, level: f32) -> vec3f {
 
 fn behind(at: vec2f, blur: f32) -> vec3f {
     let uv = at / canvas.size.xy;
-    let level = clamp(log2(max(blur * canvas.size.z, 1.0)) - 0.5, 0.0, f32(textureNumLevels(scene) - 1u));
+    let last = f32(textureNumLevels(scene) - 1u);
+    let level = clamp(log2(max(blur * canvas.size.z, 1.0)) - 0.5, 0.0, last);
     let low = floor(level);
-    let seen = mix(smooth_scene(uv, low), smooth_scene(uv, min(low + 1.0, f32(textureNumLevels(scene) - 1u))), level - low);
-    return to_screen(seen);
+    let seen = mix(smooth_scene(uv, low), smooth_scene(uv, min(low + 1.0, last)), level - low);
+    // The backdrop is already the screen's encoded colour.
+    return seen;
 }
 
 @fragment fn fs(in: Corner) -> @location(0) vec4f {
@@ -424,25 +426,26 @@ fn behind(at: vec2f, blur: f32) -> vec3f {
 }
 "
 
-/// Shrinks the scene by halves, each texel from a wide and even neighbourhood.
+/// Shrinks the scene by halves, each texel from a wide and even neighbourhood, in linear light
+/// and written back as the screen encodes it.
 const SHRINK_WGSL: str = r"
-@group(0) @binding(0) var from: texture_2d<f32>;
+@group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var smooth_filter: sampler;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn tap(uv: vec2f) -> vec3f {
-    let c = textureSampleLevel(from, smooth_filter, uv, 0.0).rgb;
-    return select(c, select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)), ENCODED);
-}
+fn unfold(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
+fn fold(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)); }
+
+fn tap(uv: vec2f) -> vec3f { return unfold(textureSampleLevel(source, smooth_filter, uv, 0.0).rgb); }
 
 @fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
-    let texel = 1.0 / vec2f(textureDimensions(from));
+    let texel = 1.0 / vec2f(textureDimensions(source));
     let uv = at.xy * 2.0 * texel;
     var sum = tap(uv) * 4.0;
     sum += tap(uv + texel * vec2f(-1.0, -1.0)) + tap(uv + texel * vec2f(1.0, -1.0)) + tap(uv + texel * vec2f(-1.0, 1.0)) + tap(uv + texel * vec2f(1.0, 1.0));
-    return vec4f(sum / 8.0, 1.0);
+    return vec4f(fold(sum / 8.0), 1.0);
 }
 "

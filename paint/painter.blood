@@ -1,0 +1,724 @@
+/// Flat drawing in batches. One instance per shape, box, shadow, picture or glyph, one draw call
+/// over the finished picture, and the same painter on a panel in the world.
+namespace artery.paint
+
+const NONE: u32 = 0xFFFFFFFF
+const ATLAS: u32 = 1024
+
+@derive(Eq, Show) pub enum PaintError { NoRoom, BadPicture }
+
+/// What is wrong with the painter's own setup cannot be fixed by drawing; this is for ways the
+/// caller uses it.
+@derive(Copy, Eq) pub struct Picture { pub id: u32 }
+
+@derive(Copy) struct PicPlace { u: f32, v: f32, du: f32, dv: f32, w: u32, h: u32 }
+@derive(Copy) struct GlyphShape { at: u32, x0: f32, y0: f32, x1: f32, y1: f32 }
+
+struct Backdrop {
+    width: u32
+    height: u32
+    texture: artery.gpu.Texture
+    views: Vec<artery.gpu.Texture>
+    groups: Vec<artery.gpu.BindGroup>
+}
+
+/// The kinds of pattern a box can hold.
+@derive(Copy, Eq) pub enum Pattern { Stripes, Dots, Grid, Grain, Waves, Cloth }
+
+pub struct Painter {
+    /// Size in units and pixels for a unit.
+    pub width: f32
+    pub height: f32
+    pub scale: f32
+    pub seconds: f32
+    priv items: Vec<u32>
+    priv extras: Vec<u32>
+    priv curves: Vec<u32>
+    priv glyph_curves: Vec<u32>
+    priv glyphs: Map<u64, GlyphShape>
+    priv fresh_glyphs: Map<u64, GlyphShape>
+    priv glyph_budget: u32
+    priv count: u32
+    priv turn: [f32; 6]
+    priv turns: Vec<[f32; 6]>
+    priv clip: u32
+    priv clips: Vec<u32>
+    priv vision: u8
+    priv has_behind: bool
+
+    priv canvas: artery.gpu.Buffer
+    priv item_buf: artery.gpu.Buffer
+    priv extra_buf: artery.gpu.Buffer
+    priv curve_buf: artery.gpu.Buffer
+    priv item_cap: u64
+    priv extra_cap: u64
+    priv curve_cap: u64
+    priv layout0: artery.gpu.Layout
+    priv layout1: artery.gpu.Layout
+    priv layout2: artery.gpu.Layout
+    priv pipeline: artery.gpu.Pipeline
+    priv shrink_layout: artery.gpu.Layout
+    priv shrink_pipeline: artery.gpu.Pipeline
+    priv sampler: artery.gpu.Sampler
+    priv group0: artery.gpu.BindGroup
+    priv group1: artery.gpu.BindGroup
+    priv group2: artery.gpu.BindGroup
+    priv atlas: Vec<u8>
+    priv atlas_tex: artery.gpu.Texture
+    priv atlas_dirty: bool
+    priv pack_x: u32
+    priv pack_y: u32
+    priv pack_row: u32
+    priv pictures: Vec<PicPlace>
+    priv blank: artery.gpu.Texture
+    priv backdrop: Vec<Backdrop>
+}
+
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+/// Colours for eyes that see fewer. Rows run from linear red, green and blue to the seen colour.
+const PROTAN: [f32; 9] = [0.152286, 1.052583, -0.204868, 0.114503, 0.786281, 0.099216, -0.003882, -0.048116, 1.051998]
+const DEUTAN: [f32; 9] = [0.367322, 0.860646, -0.227968, 0.280085, 0.672501, 0.047413, -0.011820, 0.042940, 0.968881]
+const TRITAN: [f32; 9] = [1.255528, -0.076749, -0.178779, -0.078411, 0.930809, 0.147602, 0.004733, 0.691367, 0.303900]
+
+fn fbits(v: f32) -> u32 { v.to_bits() }
+
+fn push4(mut v: Vec<u32>, a: f32, b: f32, c: f32, d: f32) {
+    v.push(fbits(a))
+    v.push(fbits(b))
+    v.push(fbits(c))
+    v.push(fbits(d))
+}
+
+pub fn Painter.new(mut gpu: artery.gpu.Stream) -> Painter {
+    let both = artery.gpu.VERTEX | artery.gpu.FRAGMENT
+    let layout0 = gpu.layout([
+        artery.gpu.Slot { kind: .Uniform, stages: both }
+        artery.gpu.Slot { kind: .Storage, stages: both }
+        artery.gpu.Slot { kind: .Storage, stages: both }
+        artery.gpu.Slot { kind: .Storage, stages: artery.gpu.FRAGMENT }
+    ])
+    let layout1 = gpu.layout([
+        artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }
+        artery.gpu.Slot { kind: .Filter, stages: artery.gpu.FRAGMENT }
+    ])
+    let layout2 = layout1
+    let shader = gpu.shader("$PAINT_WGSL$SCREEN_WGSL")
+    let pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: shader, layouts: [layout0, layout1, layout2], vertices: [], colors: [artery.gpu.ColorSpec { format: .Screen, blend: .Over }]
+        depth: .None, cull: .None
+    })
+    let shrink_layout = layout1
+    let shrink_shader = gpu.shader(SHRINK_WGSL)
+    let shrink_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
+        shader: shrink_shader, layouts: [shrink_layout], vertices: [], colors: [artery.gpu.ColorSpec { format: .Rgba8 }]
+        depth: .None, cull: .None
+    })
+    gpu.free_shader(shader)
+    gpu.free_shader(shrink_shader)
+
+    let canvas = gpu.buffer(artery.gpu.UNIFORM, 64)
+    let (item_cap, extra_cap, curve_cap) = (2048u64, 4096u64, 32768u64)
+    let item_buf = gpu.buffer(artery.gpu.STORAGE, item_cap * 4)
+    let extra_buf = gpu.buffer(artery.gpu.STORAGE, extra_cap * 4)
+    let curve_buf = gpu.buffer(artery.gpu.STORAGE, curve_cap * 4)
+    let sampler = gpu.sampler(artery.gpu.SamplerSpec {})
+    let atlas_tex = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: ATLAS, height: ATLAS })
+    let blank = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: 1, height: 1 })
+    gpu.write_texture(blank, .Rgba8, 0, 0, 1, 1, [0u8, 0, 0, 255])
+    let atlas = Vec.filled(ATLAS.to_u64() * ATLAS.to_u64() * 4, 0u8)
+    let group0 = gpu.bind_group(layout0, [.Buffer { it: canvas }, .Buffer { it: item_buf }, .Buffer { it: extra_buf }, .Buffer { it: curve_buf }])
+    let group1 = gpu.bind_group(layout1, [.Texture { it: atlas_tex }, .Sampler { it: sampler }])
+    let group2 = gpu.bind_group(layout2, [.Texture { it: blank }, .Sampler { it: sampler }])
+    Painter {
+        width: 1.0, height: 1.0, scale: 1.0, seconds: 0.0, items: [], extras: [], curves: [], glyph_curves: [], glyphs: Map.new<u64, GlyphShape>()
+        fresh_glyphs: Map.new<u64, GlyphShape>(), glyph_budget: 48, count: 0, turn: IDENTITY, turns: [], clip: NONE, clips: [], vision: 0
+        has_behind: false, canvas: canvas, item_buf: item_buf, extra_buf: extra_buf, curve_buf: curve_buf, item_cap: item_cap
+        extra_cap: extra_cap, curve_cap: curve_cap, layout0: layout0, layout1: layout1, layout2: layout2, pipeline: pipeline
+        shrink_layout: shrink_layout, shrink_pipeline: shrink_pipeline, sampler: sampler, group0: group0, group1: group1, group2: group2
+        atlas: atlas, atlas_tex: atlas_tex, atlas_dirty: false, pack_x: 0, pack_y: 0, pack_row: 0, pictures: [], blank: blank, backdrop: []
+    }
+}
+
+/// Starts a frame at a picture `pixels_w` by `pixels_h` pixels, where one unit is `scale` pixels.
+pub fn Painter.begin(mut p: Painter, pixels_w: u32, pixels_h: u32, scale: f32, seconds: f32) {
+    p.scale = scale.max(0.01)
+    p.width = pixels_w.to_f32() / p.scale
+    p.height = pixels_h.to_f32() / p.scale
+    p.seconds = seconds
+    p.items.clear()
+    p.extras.clear()
+    p.curves.clear()
+    if p.curves.cap() < p.glyph_curves.len() { p.curves.reserve(p.glyph_curves.len() - p.curves.len() + 256) }
+    let n = p.glyph_curves.len()
+    for i in 0..n { let w = p.glyph_curves[i]; p.curves.push(w) }
+    p.fresh_glyphs.clear()
+    p.glyph_budget = 48
+    p.count = 0
+    p.turn = IDENTITY
+    p.turns.clear()
+    p.clip = NONE
+    p.clips.clear()
+    p.has_behind = false
+}
+
+/// Stops drawing and puts everything made this frame onto the screen, or onto the world panel
+/// that shares this painter. `scene` is the finished picture for blur behind panels.
+pub fn Painter.finish(mut p: Painter, mut gpu: artery.gpu.Stream, scene: Option<artery.gpu.Texture>) {
+    if p.count == 0 && !p.atlas_dirty { return }
+    if p.atlas_dirty {
+        gpu.write_texture(p.atlas_tex, .Rgba8, 0, 0, ATLAS, ATLAS, p.atlas)
+        p.atlas_dirty = false
+    }
+    if p.count == 0 { return }
+    p.fit(mut gpu)
+    let (m, seen): ([f32; 9], bool) = match p.vision {
+        1 => (PROTAN, true), 2 => (DEUTAN, true), 3 => (TRITAN, true), _ => (PROTAN, false)
+    }
+    let canvas: Vec<f32> = [p.width * p.scale, p.height * p.scale, p.scale, p.seconds]
+    if seen {
+        for row in 0..3u64 {
+            for k in 0..3u64 { canvas.push(m[row * 3 + k]) }
+            canvas.push(1.0)
+        }
+    } else {
+        for _ in 0..12u64 { canvas.push(0.0) }
+    }
+    gpu.write_floats(p.canvas, 0, canvas)
+    gpu.write(p.item_buf, 0, p.items)
+    gpu.write(p.extra_buf, 0, p.extras)
+    gpu.write(p.curve_buf, 0, p.curves)
+
+    if p.has_behind && scene is .Some(src) {
+        let (w, h) = ((p.width * p.scale + 0.5).floor().max(1.0).to_u32(), (p.height * p.scale + 0.5).floor().max(1.0).to_u32())
+        if !p.prepare_backdrop(mut gpu, w, h) { return }
+        let b = p.backdrop[p.backdrop.len() - 1]
+        gpu.copy_texture(src, 0, b.texture, 0, w, h)
+        for i in 1..b.views.len() + 1 {
+            gpu.begin_pass(artery.gpu.PassSpec {
+                label: "blur", colors: [artery.gpu.ColorTarget { texture: b.texture, mip: i.to_u32() }], depth: .None
+            })
+            gpu.set_pipeline(p.shrink_pipeline)
+            gpu.set_bind_group(0, b.groups[i - 1])
+            gpu.draw(3, 0, 1)
+            gpu.end_pass()
+        }
+    }
+    gpu.begin_pass(artery.gpu.PassSpec {
+        label: "flat", colors: [artery.gpu.ColorTarget { texture: artery.gpu.SCREEN, load: .Keep }], depth: .None
+    })
+    gpu.set_pipeline(p.pipeline)
+    gpu.set_bind_group(0, p.group0)
+    gpu.set_bind_group(1, p.group1)
+    gpu.set_bind_group(2, p.group2)
+    gpu.draw(6, 0, p.count)
+    gpu.end_pass()
+}
+
+fn level_count(w: u32, h: u32) -> u32 {
+    let (levels, side) = (1u32, std.num.max(w, h))
+    while side > 1 { side = side / 2; levels += 1 }
+    levels
+}
+
+fn Painter.prepare_backdrop(mut p: Painter, mut gpu: artery.gpu.Stream, width: u32, height: u32) -> bool {
+    let last = if p.backdrop.len() > 0 { p.backdrop[p.backdrop.len() - 1].width == width && p.backdrop[p.backdrop.len() - 1].height == height } else { false }
+    if last { return true }
+    for b in p.backdrop {
+        gpu.free_bind_group(p.group2)
+        for g in b.groups { gpu.free_bind_group(g) }
+        for v in b.views { gpu.free_texture(v) }
+        gpu.free_texture(b.texture)
+    }
+    p.backdrop.clear()
+    let levels = level_count(width, height)
+    let texture = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: width, height: height, mips: levels, target: true })
+    let views: Vec<artery.gpu.Texture> = []
+    let groups: Vec<artery.gpu.BindGroup> = []
+    for i in 0..levels - 1 {
+        let v = gpu.view(texture, artery.gpu.ViewSpec { first_mip: i, mips: 1 })
+        views.push(v)
+        groups.push(gpu.bind_group(p.shrink_layout, [.Texture { it: v }, .Sampler { it: p.sampler }]))
+    }
+    let group2 = gpu.bind_group(p.layout2, [.Texture { it: texture }, .Sampler { it: p.sampler }])
+    gpu.free_bind_group(p.group2)
+    p.group2 = group2
+    p.backdrop.push(Backdrop { width: width, height: height, texture: texture, views: views, groups: groups })
+    true
+}
+
+fn Painter.fit(mut p: Painter, mut gpu: artery.gpu.Stream) {
+    let changed = false
+    if p.items.len() > p.item_cap {
+        while p.item_cap < p.items.len() { p.item_cap *= 2 }
+        gpu.free_buffer(p.item_buf)
+        p.item_buf = gpu.buffer(artery.gpu.STORAGE, p.item_cap * 4)
+        changed = true
+    }
+    if p.extras.len() > p.extra_cap {
+        while p.extra_cap < p.extras.len() { p.extra_cap *= 2 }
+        gpu.free_buffer(p.extra_buf)
+        p.extra_buf = gpu.buffer(artery.gpu.STORAGE, p.extra_cap * 4)
+        changed = true
+    }
+    if p.curves.len() > p.curve_cap {
+        while p.curve_cap < p.curves.len() { p.curve_cap *= 2 }
+        gpu.free_buffer(p.curve_buf)
+        p.curve_buf = gpu.buffer(artery.gpu.STORAGE, p.curve_cap * 4)
+        changed = true
+    }
+    if changed {
+        gpu.free_bind_group(p.group0)
+        p.group0 = gpu.bind_group(p.layout0, [.Buffer { it: p.canvas }, .Buffer { it: p.item_buf }, .Buffer { it: p.extra_buf }, .Buffer { it: p.curve_buf }])
+    }
+}
+
+/// Chooses which eyes colours are made for: 0 sees all, 1 protanopia, 2 deuteranopia, 3 tritanopia.
+pub fn Painter.vision(mut p: Painter, kind: u8) { p.vision = kind }
+
+/// Saves the turn for `restore`.
+pub fn Painter.save(mut p: Painter) { p.turns.push(p.turn) }
+pub fn Painter.restore(mut p: Painter) {
+    if p.turns.len() == 0 { p.turn = IDENTITY; return }
+    p.turn = p.turns.pop() ?? IDENTITY
+}
+
+/// Adds a move after what the turn already does.
+pub fn Painter.translate(mut p: Painter, dx: f32, dy: f32) { p.turn[4] += dx; p.turn[5] += dy }
+
+/// Turns the following drawing clockwise by `radians` about the current origin.
+pub fn Painter.rotate(mut p: Painter, radians: f32) {
+    let (s, c) = (radians.sin(), radians.cos())
+    let (a, b, cc, d, tx, ty) = (p.turn[0], p.turn[1], p.turn[2], p.turn[3], p.turn[4], p.turn[5])
+    let (na, nb, nc, nd) = (c * a - s * b, s * a + c * b, c * cc - s * d, s * cc + c * d)
+    p.turn = [na, nb, nc, nd, c * tx - s * ty, s * tx + c * ty]
+}
+
+pub fn Painter.scale_by(mut p: Painter, sx: f32, sy: f32) {
+    p.turn = [p.turn[0] * sx, p.turn[1] * sx, p.turn[2] * sy, p.turn[3] * sy, p.turn[4], p.turn[5]]
+}
+
+/// Pushes a clip in the current coordinates: rounded by `corners` and softened inward by `fade`
+/// (left, top, right, bottom).
+pub fn Painter.clip_corners(mut p: Painter, r: Rect, corners: [f32; 4], fade: [f32; 4]) {
+    let prev = p.clip
+    let at = p.extras.len().to_u32()
+    let (a, b, c, d, tx, ty) = (p.turn[0], p.turn[1], p.turn[2], p.turn[3], p.turn[4], p.turn[5])
+    let det = a * d - b * c
+    let (ia, ib, ic, id): (f32, f32, f32, f32) = if det.abs() < 1e-9 { (1.0, 0.0, 0.0, 1.0) } else { (d / det, -b / det, -c / det, a / det) }
+    let itx = -(ia * tx + ic * ty)
+    let ity = -(ib * tx + id * ty)
+    for v in [r.x, r.y, r.w, r.h, corners[0], corners[1], corners[2], corners[3], ia, ib, ic, id, itx, ity] { p.extras.push(fbits(v)) }
+    p.extras.push(prev)
+    p.extras.push(0)
+    push4(mut p.extras, fade[0], fade[1], fade[2], fade[3])
+    p.extras.push(NONE)
+    p.clip = at
+    p.clips.push(prev)
+}
+
+pub fn Painter.clip(mut p: Painter, r: Rect, radius: f32) { p.clip_corners(r, [radius, radius, radius, radius], [0.0, 0.0, 0.0, 0.0]) }
+
+/// Ends the innermost clip still open.
+pub fn Painter.unclip(mut p: Painter) {
+    if p.clips.len() == 0 { p.clip = NONE; return }
+    p.clip = p.clips.pop() ?? NONE
+}
+
+/// Turns the vertex shader's transform off for this painter for good.
+pub fn Painter.clear_clip(mut p: Painter) { p.clip = NONE; p.clips.clear() }
+
+/// The raw item writer. Everything flat is an item with a box, a fit, a head, more numbers and a
+/// tail; `pusher` owns the layout.
+fn Painter.item(mut p: Painter, box: Rect, fit: [f32; 4], kind: u32, style: u32, flags: u32, more: [f32; 4], tail: [u32; 4], color: Ink) {
+    let turn_at = p.extras.len().to_u32()
+    let turn = p.turn
+    for v in turn { p.extras.push(fbits(v)) }
+    let clip = p.clip
+    for v in [box.x, box.y, box.w, box.h] { p.items.push(fbits(v)) }
+    for v in fit { p.items.push(fbits(v)) }
+    p.items.push(kind | style << 8 | flags << 16)
+    p.items.push(clip)
+    p.items.push(turn_at)
+    p.items.push(Ink.packed(color))
+    for v in more { p.items.push(fbits(v)) }
+    for w in tail { p.items.push(w) }
+    p.count += 1
+}
+
+fn oklab(c: Ink) -> [f32; 4] {
+    let r = srgb_linear(c.r)
+    let g = srgb_linear(c.g)
+    let b = srgb_linear(c.b)
+    let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    let l_ = cbrt(l)
+    let m_ = cbrt(m)
+    let s_ = cbrt(s)
+    [0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_, 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_, c.a]
+}
+
+fn srgb_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+fn cbrt(v: f32) -> f32 { if v < 0.0 { -((-v).pow(1.0 / 3.0)) } else { v.pow(1.0 / 3.0) } }
+
+fn Painter.gradient_at(mut p: Painter, g: Gradient) -> u32 {
+    if g.stops.len() == 0 { return NONE }
+    let at = p.extras.len().to_u32()
+    p.extras.push(g.kind.to_u32())
+    p.extras.push(g.stops.len().to_u32())
+    push4(mut p.extras, g.from.x, g.from.y, g.to.x, if g.kind == 2 { 0.0 } else { g.to.y })
+    for s in g.stops {
+        p.extras.push(fbits(s.at))
+        let lab = oklab(s.color)
+        push4(mut p.extras, lab[0], lab[1], lab[2], lab[3])
+    }
+    at
+}
+
+/// A rectangle with nothing round about it.
+pub fn Painter.rect(mut p: Painter, r: Rect, color: Ink) { p.rect_corners(r, [0.0, 0.0, 0.0, 0.0], color) }
+
+/// A rectangle with all corners rounded to `radius`.
+pub fn Painter.round(mut p: Painter, r: Rect, radius: f32, color: Ink) { p.rect_corners(r, [radius, radius, radius, radius], color) }
+
+/// A rectangle with corners from the top left, clockwise.
+pub fn Painter.rect_corners(mut p: Painter, r: Rect, corners: [f32; 4], color: Ink) {
+    if color.a <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return }
+    p.item(r, corners, 0, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, NONE, 0, 0], color)
+}
+
+/// A rectangle filled with a gradient.
+pub fn Painter.gradient_box(mut p: Painter, r: Rect, corners: [f32; 4], g: Gradient) {
+    if r.w <= 0.0 || r.h <= 0.0 || g.stops.len() == 0 { return }
+    let at = p.gradient_at(g)
+    p.item(r, corners, 0, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, at, 0, 0], WHITE)
+}
+
+/// A rectangle with a border drawn just inside its edge.
+pub fn Painter.border(mut p: Painter, r: Rect, corners: [f32; 4], fill: Ink, line: Ink, width: f32) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let w = width.max(0.0).min(r.w.min(r.h) * 0.5)
+    p.item(r, corners, 0, 0, 0, [w, 0.0, 0.0, 0.0], [Ink.packed(line), NONE, 0, 0], fill)
+}
+
+/// A bordered rectangle whose fill is a gradient.
+pub fn Painter.border_gradient(mut p: Painter, r: Rect, corners: [f32; 4], g: Gradient, line: Ink, width: f32) {
+    if r.w <= 0.0 || r.h <= 0.0 || g.stops.len() == 0 { return }
+    let at = p.gradient_at(g)
+    let w = width.max(0.0).min(r.w.min(r.h) * 0.5)
+    p.item(r, corners, 0, 0, 0, [w, 0.0, 0.0, 0.0], [Ink.packed(line), at, 0, 0], WHITE)
+}
+
+/// A soft shadow cast by the rectangle `r` moved by `offset`, blurred by `blur` and grown by
+/// `spread`. `r` is where the shadow's box stands, not where the thing casting it is.
+pub fn Painter.shadow(mut p: Painter, r: Rect, radius: f32, color: Ink, offset: math.Vec2, blur: f32, spread: f32) {
+    if color.a <= 0.0 || blur <= 0.0 { return }
+    let b = blur.max(0.01)
+    // The shader reaches blur*3 beyond the box; grow the quad to hold it.
+    let reach = offset.x.abs().max(offset.y.abs()) + spread.max(0.0) + b * 3.0
+    let q = r.inset(-reach)
+    let corners = [radius, radius, radius, radius]
+    p.item(q, corners, 1, 0, 0, [offset.x, offset.y, b, spread], [NONE, NONE, 0, 0], color)
+}
+
+/// A shadow all round a thing, like light behind it.
+pub fn Painter.glow(mut p: Painter, r: Rect, radius: f32, color: Ink, blur: f32, spread: f32) {
+    p.shadow(r, radius, color, math.Vec2.ZERO, blur, spread)
+}
+
+/// Darkness inside the edges of a box, as light falling past a rim.
+pub fn Painter.inner_shadow(mut p: Painter, r: Rect, radius: f32, color: Ink, offset: math.Vec2, blur: f32, shrink: f32) {
+    if color.a <= 0.0 || blur <= 0.0 { return }
+    p.item(r, [radius, radius, radius, radius], 2, 0, 0, [offset.x, offset.y, blur.max(0.01), shrink], [NONE, NONE, 0, 0], color)
+}
+
+/// A straight line with the given thickness, flat or round at its ends.
+pub fn Painter.line(mut p: Painter, a: math.Vec2, b: math.Vec2, thick: f32, color: Ink, round_ends: bool) {
+    if color.a <= 0.0 { return }
+    let half = thick.max(0.01) * 0.5
+    let reach = half + 1.0
+    let r = Rect.new(a.x.min(b.x) - reach, a.y.min(b.y) - reach, (b.x - a.x).abs() + reach * 2.0, (b.y - a.y).abs() + reach * 2.0)
+    p.item(r, [thick, 0.0, 0.0, 0.0], 9, 0, if round_ends { 8 } else { 0 }, [a.x, a.y, b.x, b.y], [NONE, NONE, 0, 0], color)
+}
+
+/// Part of a ring, from `from` turns round to `sweep` turns further. Full turn is `sweep >= 1`.
+pub fn Painter.ring(mut p: Painter, center: math.Vec2, inner: f32, outer: f32, from: f32, sweep: f32, gap: f32, round_ends: bool, color: Ink) {
+    if color.a <= 0.0 || outer <= inner { return }
+    let r = Rect.new(center.x - outer, center.y - outer, outer * 2.0, outer * 2.0)
+    p.item(r, [gap, 0.0, 0.0, 0.0], 8, 0, if round_ends { 8 } else { 0 }, [inner, outer, from, sweep], [NONE, NONE, 0, 0], color)
+}
+
+/// A disc, the usual way to draw a round thing.
+pub fn Painter.disc(mut p: Painter, center: math.Vec2, radius: f32, color: Ink) {
+    if color.a <= 0.0 || radius <= 0.0 { return }
+    let r = Rect.new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0)
+    p.item(r, [radius, radius, radius, radius], 0, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, NONE, 0, 0], color)
+}
+
+/// Fills `r` with a repeating pattern, clipped to its rounded corners.
+pub fn Painter.pattern(mut p: Painter, r: Rect, radius: f32, kind: Pattern, size: f32, share: f32, turn: f32, color: Ink) {
+    if color.a <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return }
+    let k: u32 = match kind { .Stripes => 0, .Dots => 1, .Grid => 2, .Grain => 3, .Waves => 4, .Cloth => 5 }
+    p.item(r, [radius, radius, radius, radius], 7, 0, 0, [size.max(0.1), share.max(0.0), turn, 0.0], [NONE, NONE, 0, k], color)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paths.
+
+fn Painter.add_path(mut p: Painter, path: Path, even_odd: bool) -> (u32, Rect) {
+    let bounds = path.bounds()
+    let at = add_shape(mut p.curves, path.curves, even_odd)
+    (at, bounds)
+}
+
+/// Fills a path, by the winding rule unless `even_odd` is set.
+pub fn Painter.shape(mut p: Painter, path: Path, color: Ink) { p.shape_rule(path, color, false) }
+
+pub fn Painter.shape_rule(mut p: Painter, path: Path, color: Ink, even_odd: bool) {
+    if color.a <= 0.0 || path.curves.len() == 0 { return }
+    let (at, bounds) = p.add_path(path, even_odd)
+    if at == NONE { return }
+    p.item(bounds.inset(-1.0), [1.0, 1.0, 0.0, 0.0], 3, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, NONE, at, 0], color)
+}
+
+/// Fills a path with a gradient.
+pub fn Painter.shape_gradient(mut p: Painter, path: Path, g: Gradient, even_odd: bool) {
+    if path.curves.len() == 0 || g.stops.len() == 0 { return }
+    let (at, bounds) = p.add_path(path, even_odd)
+    if at == NONE { return }
+    let g_at = p.gradient_at(g)
+    p.item(bounds.inset(-1.0), [1.0, 1.0, 0.0, 0.0], 3, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, g_at, at, 0], WHITE)
+}
+
+/// Strokes a path with round or mitred joins and flat or round ends.
+pub fn Painter.stroke(mut p: Painter, path: Path, width: f32, color: Ink, round_caps: bool, round_joins: bool) {
+    if color.a <= 0.0 || width <= 0.0 || path.curves.len() == 0 { return }
+    let curves = stroke_curves(path, width, round_caps, round_joins)
+    if curves.len() == 0 { return }
+    let words = build_shape(curves, false)
+    if words.len() == 0 { return }
+    let at = p.curves.len().to_u32()
+    for w in words { p.curves.push(w) }
+    let x0 = f32.from_bits(p.curves[at + 2])
+    let y0 = f32.from_bits(p.curves[at + 3])
+    let x1 = f32.from_bits(p.curves[at + 4])
+    let y1 = f32.from_bits(p.curves[at + 5])
+    let bounds = Rect.new(x0, y0, x1 - x0, y1 - y0)
+    p.item(bounds.inset(-1.0), [1.0, 1.0, 0.0, 0.0], 3, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, NONE, at, 0], color)
+}
+
+/// Clips to the inside of a path.
+pub fn Painter.clip_path(mut p: Painter, path: Path) {
+    let (at, bounds) = p.add_path(path, false)
+    if at == NONE { return }
+    let prev = p.clip
+    let clip_at = p.extras.len().to_u32()
+    for v in [bounds.x, bounds.y, bounds.w, bounds.h, 1.0, 1.0, 0.0, 0.0] { p.extras.push(fbits(v)) }
+    for v in [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] { p.extras.push(fbits(v)) }
+    p.extras.push(prev)
+    p.extras.push(0)
+    for _ in 0..4u64 { p.extras.push(fbits(0.0)) }
+    p.extras.push(at)
+    p.clip = clip_at
+    p.clips.push(prev)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pictures and text.
+
+pub fn Painter.add_picture(mut p: Painter, width: u32, height: u32, texels: [u8]) -> Picture fails { PaintError } {
+    if width == 0 || height == 0 || texels.len() != width.to_u64() * height.to_u64() * 4 { fail .BadPicture }
+    if width > ATLAS || height > ATLAS { fail .NoRoom }
+    if p.pack_x + width > ATLAS {
+        p.pack_x = 0
+        p.pack_y += p.pack_row + 1
+        p.pack_row = 0
+    }
+    if p.pack_y + height > ATLAS { fail .NoRoom }
+    let (x0, y0) = (p.pack_x, p.pack_y)
+    for y in 0..height.to_u64() {
+        let src = y * width.to_u64() * 4
+        let dst = (y0.to_u64() + y) * ATLAS.to_u64() * 4 + x0.to_u64() * 4
+        for k in 0..width.to_u64() * 4 { p.atlas[dst + k] = texels[src + k] }
+    }
+    p.pack_x += width + 1
+    p.pack_row = std.num.max(p.pack_row, height)
+    p.atlas_dirty = true
+    let place = PicPlace { u: x0.to_f32() / ATLAS.to_f32(), v: y0.to_f32() / ATLAS.to_f32(), du: width.to_f32() / ATLAS.to_f32(),
+        dv: height.to_f32() / ATLAS.to_f32(), w: width, h: height }
+    p.pictures.push(place)
+    Picture { id: (p.pictures.len() - 1).to_u32() }
+}
+
+fn Painter.picture_uv(p: Painter, id: u32, src: Rect) -> [f32; 4] {
+    let place = p.pictures[id]
+    let u0 = src.x / place.w.to_f32()
+    let v0 = src.y / place.h.to_f32()
+    let u1 = (src.x + src.w) / place.w.to_f32()
+    let v1 = (src.y + src.h) / place.h.to_f32()
+    [place.u + u0 * place.du, place.v + v0 * place.dv, place.u + u1 * place.du, place.v + v1 * place.dv]
+}
+
+/// Draws a whole picture into `r`, tinted by `tint`.
+pub fn Painter.image(mut p: Painter, r: Rect, pic: Picture, tint: Ink, pixel_art: bool) {
+    let id = pic.id.to_u64()
+    if id >= p.pictures.len() || r.w <= 0.0 || r.h <= 0.0 || tint.a <= 0.0 { return }
+    let place = p.pictures[id]
+    let uv = p.picture_uv(pic.id, Rect.new(0.0, 0.0, place.w.to_f32(), place.h.to_f32()))
+    p.item(r, [0.0, 0.0, 0.0, 0.0], 4, 0, if pixel_art { 4 } else { 0 }, uv, [NONE, NONE, 0, 0], tint)
+}
+
+/// Draws part of a picture, given in its own pixels, into `r`.
+pub fn Painter.image_part(mut p: Painter, r: Rect, pic: Picture, src: Rect, tint: Ink, pixel_art: bool, corners: [f32; 4]) {
+    if pic.id.to_u64() >= p.pictures.len() || r.w <= 0.0 || r.h <= 0.0 || tint.a <= 0.0 { return }
+    let uv = p.picture_uv(pic.id, src)
+    p.item(r, corners, 4, 0, if pixel_art { 4 } else { 0 }, uv, [NONE, NONE, 0, 0], tint)
+}
+
+/// Draws a picture as a frame with fixed corners and edges that stretch. `insets` are left, top,
+/// right and bottom in units.
+pub fn Painter.nine_slice(mut p: Painter, r: Rect, pic: Picture, insets: [f32; 4], tint: Ink, pixel_art: bool) {
+    let id = pic.id.to_u64()
+    if id >= p.pictures.len() || r.w <= 0.0 || r.h <= 0.0 { return }
+    let place = p.pictures[id]
+    let (w, h) = (place.w.to_f32(), place.h.to_f32())
+    let l = insets[0].min(r.w * 0.5)
+    let rr = insets[2].min(r.w * 0.5)
+    let t = insets[1].min(r.h * 0.5)
+    let b = insets[3].min(r.h * 0.5)
+    let xs: [f32; 4] = [0.0, insets[0].min(w), w - insets[2].min(w), w]
+    let ys: [f32; 4] = [0.0, insets[1].min(h), h - insets[3].min(h), h]
+    let dxs: [f32; 4] = [r.x, r.x + l, r.x + r.w - rr, r.x + r.w]
+    let dys: [f32; 4] = [r.y, r.y + t, r.y + r.h - b, r.y + r.h]
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            let dst = Rect.new(dxs[i], dys[j], dxs[i + 1] - dxs[i], dys[j + 1] - dys[j])
+            if dst.w <= 0.0 || dst.h <= 0.0 { continue }
+            let src = Rect.new(xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j])
+            let uv = p.picture_uv(pic.id, src)
+            p.item(dst, [0.0, 0.0, 0.0, 0.0], 4, 0, if pixel_art { 4 } else { 0 }, uv, [NONE, NONE, 0, 0], tint)
+        }
+    }
+}
+
+/// Draws one frame from a sheet of tiles, `across` by `down`, with frame 0 at the top left.
+pub fn Painter.sprite(mut p: Painter, r: Rect, pic: Picture, across: u32, down: u32, frame: u32, tint: Ink, pixel_art: bool) {
+    let id = pic.id.to_u64()
+    if id >= p.pictures.len() || across == 0 || down == 0 { return }
+    let place = p.pictures[id]
+    let (fw, fh) = (place.w.to_f32() / across.to_f32(), place.h.to_f32() / down.to_f32())
+    let (cx, cy) = ((frame % across).to_f32(), (frame / across).to_f32())
+    let src = Rect.new(cx * fw, cy * fh, fw, fh)
+    p.image_part(r, pic, src, tint, pixel_art, [0.0, 0.0, 0.0, 0.0])
+}
+
+/// Tile code bits for `tiles`: flipped ways and turning a quarter turn.
+pub const TILE_FLIP_X: u32 = 0x10000000
+pub const TILE_FLIP_Y: u32 = 0x20000000
+pub const TILE_TURN: u32 = 0x40000000
+/// A cell with nothing in it.
+pub const TILE_EMPTY: u32 = 0xFFFFFFFF
+
+/// Draws a grid of tiles from a sheet `across` by `down`, one tile per cell of `r`, cells laid
+/// out `cols` by `rows`. `tiles` holds the sheet's tile number or `TILE_EMPTY` for each cell.
+pub fn Painter.tiles(mut p: Painter, r: Rect, pic: Picture, across: u32, down: u32, cols: u32, rows: u32, tiles: [u32], tint: Ink, pixel_art: bool) {
+    if pic.id.to_u64() >= p.pictures.len() || across == 0 || down == 0 || cols == 0 || rows == 0 { return }
+    if tiles.len < cols.to_u64() * rows.to_u64() { return }
+    let map = p.curves.len().to_u32()
+    p.curves.push(cols)
+    p.curves.push(rows)
+    for i in 0..cols.to_u64() * rows.to_u64() { p.curves.push(tiles[i]) }
+    p.item(r, [0.0, 0.0, 0.0, 0.0], 5, 0, if pixel_art { 4 } else { 0 }, [across.to_f32(), down.to_f32(), 0.0, 0.0], [NONE, NONE, map, 0], tint)
+}
+
+/// Blurs what is already drawn behind `r` and lays `tint` over it, `strength` of it.
+pub fn Painter.frost(mut p: Painter, r: Rect, radius: f32, blur: f32, tint: Ink, strength: f32) {
+    if r.w <= 0.0 || r.h <= 0.0 || strength <= 0.0 { return }
+    p.has_behind = true
+    p.item(r, [radius, radius, radius, radius], 6, 0, 0, [blur.max(0.1), strength, 0.0, 0.0], [NONE, NONE, 0, 0], tint)
+}
+
+/// The extra numbers a glyph shape needs.
+fn Painter.glyph_shape(mut p: Painter, fonts: artery.text.Fonts, font_id: u32, glyph: u32) -> Option<GlyphShape> {
+    let key = font_id.to_u64() << 32 | glyph.to_u64()
+    let fresh = p.fresh_glyphs.lookup(key)
+    if fresh is .Some(g) { return .Some(g) }
+    let old = p.glyphs.lookup(key)
+    if old is .Some(g) {
+        p.fresh_glyphs.insert(key, g)
+        return .Some(g)
+    }
+    if p.glyph_budget == 0 { return .None }
+    p.glyph_budget -= 1
+    let font = fonts.font(artery.text.FontId { at: font_id })
+    if glyph == 0 || glyph >= font.glyphs { return .None }
+    let outline = artery.text.Outline.new()
+    font.outline(glyph, mut outline)
+    if outline.curves.len() == 0 { return .None }
+    let flipped: Vec<f32> = Vec.with_capacity(outline.curves.len())
+    let i: u64 = 0
+    while i + 6 <= outline.curves.len() {
+        flipped.push(outline.curves[i])
+        flipped.push(-outline.curves[i + 1])
+        flipped.push(outline.curves[i + 2])
+        flipped.push(-outline.curves[i + 3])
+        flipped.push(outline.curves[i + 4])
+        flipped.push(-outline.curves[i + 5])
+        i += 6
+    }
+    let words = build_shape(flipped, false)
+    if words.len() == 0 { return .None }
+    let (bx0, lo_y, bx1, hi_y) = (flipped[0], flipped[1], flipped[0], flipped[1])
+    let k: u64 = 0
+    while k + 6 <= flipped.len() {
+        for off in [0u64, 1] {
+            let v = flipped[k + off]
+            let w = flipped[k + 2 + off]
+            let u = flipped[k + 4 + off]
+            if off == 0 {
+                bx0 = bx0.min(v).min(w).min(u)
+                bx1 = bx1.max(v).max(w).max(u)
+            } else {
+                lo_y = lo_y.min(v).min(w).min(u)
+                hi_y = hi_y.max(v).max(w).max(u)
+            }
+        }
+        k += 6
+    }
+    let glyph_at = p.glyph_curves.len().to_u32()
+    for w in words { p.glyph_curves.push(w) }
+    let cur_at = p.curves.len().to_u32()
+    for w in words { p.curves.push(w) }
+    let cached = GlyphShape { at: glyph_at, x0: bx0, y0: lo_y, x1: bx1, y1: hi_y }
+    p.glyphs.insert(key, cached)
+    p.fresh_glyphs.insert(key, GlyphShape { at: cur_at, x0: bx0, y0: lo_y, x1: bx1, y1: hi_y })
+    .Some(GlyphShape { at: cur_at, x0: bx0, y0: lo_y, x1: bx1, y1: hi_y })
+}
+
+/// Draws laid out text with its top left at `at`. Every glyph shares its style's ink colour;
+/// icons are pictures from `add_picture` named by their number.
+pub fn Painter.paragraph(mut p: Painter, fonts: artery.text.Fonts, para: artery.text.Paragraph, at: math.Vec2) {
+    for r in para.rules {
+        p.rect(Rect.new(at.x + r.x, at.y + r.y, r.width, r.height), Ink.unpack(r.ink))
+    }
+    for ic in para.icons {
+        if ic.id.to_u64() < p.pictures.len() {
+            p.image(Rect.new(at.x + ic.x, at.y + ic.y, ic.width, ic.height), Picture { id: ic.id }, Ink.unpack(ic.ink), false)
+        }
+    }
+    for g in para.glyphs {
+        let font_id = g.font.at
+        let info = p.glyph_shape(fonts, font_id, g.glyph)
+        let .Some(shape) = info else { continue }
+        let font = fonts.font(g.font)
+        let k = g.size / font.units
+        if k <= 0.0 { continue }
+        let inv = font.units / g.size
+        let ox = at.x + g.x
+        let oy = at.y + g.y
+        let box = Rect.new(ox + shape.x0 * k, oy + shape.y0 * k, (shape.x1 - shape.x0) * k, (shape.y1 - shape.y0) * k)
+        p.item(box.inset(-g.size * 0.15 - 1.0), [inv, inv, ox, oy], 3, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, NONE, shape.at, 0], Ink.unpack(g.ink))
+    }
+}
