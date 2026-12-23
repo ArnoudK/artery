@@ -30,7 +30,17 @@ A game writes its own world: a structure with `Entities`, `Places` and a `Table`
 
 Everything goes through the streams of `artery.gpu`. Writes count for the whole frame, since hosts play them before any pass.
 
-What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. A see-through surface can read the depth and colours of the solid scene behind it, and a surface can sink below its shape or say itself what light does to it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups, 8 storage buffers a stage, and the other limits that every WebGPU browser has.
+What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. A see-through surface can read the depth and colours of the solid scene behind it, and a surface can sink below its shape or say itself what light does to it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups and the other limits that every WebGPU browser has. The renderer takes 2 storage buffers, 7 textures and 3 samplers of the fragment stage, which leaves a surface 6, 9 and 13; all 8 storage buffers of the vertex stage are free.
+
+A surface starts from `new_placed` and `new_surface` and sets what it knows. One that moves sets `before` to where the point was in the last picture; without it, smoothing over time smears what moves. `light` runs once for the sun and each lamp that reaches the pixel, so it holds no loops of its own.
+
+A `Scene` holds what there is: things, draws, lamps, decals, mirrors, a grid of light probes, lines and the light. `Renderer.paint` draws it in any number of `Picture`s: parts of the screen, or canvases that surfaces show. Pictures are drawn in their order, and each keeps its place in the list, since what one remembers from the last frame belongs to that place. A canvas seen in its own picture shows the picture before.
+
+- Light is in real units: lamps in lumens, falling light in kilolux, shining light in kilonits. `Light.at` gives a sky and sun that agree with them, and `Look.exposure` brings all of it to the screen. Numbers of one's own work too, as long as the sun, sky and lamps agree.
+- Shadows of lamps are kept until something moves in their reach. A `Draw` that looks the same as last time says `still`, or it has the lamps round it drawn again in every picture.
+- `Thing.id` tells things apart when the list changes. Without ids, what moves up the list seems to jump.
+- `Quality` says how much work goes into a picture and `Look` what film and lens make of it. What is off costs nothing. Changing the quality may make shaders anew, so do it in a menu.
+- Text and interfaces go over the pictures, in a pass that keeps `SCREEN`.
 
 ## Models and figures
 

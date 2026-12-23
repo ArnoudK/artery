@@ -47,13 +47,14 @@ In the browser the files are in `assets`, beside the page.
 | `figure` | Puts models on the GPU and draws many instances of them: skinned, morphing, tinted, and coarser far off |
 | `gpu` | The streams of numbers that all GPU work is written as, and a checker that reads them without a GPU |
 | `texture` | Mip chains, and packing into the `Bc` formats |
-| `render` | Meshes, materials, surfaces with shaders of one's own, cascaded sun shadows, physically based shading, sky and tone mapping |
+| `render` | Scenes in any number of pictures: materials and surfaces with shaders of one's own, sun, sky, lamps and their shadows, light that bounces, fog, decals, smoothing, lens and film |
 | `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
 | `app` | What a program is to its host: the input it gets, and what it can ask for |
 | `desktop` | Plays streams with wgpu, in a window or to a picture |
 | `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js` |
 | `first_light` | The scene, and its two thin programs |
 | `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
+| `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
