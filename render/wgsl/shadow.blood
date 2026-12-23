@@ -54,6 +54,16 @@ fn blockers(uv: vec2f, layer: i32, depth: f32, radius: f32, turn: f32, low: vec2
     return select(-1.0, sum / count, count > 0.0);
 }
 
+// How many metres into a soft thing light still comes through, for the surface at hand, or 0.
+var<private> seep: f32;
+
+// Light that comes in where a soft thing faces it shines through its thin parts, after Jimenez. `inside`
+// is how many metres of it lie between.
+fn seeped(open: f32, inside: f32) -> f32 {
+    let far = max(inside, 0.0) / max(seep, 1e-4);
+    return max(open, exp(-far * far));
+}
+
 // The share of the sun one cascade lets by, and how much it has to say, fading out over the last
 // tenth of its sides and its depth.
 fn cascade(i: i32, world: vec3f, normal: vec3f, slope: f32, turn: f32) -> vec2f {
@@ -68,16 +78,25 @@ fn cascade(i: i32, world: vec3f, normal: vec3f, slope: f32, turn: f32) -> vec2f 
     let weight = saturate(min(0.97 - edge, beyond - 0.03) * 10.0);
     if (weight <= 0.0) { return vec2f(1.0, 0.0); }
     let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
-    if (!has(HAS_SOFT_SUN)) { return vec2f(tent_shadow(uv, layer, p.z, vec2f(0.0), vec2f(1.0)), weight); }
+    var open = sun_open(uv, layer, p.z, slope, texel, frame.shadow_deep[i], turn);
+    if (seep > 0.0 && open < 1.0) {
+        let before = textureLoad(shadows, vec2i(uv * f32(textureDimensions(shadows).x)), layer, 0);
+        open = seeped(open, (p.z - before) * frame.shadow_deep[i]);
+    }
+    return vec2f(open, weight);
+}
+
+fn sun_open(uv: vec2f, layer: i32, deep: f32, slope: f32, texel: f32, metres: f32, turn: f32) -> f32 {
+    if (!has(HAS_SOFT_SUN)) { return tent_shadow(uv, layer, deep, vec2f(0.0), vec2f(1.0)); }
     // The further what stands before the sun, the softer the edge of its shadow.
     let size = f32(textureDimensions(shadows).x);
     let widest = min(40.0 * frame.soft.x / texel, 20.0) / size;
-    let before = blockers(uv, layer, p.z - 2.0 * slope * widest * size * texel / frame.shadow_deep[i], widest, turn, vec2f(0.0), vec2f(1.0));
-    if (before < 0.0) { return vec2f(1.0, weight); }
-    let radius = min((p.z - before) * frame.shadow_deep[i] * frame.soft.x / texel, 20.0);
-    if (radius < 1.5) { return vec2f(tent_shadow(uv, layer, p.z, vec2f(0.0), vec2f(1.0)), weight); }
-    let depth = p.z - radius * slope * texel / frame.shadow_deep[i];
-    return vec2f(disc_shadow(uv, layer, depth, radius / size, turn, vec2f(0.0), vec2f(1.0)), weight);
+    let before = blockers(uv, layer, deep - 2.0 * slope * widest * size * texel / metres, widest, turn, vec2f(0.0), vec2f(1.0));
+    if (before < 0.0) { return 1.0; }
+    let radius = min((deep - before) * metres * frame.soft.x / texel, 20.0);
+    if (radius < 1.5) { return tent_shadow(uv, layer, deep, vec2f(0.0), vec2f(1.0)); }
+    let depth = deep - radius * slope * texel / metres;
+    return disc_shadow(uv, layer, depth, radius / size, turn, vec2f(0.0), vec2f(1.0));
 }
 
 // Small gaps that no shadow map holds, found by walking over the depths on the screen towards the light.
@@ -153,12 +172,17 @@ fn lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, at:
     let low = place.xy + half_texel;
     let high = place.xy + place.z - half_texel;
     let wide = lamps[lamp * 4u + 2u].w;
-    if (wide <= 0.0 || !has(HAS_SOFT_SUN)) { return tent_shadow(uv, layer, depth, low, high); }
     // Depth to metres and back, by the same near and far as the faces are drawn with.
     let reach = 1.0 / sqrt(head.w);
-    let near = reach * 0.002;
+    let near = min(max(reach * 0.002, wide), reach * 0.5);
     let a = reach / (reach - near);
     let b = near * a;
+    if (seep > 0.0) {
+        let first = textureLoad(shadows, vec2i(uv / (2.0 * half_texel)), layer, 0);
+        let inside = p.w - b / (a - first);
+        if (inside < 2.0 * seep) { return seeped(0.0, inside); }
+    }
+    if (wide <= 0.0 || !has(HAS_SOFT_SUN)) { return tent_shadow(uv, layer, depth, low, high); }
     let share = 2.0 * half_texel / (texel);
     let widest = min(wide * share, 12.0 * 2.0 * half_texel);
     let turn = dither(at + 5.0);
@@ -170,8 +194,8 @@ fn lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, at:
     return disc_shadow(uv, layer, depth - b / (p.w * p.w) * radius / share * slope, radius, turn, low, high);
 }
 
-// What a lamp gives a point with the mirror ray `r`.
-fn lamp_beam(lamp: u32, p: Placed, r: vec3f, normal: vec3f) -> Beam {
+// What a lamp gives a point with the mirror ray `r`. Without `both`, what faces away gets nothing.
+fn lamp_beam(lamp: u32, p: Placed, r: vec3f, normal: vec3f, both: bool) -> Beam {
     let head = lamps[lamp * 4u];
     let color = lamps[lamp * 4u + 1u];
     let axis = lamps[lamp * 4u + 2u];
@@ -197,6 +221,7 @@ fn lamp_beam(lamp: u32, p: Placed, r: vec3f, normal: vec3f) -> Beam {
         glint = a + along * saturate((dot(r, a) * ra - dot(a, along)) / max(dot(along, along) - ra * ra, 1e-6));
     }
     let l = normalize(to);
+    if (!both && dot(normal, l) < 0.0) { return Beam(l, vec3f(0.0), 0.0, l, 0.0); }
     let away = length(glint);
     let size = min(axis.w / max(away, axis.w), 0.99);
     var light = color.rgb * fall * end * end;
@@ -222,6 +247,7 @@ fn lit_by_lamps(s: Surface, p: Placed, r: vec3f, n: vec3f) -> vec3f {
     let tile = min(vec2u(on * vec2f(TILES)), vec2u(TILES) - 1u);
     let slice = u32(clamp(log2(max(across.z, 0.01) / SLICE_FROM) * SLICES_A_DOUBLING + 1.0, 0.0, f32(SLICES - 1)));
     let first = frame.lists.x;
+    let both = OWN || any(s.thin > vec3f(0.0)) || any(s.soft > vec3f(0.0));
     let by_tile = first + MOST_SEEN + (tile.y * u32(TILES.x) + tile.x) * words;
     let by_slice = first + MOST_SEEN + (u32(TILES.x * TILES.y) + slice) * words;
     for (var w = 0u; w < words; w++) {
@@ -229,7 +255,7 @@ fn lit_by_lamps(s: Surface, p: Placed, r: vec3f, n: vec3f) -> vec3f {
         while (mask != 0u) {
             let bit = firstTrailingBit(mask);
             mask &= mask - 1u;
-            let b = lamp_beam(lists[first + w * 32u + bit], p, r, n);
+            let b = lamp_beam(lists[first + w * 32u + bit], p, r, n, both);
             if (any(b.color > vec3f(0.0)) && b.open > 0.0) { out += light(s, p, b); }
         }
     }
