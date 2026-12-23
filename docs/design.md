@@ -32,6 +32,18 @@ Everything goes through the streams of `artery.gpu`. Writes count for the whole 
 
 What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. A see-through surface can read the depth and colours of the solid scene behind it, and a surface can sink below its shape or say itself what light does to it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups, 8 storage buffers a stage, and the other limits that every WebGPU browser has.
 
+## Models and figures
+
+`artery.assets.Assets` turns paths into models, pictures and texts. Ask with `model(ask, path)` and keep the id; a path asked for twice is loaded once. Give `Assets.step` the frame's arrivals and a budget of work in every frame, and look at `model_state`: it is waiting, ready, or failed with a reason. Nothing stands in for what failed.
+
+`artery.figure.Figures.add` takes a model and gives a figure at once. Its instances may be made, moved and posed from then on, and are drawn once `load`, called in every frame with a budget, has put the figure on the GPU. In a frame:
+
+1. `move_to`, `pose` and `morph` for what changed. A pose is one `artery.world.Pose` for each node of the model, as animation makes it. Morph weights lie side by side, for each node with a mesh in the order of nodes, and in it for each morph of the mesh. What jumps rather than moves is told by `jump_to`, so that it leaves no streak.
+2. `settle`, once: it works out where every joint and part is, and keeps where they were in the last picture.
+3. `draws` for each camera, and what it adds goes to `Renderer.draw`.
+
+An error in a simpler level of a part is kept under `detail` pixels.
+
 ## Animation
 
 A `Rig` is built once from clips and a `RigSpec`, and shared. Each figure owns a `Motion`, the whole state of its animation, and is moved in two halves:

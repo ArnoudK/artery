@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, First Light, a scene that shows them working, and animation of figures. Assets, physics, sound and an editor are still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, a scene that shows them working, glTF models and the loading and drawing of them, and animation of figures. Physics, sound and an editor are still to come.
 
 ## Building
 
@@ -26,20 +26,34 @@ blood build first_light_web --release --emit cdylib --target wasm32-unknown-unkn
 
 Then serve `web/` with any static file server that sends `.wasm` as `application/wasm`, and open it in a browser with WebGPU. `?shot=3&width=1280&height=720` stops at the same picture as the desktop's `--shot`.
 
+The programs in `demos` are built the same way, and find their files with `--assets`:
+
+```sh
+blood build gallery.main --release -o build/gallery
+build/gallery --assets demos/gallery/assets
+blood build gallery_web --release --emit cdylib --target wasm32-unknown-unknown -o web/program.wasm
+```
+
+In the browser the files are in `assets`, beside the page.
+
 ## How it fits together
 
 | Folder | What it does |
 | --- | --- |
 | `world` | Entities and their data, places and what hangs from them, fixed steps, seeded chance |
-| `model` | 3D models as plain data |
+| `model` | 3D models as plain data, PNG, JPEG and WebP images, and coarser levels of a mesh |
+| `gltf` | Reads glTF 2.0 files into models, a little at a time |
+| `assets` | Loads models, pictures and texts over many frames, each once |
+| `figure` | Puts models on the GPU and draws many instances of them: skinned, morphing, tinted, and coarser far off |
 | `gpu` | The streams of numbers that all GPU work is written as, and a checker that reads them without a GPU |
-| `texture` | Mip chains |
+| `texture` | Mip chains, and packing into the `Bc` formats |
 | `render` | Meshes, materials, surfaces with shaders of one's own, cascaded sun shadows, physically based shading, sky and tone mapping |
 | `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
 | `app` | What a program is to its host: the input it gets, and what it can ask for |
 | `desktop` | Plays streams with wgpu, in a window or to a picture |
 | `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js` |
 | `first_light` | The scene, and its two thin programs |
+| `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
