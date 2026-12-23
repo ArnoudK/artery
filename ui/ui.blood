@@ -1,0 +1,932 @@
+/// Immediate interfaces: each frame plain functions read the game's state, draw widgets, and hand
+/// back what players did. Keyed state for motion, scroll, focus, editing and popups lives here,
+/// so screens keep nothing else.
+///
+/// Coordinates are in units: one unit is `density * theme.scale * access.scale` pixels. Every
+/// widget records a hit box for the next frame's pointer and touch, while keyboard and gamepad
+/// players each move a focus from box to box in space.
+namespace artery.ui
+
+pub const VISION_NONE: u8 = 0
+pub const VISION_PROTAN: u8 = 1
+pub const VISION_DEUTAN: u8 = 2
+pub const VISION_TRITAN: u8 = 3
+
+/// Things a widget did that a game may play a sound for.
+pub const SOUND_HOVER: u32 = 1
+pub const SOUND_CLICK: u32 = 2
+pub const SOUND_TOGGLE: u32 = 3
+pub const SOUND_OPEN: u32 = 4
+pub const SOUND_CLOSE: u32 = 5
+pub const SOUND_FOCUS: u32 = 6
+pub const SOUND_BACK: u32 = 7
+pub const SOUND_FORBIDDEN: u32 = 8
+
+/// Settings a player can turn for their eyes and hands.
+@derive(Copy) pub struct Access {
+    /// An extra factor on top of the density and the theme's scale.
+    pub scale: f32 = 1.0
+    /// Above 1 spreads colours away from mid grey; 1 leaves them as the theme says.
+    pub contrast: f32 = 1.0
+    pub reduced_motion: bool = false
+    pub vision: u8 = VISION_NONE
+}
+
+/// What a widget got this frame.
+@derive(Copy) pub struct Response {
+    pub id: u64
+    pub rect: artery.paint.Rect
+    pub hovered: bool
+    pub pressed: bool
+    pub held: bool
+    pub clicked: bool
+    pub right_clicked: bool
+    pub focused: bool
+    /// One bit for each player whose focus is here.
+    pub focus_mask: u8
+    /// One bit for each player who pressed accept here this frame.
+    pub accept_mask: u8
+    pub changed: bool
+    pub hover: f32
+    pub press: f32
+}
+
+struct Node {
+    hover: f32 = 0.0
+    press: f32 = 0.0
+    on: f32 = 0.0
+    t: f32 = 0.0
+    vel: f32 = 0.0
+    scroll: f32 = 0.0
+    caret: u64 = 0
+    anchor: u64 = 0
+    blink: f32 = 0.0
+    open: bool = true
+    was_hover: bool = false
+    was_focus: bool = false
+    grabs_arrows: bool = false
+    boxes: Vec<[f32; 4]> = []
+    cache_text: str = ""
+    cache_w: f32 = -1.0
+    cache_size: f32 = -1.0
+    cache_font: u32 = 0
+    cache_ink: u32 = 0
+    cache_flags: u32 = 0
+    cache_align: u8 = 0
+    cache_wrap: bool = false
+    cache_lines: u32 = 0
+    para: Option<artery.text.Paragraph> = .None
+}
+
+@derive(Copy) struct Hit { id: u64, rect: artery.paint.Rect, order: u64 }
+
+@derive(Copy) struct Frame { x: f32, y: f32, w: f32, h: f32, kind: u8, gap: f32, cursor: f32, cross: f32, cols: u32, row_h: f32, col: u32, row: u32, inner_x: f32, inner_y: f32, inner_w: f32, inner_h: f32 }
+
+pub struct Ui {
+    pub painter: artery.paint.Painter
+    pub fonts: artery.text.Fonts
+    pub theme: Theme
+    priv base: Theme
+    pub loc: Loc
+    pub access: Access
+    pub width: f32
+    pub height: f32
+    pub scale: f32
+    pub dt: f32
+    pub time: f32
+    pub pointer: math.Vec2
+    pub moved: math.Vec2
+    pub wheel: math.Vec2
+    pub hover: u64
+    pub down: u64
+    pub pressed: u64
+    pub released: u64
+    pub clicked: u64
+    pub right_clicked: u64
+    pub focus: [u64; 4]
+    pub focus_moved: u8
+    pub typed: str
+    pub pasted: str
+    pub has_paste: bool
+    pub key_left: bool
+    pub key_right: bool
+    pub key_up: bool
+    pub key_down: bool
+    pub key_home: bool
+    pub key_end: bool
+    pub key_backspace: bool
+    pub key_delete: bool
+    pub key_enter: bool
+    pub key_escape: bool
+    pub key_shift: bool
+    pub key_ctrl: bool
+    pub key_a: bool
+    pub key_c: bool
+    pub key_v: bool
+    pub key_x: bool
+    pub accept: [u64; 4]
+    pub cancel: [bool; 4]
+    pub axis_x: [f32; 4]
+    pub axis_y: [f32; 4]
+    pub pad_held: [bool; 4]
+    pub sounds: Vec<u32>
+    pub cursor: artery.app.Cursor
+    priv sent_cursor: Option<artery.app.Cursor>
+    priv nodes: Vec<Node>
+    priv index: Map<u64, u64>
+    priv hits: Vec<Hit>
+    priv fresh: Vec<Hit>
+    priv order: u64
+    priv frames: Vec<Frame>
+    priv editing: bool
+    priv clipboard: str
+    priv has_copy: bool
+    priv editing_id: u64
+    priv editing_rect: artery.paint.Rect
+    priv typing_on: bool
+    priv typing_rect: artery.paint.Rect
+    pub capturing: u64
+    pub captured: u32
+    pub open_popup: u64
+    priv popup_draw: bool
+    priv popup_owner: u64
+    priv popup_anchor: artery.paint.Rect
+    priv popup_selected: u32
+    priv popup_options: Vec<str>
+    pub motion: f32
+    pub modal: u64
+    priv modal_next: u64
+    priv modal_order: u64
+}
+
+pub fn Ui.new(mut gpu: artery.gpu.Stream) -> Ui {
+    let painter = artery.paint.Painter.new(mut gpu)
+    let theme = Theme.dark(artery.text.FontId { at: 0u32 }, artery.text.FontId { at: 0u32 }, artery.text.FontId { at: 0u32 })
+    let base = theme.clone()
+    Ui {
+        painter: painter, fonts: artery.text.Fonts.new(), theme: theme, base: base, loc: Loc.new(1), access: Access {},
+        width: 1.0, height: 1.0, scale: 1.0, dt: 0.0, time: 0.0, pointer: math.Vec2.ZERO, moved: math.Vec2.ZERO, wheel: math.Vec2.ZERO,
+        hover: 0, down: 0, pressed: 0, released: 0, clicked: 0, right_clicked: 0, focus: [0, 0, 0, 0], focus_moved: 0,
+        typed: "", pasted: "", has_paste: false, key_left: false, key_right: false, key_up: false, key_down: false,
+        key_home: false, key_end: false, key_backspace: false, key_delete: false, key_enter: false, key_escape: false,
+        key_shift: false, key_ctrl: false, key_a: false, key_c: false, key_v: false, key_x: false,
+        accept: [0, 0, 0, 0], cancel: [false, false, false, false], axis_x: [0.0, 0.0, 0.0, 0.0], axis_y: [0.0, 0.0, 0.0, 0.0],
+        pad_held: [false, false, false, false], sounds: [], cursor: .Arrow, sent_cursor: .None, nodes: [], index: Map.new<u64, u64>(),
+        hits: [], fresh: [], order: 0, frames: [], editing: false, clipboard: "", has_copy: false, editing_id: 0,
+        editing_rect: artery.paint.Rect.empty(), typing_on: false, typing_rect: artery.paint.Rect.empty(), capturing: 0, captured: 0,
+        open_popup: 0, popup_draw: false, popup_owner: 0, popup_anchor: artery.paint.Rect.empty(), popup_selected: 0,
+        popup_options: [], motion: 1.0, modal: 0, modal_next: 0, modal_order: 0
+    }
+}
+
+pub fn Ui.set_theme(mut ui: Ui, t: Theme) {
+    ui.base = t.clone()
+    ui.theme = t.clone()
+}
+
+/// Starts a frame: reads input, tests the pointer against the buttons the last frame recorded,
+/// and moves keyboard and pad players' focus.
+pub fn Ui.begin(mut ui: Ui, input: artery.app.Input) {
+    ui.motion = if ui.theme.motion <= 0.0 || ui.access.reduced_motion { 0.0 } else { ui.theme.motion }
+    let next_theme = if ui.access.contrast > 1.001 { Theme.boosted(ui.base, ui.access.contrast) } else { ui.base.clone() }
+    ui.theme = next_theme
+    ui.scale = (input.density.max(0.1) * ui.theme.scale * ui.access.scale).max(0.1)
+    ui.width = input.width.to_f32() / ui.scale
+    ui.height = input.height.to_f32() / ui.scale
+    ui.dt = input.seconds.max(0.0)
+    ui.time += ui.dt
+    ui.painter.vision(ui.access.vision)
+    ui.painter.begin(input.width, input.height, ui.scale, input.seconds)
+
+    ui.fresh.clear()
+    ui.order = 0
+    ui.sounds.clear()
+    ui.cursor = .Arrow
+    ui.clipboard.clear()
+    ui.has_copy = false
+    ui.captured = 0
+    ui.popup_draw = false
+    ui.accept = [0, 0, 0, 0]
+    ui.cancel = [false, false, false, false]
+    ui.focus_moved = 0
+    ui.released = 0
+    ui.pressed = 0
+    ui.right_clicked = 0
+    ui.typed.clear()
+    ui.pasted.clear()
+    ui.has_paste = false
+    ui.frames.clear()
+    ui.modal = ui.modal_next
+    ui.modal_next = 0
+    ui.editing = ui.editing_id != 0 && ui.focus[0] == ui.editing_id
+    if input.focused && input.text.len() > 0 { ui.typed.push(input.text) }
+    if input.pasted is .Some(s) { ui.has_paste = true; ui.pasted.push(s) }
+    let down = input.focused && input.button(.Left)
+    let was_down = ui.down != 0
+    ui.pointer = math.Vec2.new(input.pointer.x / ui.scale, input.pointer.y / ui.scale)
+    ui.moved = math.Vec2.new(input.moved.x / ui.scale, input.moved.y / ui.scale)
+    ui.wheel = input.wheel
+
+    let touching = false
+    for f in input.fingers {
+        if f.fresh {
+            touching = true
+            ui.pointer = math.Vec2.new(f.at.x / ui.scale, f.at.y / ui.scale)
+        }
+    }
+    let over = ui.over(ui.pointer)
+    ui.hover = if input.focused { over } else { 0 }
+    if down && !was_down {
+        ui.pressed = over
+        ui.down = over
+        if over != 0 { ui.focus[0] = over; ui.focus_moved |= 1 }
+    } else if !down && was_down {
+        let held = ui.down
+        ui.released = over
+        ui.clicked = if over != 0 && over == held { over } else { 0 }
+        ui.down = 0
+    } else if !was_down {
+        ui.clicked = 0
+    }
+    if touching {
+        let tap_id = ui.over(ui.pointer)
+        if tap_id != 0 {
+            ui.pressed = tap_id
+            ui.clicked = tap_id
+            ui.focus[0] = tap_id
+            ui.focus_moved |= 1
+        }
+    }
+    if input.button_down(.Right) { ui.right_clicked = ui.over(ui.pointer) }
+
+    let keys_ok = input.focused
+    ui.key_left = keys_ok && input.key_down(artery.app.KEY_LEFT)
+    ui.key_right = keys_ok && input.key_down(artery.app.KEY_RIGHT)
+    ui.key_up = keys_ok && input.key_down(artery.app.KEY_UP)
+    ui.key_down = keys_ok && input.key_down(artery.app.KEY_DOWN)
+    ui.key_home = keys_ok && input.key_down(artery.app.KEY_HOME)
+    ui.key_end = keys_ok && input.key_down(artery.app.KEY_END)
+    ui.key_backspace = keys_ok && input.key_down(artery.app.KEY_BACKSPACE)
+    ui.key_delete = keys_ok && input.key_down(artery.app.KEY_DELETE)
+    ui.key_enter = keys_ok && input.key_down(artery.app.KEY_ENTER)
+    ui.key_escape = keys_ok && input.key_down(artery.app.KEY_ESCAPE)
+    ui.key_shift = keys_ok && input.key(artery.app.KEY_LEFT_SHIFT)
+    ui.key_ctrl = keys_ok && input.key(artery.app.KEY_LEFT_CONTROL)
+    ui.key_a = keys_ok && input.key_down(artery.app.KEY_A)
+    ui.key_c = keys_ok && input.key_down(artery.app.KEY_C)
+    ui.key_v = keys_ok && input.key_down(artery.app.KEY_V)
+    ui.key_x = keys_ok && input.key_down(artery.app.KEY_X)
+
+    let nav: [u8; 4] = [0, 0, 0, 0]
+    let accept_pad: [bool; 4] = [false, false, false, false]
+    let cancel_pad: [bool; 4] = [false, false, false, false]
+    for i in 0..4u64 {
+        ui.axis_x[i] = 0.0
+        ui.axis_y[i] = 0.0
+        ui.pad_held[i] = false
+        ui.cancel[i] = false
+    }
+    for i in 0..std.num.min(input.pads.len(), 4) {
+        let pad = input.pads[i]
+        ui.axis_x[i] = pad.left.x
+        ui.axis_y[i] = pad.left.y
+        ui.pad_held[i] = pad.button(.South)
+        if pad.button_down(.Right) || pad.left.x > 0.55 { nav[i] = 2 }
+        else if pad.button_down(.Left) || pad.left.x < -0.55 { nav[i] = 1 }
+        else if pad.button_down(.Down) || pad.left.y < -0.55 { nav[i] = 4 }
+        else if pad.button_down(.Up) || pad.left.y > 0.55 { nav[i] = 3 }
+        accept_pad[i] = pad.button_down(.South)
+        cancel_pad[i] = pad.button_down(.East)
+    }
+    let grab = ui.focus_grabs(0)
+    if !ui.editing && !grab {
+        if ui.key_left { nav[0] = 1 } else if ui.key_right { nav[0] = 2 } else if ui.key_up { nav[0] = 3 } else if ui.key_down { nav[0] = 4 }
+    }
+    if grab && (nav[0] == 1 || nav[0] == 2) { nav[0] = 0 }
+    for p in 0..4u64 { if nav[p] != 0 { ui.move_focus(p, nav[p]) } }
+    if !ui.editing && keys_ok && input.key_down(artery.app.KEY_TAB) { ui.tab_focus(ui.key_shift) }
+    for p in 0..4u64 {
+        if accept_pad[p] || (p == 0 && !ui.editing && (ui.key_enter || (keys_ok && input.key_down(artery.app.KEY_SPACE)))) {
+            if ui.focus[p] != 0 { ui.accept[p] = ui.focus[p] }
+        }
+        if cancel_pad[p] || (p == 0 && ui.key_escape) { ui.cancel[p] = true }
+    }
+    if ui.capturing != 0 {
+        for u in 0..256u32 {
+            if u >= 224 && u <= 231 { continue }
+            if input.key_down(u) && ui.captured == 0 { ui.captured = u }
+        }
+        if ui.captured == 0 {
+            for i in 0..std.num.min(input.pads.len(), 4) {
+                let pad = input.pads[i]
+                for b in 0..17u32 {
+                    let pb: artery.app.PadButton = match b {
+                        0 => .South, 1 => .East, 2 => .West, 3 => .North, 4 => .L1, 5 => .R1, 6 => .L2, 7 => .R2, 8 => .Select,
+                        9 => .Start, 10 => .L3, 11 => .R3, 12 => .Up, 13 => .Down, 14 => .Left, 15 => .Right, _ => .Home
+                    }
+                    if pad.button_down(pb) && ui.captured == 0 { ui.captured = 1000u32 | (i.to_u32() << 8) | b }
+                }
+            }
+        }
+    }
+}
+
+fn Ui.focus_grabs(ui: Ui, player: u64) -> bool {
+    let id = ui.focus[player]
+    if id == 0 { return false }
+    let found = ui.index.lookup(id)
+    if found is .Some(at) { return ui.nodes[at].grabs_arrows }
+    false
+}
+
+/// Whether a hit is inside the dialog that is open, if there is one.
+fn Ui.in_modal(ui: Ui, h: Hit) -> bool { ui.modal == 0 || h.order >= ui.modal_order }
+
+fn Ui.over(ui: Ui, p: math.Vec2) -> u64 {
+    for i in 0..ui.hits.len() {
+        let h = ui.hits[ui.hits.len() - 1 - i]
+        if ui.in_modal(h) && h.rect.contains(p) { return h.id }
+    }
+    0
+}
+
+fn Ui.hit_at(ui: Ui, id: u64) -> Option<artery.paint.Rect> {
+    for i in 0..ui.hits.len() {
+        let h = ui.hits[ui.hits.len() - 1 - i]
+        if h.id == id && ui.in_modal(h) { return .Some(h.rect) }
+    }
+    .None
+}
+
+fn Ui.move_focus(mut ui: Ui, player: u64, dir: u8) {
+    let cur = ui.focus[player]
+    let from = ui.hit_at(cur)
+    if from is .None {
+        let first: u64 = 0
+        for h in ui.hits { if first == 0 && ui.in_modal(h) { first = h.id } }
+        if first != 0 {
+            ui.focus[player] = first
+            ui.sounds.push(SOUND_FOCUS)
+            ui.focus_moved |= 1 << player.to_u8()
+        }
+        return
+    }
+    let a = from ?? artery.paint.Rect.empty()
+    let (acx, acy) = (a.x + a.w * 0.5, a.y + a.h * 0.5)
+    let best: u64 = 0
+    let best_score: f32 = std.f32.INFINITY
+    for h in ui.hits {
+        if !ui.in_modal(h) || h.id == cur { continue }
+        let (bx, by) = (h.rect.x + h.rect.w * 0.5, h.rect.y + h.rect.h * 0.5)
+        let (dx, dy) = (bx - acx, by - acy)
+        let ok = match dir { 1 => dx < -0.5, 2 => dx > 0.5, 3 => dy < -0.5, _ => dy > 0.5 }
+        if !ok { continue }
+        let (main, side) = match dir {
+            1 => ((a.x - h.rect.x - h.rect.w).max(0.0), (by - acy).abs()),
+            2 => ((h.rect.x - a.x - a.w).max(0.0), (by - acy).abs()),
+            3 => ((a.y - h.rect.y - h.rect.h).max(0.0), (bx - acx).abs()),
+            _ => ((h.rect.y - a.y - a.h).max(0.0), (bx - acx).abs())
+        }
+        let score = main + side * (if side < 8.0 { 0.15 } else { 0.65 })
+        if score < best_score {
+            best_score = score
+            best = h.id
+        }
+    }
+    if best != 0 && best != cur {
+        ui.focus[player] = best
+        ui.sounds.push(SOUND_FOCUS)
+        ui.focus_moved |= 1 << player.to_u8()
+    }
+}
+
+fn Ui.tab_focus(mut ui: Ui, back: bool) {
+    let cur = ui.focus[0]
+    let n = ui.hits.len()
+    if n == 0 { return }
+    let found = false
+    let start: u64 = 0
+    for i in 0..n { if ui.hits[i].id == cur && ui.in_modal(ui.hits[i]) { found = true; start = i; break } }
+    let pick: u64 = 0
+    if back {
+        for k in 1..=n {
+            let at = if found { (start + n - k % n) % n } else { (n * 2 - k) % n }
+            if pick == 0 && ui.in_modal(ui.hits[at]) && ui.hits[at].id != cur { pick = ui.hits[at].id }
+        }
+    } else {
+        for k in 1..=n {
+            let at = if found { (start + k) % n } else { k - 1 }
+            if pick == 0 && ui.in_modal(ui.hits[at]) && ui.hits[at].id != cur { pick = ui.hits[at].id }
+        }
+    }
+    if pick != 0 {
+        ui.focus[0] = pick
+        ui.sounds.push(SOUND_FOCUS)
+        ui.focus_moved |= 1
+    }
+}
+
+fn Ui.node(mut ui: Ui, id: u64) -> u64 {
+    let found = ui.index.lookup(id)
+    if found is .Some(at) { return at }
+    let at = ui.nodes.len()
+    ui.nodes.push(Node {})
+    ui.index.insert(id, at)
+    at
+}
+
+/// Whether a key's stored flag is open.
+pub fn Ui.node_open(ui: Ui, id: u64) -> bool {
+    let found = ui.index.lookup(id)
+    if found is .Some(at) { return ui.nodes[at].open }
+    true
+}
+
+pub fn Ui.node_set_open(mut ui: Ui, id: u64, open: bool) {
+    let at = ui.node(id)
+    ui.nodes[at].open = open
+}
+
+/// The smoothed hover of a key, 0 to 1.
+pub fn Ui.hover_of(ui: Ui, id: u64) -> f32 {
+    let found = ui.index.lookup(id)
+    if found is .Some(at) { return ui.nodes[at].hover }
+    0.0
+}
+
+fn Ui.track(mut ui: Ui, id: u64, rect: artery.paint.Rect) -> Response {
+    let at = ui.node(id)
+    let mask = ui.focus_mask(id)
+    let hovered = ui.hover == id
+    let pressed = ui.pressed == id
+    let held = ui.down == id
+    let accepts = ui.accept_mask(id)
+    let clicked = ui.clicked == id || accepts != 0
+    let right = ui.right_clicked == id
+    let focused = mask != 0
+    let dt = ui.dt
+    let motion = ui.motion
+    let rate: f32 = if motion <= 0.0 { 1000.0 } else { 14.0 * motion }
+    let k = if dt > 0.0 { 1.0 - (-dt * rate).exp() } else { 1.0 }
+    let target: f32 = if hovered || focused { 1.0 } else { 0.0 }
+    let old_h = ui.nodes[at].hover
+    let old_p = ui.nodes[at].press
+    let was = ui.nodes[at].was_hover
+    ui.nodes[at].hover = old_h + (target - old_h) * k
+    let prate: f32 = if motion <= 0.0 { 1000.0 } else { 26.0 * motion }
+    let kp = if dt > 0.0 { 1.0 - (-dt * prate).exp() } else { 1.0 }
+    ui.nodes[at].press = old_p + ((if held || pressed { 1.0 } else { 0.0 }) - old_p) * kp
+    if hovered && !was { ui.sounds.push(SOUND_HOVER) }
+    ui.nodes[at].was_hover = hovered
+    let nh = ui.nodes[at].hover
+    let np = ui.nodes[at].press
+    ui.fresh.push(Hit { id: id, rect: rect, order: ui.order })
+    ui.order += 1
+    if hovered { ui.cursor = .Hand }
+    Response { id: id, rect: rect, hovered: hovered, pressed: pressed, held: held, clicked: clicked, right_clicked: right,
+        focused: focused, focus_mask: mask, accept_mask: accepts, changed: false, hover: nh, press: np }
+}
+
+fn Ui.blocker(mut ui: Ui, id: u64, rect: artery.paint.Rect) {
+    ui.fresh.push(Hit { id: id, rect: rect, order: ui.order })
+    ui.order += 1
+}
+
+fn Ui.set_grabs(mut ui: Ui, id: u64, grab: bool) {
+    let at = ui.node(id)
+    ui.nodes[at].grabs_arrows = grab
+}
+
+pub fn Ui.pad_step(ui: Ui, player: u64) -> i32 {
+    if player >= 4 { return 0 }
+    let x = ui.axis_x[player]
+    if x > 0.5 { 1 } else if x < -0.5 { -1 } else { 0 }
+}
+
+fn Ui.focus_mask(ui: Ui, id: u64) -> u8 {
+    let m: u8 = 0
+    for p in 0..4u64 { if ui.focus[p] == id { m |= 1 << p.to_u8() } }
+    m
+}
+
+fn Ui.accept_mask(ui: Ui, id: u64) -> u8 {
+    let m: u8 = 0
+    for p in 0..4u64 { if ui.accept[p] == id { m |= 1 << p.to_u8() } }
+    m
+}
+
+pub fn Ui.focused_by(ui: Ui, id: u64) -> bool { ui.focus_mask(id) != 0 }
+
+/// Whether any player pressed accept on `id` this frame.
+pub fn Ui.accepted(ui: Ui, id: u64) -> bool { ui.accept_mask(id) != 0 }
+
+/// Whether a player chose cancel this frame. Player 0 is the keyboard and the first pad.
+pub fn Ui.cancelled(ui: Ui, player: u64) -> bool {
+    if player >= 4 { return false }
+    ui.cancel[player]
+}
+
+/// Moves a widget's own 0..1 state toward a target with the theme's motion, and returns it.
+pub fn Ui.animate(mut ui: Ui, id: u64, to: f32, rate: f32) -> f32 {
+    let at = ui.node(id)
+    let target = to.max(0.0).min(1.0)
+    if ui.motion <= 0.0 || ui.dt <= 0.0 { ui.nodes[at].on = target } else {
+        let k = 1.0 - (-ui.dt * rate * ui.motion).exp()
+        ui.nodes[at].on += (target - ui.nodes[at].on) * k
+    }
+    ui.nodes[at].on
+}
+
+/// A spring at rest at `to`, returning its position and speed as the next state.
+pub fn Ui.spring(mut ui: Ui, id: u64, to: f32, stiffness: f32, damping: f32) -> (f32, f32) {
+    let at = ui.node(id)
+    if ui.motion <= 0.0 || ui.dt <= 0.0 { ui.nodes[at].t = to; ui.nodes[at].vel = 0.0 } else {
+        let steps: u32 = (ui.dt * 120.0).ceil().max(1.0).min(8.0).to_u32()
+        let h = ui.dt / steps.to_f32()
+        for _ in 0..steps {
+            let a = (to - ui.nodes[at].t) * stiffness - ui.nodes[at].vel * damping
+            ui.nodes[at].vel += a * h
+            ui.nodes[at].t += ui.nodes[at].vel * h
+        }
+    }
+    (ui.nodes[at].t, ui.nodes[at].vel)
+}
+
+pub fn Ui.sound(mut ui: Ui, sound: u32) { ui.sounds.push(sound) }
+
+/// Asks the host to put `text` on the clipboard at the end of the frame.
+pub fn Ui.copy_text(mut ui: Ui, text: str) {
+    ui.clipboard.clear()
+    ui.clipboard.push(text)
+    ui.has_copy = true
+}
+
+pub fn Ui.edit_field(mut ui: Ui, id: u64, rect: artery.paint.Rect) {
+    ui.editing_id = id
+    ui.editing_rect = rect
+}
+
+pub fn Ui.stop_edit(mut ui: Ui) {
+    ui.editing_id = 0
+    ui.editing_rect = artery.paint.Rect.empty()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout frames.
+
+/// Starts a vertical stack inside `r`.
+pub fn Ui.column(mut ui: Ui, r: artery.paint.Rect, gap: f32, pad: f32) {
+    let inner = r.inset(pad)
+    ui.frames.push(Frame {
+        x: inner.x, y: inner.y, w: inner.w, h: inner.h, kind: 0, gap: gap, cursor: inner.y, cross: inner.w,
+        cols: 1, row_h: 0.0, col: 0, row: 0, inner_x: inner.x, inner_y: inner.y, inner_w: inner.w, inner_h: inner.h
+    })
+}
+
+/// Starts a horizontal row inside `r`.
+pub fn Ui.row(mut ui: Ui, r: artery.paint.Rect, gap: f32, pad: f32) {
+    let inner = r.inset(pad)
+    ui.frames.push(Frame {
+        x: inner.x, y: inner.y, w: inner.w, h: inner.h, kind: 1, gap: gap, cursor: inner.x, cross: inner.h,
+        cols: 1, row_h: 0.0, col: 0, row: 0, inner_x: inner.x, inner_y: inner.y, inner_w: inner.w, inner_h: inner.h
+    })
+}
+
+/// Starts a grid of equal cells inside `r`.
+pub fn Ui.grid(mut ui: Ui, r: artery.paint.Rect, cols: u32, gap: f32, pad: f32, row_h: f32) {
+    let inner = r.inset(pad)
+    let n = std.num.max(cols, 1)
+    let cw = ((inner.w - gap * (n.to_f32() - 1.0)) / n.to_f32()).max(0.0)
+    ui.frames.push(Frame {
+        x: inner.x, y: inner.y, w: inner.w, h: inner.h, kind: 2, gap: gap, cursor: 0.0, cross: cw,
+        cols: n, row_h: if row_h > 0.0 { row_h } else { 24.0 }, col: 0, row: 0, inner_x: inner.x, inner_y: inner.y,
+        inner_w: inner.w, inner_h: inner.h
+    })
+}
+
+/// Ends the innermost layout frame.
+pub fn Ui.end(mut ui: Ui) { if ui.frames.len() > 0 { let _ = ui.frames.pop() ?? ui.frames[0] } }
+
+/// Ends the clip of a virtual list.
+pub fn Ui.end_virtual(mut ui: Ui) { ui.painter.unclip() }
+
+/// How much room is left in the innermost frame.
+pub fn Ui.remaining(ui: Ui) -> math.Vec2 {
+    if ui.frames.len() == 0 { return math.Vec2.new(ui.width, ui.height) }
+    let f = ui.frames[ui.frames.len() - 1]
+    match f.kind {
+        0 => math.Vec2.new(f.w, (f.y + f.h - f.cursor).max(0.0)),
+        1 => math.Vec2.new((f.x + f.w - f.cursor).max(0.0), f.h),
+        _ => math.Vec2.new(f.inner_w, f.inner_h)
+    }
+}
+
+/// Takes the next box from the innermost frame. A width or height of 0 fills what is left across
+/// a column or row; `grow` fills all that is left along the stack.
+pub fn Ui.next(mut ui: Ui, w: f32, h: f32, grow: bool) -> artery.paint.Rect {
+    if ui.frames.len() == 0 {
+        return artery.paint.Rect.new(0.0, 0.0, if w > 0.0 { w } else { ui.width }, if h > 0.0 { h } else { ui.height })
+    }
+    let at = ui.frames.len() - 1
+    let f = ui.frames[at]
+    match f.kind {
+        0 => {
+            let width = if w > 0.0 { w.min(f.w) } else { f.w }
+            let height = if grow { (f.y + f.h - f.cursor).max(0.0) } else { h }
+            let r = artery.paint.Rect.new(f.x, f.cursor, width, height)
+            ui.frames[at].cursor = f.cursor + height + f.gap
+            r
+        }
+        1 => {
+            let height = if h > 0.0 { h.min(f.h) } else { f.h }
+            let width = if grow { (f.x + f.w - f.cursor).max(0.0) } else { w }
+            let r = artery.paint.Rect.new(f.cursor, f.y, width, height)
+            ui.frames[at].cursor = f.cursor + width + f.gap
+            r
+        }
+        _ => {
+            let cw = f.cross
+            let gap = f.gap
+            let x = f.inner_x + f.col.to_f32() * (cw + gap)
+            let y = f.inner_y + f.row.to_f32() * (f.row_h + gap)
+            let r = artery.paint.Rect.new(x, y, cw, if h > 0.0 { h } else { f.row_h })
+            if f.col + 1 >= f.cols { ui.frames[at].col = 0; ui.frames[at].row += 1 } else { ui.frames[at].col += 1 }
+            r
+        }
+    }
+}
+
+/// Splits `r` into columns with the weights given, `gap` apart.
+pub fn Ui.columns(ui: Ui, r: artery.paint.Rect, gap: f32, weights: [f32]) -> Vec<artery.paint.Rect> {
+    let ds: Vec<Demand> = Vec.with_capacity(weights.len())
+    for wt in weights { ds.push(Demand { basis: 0.0, grow: wt.max(0.0), min: 0.0, max: std.f32.INFINITY }) }
+    artery.ui.row(r, gap, ds)
+}
+
+/// Splits `r` into rows with the weights given, `gap` apart.
+pub fn Ui.rows(ui: Ui, r: artery.paint.Rect, gap: f32, weights: [f32]) -> Vec<artery.paint.Rect> {
+    let ds: Vec<Demand> = Vec.with_capacity(weights.len())
+    for wt in weights { ds.push(Demand { basis: 0.0, grow: wt.max(0.0), min: 0.0, max: std.f32.INFINITY }) }
+    artery.ui.column(r, gap, ds)
+}
+
+/// Where a scroll ended up, and which rows of a virtual list show.
+@derive(Copy) pub struct Scroll { pub from: u64, pub to: u64, pub offset: f32, pub view: f32, pub content: f32 }
+
+/// A vertical scrolling area with a scrollbar, clipped to `r`; draw its content in a column.
+pub fn Ui.begin_scroll(mut ui: Ui, id: u64, r: artery.paint.Rect, content: f32) -> Scroll {
+    ui.scroll_state(id, r, content)
+    let at = ui.node(id)
+    let off = ui.nodes[at].scroll
+    ui.painter.clip(r, 0.0)
+    let start = artery.paint.Rect.new(r.x, r.y - off, r.w, content)
+    ui.column(start, 0.0, 0.0)
+    ui.scrollbar(r, off, content)
+    Scroll { from: 0, to: 0, offset: off, view: r.h, content: content }
+}
+
+pub fn Ui.end_scroll(mut ui: Ui) {
+    ui.end()
+    ui.painter.unclip()
+}
+
+/// A scrolling virtual list: only the rows from `from` to `to` need drawing, each at
+/// `r.y - scroll.offset + row * row_h`.
+pub fn Ui.virtual_list(mut ui: Ui, id: u64, r: artery.paint.Rect, count: u64, row_h: f32) -> Scroll {
+    let content = count.to_f32() * row_h
+    ui.scroll_state(id, r, content)
+    let at = ui.node(id)
+    let off = ui.nodes[at].scroll
+    ui.painter.clip(r, 0.0)
+    let first = if row_h > 0.0 { (off / row_h).floor().max(0.0).to_u64() } else { 0 }
+    let shown = if row_h > 0.0 { (r.h / row_h).ceil().to_u64() + 1 } else { 0 }
+    ui.scrollbar(r, off, content)
+    Scroll { from: std.num.min(first, count), to: std.num.min(first + shown, count), offset: off, view: r.h, content: content }
+}
+
+fn Ui.scroll_state(mut ui: Ui, id: u64, r: artery.paint.Rect, content: f32) {
+    let at = ui.node(id)
+    let most = (content - r.h).max(0.0)
+    let inside = r.contains(ui.pointer) || ui.down == id
+    if inside && ui.wheel.y != 0.0 { ui.nodes[at].scroll -= ui.wheel.y * 36.0 }
+    if inside && ui.right_clicked == id { ui.nodes[at].scroll -= ui.moved.y * 2.0 }
+    ui.nodes[at].scroll = ui.nodes[at].scroll.max(0.0).min(most)
+}
+
+pub fn Ui.scroll_to(mut ui: Ui, id: u64, to: f32) {
+    let at = ui.node(id)
+    ui.nodes[at].scroll = to
+}
+
+pub fn Ui.scroll_of(ui: Ui, id: u64) -> f32 {
+    let found = ui.index.lookup(id)
+    if found is .Some(at) { return ui.nodes[at].scroll }
+    0.0
+}
+
+fn Ui.scrollbar(mut ui: Ui, r: artery.paint.Rect, off: f32, content: f32) {
+    let most = (content - r.h).max(0.0)
+    if most <= 0.0 || r.h <= 24.0 { return }
+    let track = artery.paint.Rect.new(r.x + r.w - 4.0, r.y + 2.0, 3.0, r.h - 4.0)
+    ui.painter.round(track, 1.5, ui.theme.track)
+    let share = (r.h / content).max(0.08)
+    let knob_h = (track.h * share).max(16.0)
+    let knob_y = track.y + (track.h - knob_h) * (off / most).max(0.0).min(1.0)
+    ui.painter.round(artery.paint.Rect.new(track.x, knob_y, 3.0, knob_h), 1.5, ui.theme.knob)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chrome, text and focus.
+
+/// Draws a theme panel behind content: a shadow when raised, a blur when the theme asks, fill
+/// and a thin line.
+pub fn Ui.panel(mut ui: Ui, r: artery.paint.Rect, radius: f32, raised: bool) {
+    let t = ui.theme.clone()
+    if raised && t.shadow_alpha > 0.0 {
+        ui.painter.shadow(artery.paint.Rect.new(r.x, r.y + t.shadow_offset * 0.5, r.w, r.h), radius,
+            artery.paint.Ink.fade(t.shadow, t.shadow_alpha), math.Vec2.new(0.0, t.shadow_offset), t.shadow_size, 0.0)
+    }
+    if t.glass {
+        ui.painter.frost(r, radius, t.blur, t.panel, if raised { 0.92 } else { 0.82 })
+    } else {
+        ui.painter.round(r, radius, if raised { t.panel_high } else { t.panel })
+    }
+    if t.border > 0.0 { ui.painter.border(r, [radius, radius, radius, radius], artery.paint.CLEAR, t.line, t.border) }
+    if t.pattern_share > 0.0 {
+        ui.painter.clip(r, radius)
+        ui.painter.pattern(r, radius, t.pattern, t.pattern_size, t.pattern_share, 0.0, t.pattern_ink)
+        ui.painter.unclip()
+    }
+}
+
+fn Ui.focus_ring(mut ui: Ui, r: artery.paint.Rect, radius: f32, mask: u8) {
+    if mask == 0 { return }
+    let t = ui.theme.clone()
+    let grow = 3.0
+    let ring = artery.paint.Rect.new(r.x - grow, r.y - grow, r.w + grow * 2.0, r.h + grow * 2.0)
+    ui.painter.border(ring, [radius + grow, radius + grow, radius + grow, radius + grow], artery.paint.CLEAR, t.focus, 2.0)
+    if (mask & 0b1110) != 0 {
+        let r2 = artery.paint.Rect.new(ring.x - 2.5, ring.y - 2.5, ring.w + 5.0, ring.h + 5.0)
+        ui.painter.border(r2, [radius + 5.5, radius + 5.5, radius + 5.5, radius + 5.5], artery.paint.CLEAR, artery.paint.Ink.fade(t.warn, 0.8), 1.5)
+    }
+}
+
+fn style_bits(s: artery.text.Style) -> u32 {
+    s.font.at ^ s.size.to_bits() ^ s.ink ^ s.tracking.to_bits() ^ s.features ^ s.rise.to_bits() ^ s.line.to_bits()
+        ^ (if s.underlined { 1u32 << 24 } else { 0 }) ^ (if s.struck { 1u32 << 25 } else { 0 })
+}
+
+fn align_id(a: artery.text.Align) -> u8 {
+    match a { .Start => 0, .Center => 1, .End => 2, .Justify => 3, .Left => 4, .Right => 5 }
+}
+
+fn Ui.layout_text(mut ui: Ui, id: u64, width: f32, text: str, style: artery.text.Style, align: artery.text.Align, wrap: bool, lines: u32) -> u64 {
+    let at = ui.node(id)
+    let bits = style_bits(style)
+    let same = ui.nodes[at].para is .Some(_) && ui.nodes[at].cache_text == text && ui.nodes[at].cache_w == width
+        && ui.nodes[at].cache_size == style.size && ui.nodes[at].cache_font == style.font.at && ui.nodes[at].cache_ink == style.ink
+        && ui.nodes[at].cache_flags == bits && ui.nodes[at].cache_align == align_id(align) && ui.nodes[at].cache_wrap == wrap
+        && ui.nodes[at].cache_lines == lines
+    if !same {
+        let t = artery.text.Text.of(text, style)
+        let para = ui.fonts.lay_out(t, artery.text.Layout { width: width, align: align, wrap: wrap, lines: lines })
+        ui.nodes[at].para = .Some(para)
+        ui.nodes[at].cache_text.clear()
+        ui.nodes[at].cache_text.push(text)
+        ui.nodes[at].cache_w = width
+        ui.nodes[at].cache_size = style.size
+        ui.nodes[at].cache_font = style.font.at
+        ui.nodes[at].cache_ink = style.ink
+        ui.nodes[at].cache_flags = bits
+        ui.nodes[at].cache_align = align_id(align)
+        ui.nodes[at].cache_wrap = wrap
+        ui.nodes[at].cache_lines = lines
+    }
+    at
+}
+
+/// Draws text in `r` with its top, middle or bottom in the box (`valign` 0, 1 or 2). Returns the
+/// height it came out. Repeating the same words, style and width uses no new layout.
+pub fn Ui.label(mut ui: Ui, id: u64, r: artery.paint.Rect, text: str, style: artery.text.Style, align: artery.text.Align, valign: u8, wrap: bool, lines: u32) -> f32 {
+    if text.len() == 0 || style.size <= 0.0 { return 0.0 }
+    let at = ui.layout_text(id, r.w, text, style, align, wrap, lines)
+    let para = std.mem.take(mut ui.nodes[at].para)
+    let .Some(p) = para else { return 0.0 }
+    let h = p.height
+    let y = r.y + match valign { 1 => (r.h - h) * 0.5, 2 => r.h - h, _ => 0.0 }.max(0.0)
+    ui.painter.paragraph(ui.fonts, p, math.Vec2.new(r.x, y))
+    ui.nodes[at].para = .Some(p)
+    h
+}
+
+/// Draws prepared rich text, with several styles and icons, in `r`.
+pub fn Ui.rich(mut ui: Ui, r: artery.paint.Rect, text: artery.text.Text, how: artery.text.Layout, valign: u8) {
+    let p = ui.fonts.lay_out(text, how)
+    let y = r.y + match valign { 1 => (r.h - p.height) * 0.5, 2 => r.h - p.height, _ => 0.0 }.max(0.0)
+    ui.painter.paragraph(ui.fonts, p, math.Vec2.new(r.x, y))
+}
+
+/// The size a piece of text takes when wrapped to `width`.
+pub fn Ui.measure(mut ui: Ui, text: str, style: artery.text.Style, width: f32, wrap: bool) -> math.Vec2 {
+    let t = artery.text.Text.of(text, style)
+    let p = ui.fonts.lay_out(t, artery.text.Layout { width: width, wrap: wrap })
+    math.Vec2.new(p.width, p.height)
+}
+
+/// Cuts `text` down so it fits in `width` on one line, ending in three dots when it had to.
+pub fn Ui.fit(mut ui: Ui, text: str, style: artery.text.Style, width: f32) -> str {
+    let t = artery.text.Text.of(text, style)
+    let p = ui.fonts.lay_out(t, artery.text.Layout { width: width, wrap: false, lines: 1 })
+    if !p.cut { return text.clone() }
+    let cut: u64 = 0
+    let n = text.len()
+    for i in 1..=n {
+        if !text.is_char_boundary(i) { continue }
+        let piece = text[0..i]
+        let tp = artery.text.Text.of(piece, style)
+        let pp = ui.fonts.lay_out(tp, artery.text.Layout { width: width - style.size * 1.5, wrap: false })
+        if pp.width <= width - style.size * 1.5 { cut = i } else { break }
+    }
+    let out: str = ""
+    out.push(text[0..cut])
+    out.push("…")
+    out
+}
+
+/// Ends the frame: draws a popped-up list over everything else, sends clipboard, typing and
+/// cursor requests, puts the painter's picture on screen, and turns this frame's hit boxes into
+/// the ones the next frame tests.
+pub fn Ui.finish(mut ui: Ui, mut out: artery.app.Output, scene: Option<artery.gpu.Texture>) {
+    if ui.popup_draw { ui.draw_popup() }
+    ui.send_requests(mut out)
+    ui.painter.finish(mut out.gpu, scene)
+    std.mem.swap(mut ui.hits, mut ui.fresh)
+}
+
+fn Ui.send_requests(mut ui: Ui, mut out: artery.app.Output) {
+    if ui.has_copy { out.ask.copy_text(ui.clipboard) }
+    let want_typing = ui.editing_id != 0 && ui.focus[0] == ui.editing_id && ui.editing_rect.w > 0.0
+    if want_typing {
+        let r = ui.editing_rect
+        if !ui.typing_on || r.x != ui.typing_rect.x || r.y != ui.typing_rect.y || r.w != ui.typing_rect.w || r.h != ui.typing_rect.h {
+            out.ask.typing(true, r.x * ui.scale, r.y * ui.scale, r.w * ui.scale, r.h * ui.scale)
+            ui.typing_on = true
+            ui.typing_rect = r
+        }
+    } else if ui.typing_on {
+        out.ask.typing(false, 0.0, 0.0, 0.0, 0.0)
+        ui.typing_on = false
+    }
+    let send = match ui.sent_cursor { .Some(c) => c != ui.cursor, .None => true }
+    if send {
+        out.ask.cursor(ui.cursor)
+        ui.sent_cursor = .Some(ui.cursor)
+    }
+}
+
+fn kid(id: u64, k: u64) -> u64 { popup_mix(id, k * 2654435761 + 97) }
+
+fn popup_option_id(owner: u64, i: u64) -> u64 { popup_mix(owner, i + 1) }
+fn popup_back_id(owner: u64) -> u64 { popup_mix(owner, 0xFFFFFF) }
+
+@overflow(wrap)
+fn popup_mix(a: u64, b: u64) -> u64 {
+    let x = a ^ (b * 0x9E3779B97F4A7C15)
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    (x ^ (x >> 27)) * 0x94D049BB133111EB
+}
+
+fn Ui.draw_popup(mut ui: Ui) {
+    let n = ui.popup_options.len()
+    if n == 0 { return }
+    let owner = ui.popup_owner
+    let anchor = ui.popup_anchor
+    let row = ui.theme.row.max(28.0)
+    let w = anchor.w.max(160.0)
+    let h = row * n.to_f32() + 8.0
+    let x = anchor.x.min(ui.width - w - 4.0).max(4.0)
+    let y0 = anchor.y + anchor.h + 4.0
+    let y = if y0 + h > ui.height - 4.0 { (anchor.y - h - 4.0).max(4.0) } else { y0 }
+    let list = artery.paint.Rect.new(x, y, w, h)
+    ui.blocker(popup_back_id(owner), artery.paint.Rect.new(0.0, 0.0, ui.width, ui.height))
+    let t = ui.theme.clone()
+    if t.shadow_alpha > 0.0 {
+        ui.painter.shadow(list, t.radius, artery.paint.Ink.fade(t.shadow, t.shadow_alpha), math.Vec2.new(0.0, 4.0), 12.0, 0.0)
+    }
+    ui.painter.round(list, t.radius, t.panel_high)
+    ui.painter.border(list, [t.radius, t.radius, t.radius, t.radius], artery.paint.CLEAR, t.line, t.border)
+    let style = Theme.body(t, t.text)
+    for i in 0..n {
+        let r = artery.paint.Rect.new(list.x + 4.0, list.y + 4.0 + row * i.to_f32(), list.w - 8.0, row)
+        let id = popup_option_id(owner, i)
+        ui.fresh.push(Hit { id: id, rect: r, order: ui.order })
+        ui.order += 1
+        let hot = ui.hover == id
+        if hot { ui.painter.round(r, t.radius_small, t.selected) }
+        if i.to_u32() == ui.popup_selected {
+            ui.painter.round(artery.paint.Rect.new(r.x + 2.0, r.y + r.h * 0.5 - 4.0, 4.0, 8.0), 2.0, t.accent)
+        }
+        let _ = ui.label(id, artery.paint.Rect.new(r.x + 12.0, r.y, r.w - 16.0, r.h), ui.popup_options[i], style, .Start, 1, false, 1)
+        if hot { ui.cursor = .Hand }
+    }
+}
