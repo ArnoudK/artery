@@ -1,0 +1,243 @@
+/// Files on their way to being models, pictures and texts.
+///
+/// Ask for a thing by its path at any time, call `step` once a frame, and look whether it is
+/// there. Asking twice gives the same thing. What a file is short of or gets wrong comes back as
+/// a reason. Reading a file is spread over frames, `work` texels or vertices or so in each.
+namespace artery.assets
+
+@derive(Copy, Eq) pub struct ModelId { at: u64 }
+@derive(Copy, Eq) pub struct PictureId { at: u64 }
+@derive(Copy, Eq) pub struct TextId { at: u64 }
+
+@derive(Eq) pub enum State { Waiting, Ready, Failed { why: str } }
+
+/// Where a file has got to. `W` is how it is worked on.
+enum Load<W: std.Storable> {
+    Asked { request: u32 }
+    /// Working, short of these other files: request, which one it is to the model, and its path.
+    Work { it: W, short_of: Vec<(u32, u64, str)> }
+    /// Where among the finished things of its table.
+    Ready { slot: u64 }
+    Failed { why: str }
+    /// Given away or let go. The next to ask gets it anew.
+    Gone
+}
+
+struct Entry<W: std.Storable> { path: str, load: Load<W> }
+struct Table<W: std.Storable, T: std.Storable> { entries: Vec<Entry<W>>, ready: Vec<T> }
+
+pub struct Assets {
+    priv models: Table<artery.gltf.Import, artery.model.Model>
+    priv pictures: Table<artery.model.Decoding, artery.model.Picture>
+    priv texts: Table<bool, str>
+}
+
+pub fn Assets.new() -> Assets { Assets { models: Table { entries: [], ready: [] }, pictures: Table { entries: [], ready: [] }, texts: Table { entries: [], ready: [] } } }
+
+/// The place of `path` in a table, asked for unless it is there or on its way.
+fn want<W: std.Storable>(mut table: Vec<Entry<W>>, mut ask: artery.app.Requests, path: str) -> u64 {
+    let at = table.len()
+    for i in 0..table.len() { if table[i].path == path { at = i } }
+    if at == table.len() {
+        table.push(Entry { path: path.clone(), load: .Asked { request: ask.read(path) } })
+    } else if table[at].load is .Gone { table[at].load = .Asked { request: ask.read(path) } }
+    at
+}
+
+/// A model from a `.glb` or `.gltf` file, with any other files that one names.
+pub fn Assets.model(mut a: Assets, mut ask: artery.app.Requests, path: str) -> ModelId { ModelId { at: want(mut a.models.entries, mut ask, path) } }
+/// A picture from a PNG, JPEG or WebP file.
+pub fn Assets.picture(mut a: Assets, mut ask: artery.app.Requests, path: str) -> PictureId { PictureId { at: want(mut a.pictures.entries, mut ask, path) } }
+/// A text in UTF-8.
+pub fn Assets.text(mut a: Assets, mut ask: artery.app.Requests, path: str) -> TextId { TextId { at: want(mut a.texts.entries, mut ask, path) } }
+
+fn state_of<W: std.Storable>(e: Entry<W>) -> State {
+    match e.load {
+        .Asked { .. } | .Work { .. } | .Gone => .Waiting
+        .Ready { .. } => .Ready
+        .Failed { why } => .Failed { why: why.clone() }
+    }
+}
+
+pub fn Assets.model_state(a: Assets, id: ModelId) -> State { state_of(a.models.entries[id.at]) }
+pub fn Assets.picture_state(a: Assets, id: PictureId) -> State { state_of(a.pictures.entries[id.at]) }
+pub fn Assets.text_state(a: Assets, id: TextId) -> State { state_of(a.texts.entries[id.at]) }
+
+fn on_their_way<W: std.Storable>(table: [Entry<W>]) -> u64 {
+    let count: u64 = 0
+    for e in table { if e.load is .Asked { .. } || e.load is .Work { .. } { count += 1 } }
+    count
+}
+
+/// How many things are still on their way.
+pub fn Assets.waiting(a: Assets) -> u64 { on_their_way(a.models.entries) + on_their_way(a.pictures.entries) + on_their_way(a.texts.entries) }
+
+/// Everything that failed, as its path and the reason.
+pub fn Assets.failures(a: Assets) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in a.models.entries { if e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    for e in a.pictures.entries { if e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    for e in a.texts.entries { if e.load is .Failed { why } { out.push((e.path.clone(), why.clone())) } }
+    out
+}
+
+/// The things themselves. Look only once they are `Ready`.
+pub fn Assets.look_model(a: Assets, id: ModelId) -> view artery.model.Model from { a } { a.models.ready[slot_of(a.models.entries[id.at])] }
+pub fn Assets.look_picture(a: Assets, id: PictureId) -> view artery.model.Picture from { a } { a.pictures.ready[slot_of(a.pictures.entries[id.at])] }
+pub fn Assets.look_text(a: Assets, id: TextId) -> view str from { a } { a.texts.ready[slot_of(a.texts.entries[id.at])] }
+
+fn slot_of<W: std.Storable>(e: Entry<W>) -> u64 {
+    let slot: u64 = match e.load { .Ready { slot } => slot, _ => NO_SLOT }
+    assert slot != NO_SLOT
+    slot
+}
+
+const NO_SLOT: u64 = 0xFFFFFFFF
+
+/// Hands a finished thing over and forgets it, for whoever keeps it in a form of their own.
+pub fn Assets.take_model(mut a: Assets, id: ModelId) -> Option<artery.model.Model> { a.models.take(id.at) }
+pub fn Assets.take_picture(mut a: Assets, id: PictureId) -> Option<artery.model.Picture> { a.pictures.take(id.at) }
+
+fn Table.take<W: std.Storable, T: std.Storable>(mut t: Table<W, T>, at: u64) -> Option<T> {
+    let was = std.mem.replace(mut t.entries[at].load, .Gone)
+    let .Ready { slot } = was else { return .None }
+    // The last one moves into its slot.
+    for e in mut t.entries { if e.load is .Ready { slot: other } { if other + 1 == t.ready.len() { e.load = .Ready { slot: slot } } } }
+    try { .Some(t.ready.swap_remove(slot)?) } catch { std.NotFound => .None }
+}
+
+/// Lets things go, wherever they had got to. Files still on their way are ignored.
+pub fn Assets.forget_model(mut a: Assets, id: ModelId) { let _ = a.models.take(id.at) }
+pub fn Assets.forget_picture(mut a: Assets, id: PictureId) { let _ = a.pictures.take(id.at) }
+pub fn Assets.forget_text(mut a: Assets, id: TextId) { let _ = a.texts.take(id.at) }
+
+/// Takes what arrived, and works on things in the order they were asked for: about `work` texels,
+/// vertices and the like. Gives how many were done.
+pub fn Assets.step(mut a: Assets, files: [artery.app.Arrival], mut ask: artery.app.Requests, work: u64) -> u64 {
+    for f in files {
+        for e in mut a.models.entries { take_model_file(mut e, f, mut ask) }
+        for e in mut a.pictures.entries { if is_for(e, f) { e.load = open_picture(f.bytes) } }
+        for e in mut a.texts.entries { if is_for(e, f) { take_text(mut e, mut a.texts.ready, f.bytes) } }
+    }
+    let done: u64 = 0
+    for e in mut a.models.entries { done += work_model(mut e, mut a.models.ready, work.saturating_sub(done)) }
+    for e in mut a.pictures.entries { done += work_picture(mut e, mut a.pictures.ready, work.saturating_sub(done)) }
+    done
+}
+
+const MISSING: str = "there is no such file"
+
+/// Whether this is the file `e` asked for itself.
+fn is_for<W: std.Storable>(e: Entry<W>, f: artery.app.Arrival) -> bool { if e.load is .Asked { request } { request == f.request } else { false } }
+
+/// The folder a path lies in, with the slash after it.
+fn folder(path: str) -> str {
+    let bytes: [u8] = path
+    let cut: u64 = 0
+    for i in 0..bytes.len { if bytes[i] == '/' { cut = i + 1 } }
+    path[0..cut].clone()
+}
+
+/// Where a file named beside the file at `path` lies, or none when that is outside the assets.
+fn beside(path: str, name: str) -> Option<str> {
+    let steps: Vec<str> = []
+    for step in "${folder(path)}$name".split("/") {
+        if step == ".." {
+            if steps.len() == 0 { return .None }
+            steps.truncate(steps.len() - 1)
+        } else if step != "." && step != "" { steps.push(step.clone()) }
+    }
+    let out = ""
+    for step in steps { out = if out == "" { step.clone() } else { "$out/$step" } }
+    .Some(out)
+}
+
+fn take_model_file(mut e: Entry<artery.gltf.Import>, f: artery.app.Arrival, mut ask: artery.app.Requests) {
+    if is_for(e, f) {
+        e.load = open_model(f.bytes, e.path, mut ask)
+        return
+    }
+    // Out, changed, and in again.
+    e.load = match std.mem.replace(mut e.load, .Gone) {
+        .Work { it, short_of } => given(move it, move short_of, f), other => move other
+    }
+}
+
+/// Goes on with a model once one of the files it is short of has come.
+fn given(move it: artery.gltf.Import, move short_of: Vec<(u32, u64, str)>, f: artery.app.Arrival) -> Load<artery.gltf.Import> {
+    for i in 0..short_of.len() {
+        if short_of[i].0 != f.request { continue }
+        let (at, name) = (short_of[i].1, short_of[i].2.clone())
+        let .Some(bytes) = f.bytes else { return .Failed { why: "$name: $MISSING" } }
+        try { it.give(at, bytes.clone())? } catch { artery.gltf.Fault { what } => { return .Failed { why: "$name: $what" } } }
+        let left: Vec<(u32, u64, str)> = []
+        for k in 0..short_of.len() { if k != i { left.push(short_of[k].clone()) } }
+        return .Work { it: move it, short_of: move left }
+    }
+    .Work { it: move it, short_of: move short_of }
+}
+
+fn open_model(bytes: Option<Vec<u8>>, path: str, mut ask: artery.app.Requests) -> Load<artery.gltf.Import> {
+    let .Some(b) = bytes else { return .Failed { why: MISSING } }
+    try {
+        let it = artery.gltf.Import.open(b.clone())?
+        let short_of: Vec<(u32, u64, str)> = []
+        for w in it.wanted() {
+            let .Some(whole) = beside(path, w.1) else { return .Failed { why: "it needs ${w.1}, which is outside the assets" } }
+            short_of.push((ask.read(whole), w.0, w.1.clone()))
+        }
+        .Work { it: move it, short_of: move short_of }
+    } catch { artery.gltf.Fault { what } => .Failed { why: what } }
+}
+
+fn open_picture(bytes: Option<Vec<u8>>) -> Load<artery.model.Decoding> {
+    let .Some(b) = bytes else { return .Failed { why: MISSING } }
+    try { .Work { it: artery.model.Decoding.open(b.clone())?, short_of: [] } } catch { artery.model.Unreadable { what } => .Failed { why: what } }
+}
+
+fn take_text(mut e: Entry<bool>, mut ready: Vec<str>, bytes: Option<Vec<u8>>) {
+    e.load = if bytes is .Some(b) {
+        try {
+            ready.push(str.from_utf8(b)?)
+            .Ready { slot: ready.len() - 1 }
+        } catch { _ => .Failed { why: "it is not UTF-8" } }
+    } else { .Failed { why: MISSING } }
+}
+
+fn work_model(mut e: Entry<artery.gltf.Import>, mut ready: Vec<artery.model.Model>, work: u64) -> u64 {
+    if work == 0 || !(e.load is .Work { .. }) { return 0 }
+    let done: u64 = 0
+    e.load = match std.mem.replace(mut e.load, .Gone) {
+        .Work { it, short_of } => {
+            if short_of.len() > 0 { .Work { it: move it, short_of: move short_of } } else {
+                try {
+                    done = it.step(work)?
+                    if it.is_done() {
+                        ready.push((move it).finish())
+                        .Ready { slot: ready.len() - 1 }
+                    } else { .Work { it: move it, short_of: [] } }
+                } catch { artery.gltf.Fault { what } => .Failed { why: what } }
+            }
+        }
+        other => move other
+    }
+    done
+}
+
+fn work_picture(mut e: Entry<artery.model.Decoding>, mut ready: Vec<artery.model.Picture>, work: u64) -> u64 {
+    if work == 0 || !(e.load is .Work { .. }) { return 0 }
+    let done: u64 = 0
+    e.load = match std.mem.replace(mut e.load, .Gone) {
+        .Work { it, .. } => {
+            try {
+                done = it.step(work)?
+                if it.is_done() {
+                    ready.push((move it).finish(e.path))
+                    .Ready { slot: ready.len() - 1 }
+                } else { .Work { it: move it, short_of: [] } }
+            } catch { artery.model.Unreadable { what } => .Failed { why: what } }
+        }
+        other => move other
+    }
+    done
+}

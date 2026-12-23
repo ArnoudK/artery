@@ -1,0 +1,113 @@
+namespace artery.assets
+
+fn next(mut dice: u64) -> u64 {
+    dice = dice ^ (dice << 13)
+    dice = dice ^ (dice >> 7)
+    dice = dice ^ (dice << 17)
+    dice
+}
+
+const TRIANGLE: str = r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+"bufferViews":[{"buffer":0,"byteLength":36}],"buffers":[{"byteLength":36,"uri":"../bins/one.bin"}]}"#
+
+/// Three corners as floats.
+fn corners() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] { for i in 0..4u32 { out.push(((f.to_bits() >> (i * 8)) & 255).to_u8()) } }
+    out
+}
+
+fn text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for v in b { out.push(v) }
+    out
+}
+
+/// What the program asked to read since the last call, as request and path.
+fn asked(mut r: artery.app.Requests) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    let at: u64 = 0
+    while at < r.words.len() {
+        assert r.words[at] == artery.app.ASK_READ
+        let length = r.words[at + 3].to_u64()
+        let bytes: Vec<u8> = []
+        for i in 0..length { bytes.push(((r.words[at + 4 + i / 4] >> (i % 4 * 8).to_u32()) & 255).to_u8()) }
+        out.push((r.words[at + 2], str.from_utf8(bytes) catch { _ => "" }))
+        at += 2 + r.words[at + 1].to_u64()
+    }
+    r.words.clear()
+    out
+}
+
+fn picture_file() -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for i in 0..64u64 * 64 * 4 { pixels.push((i % 251).to_u8()) }
+    image.png_encode(image.Image { w: 64, h: 64, pixels: pixels }) ?? []
+}
+
+/// The folder these tests read from.
+fn file(path: str) -> Option<Vec<u8>> {
+    match path {
+        "models/one.gltf" => .Some(text_bytes(TRIANGLE)), "bins/one.bin" => .Some(corners()), "one.png" => .Some(picture_file())
+        "broken.png" => .Some([137, 80, 78, 71]), "models/broken.gltf" => .Some(text_bytes("{")), "word.txt" => .Some(text_bytes("so"))
+        "deep.gltf" => .Some(text_bytes(TRIANGLE)), "bad.txt" => .Some([255]), _ => .None
+    }
+}
+
+test "files in any order and any steps end the same" (seed: u64) {
+    let dice = seed | 1
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    let one = a.model(mut ask, "models/one.gltf")
+    let (broken, none, outside) = (a.model(mut ask, "models/broken.gltf"), a.model(mut ask, "none.glb"), a.model(mut ask, "deep.gltf"))
+    let (seen, unseen) = (a.picture(mut ask, "one.png"), a.picture(mut ask, "broken.png"))
+    let (word, bad) = (a.text(mut ask, "word.txt"), a.text(mut ask, "bad.txt"))
+    assert a.model(mut ask, "models/one.gltf") == one && a.picture(mut ask, "one.png") == seen
+    let coming: Vec<(u32, str)> = []
+    let rounds: u64 = 0
+    while a.waiting() > 0 {
+        rounds += 1
+        assert rounds < 5000
+        for r in asked(mut ask) { coming.push(r.clone()) }
+        let files: Vec<artery.app.Arrival> = []
+        if coming.len() > 0 && next(mut dice) % 3 > 0 {
+            let i = next(mut dice) % coming.len()
+            let (request, path) = coming[i].clone()
+            coming.remove(i)?
+            files.push(artery.app.Arrival { request: request, bytes: file(path) })
+        }
+        let work = next(mut dice) % 500 + 1
+        a.step(files, mut ask, work)
+    }
+    // Both files of the one model, and nothing twice.
+    assert a.model_state(one) is .Ready && a.look_model(one).meshes[0].parts[0].positions.len() == 3
+    assert a.picture_state(seen) is .Ready && a.look_picture(seen).width == 64 && a.look_picture(seen).texels[5] == 5
+    assert a.text_state(word) is .Ready && a.look_text(word) == "so"
+    for s in [a.model_state(broken), a.model_state(none), a.model_state(outside), a.picture_state(unseen), a.text_state(bad)] { assert s is .Failed { .. } }
+    assert a.model_state(none) == .Failed { why: "there is no such file" }
+    assert a.failures().len() == 5
+}
+
+test "a thing given away or let go is asked for anew" {
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    let word = a.text(mut ask, "word.txt")
+    let first = asked(mut ask)[0].0
+    a.forget_text(word)
+    // It comes too late.
+    a.step([artery.app.Arrival { request: first, bytes: file("word.txt") }], mut ask, 100)
+    assert a.waiting() == 0
+    assert a.text(mut ask, "word.txt") == word
+    a.step([artery.app.Arrival { request: asked(mut ask)[0].0, bytes: file("word.txt") }], mut ask, 100)
+    assert a.look_text(word) == "so"
+
+    let one = a.picture(mut ask, "one.png")
+    a.step([artery.app.Arrival { request: asked(mut ask)[0].0, bytes: file("one.png") }], mut ask, 1 << 30)
+    assert a.take_picture(one) is .Some(_) && a.take_picture(one) is .None
+    assert a.waiting() == 0 && a.picture_state(one) is .Waiting
+}
+
+test "paths beside a file" {
+    assert beside("a/b/c.gltf", "../d.bin") == .Some("a/d.bin") && beside("c.gltf", "./d/e.bin") == .Some("d/e.bin")
+    assert beside("a/c.gltf", "../../d.bin") is .None && beside("a/c.gltf", "x") == .Some("a/x")
+}
