@@ -68,3 +68,13 @@ Poses are one `artery.world.Pose` for each node of the model, relative to its pa
 ## Programs
 
 A program that shows a package working lives in `demos/<name>`: the program itself, with `desktop` and `web` packages of a few lines beside it, as in `first_light`. Its files go in `demos/<name>/assets`.
+
+## Terrain
+
+`artery.terrain` holds ground as tiles of a world square, each with a `Key` of level and place. `Ground.tend` takes any number of eyes and lists what is missing, coarse first, letting go of far tiles; a child only lives beside its three siblings. `Ground.give` takes a finished tile from a `Maker` (a generated `Country`) or from `Files`, which reads the compact tile files and the raw and PNG `HeightMap` imports. Changed tiles keep a new `version`; edits made by brushes, paths and pits stay in the ground while a tile is away.
+
+Level 0 is the truth: `Ground.height`, `spot`, `masks` and `ray` answer from it, and `Ground.grid` gives heights and holes as plain columns for physics. Drawing uses `Terrain`: call `Terrain.new` while loading, `Terrain.update` each frame after `Ground.tend` and feeding the maker or files, then `Terrain.draws` for leaf tiles. Snow, wetness and sea level are fields on `Terrain`. The vertex shader morphs each tile's grid towards its parent's spacing as it goes away, and holes open where a sample's lowest bit says so.
+
+## Scatter
+
+`artery.scatter.Rule` says which kind of plant or stone grows, on which layers and bands of slope, height, flow and curvature, how densely, how far apart, in what clusters and by what density map. `gather` over a rectangle gives the same `Plant`s wherever it is asked, in world-anchored cells, so chunks agree. `Grass` grows chunks of blades near the eye, simplified and faded with distance, bent by wind and by `Sphere`s such as players; `Plants` draws bushes, trees and rocks from procedural meshes with near and middle levels and baked billboard impostors far off.

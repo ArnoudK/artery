@@ -40,6 +40,8 @@ In the browser the files are in `assets`, beside the page.
 
 | Folder | What it does |
 | --- | --- |
+| `terrain` | Ground as tiles of heights and layers: files, a country generator, brushes, paths, queries and drawing |
+| `scatter` | Rules for planting, grass blades, instanced trees, bushes and rocks with levels of detail and impostors |
 | `world` | Entities and their data, places and what hangs from them, fixed steps, seeded chance |
 | `physics` | Rigid bodies, joints, terrain, queries, checkpoints, capsule movement and ray wheels |
 | `model` | 3D models as plain data, PNG, JPEG and WebP images, and coarser levels of a mesh |
