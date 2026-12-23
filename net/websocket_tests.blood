@@ -1,0 +1,218 @@
+namespace artery.net
+
+test "the WebSocket handshake accepts a genuine upgrade and refuses odd ones" {
+    let req = "GET /game HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\nhello"
+    let raw: Vec<u8> = []
+    for i in 0..req.len { raw.push(req.byte(i)) }
+    let got = ws_handshake(raw.view_of())
+    assert got is .Ok { handshake: h } && h.accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" && h.used == raw.len() - 5u64
+    // Short prefixes need more bytes, not a failure.
+    for k in 0..raw.len() - 5u64 {
+        let cut = raw.view_of()[0..k]
+        if k < 4u64 { assert ws_handshake(cut) is .NeedMore }
+        else {
+            match ws_handshake(cut) {
+                .NeedMore => {},
+                .Ok { .. } => {},
+                .Bad => {},
+            }
+        }
+    }
+    let bad_method = "POST /game HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert ws_handshake(bytes_of(bad_method)) is .Bad
+    let bad_version = "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+    assert ws_handshake(bytes_of(bad_version)) is .Bad
+    let bad_key = "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert ws_handshake(bytes_of(bad_key)) is .Bad
+    let no_host = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert ws_handshake(bytes_of(no_host)) is .Bad
+    let two_keys = "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert ws_handshake(bytes_of(two_keys)) is .Bad
+    let resp = ws_response("abc")
+    assert resp.len() > 20 && resp[0] == 72u8 && resp[8] == 32u8
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len { out.push(s.byte(i)) }
+    out
+}
+
+test "WebSocket frames round trip both ways and refuse malformed bytes" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for n in [0u64, 1, 125, 126, 300, 1000] {
+        let data: Vec<u8> = []
+        for i in 0..n { data.push((i * 7u64 + seed).to_u8()) }
+        let mask = [3u8, 5, 7, 11]
+        let wire = ws_encode(true, WS_BINARY, data.view_of(), .Some(mask))
+        let got = ws_decode(wire.view_of(), 4096)
+        assert got is .Frame { fin: true, opcode: WS_BINARY, payload: p, masked: true, used: u } && u == wire.len() && p == data
+        let plain = ws_encode(true, WS_BINARY, data.view_of(), .None)
+        let got2 = ws_decode(plain.view_of(), 4096)
+        assert got2 is .Frame { fin: true, opcode: WS_BINARY, payload: p2, masked: false, .. } && p2 == data
+        // Every prefix needs more bytes, and trailing bytes stay unused.
+        for k in 0..wire.len() - 1u64 { assert ws_decode(wire.view_of()[0..k], 4096) is .NeedMore }
+        let more = wire.clone()
+        more.push(9)
+        assert ws_decode(more.view_of(), 4096) is .Frame { used: u2, .. } && u2 == wire.len()
+    }
+    let hello = bytes_of("hello")
+    let text = ws_decode(ws_encode(true, WS_TEXT, hello.view_of(), .None).view_of(), 4096)
+    assert text is .Frame { opcode: WS_TEXT, payload: p, .. } && p == hello
+    let bad_text: Vec<u8> = [0xc3u8, 0x28]
+    assert ws_decode(ws_encode(true, WS_TEXT, bad_text.view_of(), .None).view_of(), 4096) is .Bad
+    let big: Vec<u8> = Vec.filled(200, 0)
+    let over = ws_decode(ws_encode(true, WS_BINARY, big.view_of(), .None).view_of(), 100)
+    assert over is .TooLarge
+    assert ws_decode([0x83u8, 0], 100) is .Bad
+    assert ws_decode([0x90u8, 0], 100) is .Bad
+    assert ws_decode([0x09u8, 0], 100) is .Bad
+    assert ws_decode([0x80u8 | WS_PING, 0x80 | 126, 0, 200], 4096) is .Bad
+    assert ws_decode([0x80u8 | WS_BINARY, 126, 0, 1, 0], 4096) is .Bad
+    assert ws_decode([0x80u8 | WS_BINARY, 127, 0, 0, 0, 0, 0, 0, 0, 1], 4096) is .Bad
+    assert ws_decode([0x80u8 | WS_CLOSE, 2, 0, 1, 4, 0, 0, 0], 4096) is .Bad
+    assert ws_decode([0x81u8, 2, 0xc3, 0x28], 4096) is .Bad
+    for _ in 0..400u32 {
+        let junk: Vec<u8> = []
+        for _ in 0..d.below(40) { junk.push(d.roll().to_u8()) }
+        let _ = ws_handshake(junk.view_of())
+        let _ = ws_decode(junk.view_of(), 4096)
+    }
+}
+
+struct Said { kind: u32, words: Vec<u32> }
+
+fn said(words: [u32]) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let at: u64 = 0
+    while at < words.len {
+        let end = at + 2u64 + words[at + 1].to_u64()
+        out.push(Said { kind: words[at], words: words[at + 2u64..end].to_vec() })
+        at = end
+    }
+    out
+}
+
+fn arg_text(w: [u32]) -> str {
+    let n = w[0].to_u64()
+    let bytes = artery.app.unpack_bytes(w[1..w.len], n)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn arg_bytes(w: [u32]) -> Vec<u8> {
+    let n = w[0].to_u64()
+    artery.app.unpack_bytes(w[1..w.len], n)
+}
+
+fn add_message(mut events: Vec<u32>, conn: u32, bytes: [u8]) {
+    events.push(artery.app.EVENT_MESSAGE)
+    events.push((2u64 + (bytes.len + 3u64) / 4u64).to_u32())
+    events.push(conn)
+    events.push(bytes.len.to_u32())
+    artery.gpu.push_bytes(mut events, bytes)
+}
+
+test "a Link talks only through Input and Output.ask" {
+    let l = Link.new<TestWorld>("ws://fake/game", ClientConfig { name: "fox" })
+    let server = Server.new<TestWorld>(test_world(), ServerConfig { max_players: 2, budget: 1200 }, 0)
+    let input = artery.app.Input.new()
+    let out = artery.app.Output.new()
+    Link.frame(mut l, input, PlayerInput {}, mut out)
+    let asks = said(out.ask.words.view_of())
+    assert asks.len() == 1 && asks[0].kind == artery.app.ASK_CONNECT && arg_text(asks[0].words[1..asks[0].words.len()]) == "ws://fake/game"
+    let conn = asks[0].words[0]
+    out.begin()
+    Server.open(mut server, conn, 0)
+
+    // The transport reports the line open and the client says hello.
+    input.read([artery.app.EVENT_FRAME, 4, 32, 32, 0.016f32.to_bits(), 1.0f32.to_bits(), artery.app.EVENT_CONNECTION, 2, conn, 1])
+    Link.frame(mut l, input, PlayerInput {}, mut out)
+    let sent = said(out.ask.words.view_of())
+    assert sent.len() == 1 && sent[0].kind == artery.app.ASK_SEND && sent[0].words[0] == conn
+    let hello = arg_bytes(sent[0].words[1..sent[0].words.len()])
+    assert decode(hello.view_of(), 1024)? is .Hello { name: "fox", .. }
+    out.begin()
+    Server.data(mut server, conn, hello.view_of(), Link.now_ns(l))
+    Server.advance(mut server, Link.now_ns(l))
+
+    // The server's Welcome and snapshot arrive as Input messages.
+    let events: Vec<u32> = [artery.app.EVENT_FRAME, 4, 32, 32, 0.016f32.to_bits(), 1.0f32.to_bits()]
+    for o in Server.take_out(mut server) { if o.conn == conn && !o.bytes.is_empty() { add_message(mut events, conn, o.bytes.view_of()) } }
+    input.read(events.view_of())
+    Link.frame(mut l, input, PlayerInput { way: math.Vec2.new(1.0, 0.0) }, mut out)
+    assert Link.phase(l) == Phase.Playing
+    assert Link.player(l) == 1 && Link.own_entity(l) != 0
+    assert Link.scene(l).entities.len() >= 1
+    let next = said(out.ask.words.view_of())
+    let sent_inputs = false
+    for s in next { if s.kind == artery.app.ASK_SEND { sent_inputs = true } }
+    assert sent_inputs
+    out.begin()
+
+    // Closing the line makes the client reconnect after its pause; taking the connect wish asks
+    // the host again, with nobody left talking on a dead line.
+    let close_events: Vec<u32> = [artery.app.EVENT_FRAME, 4, 32, 32, 0.016f32.to_bits(), 1.0f32.to_bits(), artery.app.EVENT_CONNECTION, 2, conn, 0]
+    input.read(close_events.view_of())
+    Link.frame(mut l, input, PlayerInput {}, mut out)
+    assert Link.phase(l) == Phase.Reconnecting
+    let many: Vec<u32> = [artery.app.EVENT_FRAME, 4, 32, 32, 0.300f32.to_bits(), 1.0f32.to_bits()]
+    input.read(many.view_of())
+    Link.frame(mut l, input, PlayerInput {}, mut out)
+    let again = said(out.ask.words.view_of())
+    let asked = false
+    for s in again { if s.kind == artery.app.ASK_CONNECT { asked = true; assert arg_text(s.words[1..s.words.len()]) == "ws://fake/game" } }
+    assert asked
+}
+
+test "a Host serves handshakes, masked frames, fragments and closes bad ones" {
+    let host = Host.new<TestWorld>(test_world(), ServerConfig { max_players: 2, budget: 1200, outbox_bytes: 65536 }, 0)
+    Host.open(mut host, 1, 0)
+    let req = bytes_of("GET /yard HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    Host.data(mut host, 1, req.view_of()[0..20], 0)
+    assert Host.take_out(mut host).len() == 0
+    Host.data(mut host, 1, req.view_of()[20..req.len()], 0)
+    let accepted = Host.take_out(mut host)
+    assert accepted.len() == 1 && !accepted[0].close && accepted[0].bytes.len() > 30 && accepted[0].bytes[0] == 72u8
+
+    let mask = [1u8, 2, 3, 4]
+    let hello = encode(.Hello { version: PROTOCOL_VERSION, name: "fox", resume: 0 })
+    let hello_frame = ws_encode(true, WS_BINARY, hello.view_of(), .Some(mask))
+    Host.data(mut host, 1, hello_frame.view_of(), 0)
+    let replies = Host.take_out(mut host)
+    assert replies.len() >= 1
+    let welcome = false
+    for o in replies {
+        if o.close { continue }
+        match ws_decode(o.bytes.view_of(), 4096) {
+            .Frame { opcode: 2, payload, masked: false, .. } => {
+                let m = decode(payload.view_of(), 4096) ?
+                if m is .Welcome { player: 1, .. } { welcome = true }
+            }
+            _ => {}
+        }
+    }
+    assert welcome
+
+    // Ping is answered and a fragmented Inputs message is joined before the server reads it.
+    let ping_data: Vec<u8> = [9u8, 8, 7]
+    let ping = ws_encode(true, WS_PING, ping_data.view_of(), .Some(mask))
+    Host.data(mut host, 1, ping.view_of(), 0)
+    let pong = Host.take_out(mut host)
+    assert pong.len() == 1 && pong[0].bytes.len() == 5 && pong[0].bytes[0] == 0x8a
+    let inputs = encode(.Inputs { first_tick: 1, inputs: [(math.Vec2.new(1.0, 0.0), 0u32)] })
+    let first = ws_encode(false, WS_BINARY, inputs.view_of()[0..3], .Some(mask))
+    let second = ws_encode(true, WS_CONTINUATION, inputs.view_of()[3..inputs.len()], .Some(mask))
+    Host.data(mut host, 1, first.view_of(), 0)
+    Host.data(mut host, 1, second.view_of(), 16_666_666)
+    Host.advance(mut host, 16_666_666)
+    assert Host.view(host).entities.len() == 1 && Host.view(host).entities[0].at.x > 0.05
+    let _ = Host.take_out(mut host)
+
+    // An unmasked client frame is a protocol error: a Close frame and a close request.
+    let unmasked = ws_encode(true, WS_BINARY, encode(.Ping { id: 1, sent_ns: 0 }).view_of(), .None)
+    Host.data(mut host, 1, unmasked.view_of(), 33_333_332)
+    let bad = Host.take_out(mut host)
+    assert bad.len() == 1 && bad[0].close && bad[0].bytes[0] == 0x88
+    Host.advance(mut host, 6_000_000_000)
+    assert Server.player_count(host.server) == 0
+}

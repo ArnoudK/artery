@@ -1,0 +1,192 @@
+/// A WebSocket server around the pure `Server`: raw TCP bytes in, WebSocket frames out, and every
+/// game message as one binary frame. Only a host's main touches sockets and clocks; this stays
+/// bytes and time.
+namespace artery.net
+
+struct Wire {
+    id: u32
+    open: bool
+    rx: Vec<u8>
+    frags: Vec<u8>
+    fragmented: bool
+}
+
+pub struct Host<W: Sim> {
+    pub server: Server<W>
+    wire: Vec<Wire>
+    out: Vec<Outgoing>
+    max_packet: u64
+    max_wire: u64
+}
+
+pub fn Host.new<W: Sim>(move world: W, config: ServerConfig, now_ns: u64) -> Host<W> {
+    Host {
+        server: Server.new<W>(move world, config, now_ns), wire: [], out: [],
+        max_packet: config.max_packet, max_wire: config.max_players.to_u64() * 4u64 + 16u64
+    }
+}
+
+fn host_reset_rx(mut c: Wire, from: u64) {
+    let rest: Vec<u8> = []
+    for i in from..c.rx.len() { rest.push(c.rx[i]) }
+    c.rx = move rest
+}
+
+fn host_remove<W: Sim>(mut h: Host<W>, conn: u32) {
+    let kept: Vec<Wire> = []
+    for c in h.wire { if c.id != conn { kept.push(c.clone()) } }
+    h.wire = move kept
+}
+
+fn host_bad_request() -> Vec<u8> {
+    let text = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    let out: Vec<u8> = []
+    for i in 0..text.len { out.push(text.byte(i)) }
+    out
+}
+
+fn host_close_frame(code: u16) -> Vec<u8> {
+    let payload: [u8; 2] = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    ws_encode(true, WS_CLOSE, payload, .None)
+}
+
+/// A TCP connection was accepted. It waits for an HTTP Upgrade before the game hears of it.
+pub fn Host.open<W: Sim>(mut h: Host<W>, conn: u32, now_ns: u64) {
+    let _ = now_ns
+    for c in h.wire { if c.id == conn { return } }
+    if h.wire.len() >= h.max_wire {
+        h.out.push(Outgoing { conn: conn, bytes: host_bad_request(), close: true })
+        return
+    }
+    h.wire.push(Wire { id: conn, open: false, rx: [], frags: [], fragmented: false })
+}
+
+/// Raw bytes from a connection: handshake bytes first, then masked WebSocket frames.
+pub fn Host.data<W: Sim>(mut h: Host<W>, conn: u32, bytes: [u8], now_ns: u64) {
+    let ci: Option<u64> = .None
+    for i in 0..h.wire.len() { if h.wire[i].id == conn { ci = .Some(i); break } }
+    let .Some(ci) = ci else { return }
+    let cap = h.max_packet + 4096u64
+    if h.wire[ci].rx.len() + bytes.len > cap {
+        h.protocol_close(conn, 1009u16, now_ns)
+        return
+    }
+    for b in bytes { h.wire[ci].rx.push(b) }
+    if !h.wire[ci].open {
+        let read = ws_handshake(h.wire[ci].rx.view_of())
+        match read {
+            .NeedMore => return,
+            .Bad => {
+                h.out.push(Outgoing { conn: conn, bytes: host_bad_request(), close: true })
+                host_remove(mut h, conn)
+                return
+            }
+            .Ok { handshake } => {
+                let used = handshake.used
+                let resp = ws_response(handshake.accept)
+                h.out.push(Outgoing { conn: conn, bytes: resp, close: false })
+                host_reset_rx(mut h.wire[ci], used)
+                h.wire[ci].open = true
+                Server.open(mut h.server, conn, now_ns)
+            }
+        }
+    }
+    // Several small frames can arrive together; consume them in order.
+    let again = true
+    while again {
+        let .Some(row) = h.wire_index(conn) else { return }
+        if h.wire[row].rx.is_empty() { break }
+        match ws_decode(h.wire[row].rx.view_of(), h.max_packet) {
+            .NeedMore => break,
+            .Bad => { h.protocol_close(conn, 1002u16, now_ns); return }
+            .TooLarge => { h.protocol_close(conn, 1009u16, now_ns); return }
+            .Frame { fin, opcode, payload, masked, used } => {
+                if !masked { h.protocol_close(conn, 1002u16, now_ns); return }
+                host_reset_rx(mut h.wire[row], used)
+                if opcode == WS_CLOSE {
+                    let reply = ws_encode(true, WS_CLOSE, payload.view_of(), .None)
+                    h.out.push(Outgoing { conn: conn, bytes: reply, close: true })
+                    host_remove(mut h, conn)
+                    Server.closed(mut h.server, conn, now_ns)
+                    return
+                } else if opcode == WS_PING {
+                    let pong = ws_encode(true, WS_PONG, payload.view_of(), .None)
+                    h.out.push(Outgoing { conn: conn, bytes: pong, close: false })
+                } else if opcode == WS_PONG {
+                    // Nothing to do.
+                } else if opcode == WS_TEXT {
+                    h.protocol_close(conn, 1003u16, now_ns)
+                    return
+                } else if opcode == WS_BINARY {
+                    if h.wire[row].fragmented { h.protocol_close(conn, 1002u16, now_ns); return }
+                    if fin {
+                        Server.data(mut h.server, conn, payload.view_of(), now_ns)
+                    } else {
+                        h.wire[row].fragmented = true
+                        h.wire[row].frags = payload.clone()
+                    }
+                } else if opcode == WS_CONTINUATION {
+                    if !h.wire[row].fragmented { h.protocol_close(conn, 1002u16, now_ns); return }
+                    if h.wire[row].frags.len() + payload.len() > h.max_packet {
+                        h.protocol_close(conn, 1009u16, now_ns)
+                        return
+                    }
+                    for b in payload { h.wire[row].frags.push(b) }
+                    if fin {
+                        let message = std.mem.take(mut h.wire[row].frags)
+                        h.wire[row].fragmented = false
+                        Server.data(mut h.server, conn, message.view_of(), now_ns)
+                    }
+                } else {
+                    h.protocol_close(conn, 1002u16, now_ns)
+                    return
+                }
+            }
+        }
+        again = h.wire_index(conn) is .Some(_)
+    }
+    h.flush_server(now_ns)
+}
+
+pub fn Host.closed<W: Sim>(mut h: Host<W>, conn: u32, now_ns: u64) {
+    host_remove(mut h, conn)
+    Server.closed(mut h.server, conn, now_ns)
+}
+
+/// Gives the game its steps and turns everything they and the connections made into raw frames.
+pub fn Host.advance<W: Sim>(mut h: Host<W>, now_ns: u64) {
+    Server.advance(mut h.server, now_ns)
+    h.flush_server(now_ns)
+}
+
+pub fn Host.take_out<W: Sim>(mut h: Host<W>) -> Vec<Outgoing> { std.mem.take(mut h.out) }
+
+pub fn Host.view<W: Sim>(h: Host<W>) -> WorldView { Server.view(h.server) }
+pub fn Host.past<W: Sim>(h: Host<W>, tick: u64) -> Option<WorldView> { Server.past(h.server, tick) }
+
+priv fn Host.wire_index<W: Sim>(h: Host<W>, conn: u32) -> Option<u64> {
+    for i in 0..h.wire.len() { if h.wire[i].id == conn { return .Some(i) } }
+    .None
+}
+
+priv fn Host.protocol_close<W: Sim>(mut h: Host<W>, conn: u32, code: u16, now_ns: u64) {
+    h.out.push(Outgoing { conn: conn, bytes: host_close_frame(code), close: true })
+    host_remove(mut h, conn)
+    Server.closed(mut h.server, conn, now_ns)
+}
+
+priv fn Host.flush_server<W: Sim>(mut h: Host<W>, now_ns: u64) {
+    for o in Server.take_out(mut h.server) {
+        if h.wire_index(o.conn) is .None { continue }
+        if !o.bytes.is_empty() {
+            let frame = ws_encode(true, WS_BINARY, o.bytes.view_of(), .None)
+            h.out.push(Outgoing { conn: o.conn, bytes: frame, close: false })
+        }
+        if o.close {
+            let close = host_close_frame(1000u16)
+            h.out.push(Outgoing { conn: o.conn, bytes: close, close: true })
+            host_remove(mut h, o.conn)
+            Server.closed(mut h.server, o.conn, now_ns)
+        }
+    }
+}

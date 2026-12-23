@@ -1,0 +1,203 @@
+/// The bytes of a WebSocket connection, with no sockets: an HTTP Upgrade handshake and RFC 6455
+/// frames. Every length is checked against the bytes that are present before memory is used for
+/// it, and invalid flags, opcodes, sizes or UTF-8 are refused.
+namespace artery.net
+
+pub const WS_CONTINUATION: u8 = 0
+pub const WS_TEXT: u8 = 1
+pub const WS_BINARY: u8 = 2
+pub const WS_CLOSE: u8 = 8
+pub const WS_PING: u8 = 9
+pub const WS_PONG: u8 = 10
+
+pub enum WsFrame {
+    NeedMore
+    Frame { fin: bool, opcode: u8, payload: Vec<u8>, masked: bool, used: u64 }
+    Bad
+    TooLarge
+}
+
+pub struct WsHandshake { pub used: u64, pub accept: str }
+pub enum WsHandshakeRead { NeedMore, Ok { handshake: WsHandshake }, Bad }
+
+const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// The RFC 6455 Sec-WebSocket-Accept value for a valid 24-character standard base64 key.
+pub fn ws_accept_key(key: str) -> Option<str> {
+    if key.len != 24 { return .None }
+    let nonce: [u8; 16] = [0u8; 16]
+    let got = try { std.enc.base64_decode_into(key, std.enc.Base64.Standard, mut nonce)? } catch { std.Malformed { .. } => return .None }
+    if got != 16 { return .None }
+    let data: Vec<u8> = []
+    for i in 0..24u64 { data.push(key.byte(i)) }
+    for i in 0..GUID.len { data.push(GUID.byte(i)) }
+    let digest = std.crypto.sha1(data.view_of())
+    .Some(std.enc.base64_str(digest, std.enc.Base64.Standard))
+}
+
+fn trim_ows(s: str) -> str {
+    let lo = 0u64
+    let hi = s.len
+    while lo < hi && (s.byte(lo) == ' ' || s.byte(lo) == '\t') { lo += 1u64 }
+    while hi > lo && (s.byte(hi - 1u64) == ' ' || s.byte(hi - 1u64) == '\t') { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+fn eq_ci(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+fn has_token(value: str, token: str) -> bool {
+    let lo = 0u64
+    while lo <= value.len {
+        let comma = value.find_from(",", lo) ?? value.len
+        let piece = trim_ows(value[lo..comma])
+        if eq_ci(piece, token) { return true }
+        if comma >= value.len { break }
+        lo = comma + 1u64
+    }
+    false
+}
+
+/// Reads the HTTP Upgrade request for a WebSocket, consuming the head and nothing more.
+pub fn ws_handshake(bytes: [u8]) -> WsHandshakeRead {
+    let end = 0u64
+    let found = false
+    let lim = std.num.min(bytes.len, 8192u64)
+    for i in 0..lim.saturating_sub(3u64) {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            end = i + 4u64
+            found = true
+            break
+        }
+    }
+    if !found {
+        if bytes.len >= 8192 { return WsHandshakeRead.Bad }
+        return WsHandshakeRead.NeedMore
+    }
+    let head = try { std.text.from_utf8_slice(bytes[0..end - 4u64])?.clone() } catch { std.Malformed { .. } => return WsHandshakeRead.Bad }
+    let lines = head.split("\r\n")
+    if lines.len() < 2 { return WsHandshakeRead.Bad }
+    let request = lines[0]
+    if !request.starts_with("GET ") || !request.contains(" HTTP/1.1") { return WsHandshakeRead.Bad }
+    let upgrade = false
+    let connection = false
+    let version_ok = false
+    let key: Option<str> = .None
+    let host = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return WsHandshakeRead.Bad
+        let name = line[0..colon]
+        let value = trim_ows(line[colon + 1u64..line.len])
+        if eq_ci(name, "Host") { if value.len > 0 { host = true } }
+        else if eq_ci(name, "Upgrade") { if has_token(value, "websocket") { upgrade = true } }
+        else if eq_ci(name, "Connection") { if has_token(value, "upgrade") { connection = true } }
+        else if eq_ci(name, "Sec-WebSocket-Version") { if value == "13" { version_ok = true } }
+        else if eq_ci(name, "Sec-WebSocket-Key") {
+            if key is .Some(_) { return WsHandshakeRead.Bad }
+            key = .Some(value.clone())
+        }
+    }
+    if !host || !upgrade || !connection || !version_ok { return WsHandshakeRead.Bad }
+    let .Some(k) = key else { return WsHandshakeRead.Bad }
+    let .Some(accept) = ws_accept_key(k) else { return WsHandshakeRead.Bad }
+    WsHandshakeRead.Ok { handshake: WsHandshake { used: end, accept: accept } }
+}
+
+/// The HTTP response that accepts the WebSocket upgrade.
+pub fn ws_response(accept: str) -> Vec<u8> {
+    let text = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    let out: Vec<u8> = []
+    for i in 0..text.len { out.push(text.byte(i)) }
+    out
+}
+
+/// One frame. `mask` is set for frames a client sends and left off for a server's.
+pub fn ws_encode(fin: bool, opcode: u8, payload: [u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+    let out: Vec<u8> = [(if fin { 0x80u8 } else { 0u8 }) | (opcode & 15)]
+    let masked = mask is .Some(_)
+    let mbit: u8 = if masked { 0x80 } else { 0 }
+    let n = payload.len
+    if n < 126u64 {
+        out.push(mbit | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push(mbit | 126)
+        out.push(((n >> 8) & 255).to_u8())
+        out.push((n & 255).to_u8())
+    } else {
+        out.push(mbit | 127)
+        for i in [7u64, 6, 5, 4, 3, 2, 1, 0] { out.push(((n >> (i * 8)) & 255).to_u8()) }
+    }
+    if mask is .Some(key) {
+        out.push(key[0]); out.push(key[1]); out.push(key[2]); out.push(key[3])
+        for i in 0..n { out.push(payload[i] ^ key[i & 3u64]) }
+    } else {
+        for b in payload { out.push(b) }
+    }
+    out
+}
+
+/// Reads at most one complete frame from `bytes`. Fragmented data is returned frame by frame
+/// with its opcode so a server can join it within its own message cap.
+pub fn ws_decode(bytes: [u8], max_payload: u64) -> WsFrame {
+    if bytes.len < 2 { return WsFrame.NeedMore }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    if b0 & 0x70 != 0 { return WsFrame.Bad }
+    let fin = b0 & 0x80 != 0
+    let opcode = b0 & 15
+    if !(opcode == 0 || opcode == 1 || opcode == 2 || opcode == 8 || opcode == 9 || opcode == 10) { return WsFrame.Bad }
+    let masked = b1 & 0x80 != 0
+    let len7 = b1 & 127
+    if opcode >= 8 && (!fin || len7 > 125) { return WsFrame.Bad }
+    let at: u64 = 2
+    let plen: u64 = if len7 < 126 { len7.to_u64() } else if len7 == 126 {
+        if bytes.len < 4 { return WsFrame.NeedMore }
+        at = 4
+        bytes[2].to_u64() << 8 | bytes[3].to_u64()
+    } else {
+        if bytes.len < 10 { return WsFrame.NeedMore }
+        if bytes[2] & 0x80 != 0 { return WsFrame.Bad }
+        let n: u64 = 0
+        for i in 2..10u64 { n = n << 8 | bytes[i].to_u64() }
+        at = 10
+        n
+    }
+    if len7 == 126 && plen < 126 { return WsFrame.Bad }
+    if len7 == 127 && plen <= 65535u64 { return WsFrame.Bad }
+    if plen > max_payload { return WsFrame.TooLarge }
+    let key = [0u8, 0, 0, 0]
+    if masked {
+        if bytes.len < at + 4u64 { return WsFrame.NeedMore }
+        key[0] = bytes[at]; key[1] = bytes[at + 1]; key[2] = bytes[at + 2]; key[3] = bytes[at + 3]
+        at += 4u64
+    }
+    if bytes.len < at + plen { return WsFrame.NeedMore }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    if masked {
+        for i in 0..plen { payload.push(bytes[at + i] ^ key[i & 3u64]) }
+    } else {
+        for i in 0..plen { payload.push(bytes[at + i]) }
+    }
+    if opcode == 8 {
+        if plen == 1 { return WsFrame.Bad }
+        if plen >= 2 {
+            let code = payload[0].to_u16() << 8 | payload[1].to_u16()
+            let ok = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+            if !ok { return WsFrame.Bad }
+            if plen > 2 && !std.bytes.is_valid_utf8(payload.view_of()[2..plen]) { return WsFrame.Bad }
+        }
+    }
+    if opcode == 1 && fin && !std.bytes.is_valid_utf8(payload.view_of()) { return WsFrame.Bad }
+    WsFrame.Frame { fin: fin, opcode: opcode, payload: payload, masked: masked, used: at + plen }
+}
