@@ -164,6 +164,18 @@ Single words of letters, digits, `_` or `-` that name what an item is. `Set.tags
 | --- | --- | --- |
 | `tags` | list of text | the item's tags |
 
+## path_walker
+
+A walker that walks to world points in order. It needs a `walker` part on the same item. A game calls `Set.step(stage, seconds)` in each fixed step before its own logic.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `points` | list of 3 numbers | m | world points to walk to, in order |
+| `speed` | number | m/s | how fast it walks |
+| `turn_rate` | number | rad/s | how fast it turns towards its way |
+| `loop` | true/false | | start again at the first point after the last |
+| `reach` | number | m | how close it must come to pass a point |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.
