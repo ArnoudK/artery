@@ -14,6 +14,9 @@ namespace artery.gltf
 
 @derive(Copy, Eq) enum Stage { Views, Meshes, Clips, Images, Done }
 
+/// What of a part is read next.
+@derive(Copy, Eq) enum Portion { Shape, Joints, Normals, Tangents, Morphs }
+
 /// A file on its way to a model.
 pub struct Import {
     priv source: Source
@@ -22,7 +25,8 @@ pub struct Import {
     /// The next thing of the stage, and the next part of a mesh.
     priv at: u64
     priv part: u64
-    /// Which of the file's vertices each of the part's is, while its morphs are read.
+    /// How much of the part is read, and which of the file's vertices each of its own is.
+    priv read: Portion
     priv sources: Vec<u32>
     priv picture: Option<artery.model.Decoding>
     /// The files that hold images, and which of all files are here.
@@ -56,7 +60,7 @@ pub fn Import.open(move bytes: Vec<u8>) -> Import fails { Fault } {
     }
     let i = Import {
         model: artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] }
-        stage: .Views, at: 0, part: 0, sources: [], picture: .None, files: [], here: []
+        stage: .Views, at: 0, part: 0, read: .Shape, sources: [], picture: .None, files: [], here: []
         source: Source { document: move d, chunks: move chunks, unpacked: [], spent: 0 }
     }
     for k in 0..i.source.document.files.len() {
@@ -155,7 +159,7 @@ fn Import.piece(mut i: Import, work: u64) -> u64 fails { Fault } {
         }
         .Meshes => {
             if i.at == i.source.document.meshes.len() { return i.next_stage(.Clips) }
-            if i.part == 0 && i.sources.len() == 0 {
+            if i.part == 0 && i.read is .Shape {
                 let m = i.source.document.meshes[i.at]
                 i.model.meshes.push(artery.model.Mesh { name: m.name.clone(), parts: [], morphs: m.morphs.clone() })
             }
@@ -163,25 +167,16 @@ fn Import.piece(mut i: Import, work: u64) -> u64 fails { Fault } {
                 i.at += 1
                 return 1
             }
-            // The part comes first, and then each of its morphs.
-            let vertices = try {
-                if i.sources.len() == 0 {
-                    let (part, sources) = i.source.part(i.at, i.part)?
-                    i.model.meshes[i.at].parts.push(move part)
-                    i.sources = move sources
-                    i.sources.len() * 4
-                } else {
-                    i.source.add_morph(i.at, i.part, i.sources, mut i.model.meshes[i.at].parts[i.part])?
-                }
-            } catch { e => fail wrong("meshes ${i.at}: primitives ${i.part}: ${e.what}") }
-            if i.model.meshes[i.at].parts[i.part].morphs.len() < i.source.document.meshes[i.at].parts[i.part].morphs.len() { return vertices }
+            let done = try { i.portion()? } catch { e => fail wrong("meshes ${i.at}: primitives ${i.part}: ${e.what}") }
+            if !(i.read is .Morphs) || i.model.meshes[i.at].parts[i.part].morphs.len() < i.source.document.meshes[i.at].parts[i.part].morphs.len() { return done }
+            i.read = .Shape
             i.sources.clear()
             i.part += 1
             if i.part == i.source.document.meshes[i.at].parts.len() {
                 i.part = 0
                 i.at += 1
             }
-            vertices
+            done
         }
         .Clips => {
             if i.at == i.source.document.clips.len() {
@@ -200,6 +195,37 @@ fn Import.piece(mut i: Import, work: u64) -> u64 fails { Fault } {
             try { i.image(work)? } catch { artery.model.Unreadable { what } => fail wrong("images ${i.at}: $what"), Fault { what } => fail wrong("images ${i.at}: $what") }
         }
         .Done => 0
+    }
+}
+
+/// Reads the next portion of a part, and gives how many vertices' worth of work that was.
+fn Import.portion(mut i: Import) -> u64 fails { Fault } {
+    if i.read is .Morphs { return i.source.add_morph(i.at, i.part, i.sources, mut i.model.meshes[i.at].parts[i.part])? }
+    let of = i.source.document.meshes[i.at].parts[i.part].clone()
+    if i.read is .Shape {
+        let part = i.source.part(of)?
+        let size = part.positions.len() + part.indices.len()
+        i.model.meshes[i.at].parts.push(move part)
+        i.read = .Joints
+        return size
+    }
+    let vertices = i.model.meshes[i.at].parts[i.part].positions.len()
+    match i.read {
+        .Joints => {
+            if of.joints.len() > 0 { i.source.bind(of, mut i.model.meshes[i.at].parts[i.part])? }
+            i.read = .Normals
+            of.joints.len() * vertices * 4 + 1
+        }
+        .Normals => {
+            i.sources = i.source.normals(of, mut i.model.meshes[i.at].parts[i.part])?
+            i.read = .Tangents
+            vertices * 2
+        }
+        _ => {
+            i.source.tangents(of, mut i.model.meshes[i.at].parts[i.part], mut i.sources)?
+            i.read = .Morphs
+            if of.tangents.is_some() || i.model.meshes[i.at].parts[i.part].tangents.len() == 0 { 1 } else { vertices * 6 }
+        }
     }
 }
 
