@@ -5,7 +5,7 @@ namespace artery.paint
 const NONE: u32 = 0xFFFFFFFF
 const ATLAS: u32 = 1024
 
-@derive(Eq, Show) pub enum PaintError { NoRoom, BadPicture }
+@derive(Copy, Eq, Show) pub enum PaintError { NoRoom, BadPicture }
 
 /// What is wrong with the painter's own setup cannot be fixed by drawing; this is for ways the
 /// caller uses it.
@@ -72,6 +72,8 @@ pub struct Painter {
     priv pictures: Vec<PicPlace>
     priv blank: artery.gpu.Texture
     priv backdrop: Vec<Backdrop>
+    priv flat_pass: artery.gpu.PassSpec
+    priv blur_pass: artery.gpu.PassSpec
 }
 
 const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -130,13 +132,18 @@ pub fn Painter.new(mut gpu: artery.gpu.Stream) -> Painter {
     let group0 = gpu.bind_group(layout0, [.Buffer { it: canvas }, .Buffer { it: item_buf }, .Buffer { it: extra_buf }, .Buffer { it: curve_buf }])
     let group1 = gpu.bind_group(layout1, [.Texture { it: atlas_tex }, .Sampler { it: sampler }])
     let group2 = gpu.bind_group(layout2, [.Texture { it: blank }, .Sampler { it: sampler }])
+    let flat_colors: Vec<artery.gpu.ColorTarget> = [artery.gpu.ColorTarget { texture: artery.gpu.SCREEN, load: .Keep }]
+    let flat_pass = artery.gpu.PassSpec { label: "flat", colors: flat_colors, depth: .None }
+    let blur_colors: Vec<artery.gpu.ColorTarget> = [artery.gpu.ColorTarget { texture: blank, mip: 1 }]
+    let blur_pass = artery.gpu.PassSpec { label: "blur", colors: blur_colors, depth: .None }
     Painter {
         width: 1.0, height: 1.0, scale: 1.0, seconds: 0.0, items: [], extras: [], curves: [], glyph_curves: [], glyphs: Map.new<u64, GlyphShape>()
         fresh_glyphs: Map.new<u64, GlyphShape>(), glyph_budget: 48, count: 0, turn: IDENTITY, turns: [], clip: NONE, clips: [], vision: 0
         has_behind: false, canvas: canvas, item_buf: item_buf, extra_buf: extra_buf, curve_buf: curve_buf, item_cap: item_cap
         extra_cap: extra_cap, curve_cap: curve_cap, layout0: layout0, layout1: layout1, layout2: layout2, pipeline: pipeline
         shrink_layout: shrink_layout, shrink_pipeline: shrink_pipeline, sampler: sampler, group0: group0, group1: group1, group2: group2
-        atlas: atlas, atlas_tex: atlas_tex, atlas_dirty: false, pack_x: 0, pack_y: 0, pack_row: 0, pictures: [], blank: blank, backdrop: []
+        atlas: atlas, atlas_tex: atlas_tex, atlas_dirty: false, pack_x: 0, pack_y: 0, pack_row: 0, pictures: [], blank: blank, backdrop: [],
+        flat_pass: flat_pass, blur_pass: blur_pass
     }
 }
 
@@ -173,14 +180,12 @@ pub fn Painter.upload(mut p: Painter, mut gpu: artery.gpu.Stream) {
     let (m, seen): ([f32; 9], bool) = match p.vision {
         1 => (PROTAN, true), 2 => (DEUTAN, true), 3 => (TRITAN, true), _ => (PROTAN, false)
     }
-    let canvas: Vec<f32> = [p.width * p.scale, p.height * p.scale, p.scale, p.seconds]
+    let canvas: [f32; 16] = [p.width * p.scale, p.height * p.scale, p.scale, p.seconds, 0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     if seen {
         for row in 0..3u64 {
-            for k in 0..3u64 { canvas.push(m[row * 3 + k]) }
-            canvas.push(1.0)
+            for k in 0..3u64 { canvas[4 + row * 4 + k] = m[row * 3 + k] }
+            canvas[4 + row * 4 + 3] = 1.0
         }
-    } else {
-        for _ in 0..12u64 { canvas.push(0.0) }
     }
     gpu.write_floats(p.canvas, 0, canvas)
     gpu.write(p.item_buf, 0, p.items)
@@ -203,18 +208,16 @@ pub fn Painter.finish(mut p: Painter, mut gpu: artery.gpu.Stream, scene: Option<
         let b = p.backdrop[p.backdrop.len() - 1]
         gpu.copy_texture(src, 0, b.texture, 0, w, h)
         for i in 1..b.views.len() + 1 {
-            gpu.begin_pass(artery.gpu.PassSpec {
-                label: "blur", colors: [artery.gpu.ColorTarget { texture: b.texture, mip: i.to_u32() }], depth: .None
-            })
+            p.blur_pass.colors[0].texture = b.texture
+            p.blur_pass.colors[0].mip = i.to_u32()
+            gpu.begin_pass(p.blur_pass)
             gpu.set_pipeline(p.shrink_pipeline)
             gpu.set_bind_group(0, b.groups[i - 1])
             gpu.draw(3, 0, 1)
             gpu.end_pass()
         }
     }
-    gpu.begin_pass(artery.gpu.PassSpec {
-        label: "flat", colors: [artery.gpu.ColorTarget { texture: artery.gpu.SCREEN, load: .Keep }], depth: .None
-    })
+    gpu.begin_pass(p.flat_pass)
     gpu.set_pipeline(p.pipeline)
     gpu.set_bind_group(0, p.group0)
     gpu.set_bind_group(1, p.group1)
@@ -397,6 +400,21 @@ pub fn Painter.rect_corners(mut p: Painter, r: Rect, corners: [f32; 4], color: I
     p.item(r, corners, 0, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, NONE, 0, 0], color)
 }
 
+/// A rectangle filled with a gradient from sorted stops given inline, without building a `Gradient`.
+pub fn Painter.gradient_stops(mut p: Painter, r: Rect, corners: [f32; 4], kind: u8, from: math.Vec2, to: math.Vec2, stops: [Stop]) {
+    if r.w <= 0.0 || r.h <= 0.0 || stops.len == 0 { return }
+    let at = p.extras.len().to_u32()
+    p.extras.push(kind.to_u32())
+    p.extras.push(stops.len.to_u32())
+    push4(mut p.extras, from.x, from.y, to.x, if kind == 2 { 0.0 } else { to.y })
+    for s in stops {
+        p.extras.push(fbits(s.at))
+        let lab = oklab(s.color)
+        push4(mut p.extras, lab[0], lab[1], lab[2], lab[3])
+    }
+    p.item(r, corners, 0, 0, 0, [0.0, 0.0, 0.0, 0.0], [NONE, at, 0, 0], WHITE)
+}
+
 /// A rectangle filled with a gradient.
 pub fn Painter.gradient_box(mut p: Painter, r: Rect, corners: [f32; 4], g: Gradient) {
     if r.w <= 0.0 || r.h <= 0.0 || g.stops.len() == 0 { return }
@@ -558,6 +576,13 @@ pub fn Painter.add_picture(mut p: Painter, width: u32, height: u32, texels: [u8]
         dv: height.to_f32() / ATLAS.to_f32(), w: width, h: height }
     p.pictures.push(place)
     Picture { id: (p.pictures.len() - 1).to_u32() }
+}
+
+/// The pixel size of a picture put in the atlas.
+pub fn Painter.picture_size(p: Painter, pic: Picture) -> math.Vec2 {
+    if pic.id.to_u64() >= p.pictures.len() { return math.Vec2.ZERO }
+    let place = p.pictures[pic.id.to_u64()]
+    math.Vec2.new(place.w.to_f32(), place.h.to_f32())
 }
 
 fn Painter.picture_uv(p: Painter, id: u32, src: Rect) -> [f32; 4] {
