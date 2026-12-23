@@ -1,0 +1,448 @@
+/// The shader that draws everything flat: boxes, shadows, shapes, text and pictures.
+///
+/// One shader does it all, so that things drawn one after another go out in one call whatever they
+/// are. `painter.blood` writes the items that it reads.
+namespace artery.paint
+
+/// What both the screen and boards in the world use. It expects `items`, `extras` and `curves` as
+/// storage, `picture` and `picture_filter`, and a function `behind` for the blurred scene.
+const PAINT_WGSL: str = r"
+struct Item {
+    // Left, top, width and height, in units of the canvas before `turn`.
+    box: vec4f,
+    // Corners from the top left round, or for shapes how the canvas maps to them: scale, then where 0 is.
+    fit: vec4f,
+    // Kind, corner style and flags; clip; turn; colour.
+    head: vec4u,
+    more: vec4f,
+    // Border colour or none; gradient or none; shape; a last number.
+    tail: vec4u,
+}
+
+const NONE = 0xFFFFFFFFu;
+const BOX = 0u;
+const SHADOW = 1u;
+const INNER_SHADOW = 2u;
+const SHAPE = 3u;
+const PICTURE = 4u;
+const TILES = 5u;
+const BEHIND = 6u;
+const PATTERN = 7u;
+const RING = 8u;
+const LINE = 9u;
+
+fn real(at: u32) -> f32 { return bitcast<f32>(extras[at]); }
+fn real4(at: u32) -> vec4f { return vec4f(real(at), real(at + 1u), real(at + 2u), real(at + 3u)); }
+
+fn to_light(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
+fn to_screen(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)); }
+
+fn turned(turn: u32, p: vec2f) -> vec2f {
+    let m = real4(turn);
+    return vec2f(m.x * p.x + m.z * p.y + real(turn + 4u), m.y * p.x + m.w * p.y + real(turn + 5u));
+}
+
+// How far an item reaches past its box.
+fn reach(item: Item) -> f32 {
+    let kind = item.head.x & 255u;
+    if (kind == SHADOW) { return max(abs(item.more.x), abs(item.more.y)) + max(item.more.w, 0.0) + item.more.z * 3.0; }
+    return 0.0;
+}
+
+const CORNERS = array<vec2f, 6>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
+
+// How far a point is outside a box with corners of a style: 0 round, 1 cut, 2 scooped, 3 stepped, 4 smooth.
+fn box_distance(p: vec2f, half: vec2f, corners: vec4f, style: u32) -> f32 {
+    let side = select(corners.xw, corners.yz, p.x > 0.0);
+    let r = min(select(side.x, side.y, p.y > 0.0), min(half.x, half.y));
+    let q = abs(p) - half;
+    let flat_side = max(q.x, q.y);
+    if (r <= 0.0) { return min(flat_side, 0.0) + length(max(q, vec2f(0.0))); }
+    if (style == 1u) { return max(flat_side, (q.x + q.y + r) * 0.70710678); }
+    if (style == 2u) { return max(flat_side, r - length(q)); }
+    if (style == 3u) { return max(flat_side, min(q.x, q.y) + r); }
+    let c = q + r;
+    if (style == 4u) {
+        let e = max(c, vec2f(0.0));
+        return min(max(c.x, c.y), 0.0) + pow(e.x * e.x * e.x + e.y * e.y * e.y, 1.0 / 3.0) - r;
+    }
+    return min(max(c.x, c.y), 0.0) + length(max(c, vec2f(0.0))) - r;
+}
+
+fn inside(d: f32, pixel: f32) -> f32 { return saturate(0.5 - d / pixel); }
+
+// The share of a normal distribution below x.
+fn below(x: f32) -> f32 {
+    let a = abs(x) * 0.70710678;
+    let t = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
+    let e = 1.0 - 1.0 / (t * t * t * t);
+    return 0.5 + 0.5 * sign(x) * e;
+}
+
+// How much of a blurred box with round corners lies at a point. Across it is exact, and down in steps.
+fn blurred_box(p: vec2f, half: vec2f, corners: vec4f, blur: f32) -> f32 {
+    let side = select(corners.xw, corners.yz, p.x > 0.0);
+    let r = min(select(side.x, side.y, p.y > 0.0), min(half.x, half.y));
+    let s = max(blur, 0.01);
+    let from = clamp(-3.0 * s, p.y - half.y, p.y + half.y);
+    let to = clamp(3.0 * s, p.y - half.y, p.y + half.y);
+    let step = (to - from) / 8.0;
+    var sum = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let y = from + step * (f32(i) + 0.5);
+        let over = max(abs(p.y - y) - half.y + r, 0.0);
+        let wide = half.x - r + sqrt(max(r * r - over * over, 0.0));
+        sum += (below((p.x + wide) / s) - below((p.x - wide) / s)) * exp(-0.5 * y * y / (s * s));
+    }
+    return saturate(sum * step * 0.39894228 / s);
+}
+
+fn ramp(x: f32) -> f32 { return select(select(x - 0.5, 0.5 * x * x, x < 1.0), 0.0, x < 0.0); }
+
+// How much of a pixel a shape covers. For each edge that crosses the pixel's rows, this adds up
+// exactly what lies to the right of it. `curves` holds edges that only rise or only fall, listed by
+// band and from left to right.
+fn covered(shape: u32, p: vec2f, pixel: vec2f) -> f32 {
+    let bands = curves[shape];
+    let low = vec2f(bitcast<f32>(curves[shape + 2u]), bitcast<f32>(curves[shape + 3u]));
+    let high = vec2f(bitcast<f32>(curves[shape + 4u]), bitcast<f32>(curves[shape + 5u]));
+    let half = pixel * 0.5;
+    if (any(p + half <= low) || any(p - half >= high)) { return 0.0; }
+    let tall = (high.y - low.y) / f32(bands);
+    let first = u32(clamp((p.y - half.y - low.y) / tall, 0.0, f32(bands - 1u)));
+    let last = u32(clamp((p.y + half.y - low.y) / tall, 0.0, f32(bands - 1u)));
+    let right = p.x + half.x;
+    var sum = 0.0;
+    for (var b = first; b <= last; b++) {
+        let top = max(p.y - half.y, low.y + tall * f32(b));
+        let bottom = min(p.y + half.y, select(low.y + tall * f32(b + 1u), high.y, b + 1u == bands));
+        let list = shape + curves[shape + 6u + b * 2u];
+        let count = curves[shape + 7u + b * 2u];
+        for (var i = 0u; i < count; i++) {
+            let at = shape + curves[list + i];
+            let a = vec2f(bitcast<f32>(curves[at]), bitcast<f32>(curves[at + 1u]));
+            let c = vec2f(bitcast<f32>(curves[at + 2u]), bitcast<f32>(curves[at + 3u]));
+            let e = vec2f(bitcast<f32>(curves[at + 4u]), bitcast<f32>(curves[at + 5u]));
+            if (min(min(a.x, c.x), e.x) >= right) { break; }
+            let y0 = clamp(a.y, top, bottom);
+            let y1 = clamp(e.y, top, bottom);
+            if (y0 == y1) { continue; }
+            let bend = a - 2.0 * c + e;
+            let lean = 2.0 * (c - a);
+            let way = sign(e.y - a.y);
+            let t0 = saturate(2.0 * (y0 - a.y) / (lean.y + way * sqrt(max(lean.y * lean.y - 4.0 * bend.y * (a.y - y0), 0.0)) + way * 1e-20));
+            let t1 = saturate(2.0 * (y1 - a.y) / (lean.y + way * sqrt(max(lean.y * lean.y - 4.0 * bend.y * (a.y - y1), 0.0)) + way * 1e-20));
+            let u0 = (right - (a.x + t0 * (lean.x + t0 * bend.x))) / pixel.x;
+            let u1 = (right - (a.x + t1 * (lean.x + t1 * bend.x))) / pixel.x;
+            let share = select((ramp(u1) - ramp(u0)) / (u1 - u0), saturate((u0 + u1) * 0.5), abs(u1 - u0) < 0.001);
+            sum += share * (y1 - y0);
+        }
+    }
+    sum = abs(sum) / pixel.y;
+    return select(min(sum, 1.0), 1.0 - abs(1.0 - (sum - 2.0 * floor(sum * 0.5))), curves[shape + 1u] == 1u);
+}
+
+// What is left of a point after every clip that holds it.
+fn clipped(first: u32, canvas: vec2f, across: vec2f, down: vec2f) -> f32 {
+    var left = 1.0;
+    var clip = first;
+    for (var i = 0; i < 12 && clip != NONE && left > 0.0; i++) {
+        let m = real4(clip + 8u);
+        let p = vec2f(m.x * canvas.x + m.z * canvas.y + real(clip + 12u), m.y * canvas.x + m.w * canvas.y + real(clip + 13u));
+        let dx = vec2f(m.x * across.x + m.z * across.y, m.y * across.x + m.w * across.y);
+        let dy = vec2f(m.x * down.x + m.z * down.y, m.y * down.x + m.w * down.y);
+        let pixel = max(sqrt(dx * dx + dy * dy), vec2f(1e-6));
+        let kind = extras[clip + 15u];
+        let box = real4(clip);
+        let fit = real4(clip + 4u);
+        if (extras[clip + 20u] != NONE) { left *= covered(extras[clip + 20u], (p - fit.zw) * fit.xy, pixel * abs(fit.xy)); }
+        else {
+            let half = box.zw * 0.5;
+            left *= inside(box_distance(p - box.xy - half, half, fit, kind), max(pixel.x, pixel.y));
+            let fade = real4(clip + 16u);
+            let a = p - box.xy;
+            let b = box.zw - a;
+            let edges = smoothstep(vec4f(0.0), max(fade, vec4f(1e-6)), vec4f(a, b));
+            left *= edges.x * edges.y * edges.z * edges.w;
+        }
+        clip = extras[clip + 14u];
+    }
+    return left;
+}
+
+// A gradient's colour, mixed in Oklab so that it stays clean between its ends. Not yet multiplied by alpha.
+fn gradient(g: u32, p: vec2f) -> vec4f {
+    let kind = extras[g];
+    let count = extras[g + 1u];
+    let line = real4(g + 2u);
+    var t = 0.0;
+    if (kind == 0u) {
+        let way = line.zw - line.xy;
+        t = dot(p - line.xy, way) / max(dot(way, way), 1e-12);
+    } else if (kind == 1u) { t = length((p - line.xy) / line.zw); }
+    else { t = fract(atan2(p.y - line.y, p.x - line.x) / 6.28318531 - line.z + 1.0); }
+    var from = g + 6u;
+    var to = from;
+    for (var i = 1u; i < count; i++) {
+        to = g + 6u + i * 5u;
+        if (t <= real(to)) { break; }
+        from = to;
+    }
+    let s = saturate((t - real(from)) / max(real(to) - real(from), 1e-6));
+    let c = mix(real4(from + 1u), real4(to + 1u), s);
+    let l = vec3f(c.x + 0.3963377774 * c.y + 0.2158037573 * c.z, c.x - 0.1055613458 * c.y - 0.0638541728 * c.z, c.x - 0.0894841775 * c.y - 1.2914855480 * c.z);
+    let cube = l * l * l;
+    let light = vec3f(dot(cube, vec3f(4.0767416621, -3.3077115913, 0.2309699292)), dot(cube, vec3f(-1.2684380046, 2.6097574011, -0.3413193965)),
+        dot(cube, vec3f(-0.0041960863, -0.7034186147, 1.7076147010)));
+    return vec4f(to_screen(saturate(light)), c.w);
+}
+
+fn hash(p: vec2f) -> f32 {
+    let q = fract(p * vec2f(0.1031, 0.1030));
+    let r = q + dot(q, q.yx + 33.33);
+    return fract((r.x + r.y) * r.x);
+}
+
+fn noise(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2f(1.0, 0.0)), u.x), mix(hash(i + vec2f(0.0, 1.0)), hash(i + vec2f(1.0, 1.0)), u.x), u.y);
+}
+
+// How much of a pattern covers a point: 0 stripes, 1 dots, 2 a grid, 3 grain, 4 waves, 5 cloth.
+fn pattern(kind: u32, p: vec2f, size: f32, share: f32, turn: f32, pixel: f32) -> f32 {
+    let q = vec2f(cos(turn) * p.x + sin(turn) * p.y, cos(turn) * p.y - sin(turn) * p.x) / size;
+    let soft = pixel / size;
+    if (kind == 0u) { return inside(abs(fract(q.x) - 0.5) - share * 0.5, soft); }
+    if (kind == 1u) {
+        let row = floor(q.y);
+        return inside(length(fract(q + vec2f(row * 0.5, 0.0)) - 0.5) - share * 0.5, soft);
+    }
+    if (kind == 2u) { let c = 0.5 - abs(fract(q) - 0.5); return inside(min(c.x, c.y) - share * 0.5, soft); }
+    if (kind == 3u) { return saturate((noise(q) * 0.5 + noise(q * 2.7 + 9.1) * 0.3 + noise(q * vec2f(0.21, 5.3)) * 0.2 - 1.0 + share) / max(share, 0.01)); }
+    if (kind == 4u) { return inside(abs(fract(q.y + sin(q.x * 3.14159265) * 0.18) - 0.5) - share * 0.5, soft * 1.2); }
+    let weave = abs(fract(q) - 0.5);
+    return inside(select(weave.x, weave.y, (u32(abs(floor(q.x) + floor(q.y))) & 1u) == 0u) - share * 0.5, soft);
+}
+
+// A part of a ring: its middle, inner and outer edge, where it begins and how far it goes, in turns.
+fn ring_distance(p: vec2f, inner: f32, outer: f32, from: f32, sweep: f32, gap: f32, round_ends: bool) -> f32 {
+    let r = length(p);
+    let band = abs(r - (inner + outer) * 0.5) - (outer - inner) * 0.5;
+    if (sweep >= 1.0 && gap <= 0.0) { return band; }
+    let middle = (from + sweep * 0.5) * 6.28318531;
+    // The point as seen from the middle of the part, folded onto one end.
+    let q = vec2f(cos(middle) * p.x + sin(middle) * p.y, abs(cos(middle) * p.y - sin(middle) * p.x));
+    let end = sweep * 3.14159265;
+    let along = vec2f(cos(end), sin(end));
+    if (round_ends) {
+        let deep = (outer - inner) * 0.5;
+        if (atan2(q.y, q.x) <= end) { return band; }
+        return length(q - along * (inner + outer) * 0.5) - deep;
+    }
+    let past = q.y * along.x - q.x * along.y;
+    let beside = select(past, -min(length(q), 1e6), sweep >= 0.5 && past < 0.0 && q.x > 0.0);
+    return max(band, select(beside, past, sweep < 0.5) + gap * 0.5);
+}
+
+// Texels as sharp squares that blend only where two meet within a pixel.
+fn pixel_art(uv: vec2f, wide: vec2f, size: vec2f) -> vec2f {
+    let at = uv * size;
+    let seam = floor(at + 0.5);
+    return (seam + clamp((at - seam) / max(wide * size, vec2f(1e-6)), vec2f(-0.5), vec2f(0.5))) / size;
+}
+
+// The colour of an item at a point, multiplied by its alpha. `p` is in the item's own units and
+// `canvas` in the canvas'.
+fn painted(item: Item, p: vec2f, canvas: vec2f, screen: vec2f) -> vec4f {
+    let px = dpdx(p);
+    let py = dpdy(p);
+    let across = dpdx(canvas);
+    let down = dpdy(canvas);
+    let pixel2 = max(sqrt(px * px + py * py), vec2f(1e-6));
+    let pixel = max(pixel2.x, pixel2.y);
+    let kind = item.head.x & 255u;
+    let style = (item.head.x >> 8u) & 255u;
+    let flags = item.head.x >> 16u;
+    let half = item.box.zw * 0.5;
+    let q = p - item.box.xy - half;
+    var color = unpack4x8unorm(item.head.w);
+    if (item.tail.y != NONE) {
+        let g = gradient(item.tail.y, p);
+        // A little noise hides the bands of a slow gradient.
+        color = vec4f(g.rgb + (hash(floor(screen)) - 0.5) / 255.0, g.a * color.a);
+    }
+    var cover = 1.0;
+    switch (kind) {
+        case BOX: {
+            let d = box_distance(q, half, item.fit, style);
+            cover = inside(d, pixel);
+            if (item.more.x > 0.0) {
+                let line = unpack4x8unorm(item.tail.x);
+                let fill = inside(d + item.more.x, pixel);
+                // The border lies over the edge of the fill, so nothing shows between them.
+                let mixed = mix(line * vec4f(vec3f(line.a), 1.0), color * vec4f(vec3f(color.a), 1.0), fill);
+                color = vec4f(mixed.rgb / max(mixed.a, 1e-5), mixed.a);
+            }
+        }
+        case SHADOW: {
+            cover = blurred_box(q - item.more.xy, max(half + item.more.w, vec2f(0.0)), max(item.fit + item.more.w * sign(item.fit), vec4f(0.0)), item.more.z);
+            if ((flags & 2u) != 0u) { cover *= 1.0 - inside(box_distance(q, half, item.fit, style), pixel); }
+        }
+        case INNER_SHADOW: {
+            cover = (1.0 - blurred_box(q - item.more.xy, max(half - item.more.w, vec2f(0.0)), max(item.fit - item.more.w, vec4f(0.0)), item.more.z))
+                * inside(box_distance(q, half, item.fit, style), pixel);
+        }
+        case SHAPE: {
+            // Shadows of shapes come from looking at them with wide pixels.
+            let wide = sqrt(pixel2 * pixel2 + item.more.x * item.more.x);
+            cover = covered(item.tail.z, (p - item.fit.zw) * item.fit.xy, wide * abs(item.fit.xy));
+        }
+        case PICTURE, TILES: {
+            var uv = (p - item.box.xy) / item.box.zw;
+            let size = vec2f(textureDimensions(picture));
+            var scale = (item.more.zw - item.more.xy) / item.box.zw;
+            if (kind == TILES) {
+                // The map's own words: columns, rows, then a tile and its turns for each cell. The sheet
+                // is `more.xy` tiles wide and high.
+                let map = item.tail.z;
+                let cells = vec2f(f32(curves[map]), f32(curves[map + 1u]));
+                let cell = clamp(floor(uv * cells), vec2f(0.0), cells - 1.0);
+                let tile = curves[map + 2u + u32(cell.y) * curves[map] + u32(cell.x)];
+                if (tile == NONE) { return vec4f(0.0); }
+                var part = uv * cells - cell;
+                if ((tile & 0x40000000u) != 0u) { part = part.yx; }
+                if ((tile & 0x10000000u) != 0u) { part.x = 1.0 - part.x; }
+                if ((tile & 0x20000000u) != 0u) { part.y = 1.0 - part.y; }
+                let across_sheet = u32(item.more.x);
+                let id = tile & 0xFFFFFFu;
+                let rim = 0.5 * item.more.xy / size;
+                uv = (vec2f(f32(id % across_sheet), f32(id / across_sheet)) + clamp(part, rim, 1.0 - rim)) / item.more.xy;
+                scale = cells / item.box.zw / item.more.xy;
+            } else { uv = item.more.xy + uv * (item.more.zw - item.more.xy); }
+            if ((flags & 4u) != 0u) { uv = pixel_art(uv, pixel2 * abs(scale), size); }
+            let texel = textureSampleGrad(picture, picture_filter, uv, px * scale, py * scale);
+            color = vec4f(color.rgb * texel.rgb, color.a * texel.a);
+            cover = inside(box_distance(q, half, item.fit, style), pixel);
+        }
+        case BEHIND: {
+            let seen = behind(screen, item.more.x);
+            color = vec4f(mix(seen, color.rgb, color.a), 1.0);
+            cover = inside(box_distance(q, half, item.fit, style), pixel) * item.more.y;
+        }
+        case PATTERN: {
+            cover = pattern(item.tail.w, p - item.box.xy, item.more.x, item.more.y, item.more.z, pixel) * inside(box_distance(q, half, item.fit, style), pixel);
+        }
+        case RING: {
+            cover = inside(ring_distance(q, item.more.x, item.more.y, item.more.z, item.more.w, item.fit.x, (flags & 8u) != 0u), pixel);
+        }
+        default: {
+            let a = item.more.xy;
+            let along = item.more.zw - a;
+            let long = max(length(along), 1e-6);
+            let way = along / long;
+            let r = p - a;
+            let s = vec2f(dot(r, way), abs(way.x * r.y - way.y * r.x));
+            let deep = item.fit.x * 0.5;
+            let flat_end = max(abs(s.x - long * 0.5) - long * 0.5, s.y - deep);
+            let round_end = length(vec2f(max(abs(s.x - long * 0.5) - long * 0.5, 0.0), s.y)) - deep;
+            // Lines thinner than a pixel fade instead of breaking up.
+            cover = inside(select(flat_end, round_end, (flags & 8u) != 0u), pixel);
+            if (item.fit.x < pixel) { cover = saturate(1.0 - s.y / pixel) * item.fit.x / pixel * inside(abs(s.x - long * 0.5) - long * 0.5, pixel); }
+        }
+    }
+    let alpha = color.a * cover * clipped(item.head.y, canvas, across, down);
+    // Light adds up where nothing is hidden.
+    return vec4f(color.rgb * alpha, select(alpha, 0.0, (flags & 1u) != 0u));
+}
+"
+
+/// The screen's own part: where corners go, and the blurred scene behind panels.
+const SCREEN_WGSL: str = r"
+struct Canvas {
+    // Pixels across and down, pixels to a unit, and seconds.
+    size: vec4f,
+    // What to do to colours in light, as rows; for eyes that see fewer.
+    red: vec4f,
+    green: vec4f,
+    blue: vec4f,
+}
+@group(0) @binding(0) var<uniform> canvas: Canvas;
+@group(0) @binding(1) var<storage, read> items: array<Item>;
+@group(0) @binding(2) var<storage, read> extras: array<u32>;
+@group(0) @binding(3) var<storage, read> curves: array<u32>;
+@group(1) @binding(0) var picture: texture_2d<f32>;
+@group(1) @binding(1) var picture_filter: sampler;
+@group(2) @binding(0) var scene: texture_2d<f32>;
+@group(2) @binding(1) var scene_filter: sampler;
+
+struct Corner { @builtin(position) at: vec4f, @location(0) p: vec2f, @location(1) canvas: vec2f, @location(2) @interpolate(flat) item: u32 }
+
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Corner {
+    let item = items[n];
+    let m = real4(item.head.z);
+    // One pixel more all round, for the soft edge.
+    let more = reach(item) + 1.0 / (canvas.size.z * max(min(length(m.xy), length(m.zw)), 1e-6));
+    let p = item.box.xy - more + CORNERS[i] * (item.box.zw + 2.0 * more);
+    let q = turned(item.head.z, p);
+    let s = q * canvas.size.z / canvas.size.xy;
+    return Corner(vec4f(s.x * 2.0 - 1.0, 1.0 - s.y * 2.0, 0.0, 1.0), p, q, n);
+}
+
+// Four smooth taps that stand for sixteen texels, so that coarse levels show no squares.
+fn smooth_scene(uv: vec2f, level: f32) -> vec3f {
+    let size = vec2f(textureDimensions(scene, u32(level)));
+    let at = uv * size - 0.5;
+    let f = fract(at);
+    let base = floor(at);
+    let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    let w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    let w3 = f * f * f / 6.0;
+    let w2 = 1.0 - w0 - w1 - w3;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    let a = (base - 0.5 + w1 / g0) / size;
+    let b = (base + 1.5 + w3 / g1) / size;
+    return (textureSampleLevel(scene, scene_filter, a, level).rgb * g0.x + textureSampleLevel(scene, scene_filter, vec2f(b.x, a.y), level).rgb * g1.x) * g0.y
+        + (textureSampleLevel(scene, scene_filter, vec2f(a.x, b.y), level).rgb * g0.x + textureSampleLevel(scene, scene_filter, b, level).rgb * g1.x) * g1.y;
+}
+
+fn behind(at: vec2f, blur: f32) -> vec3f {
+    let uv = at / canvas.size.xy;
+    let level = clamp(log2(max(blur * canvas.size.z, 1.0)) - 0.5, 0.0, f32(textureNumLevels(scene) - 1u));
+    let low = floor(level);
+    let seen = mix(smooth_scene(uv, low), smooth_scene(uv, min(low + 1.0, f32(textureNumLevels(scene) - 1u))), level - low);
+    return to_screen(seen);
+}
+
+@fragment fn fs(in: Corner) -> @location(0) vec4f {
+    let c = painted(items[in.item], in.p, in.canvas, in.at.xy);
+    if (canvas.red.w == 0.0 || c.a <= 0.0) { return c; }
+    let light = to_light(c.rgb / c.a);
+    return vec4f(to_screen(saturate(vec3f(dot(canvas.red.rgb, light), dot(canvas.green.rgb, light), dot(canvas.blue.rgb, light)))) * c.a, c.a);
+}
+"
+
+/// Shrinks the scene by halves, each texel from a wide and even neighbourhood.
+const SHRINK_WGSL: str = r"
+@group(0) @binding(0) var from: texture_2d<f32>;
+@group(0) @binding(1) var smooth_filter: sampler;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn tap(uv: vec2f) -> vec3f {
+    let c = textureSampleLevel(from, smooth_filter, uv, 0.0).rgb;
+    return select(c, select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)), ENCODED);
+}
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let texel = 1.0 / vec2f(textureDimensions(from));
+    let uv = at.xy * 2.0 * texel;
+    var sum = tap(uv) * 4.0;
+    sum += tap(uv + texel * vec2f(-1.0, -1.0)) + tap(uv + texel * vec2f(1.0, -1.0)) + tap(uv + texel * vec2f(-1.0, 1.0)) + tap(uv + texel * vec2f(1.0, 1.0));
+    return vec4f(sum / 8.0, 1.0);
+}
+"
