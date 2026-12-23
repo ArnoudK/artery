@@ -156,6 +156,14 @@ An upright capsule that walks, climbs steps, stays on slopes and pushes moving b
 | `layers` | 32-bit mask | | layers it walks through |
 | `water` | 32-bit mask | | sensor layers that count as water |
 
+## tags
+
+Single words of letters, digits, `_` or `-` that name what an item is. `Set.tags` reads them for an item, and `Set.items(kind)` walks the items that have a kind in a few microseconds.
+
+| Field | Form | Meaning |
+| --- | --- | --- |
+| `tags` | list of text | the item's tags |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.
