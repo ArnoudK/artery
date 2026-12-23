@@ -1,0 +1,101 @@
+/// Bakes a species' model into a small billboard atlas, on the processor while loading.
+namespace artery.scatter
+
+pub const IMPOSTOR_SIDE: u64 = 128
+
+fn dec_srgb(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+
+fn tri_area(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 { (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) }
+
+fn rasterize(mut pixels: Vec<u8>, m: Built, leaf: [u8], solids: bool) {
+    let side = IMPOSTOR_SIDE
+    let verts = m.verts.view_of()
+    let at: u64 = 0
+    while at + 3 <= m.indices.len() {
+        let (ia, ib, ic) = (m.indices[at].to_u64(), m.indices[at + 1].to_u64(), m.indices[at + 2].to_u64())
+        at += 3
+        let pa = ia * 12
+        let pb = ib * 12
+        let pc = ic * 12
+        let (ua, va) = (verts[pa + 6], verts[pa + 7])
+        let is_solid = ua < 0.24 && va < 0.24
+        if is_solid != solids { continue }
+        let tx = 0.82
+        let tz = 0.57
+        let ax: f32 = (verts[pa] * tx + verts[pa + 2] * tz) * 0.92
+        let ay: f32 = verts[pa + 1]
+        let bx: f32 = (verts[pb] * tx + verts[pb + 2] * tz) * 0.92
+        let by: f32 = verts[pb + 1]
+        let cx: f32 = (verts[pc] * tx + verts[pc + 2] * tz) * 0.92
+        let cy: f32 = verts[pc + 1]
+        let margin: f32 = 0.95
+        let (pax, pay) = ((ax * margin * 0.5 + 0.5) * (side - 1).to_f32(), (1.0 - ay * margin) * (side - 1).to_f32())
+        let (pbx, pby) = ((bx * margin * 0.5 + 0.5) * (side - 1).to_f32(), (1.0 - by * margin) * (side - 1).to_f32())
+        let (pcx, pcy) = ((cx * margin * 0.5 + 0.5) * (side - 1).to_f32(), (1.0 - cy * margin) * (side - 1).to_f32())
+        let area = tri_area(pax, pay, pbx, pby, pcx, pcy)
+        if area.abs() < 0.0001 { continue }
+        let minx = pax.min(pbx).min(pcx).floor().max(0.0).to_u64()
+        let maxx = pax.max(pbx).max(pcx).ceil().min((side - 1).to_f32()).to_u64()
+        let miny = pay.min(pby).min(pcy).floor().max(0.0).to_u64()
+        let maxy = pay.max(pby).max(pcy).ceil().min((side - 1).to_f32()).to_u64()
+        for py in miny..maxy + 1 {
+            for px in minx..maxx + 1 {
+                let x: f32 = px.to_f32() + 0.5
+                let y: f32 = py.to_f32() + 0.5
+                let w0 = tri_area(pbx, pby, pcx, pcy, x, y) / area
+                let w1 = tri_area(pcx, pcy, pax, pay, x, y) / area
+                let w2 = 1.0 - w0 - w1
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue }
+                let u = verts[pa + 6] * w0 + verts[pb + 6] * w1 + verts[pc + 6] * w2
+                let v = verts[pa + 7] * w0 + verts[pb + 7] * w1 + verts[pc + 7] * w2
+                let texel = 1.0
+                if !solids {
+                    let (lx, ly) = ((u.max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64(),
+                        (v.max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64())
+                    let li = (ly * LEAF_SIDE + lx) * 4
+                    if leaf[li + 3] < 100 { continue }
+                    texel = dec_srgb(leaf[li].to_f32() / 255.0)
+                }
+                let r = (verts[pa + 8] * w0 + verts[pb + 8] * w1 + verts[pc + 8] * w2) * texel
+                let g = (verts[pa + 9] * w0 + verts[pb + 9] * w1 + verts[pc + 9] * w2) * texel
+                let b = (verts[pa + 10] * w0 + verts[pb + 10] * w1 + verts[pc + 10] * w2) * texel
+                let oi = (py * side + px) * 4
+                pixels[oi] = srgb_byte(r)
+                pixels[oi + 1] = srgb_byte(g)
+                pixels[oi + 2] = srgb_byte(b)
+                pixels[oi + 3] = 255
+            }
+        }
+    }
+}
+
+/// Renders one species' model into RGBA8 pixels seen from the side, trunks first then leaves.
+pub fn bake_impostor(m: Built, leaf: [u8]) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.filled(IMPOSTOR_SIDE * IMPOSTOR_SIDE * 4, 0)
+    rasterize(mut pixels, m, leaf, true)
+    rasterize(mut pixels, m, leaf, false)
+    pixels
+}
+
+/// Builds the billboard atlas from one pixel image for each species.
+pub fn make_impostor_texture(mut gpu: artery.gpu.Stream, layers: [Vec<u8>]) -> artery.gpu.Texture {
+    let levels = artery.texture.level_count(IMPOSTOR_SIDE, IMPOSTOR_SIDE)
+    let texture = gpu.texture(artery.gpu.TextureSpec {
+        format: .Rgba8Srgb, width: IMPOSTOR_SIDE.to_u32(), height: IMPOSTOR_SIDE.to_u32(), layers: layers.len().to_u32(),
+        mips: levels, shape: .Array
+    })
+    for layer in 0..layers.len() {
+        let chain: Vec<u8> = Vec.filled(artery.texture.plain_bytes(IMPOSTOR_SIDE, IMPOSTOR_SIDE, levels), 0)
+        artery.texture.build_mips(layers[layer], IMPOSTOR_SIDE, IMPOSTOR_SIDE, true, .Cutout { cutoff: 0.35 }, mut chain)
+        let at = 0u64
+        let (w, h) = (IMPOSTOR_SIDE, IMPOSTOR_SIDE)
+        for mip in 0..levels {
+            let bytes = w * h * 4
+            gpu.write_texture(texture, .Rgba8Srgb, mip, layer.to_u32(), w.to_u32(), h.to_u32(), chain[at..at + bytes])
+            at += bytes
+            w = artery.texture.half(w)
+            h = artery.texture.half(h)
+        }
+    }
+    texture
+}

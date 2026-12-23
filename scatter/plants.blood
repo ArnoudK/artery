@@ -1,0 +1,333 @@
+/// Trees, bushes and rocks drawn as instanced meshes with levels of detail, billboard impostors far
+/// off, and wind sway on the branches and leaves.
+namespace artery.scatter
+
+struct SpeciesMesh { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32, radius: f32 }
+struct PlantSpecies { near: SpeciesMesh, mid: SpeciesMesh }
+
+struct PlantGroup { species: u32, buffer: artery.gpu.Buffer, count: u32 }
+struct PlantChunk { cx: i64, cz: i64, center_y: f32, radius: f32, groups: Vec<PlantGroup> }
+
+pub struct Plants {
+    pub reach: f32 = 620.0
+    pub chunk: f32 = 96.0
+    /// How many missing chunks are grown in a frame.
+    pub budget: u64 = 4
+    pub instances: u64 = 0
+    priv surface: artery.render.SurfaceId,
+    priv impostor: artery.render.SurfaceId,
+    priv group_leaf: artery.gpu.BindGroup,
+    priv group_imp: artery.gpu.BindGroup,
+    priv leaf_tex: artery.gpu.Texture,
+    priv imp_tex: artery.gpu.Texture,
+    priv quad: SpeciesMesh,
+    priv species: Vec<PlantSpecies>,
+    priv chunks: Vec<PlantChunk>,
+}
+
+const PLANT_WGSL: str = r"
+struct Vertex {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) color: vec4f,
+    @location(4) at: vec3f,
+    @location(5) params: vec4f,
+    @location(6) tint: vec4f,
+}
+
+@group(1) @binding(0) var leaf_atlas: texture_2d<f32>;
+
+fn place(v: Vertex, instance: u32) -> Placed {
+    var p = new_placed();
+    let yaw = v.params.x;
+    let scale = v.params.y;
+    let phase = v.params.w;
+    let c = cos(yaw);
+    let s = sin(yaw);
+    let local = v.position;
+    let rotated = vec3f(local.x * c - local.z * s, local.y, local.x * s + local.z * c);
+    var world = v.at + rotated * scale;
+    let sway = v.color.a;
+    let time = frame.time.x;
+    let gust = sin(time * 1.15 + v.at.x * 0.06 + v.at.z * 0.05 + phase) * 0.65
+        + 0.35 * sin(time * 2.35 + local.y * 3.5 + phase * 1.7);
+    let amount = sway * sway * gust * 0.065 * scale;
+    world.x += 0.80 * amount;
+    world.z += 0.62 * amount;
+    world.y -= abs(amount) * 0.10;
+    p.world = world;
+    p.before = world;
+    let n = v.normal;
+    p.normal = normalize(vec3f(n.x * c - n.z * s, n.y, n.x * s + n.z * c));
+    p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
+    p.uv = v.uv;
+    p.color = vec4f(v.color.rgb * v.tint.rgb, 1.0);
+    p.data = vec4f(v.color.a, 0.0, 0.0, 0.0);
+    return p;
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let solid = p.uv.x < 0.24 && p.uv.y < 0.24;
+    var color = vec3f(1.0);
+    var alpha = 1.0;
+    if (!solid) {
+        let t = textureSample(leaf_atlas, texels_clamped, p.uv);
+        color = t.rgb;
+        alpha = t.a;
+    }
+    s.color = color * p.color.rgb;
+    s.alpha = alpha;
+    let n = normalize(p.normal);
+    s.normal = n;
+    s.shape_normal = n;
+    s.roughness = 0.88;
+    s.metal = 0.0;
+    s.occlusion = 0.92;
+    return s;
+}
+"
+
+const IMPOSTOR_WGSL: str = r"
+struct Vertex {
+    // The billboard quad: x across from -0.5 to 0.5, y up from 0 to 1.
+    @location(0) corner: vec3f,
+    @location(1) at: vec3f,
+    @location(2) params: vec4f,
+    @location(3) tint: vec4f,
+}
+
+@group(1) @binding(0) var impostors: texture_2d_array<f32>;
+
+fn species_width(variant: i32) -> f32 {
+    if (variant == 1) { return 0.62; }
+    if (variant == 2) { return 0.58; }
+    if (variant == 3 || variant == 4) { return 1.06; }
+    if (variant >= 5) { return 1.04; }
+    return 0.92;
+}
+
+fn place(v: Vertex, instance: u32) -> Placed {
+    var p = new_placed();
+    let at = v.at;
+    let scale = v.params.y;
+    let variant = i32(v.params.z + 0.5);
+    let eye = frame.eye.xyz;
+    let flat = vec3f(eye.x - at.x, 0.0, eye.z - at.z);
+    let flen = length(flat);
+    let toward = select(vec3f(0.0, 0.0, 1.0), flat / max(flen, 0.001), flen > 0.001);
+    let right = normalize(cross(vec3f(0.0, 1.0, 0.0), toward));
+    let wide = scale * species_width(variant);
+    let world = at + right * v.corner.x * wide + vec3f(0.0, v.corner.y * scale, 0.0);
+    p.world = world;
+    p.before = world;
+    p.normal = vec3f(0.0, 1.0, 0.0);
+    p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
+    p.uv = vec2f(v.corner.x + 0.5, 1.0 - v.corner.y);
+    p.color = vec4f(v.tint.rgb, 1.0);
+    p.data = vec4f(v.params.z, 0.0, 0.0, 0.0);
+    return p;
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let layer = i32(p.data.x + 0.5);
+    let t = textureSample(impostors, texels_clamped, p.uv, layer);
+    s.color = t.rgb * p.color.rgb;
+    s.alpha = t.a;
+    s.normal = vec3f(0.0, 1.0, 0.0);
+    s.shape_normal = s.normal;
+    s.roughness = 0.9;
+    s.metal = 0.0;
+    s.occlusion = 0.9;
+    return s;
+}
+"
+
+fn upload_mesh(mut gpu: artery.gpu.Stream, built: Built) -> SpeciesMesh {
+    let vertices = gpu.buffer(artery.gpu.VERTICES, built.verts.len() * 4)
+    gpu.write_floats(vertices, 0, built.verts)
+    let indices = gpu.buffer(artery.gpu.INDICES, built.indices.len() * 4)
+    gpu.write(indices, 0, built.indices)
+    let radius = 0.0f32
+    for i in 0..built.verts.len() / 12 {
+        let (x, y, z) = (built.verts[i * 12], built.verts[i * 12 + 1], built.verts[i * 12 + 2])
+        radius = radius.max((x * x + y * y + z * z).sqrt())
+    }
+    SpeciesMesh { vertices: vertices, indices: indices, count: built.indices.len().to_u32(), radius: radius + 0.1 }
+}
+
+fn make_quad(mut gpu: artery.gpu.Stream) -> SpeciesMesh {
+    let verts: Vec<f32> = [
+        -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, -0.5, 1.0, 0.0
+    ]
+    let indices: Vec<u32> = [0, 1, 2, 0, 2, 3]
+    let vertices = gpu.buffer(artery.gpu.VERTICES, verts.len() * 4)
+    gpu.write_floats(vertices, 0, verts)
+    let ibuf = gpu.buffer(artery.gpu.INDICES, indices.len() * 4)
+    gpu.write(ibuf, 0, indices)
+    SpeciesMesh { vertices: vertices, indices: ibuf, count: 6, radius: 1.0 }
+}
+
+/// Builds the species meshes, leaf atlas and billboard atlas, and the surfaces that draw them.
+pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Plants {
+    let leaf_layout = gpu.layout([artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }])
+    let imp_layout = gpu.layout([artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT }])
+    let atlas = leaf_pixels()
+    let leaf_tex = make_leaf_texture(mut gpu, atlas)
+    let imp_layers: Vec<Vec<u8>> = []
+    let species: Vec<PlantSpecies> = []
+    for s in 0..SPECIES {
+        let near_built = make_species(s.to_u32(), 0)
+        let mid_built = make_species(s.to_u32(), 1)
+        // Bake the close model before it moves onto the GPU.
+        let baked = bake_impostor(make_species(s.to_u32(), 0), atlas)
+        imp_layers.push(move baked)
+        species.push(PlantSpecies { near: upload_mesh(mut gpu, near_built), mid: upload_mesh(mut gpu, mid_built) })
+    }
+    let imp_tex = make_impostor_texture(mut gpu, imp_layers)
+    let group_leaf = gpu.bind_group(leaf_layout, [.Texture { it: leaf_tex }])
+    let group_imp = gpu.bind_group(imp_layout, [.Texture { it: imp_tex }])
+    let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: PLANT_WGSL, layouts: [leaf_layout], vertices: [
+            artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float2, .Float4] },
+            artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
+        ], see: .Holes, cull: .None, lit: .Standard
+    })
+    let impostor = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: IMPOSTOR_WGSL, layouts: [imp_layout], vertices: [
+            artery.gpu.VertexBuffer { parts: [.Float3] },
+            artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
+        ], see: .Holes, cull: .None, lit: .Standard
+    })
+    let quad = make_quad(mut gpu)
+    Plants {
+        surface: surface, impostor: impostor, group_leaf: group_leaf, group_imp: group_imp, leaf_tex: leaf_tex, imp_tex: imp_tex
+        quad: quad, species: species, chunks: []
+    }
+}
+
+fn plant_chunk_offset(eye: math.Vec3, x0: f32, z0: f32, size: f32) -> f32 {
+    (x0 - eye.x).max(eye.x - x0 - size).max((z0 - eye.z).max(eye.z - z0 - size)).max(0.0)
+}
+
+fn instance_words(mut words: Vec<u32>, p: Plant) -> bool {
+    if p.kind != BUSH && p.kind != TREE && p.kind != ROCK { return false }
+    if p.variant.to_u64() >= SPECIES { return false }
+    let tint = 0.76 + 0.24 * p.tone
+    let shade = math.Vec3.new(tint, tint, tint * (0.96 + 0.06 * p.tone))
+    let sink: f32 = if p.kind == ROCK { p.size * 0.08 } else { p.size * 0.02 }
+    words.push(p.at.x.to_bits())
+    words.push((p.at.y - sink).to_bits())
+    words.push(p.at.z.to_bits())
+    words.push(p.yaw.to_bits())
+    words.push(p.size.to_bits())
+    words.push(p.variant.to_f32().to_bits())
+    words.push((p.tone * std.f32.TAU).to_bits())
+    words.push(pack_color(shade))
+    true
+}
+
+/// Grows the chunks of bushes, trees and stones near the eye, and lets go of far ones.
+pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terrain.Ground, rules: [Rule],
+    maps: [DensityMap], seed: u32, eye: math.Vec3) -> u64 {
+    let i = pl.chunks.len()
+    while i > 0 {
+        i -= 1
+        let c = pl.chunks[i]
+        let off = plant_chunk_offset(eye, c.cx.to_f32() * pl.chunk, c.cz.to_f32() * pl.chunk, pl.chunk)
+        if off > pl.reach + pl.chunk * 0.5 {
+            let gone = pl.chunks.swap_remove(i) catch { std.NotFound => break }
+            for grp in gone.groups { gpu.free_buffer(grp.buffer) }
+        }
+    }
+    let span = (pl.reach / pl.chunk).ceil().to_i64() + 1
+    let (ex, ez) = ((eye.x / pl.chunk).floor().to_i64(), (eye.z / pl.chunk).floor().to_i64())
+    let wanted: Vec<(i64, i64, i64)> = []
+    for dz in -span..span + 1 {
+        for dx in -span..span + 1 {
+            let cx = ex + dx
+            let cz = ez + dz
+            let off = plant_chunk_offset(eye, cx.to_f32() * pl.chunk, cz.to_f32() * pl.chunk, pl.chunk)
+            if off >= pl.reach { continue }
+            if (pl.chunks.any { c => c.cx == cx && c.cz == cz }) { continue }
+            let mx = (cx.to_f32() + 0.5) * pl.chunk - eye.x
+            let mz = (cz.to_f32() + 0.5) * pl.chunk - eye.z
+            wanted.push(((mx * mx + mz * mz).to_i64(), cx, cz))
+        }
+    }
+    wanted.sort_by_key { t => t.0 }
+    let made = 0u64
+    for t in wanted {
+        if made >= pl.budget { break }
+        let (cx, cz) = (t.1, t.2)
+        let (x0, z0) = (cx.to_f32() * pl.chunk, cz.to_f32() * pl.chunk)
+        let plants: Vec<Plant> = []
+        gather(g, rules, maps, seed, x0, z0, x0 + pl.chunk, z0 + pl.chunk, mut plants)
+        let words: Vec<Vec<u32>> = []
+        let counts: Vec<u32> = Vec.filled(SPECIES, 0)
+        for _ in 0..SPECIES { words.push([]) }
+        let sum_y = 0.0f32
+        let used = 0u64
+        let most = 1.0f32
+        for p in plants {
+            let si = p.variant.to_u64()
+            if si < SPECIES && instance_words(mut words[si], p) {
+                counts[si] += 1
+                sum_y += p.at.y
+                used += 1
+                most = most.max(p.size)
+            }
+        }
+        let center_y: f32 = if used > 0 { sum_y / used.to_f32() } else { 0.0 }
+        let groups: Vec<PlantGroup> = []
+        for si in 0..SPECIES {
+            if counts[si] == 0 { continue }
+            let buf = gpu.buffer(artery.gpu.VERTICES, words[si].len() * 4)
+            gpu.write(buf, 0, words[si])
+            groups.push(PlantGroup { species: si.to_u32(), buffer: buf, count: counts[si] })
+        }
+        pl.chunks.push(PlantChunk {
+            cx: cx, cz: cz, center_y: center_y, radius: pl.chunk * 0.70711 + most * 1.05 + 1.0, groups: groups
+        })
+        made += 1
+    }
+    pl.instances = 0
+    for c in pl.chunks { for grp in c.groups { pl.instances += grp.count.to_u64() } }
+    pl.instances
+}
+
+/// Adds draws for the visible chunks, choosing close meshes, middle meshes and far impostors.
+pub fn Plants.draws(pl: Plants, eye: math.Vec3, mut out: Vec<artery.render.Draw>) {
+    for c in pl.chunks {
+        let (cx, cz) = ((c.cx.to_f32() + 0.5) * pl.chunk, (c.cz.to_f32() + 0.5) * pl.chunk)
+        let dist = math.Vec3.new(cx, c.center_y, cz).sub(eye).length()
+        let center = math.Vec3.new(cx, c.center_y + 3.0, cz)
+        for grp in c.groups {
+            let si = grp.species.to_u64()
+            let mesh = pl.species[si]
+            let near_at: f32 = if grp.species >= 5 { 55.0 } else { 78.0 }
+            let mid_at: f32 = if grp.species >= 5 { 165.0 } else { 235.0 }
+            if dist < near_at {
+                out.push(artery.render.Draw {
+                    surface: pl.surface, groups: [.Some(pl.group_leaf), .None, .None],
+                    vertices: [.Some(mesh.near.vertices), .Some(grp.buffer)], indices: .Some(mesh.near.indices), first: 0, count: mesh.near.count
+                    first_instance: 0, instances: grp.count, center: center, radius: c.radius, shadows: true
+                })
+            } else if dist < mid_at {
+                out.push(artery.render.Draw {
+                    surface: pl.surface, groups: [.Some(pl.group_leaf), .None, .None],
+                    vertices: [.Some(mesh.mid.vertices), .Some(grp.buffer)], indices: .Some(mesh.mid.indices), first: 0, count: mesh.mid.count
+                    first_instance: 0, instances: grp.count, center: center, radius: c.radius, shadows: true
+                })
+            } else {
+                out.push(artery.render.Draw {
+                    surface: pl.impostor, groups: [.Some(pl.group_imp), .None, .None],
+                    vertices: [.Some(pl.quad.vertices), .Some(grp.buffer)], indices: .Some(pl.quad.indices), first: 0, count: pl.quad.count
+                    first_instance: 0, instances: grp.count, center: center, radius: c.radius, shadows: true
+                })
+            }
+        }
+    }
+}

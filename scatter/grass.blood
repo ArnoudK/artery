@@ -1,0 +1,325 @@
+/// Grass and flowers: tufts of real blades near the eye that simplify and fade with distance, sway
+/// in gusts, and bend away from given spheres.
+namespace artery.scatter
+
+/// A sphere that pushes grass away, such as a player.
+@derive(Copy) pub struct Sphere { pub center: math.Vec3, pub radius: f32 }
+
+struct GrassChunk { cx: i64, cz: i64, center_y: f32, radius: f32, buffer: Option<artery.gpu.Buffer>, count: u32 }
+
+pub struct Grass {
+    pub reach: f32 = 110.0
+    pub chunk: f32 = 36.0
+    /// How many missing chunks are grown in a frame.
+    pub budget: u64 = 2
+    pub wind: f32 = 1.0
+    pub instances: u64 = 0
+    priv surface: artery.render.SurfaceId
+    priv blade_vertices: artery.gpu.Buffer
+    priv blade_indices: artery.gpu.Buffer
+    priv blade_count: u32
+    priv bend: artery.gpu.Buffer
+    priv group: artery.gpu.BindGroup
+    priv chunks: Vec<GrassChunk>
+}
+
+const GRASS_WGSL: str = r"
+struct Vertex {
+    @location(0) blade: vec3f,
+    @location(1) at: vec3f,
+    @location(2) params: vec4f,
+    @location(3) tint: vec4f,
+}
+
+struct Bend {
+    spheres: array<vec4f, 8>,
+    // How many spheres count, the wind's strength, how far grass reaches, spare.
+    info: vec4f,
+}
+
+@group(1) @binding(0) var<uniform> bend: Bend;
+
+fn grass_hash(x: i32, y: i32) -> u32 {
+    var h = bitcast<u32>(x) * 0x27D4EB2Du ^ bitcast<u32>(y) * 0x9E3779B1u;
+    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12u)) * 0x297A2D39u;
+    return h ^ (h >> 15u);
+}
+
+fn grass_unit(h: u32) -> f32 { return f32(h & 65535u) / 65535.0; }
+
+fn place(v: Vertex, instance: u32) -> Placed {
+    var p = new_placed();
+    let at = v.at;
+    let yaw = v.params.x;
+    let scale = v.params.y;
+    let kind = v.params.z;
+    let phase = v.params.w;
+    let b = floor(v.blade.z);
+    let side_sign = v.blade.x;
+    let t = v.blade.y;
+    let h = grass_hash(i32(at.x * 13.0), i32(at.z * 17.0) + i32(b) * 97);
+    let r1 = grass_unit(h);
+    let r2 = grass_unit(h >> 7u);
+    let r3 = grass_unit(h >> 13u);
+    let r4 = grass_unit(h >> 19u);
+    let ang = yaw + (b - 1.0) * 0.78 + (r1 - 0.5) * 0.9;
+    let dir = vec2f(cos(ang), sin(ang));
+    let side = vec2f(-dir.y, dir.x);
+    let eye = frame.eye.xyz;
+    let away = at - eye;
+    let dist = length(vec2f(away.x, away.z));
+    let reach = max(bend.info.z, 1.0);
+    // Far off, blades fold into one wider blade, then the whole tuft narrows away.
+    let simple = smoothstep(reach * 0.18, reach * 0.55, dist);
+    let keep = select(1.0, 1.0 - simple, b > 0.5);
+    let wide = 1.0 + simple * 1.6;
+    let flower = select(0.0, 1.0, kind > 0.5);
+    let height = scale * select(0.48, 0.66, kind > 0.5) * (0.78 + 0.52 * r2);
+    let width = scale * select(0.023, 0.030, kind > 0.5) * (0.8 + 0.45 * r3) * wide;
+    let lean = (0.18 + 0.25 * r4) * height;
+    var center = vec3f(at.x, at.y, at.z);
+    center.x += dir.x * lean * t * t;
+    center.z += dir.y * lean * t * t;
+    center.y += height * t * (0.9 + 0.1 * t) * keep;
+
+    // Wind comes in slow gusts that run across the field.
+    let clock = frame.time.x;
+    let wind_strength = bend.info.y;
+    let gust = sin(clock * 1.35 + at.x * 0.047 + at.z * 0.031 - phase) * 0.5 + 0.5;
+    let slow = sin(clock * 0.37 + at.x * 0.014 - at.z * 0.017 + phase * 1.7) * 0.5 + 0.5;
+    let wind = (0.18 + 0.62 * gust * gust + 0.30 * slow) * wind_strength * t * t * height;
+    center.x += 0.82 * wind * 0.55;
+    center.z += 0.57 * wind * 0.55;
+    center.y -= wind * 0.08;
+
+    // Spheres push blades aside and press them down.
+    var push = vec2f(0.0);
+    var press = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        if (f32(i) >= bend.info.x) { break; }
+        let sp = bend.spheres[i];
+        let d = vec2f(at.x - sp.x, at.z - sp.z);
+        let dl = length(d);
+        if (dl < sp.w && sp.w > 0.0) {
+            let way = select(vec2f(1.0, 0.0), d / max(dl, 0.001), dl > 0.001);
+            let amount = (sp.w - dl) / sp.w;
+            push += way * amount;
+            press = max(press, amount);
+        }
+    }
+    center.x += push.x * t * scale * 0.55;
+    center.z += push.y * t * scale * 0.55;
+    center.y -= press * press * t * scale * 0.6;
+
+    let taper = (1.0 - t * 0.9) * select(1.0, 1.35, flower > 0.5 && t > 0.65);
+    let across = side * side_sign * width * taper * keep;
+    center.x += across.x;
+    center.z += across.y;
+    let fade = 1.0 - smoothstep(reach * 0.72, reach, dist);
+    center.x = at.x + (center.x - at.x) * fade;
+    center.z = at.z + (center.z - at.z) * fade;
+    center.y = at.y + (center.y - at.y) * fade;
+
+    p.world = center;
+    p.before = center;
+    p.normal = normalize(vec3f(-dir.y * 0.3, 0.9, dir.x * 0.3) + vec3f(side.x, 0.0, side.y) * 0.22);
+    p.tangent = vec4f(side.x, 0.0, side.y, 1.0);
+    p.uv = vec2f(side_sign, t);
+    p.color = vec4f(v.tint.rgb, 1.0);
+    p.data = vec4f(t, keep, flower, fade);
+    return p;
+}
+
+// Thin blades let light through from behind, so shade them with both faces and a soft glow.
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    let n = normalize(s.shape_normal);
+    let sun = normalize(b.to);
+    let front = max(dot(n, sun), 0.0);
+    let behind = max(dot(-n, sun), 0.0);
+    let soft = 0.32 * front + 0.52 * behind * behind + 0.10;
+    return s.color * b.color * b.open * soft;
+}
+
+fn ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    let lift = 0.55 + 0.25 * saturate(p.data.x);
+    return s.color * (a.diffuse * lift + a.mirror * 0.02);
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let tip = saturate(p.data.x);
+    s.color = p.color.rgb * (0.55 + 0.65 * tip);
+    s.alpha = 1.0;
+    s.normal = normalize(p.normal);
+    s.shape_normal = normalize(p.normal);
+    s.roughness = 0.78;
+    s.metal = 0.0;
+    s.occlusion = 0.7 + 0.3 * tip;
+    return s;
+}
+"
+
+fn make_blades(mut gpu: artery.gpu.Stream) -> (artery.gpu.Buffer, artery.gpu.Buffer, u32) {
+    let verts: Vec<f32> = []
+    let index: Vec<u32> = []
+    for b in 0..3u64 {
+        let first = (verts.len() / 3).to_u32()
+        for row in 0..3u64 {
+            let t: f32 = row.to_f32() * 0.5
+            verts.push(-1.0)
+            verts.push(t)
+            verts.push(b.to_f32())
+            verts.push(1.0)
+            verts.push(t)
+            verts.push(b.to_f32())
+        }
+        for row in 0..2u64 {
+            let a = first + (row * 2).to_u32()
+            let b2 = a + 1
+            let c = a + 2
+            let d = a + 3
+            for k in [a, b2, c, b2, d, c] { index.push(k) }
+        }
+    }
+    let vertices = gpu.buffer(artery.gpu.VERTICES, verts.len() * 4)
+    gpu.write_floats(vertices, 0, verts)
+    let indices = gpu.buffer(artery.gpu.INDICES, index.len() * 4)
+    gpu.write(indices, 0, index)
+    (vertices, indices, index.len().to_u32())
+}
+
+/// Builds what draws grass. Do this while loading.
+pub fn Grass.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Grass {
+    let layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }])
+    let bend = gpu.buffer(artery.gpu.UNIFORM, 144)
+    let zeros = Vec.filled(36, 0.0f32)
+    gpu.write_floats(bend, 0, zeros)
+    let group = gpu.bind_group(layout, [.Buffer { it: bend }])
+    let (vertices, indices, count) = make_blades(mut gpu)
+    let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: GRASS_WGSL, layouts: [layout], vertices: [
+            artery.gpu.VertexBuffer { parts: [.Float3] },
+            artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
+        ], see: .Solid, cull: .None, lit: .Own
+    })
+    Grass {
+        surface: surface, blade_vertices: vertices, blade_indices: indices, blade_count: count, bend: bend, group: group, chunks: []
+    }
+}
+
+fn chunk_offset(eye: math.Vec3, x0: f32, z0: f32, size: f32) -> f32 {
+    (x0 - eye.x).max(eye.x - x0 - size).max((z0 - eye.z).max(eye.z - z0 - size)).max(0.0)
+}
+
+fn pack_instances(plants: [Plant]) -> (Vec<u32>, u32) {
+    let words: Vec<u32> = []
+    let count = 0u32
+    for p in plants {
+        if p.kind != GRASS && p.kind != FLOWER { continue }
+        let color = if p.kind == FLOWER { petal_tone(p.tone) } else { ground_tone(p.layer, p.wet, p.tone) }
+        words.push(p.at.x.to_bits())
+        words.push(p.at.y.to_bits())
+        words.push(p.at.z.to_bits())
+        words.push(p.yaw.to_bits())
+        words.push(p.size.to_bits())
+        words.push(p.kind.to_f32().to_bits())
+        words.push((p.tone * std.f32.TAU).to_bits())
+        words.push(pack_color(color))
+        count += 1
+    }
+    (move words, count)
+}
+
+/// Grows chunks near the eye, updates wind and spheres, and lets go of far ones. Call once a
+/// frame before asking for draws.
+pub fn Grass.update(mut gr: Grass, mut gpu: artery.gpu.Stream, g: artery.terrain.Ground, rules: [Rule],
+    maps: [DensityMap], seed: u32, eye: math.Vec3, spheres: [Sphere]) -> u64 {
+    let bend: Vec<f32> = Vec.filled(36, 0.0)
+    let n = std.num.min(spheres.len(), 8)
+    for i in 0..n {
+        let sp = spheres[i]
+        let at = i * 4
+        bend[at] = sp.center.x
+        bend[at + 1] = sp.center.y
+        bend[at + 2] = sp.center.z
+        bend[at + 3] = sp.radius
+    }
+    bend[32] = n.to_f32()
+    bend[33] = gr.wind
+    bend[34] = gr.reach
+    bend[35] = 1.0
+    gpu.write_floats(gr.bend, 0, bend)
+
+    // Let go of chunks well past the reach.
+    let i = gr.chunks.len()
+    while i > 0 {
+        i -= 1
+        let c = gr.chunks[i]
+        let off = chunk_offset(eye, c.cx.to_f32() * gr.chunk, c.cz.to_f32() * gr.chunk, gr.chunk)
+        if off > gr.reach + gr.chunk * 0.5 {
+            let gone = gr.chunks.swap_remove(i) catch { std.NotFound => break }
+            if gone.buffer is .Some(b) { gpu.free_buffer(b) }
+        }
+    }
+    // Find missing chunks within reach, nearest first.
+    let span = (gr.reach / gr.chunk).ceil().to_i64() + 1
+    let (ex, ez) = ((eye.x / gr.chunk).floor().to_i64(), (eye.z / gr.chunk).floor().to_i64())
+    let wanted: Vec<(i64, i64, i64)> = []
+    for dz in -span..span + 1 {
+        for dx in -span..span + 1 {
+            let cx = ex + dx
+            let cz = ez + dz
+            let off = chunk_offset(eye, cx.to_f32() * gr.chunk, cz.to_f32() * gr.chunk, gr.chunk)
+            if off >= gr.reach { continue }
+            if (gr.chunks.any { c => c.cx == cx && c.cz == cz }) { continue }
+            let mx = (cx.to_f32() + 0.5) * gr.chunk - eye.x
+            let mz = (cz.to_f32() + 0.5) * gr.chunk - eye.z
+            wanted.push(((mx * mx + mz * mz).to_i64(), cx, cz))
+        }
+    }
+    wanted.sort_by_key { t => t.0 }
+    let made = 0u64
+    for t in wanted {
+        if made >= gr.budget { break }
+        let (cx, cz) = (t.1, t.2)
+        let x0 = cx.to_f32() * gr.chunk
+        let z0 = cz.to_f32() * gr.chunk
+        let plants: Vec<Plant> = []
+        gather(g, rules, maps, seed, x0, z0, x0 + gr.chunk, z0 + gr.chunk, mut plants)
+        let (words, count) = pack_instances(plants)
+        let buffer: Option<artery.gpu.Buffer> = .None
+        let sum_y = 0.0
+        let used = 0u64
+        for p in plants {
+            if p.kind == GRASS || p.kind == FLOWER { sum_y += p.at.y; used += 1 }
+        }
+        let center_y: f32 = if used > 0 { sum_y / used.to_f32() } else { 0.0 }
+        if count > 0 {
+            let b = gpu.buffer(artery.gpu.VERTICES, words.len() * 4)
+            gpu.write(b, 0, words)
+            buffer = .Some(b)
+        }
+        gr.chunks.push(GrassChunk {
+            cx: cx, cz: cz, center_y: center_y, radius: gr.chunk * 0.70711 + 2.5, buffer: buffer, count: count
+        })
+        made += 1
+    }
+    gr.instances = 0
+    for c in gr.chunks { gr.instances += c.count.to_u64() }
+    gr.instances
+}
+
+/// Adds a draw for each chunk with blades.
+pub fn Grass.draws(gr: Grass, mut out: Vec<artery.render.Draw>) {
+    for c in gr.chunks {
+        if c.count == 0 { continue }
+        let .Some(buffer) = c.buffer else { continue }
+        out.push(artery.render.Draw {
+            surface: gr.surface, groups: [.Some(gr.group), .None, .None],
+            vertices: [.Some(gr.blade_vertices), .Some(buffer)], indices: .Some(gr.blade_indices), first: 0, count: gr.blade_count
+            first_instance: 0, instances: c.count, center: math.Vec3.new((c.cx.to_f32() + 0.5) * gr.chunk, c.center_y + 0.35, (c.cz.to_f32() + 0.5) * gr.chunk)
+            radius: c.radius, shadows: false
+        })
+    }
+}
