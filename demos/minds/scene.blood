@@ -48,8 +48,6 @@ struct Guard {
     mem: artery.mind.Memory,
     target: Option<u32>,
     patrol: u32,
-    wait: artery.mind.Timer,
-    seen: bool,
 }
 
 pub struct Scene {
@@ -69,7 +67,6 @@ pub struct Scene {
     plane: artery.render.MeshId,
     ball: artery.render.MeshId,
     light: artery.render.Light,
-    caught: u32,
 }
 
 fn never(_g: u32) -> bool { false }
@@ -116,12 +113,6 @@ fn paving(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> artery.r
     r.add_material(mut gpu, artery.render.Material { width: 64, height: 64, color: color, normal: normal, surface: surface, size: math.Vec2.ONE.scale(4.0) })
 }
 
-fn plaza(r: artery.render.Renderer) -> Vec<artery.render.Thing> {
-    let _ = r
-    let out: Vec<artery.render.Thing> = []
-    out
-}
-
 /// A flat ribbon from one point to another, at height `y`, no wider than `width`.
 fn ribbon(at: math.Vec3, to: math.Vec3, width: f32, y: f32) -> math.Transform {
     let dx = to.x - at.x
@@ -151,7 +142,7 @@ fn patrol_point(gi: u32, step: u32) -> math.Vec3 {
 
 fn nearest_face(w: artery.crowd.Walker) -> math.Vec2 { math.Vec2.new(w.facing.sin(), w.facing.cos()) }
 
-/// Looks through a guard's eyes and chooses what to chase, using a utility menu over the visible.
+/// Looks through a guard's eyes and picks the nearest visible pedestrian by utility.
 fn guard_scan(mut p: Scene, gi: u64) {
     let e = p.guards[gi].e
     let .Some(row) = p.crowd.walkers.row(e) else { return }
@@ -162,42 +153,32 @@ fn guard_scan(mut p: Scene, gi: u64) {
     let face = nearest_face(w)
     let eye = v3(gspot.at.x, 0.0, gspot.at.z)
     let menu = artery.mind.Menu.new()
+    let inputs: Vec<f32> = []
     for i in 0..PEDS {
-        let .Some(prow) = p.crowd.walkers.row(p.peds[i.to_u64()]) else { continue }
+        let .Some(prow) = p.crowd.walkers.row(p.peds[i.to_u64()]) else { inputs.push(0.0); continue }
         let pw = p.crowd.walkers.rows[prow]
         let far = flat(pw.spot.at).distance(flat(gspot.at))
-        if far > sight.range + 0.4 || far < 0.05 { continue }
-        let target = v3(pw.spot.at.x, 0.0, pw.spot.at.z)
-        let seen = sight.sees(eye, face, target, 0.3, { _a: math.Vec3, b: math.Vec3 => mesh.sees(gspot, math.Vec2.new(b.x, b.z)) })
-        if !seen { continue }
-        let dish = menu.dish(i)
-        menu.add_term(dish, artery.mind.Term { source: 0, curve: artery.mind.Curve.Smooth { low: 0.05, high: 0.95 }, weight: 1.0 })
-        let input: [f32] = [1.0 - far / sight.range]
-        if menu.pick(input) is .Some(found) && found.action == i { p.guards[gi].target = .Some(i) }
-        p.guards[gi].mem.remember(i, pw.spot.at, p.clock.tick, 1.0)
+        let score = 0.0
+        if far <= sight.range + 0.4 && far >= 0.05 {
+            let target = v3(pw.spot.at.x, 0.0, pw.spot.at.z)
+            let seen = sight.sees(eye, face, target, 0.3, { _a: math.Vec3, b: math.Vec3 => mesh.sees(gspot, math.Vec2.new(b.x, b.z)) })
+            if seen {
+                score = 1.0 - far / sight.range
+                let dish = menu.dish(i)
+                menu.add_term(dish, artery.mind.Term { source: i, curve: artery.mind.Curve.Smooth { low: 0.05, high: 0.95 }, weight: 1.0 })
+            }
+        }
+        inputs.push(score)
     }
-    // A fresh menu per scan is small; use a cleaner single pick over what was scored.
-    let best: Option<u32> = .None
-    let best_far: f32 = 999.0
-    for i in 0..PEDS {
-        let .Some(prow) = p.crowd.walkers.row(p.peds[i.to_u64()]) else { continue }
-        let pw = p.crowd.walkers.rows[prow]
-        let far = flat(pw.spot.at).distance(flat(gspot.at))
-        if far > sight.range + 0.4 || far < 0.05 { continue }
-        let target = v3(pw.spot.at.x, 0.0, pw.spot.at.z)
-        let seen = sight.sees(eye, face, target, 0.3, { _a: math.Vec3, b: math.Vec3 => mesh.sees(gspot, math.Vec2.new(b.x, b.z)) })
-        if seen && far < best_far { best_far = far; best = .Some(i) }
-    }
-    let g = p.guards[gi]
     let tick = p.clock.tick
-    let state = g.brain.current
-    if best is .Some(i) {
-        p.guards[gi].target = best
-        p.guards[gi].seen = true
-        p.guards[gi].mem.remember(i, p.crowd.walkers.rows[p.crowd.walkers.row(p.peds[i.to_u64()]) ?? 0].spot.at, tick, 1.0)
+    let state = p.guards[gi].brain.current
+    if menu.pick(inputs) is .Some(found) {
+        let i = found.action
+        p.guards[gi].target = .Some(i)
+        let .Some(prow) = p.crowd.walkers.row(p.peds[i.to_u64()]) else { return }
+        p.guards[gi].mem.remember(i, p.crowd.walkers.rows[prow].spot.at, tick, 1.0)
         if state != 2 { let _ = p.guards[gi].brain.send(1, never) }
     } else {
-        p.guards[gi].seen = false
         if state == 1 { let _ = p.guards[gi].brain.send(3, never) }
         else if state == 2 {
             let .Some(t) = p.guards[gi].target else { let _ = p.guards[gi].brain.send(2, never); return }
@@ -235,7 +216,6 @@ fn guard_act(mut p: Scene, gi: u64) {
         if flat(gw.spot.at).distance(flat(pt)) < 1.15 {
             // Caught: the pedestrian runs and the guard looks around.
             p.flee_until[t.to_u64()] = tick + 180
-            p.caught += 1
             p.guards[gi].target = .None
             let _ = p.guards[gi].brain.send(2, never)
         } else if tick % 12 == gi {
@@ -280,13 +260,6 @@ fn step_world(mut p: Scene) {
         guard_act(mut p, gi.to_u64())
     }
     p.crowd.step(mesh, p.clock.step)
-}
-
-fn push_thing(p: Scene, mesh: artery.render.MeshId, material: artery.render.MaterialId, place: math.Transform) {
-    let _ = p
-    let _ = mesh
-    let _ = material
-    let _ = place
 }
 
 fn add_scenery(mut p: Scene, mesh: artery.render.MeshId, mat: u64, at: math.Vec3, size: math.Vec3, turn: f32) {
@@ -441,13 +414,13 @@ impl artery.app.Program for Scene {
             if !crowd.add(mesh, e, spot.at, artery.crowd.Gait { radius: 0.33, speed: 2.0, weight: 1.5 }) { continue }
             let (brain, p1, c2, s3) = guard_brain()
             let _ = (p1, c2, s3)
-            guards.push(Guard { e: e, brain: brain, mem: artery.mind.Memory.new(), target: .None, patrol: 0, wait: artery.mind.Timer.steps(0), seen: false })
+            guards.push(Guard { e: e, brain: brain, mem: artery.mind.Memory.new(), target: .None, patrol: 0 })
             crowd.go(e, patrol_point(gi, 1))
         }
         let scene = Scene {
             renderer: move renderer, land: move land, crowd: crowd, clock: artery.world.Clock.new(30), fields: move fields, peds: move peds,
             base_speed: move base_speed, flee_until: move flee_until, guards: move guards, scenery: [], things: Vec.with_capacity(1024),
-            mats: move mats, cube: cube, plane: plane, ball: ball, light: light, caught: 0
+            mats: move mats, cube: cube, plane: plane, ball: ball, light: light
         }
         // Scenery: paving, walls, stalls and a short bar of reason colours on the paving.
         scene.scenery.push(artery.render.Thing { mesh: plane, material: scene.mats[18], place: place_at(v3(0.0, 0.0, 0.0), v3(HALL * 2.0, 1.0, HALL * 2.0), 0.0) })
