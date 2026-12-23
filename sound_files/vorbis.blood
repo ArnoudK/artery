@@ -1,0 +1,314 @@
+/// Decoding the packets of Vorbis.
+namespace artery.sound_files
+
+/// What one packet leaves for the next, and room to work in.
+struct Overlap {
+    /// Nothing came before, as at the start and after a jump.
+    fresh: bool
+    /// The size of the last packet's window, and its falling half for each channel.
+    before: u64
+    tails: Vec<f32>
+    spectra: Vec<f32>
+    /// Channels in turn, for residues that hold several at once.
+    mixed: Vec<f32>
+    wave: Vec<f32>
+    heights: Vec<i32>
+    drawn: Vec<bool>
+    classes: Vec<u8>
+    short: artery.signal.Lapped
+    long: artery.signal.Lapped
+}
+
+fn Overlap.none() -> Overlap {
+    Overlap { fresh: true, before: 0, tails: [], spectra: [], mixed: [], wave: [], heights: [], drawn: [], classes: [], short: artery.signal.Lapped.new(16), long: artery.signal.Lapped.new(16) }
+}
+
+fn Overlap.new(s: Setup, channels: u64) -> Overlap {
+    let (half, parts) = (s.long / 2, 0u64)
+    for r in s.residues { parts = std.num.max(parts, half * channels / r.part + s.books[r.master].dims + 1) }
+    Overlap {
+        fresh: true, before: 0, tails: Vec.filled(half * channels, 0.0), spectra: Vec.filled(half * channels, 0.0), mixed: Vec.filled(half * channels, 0.0)
+        wave: Vec.filled(s.long, 0.0), heights: Vec.filled(channels * 65, 0), drawn: Vec.filled(channels, false), classes: Vec.filled(parts * channels, 0)
+        short: artery.signal.Lapped.new(s.short), long: artery.signal.Lapped.new(s.long)
+    }
+}
+
+/// The next number in a book's code, or nothing where the packet ends or holds no such code.
+@inline
+fn Book.next(k: Book, b: [u8], mut at: Bits) -> Option<u64> { k.find(at.peek_low(b), mut at) }
+
+/// As `next`, for formats whose first bit is the highest of a byte.
+@inline
+fn Book.next_high(k: Book, b: [u8], mut at: Bits) -> Option<u64> { k.find(at.peek_high(b).reverse_bits(), mut at) }
+
+@inline
+fn Book.find(k: Book, ahead: u32, mut at: Bits) -> Option<u64> {
+    let mark = k.short[(ahead & (1 << BOOK_BITS) - 1).to_u64()]
+    if mark == 0 {
+        // The last code that is not above what comes.
+        let bits = ahead.reverse_bits()
+        let (low, high) = (0u64, k.long.len())
+        while low < high {
+            let middle = (low + high) / 2
+            if k.long[middle] <= bits { low = middle + 1 } else { high = middle }
+        }
+        if low == 0 { return .None }
+        mark = k.long_marks[low - 1]
+        if (k.long[low - 1] ^ bits) >> (32 - (mark >> 24)) != 0 { return .None }
+    }
+    at.at += (mark >> 24).to_u64()
+    if at.over() { return .None }
+    .Some((mark & 0xFFFFFF).to_u64())
+}
+
+fn File.vorbis_block(f: File, unit: Unit, mut d: Decoder) -> u64 fails { Error } {
+    let (b, s): ([u8], view Setup) = (f.bytes, f.setup)
+    let channels = f.info.channels.to_u64()
+    let at = Bits.of(unit.at, unit.end)
+    at.low(b, 1)
+    let mode = s.modes[at.low(b, width_of(s.modes.len() - 1)).to_u64()]
+    let (size, stride) = (if mode.long { s.long } else { s.short }, d.stride)
+    // A long packet says whether its neighbours are long too. The one before is known already.
+    if mode.long { at.low(b, 1) }
+    let next_long = mode.long && at.low(b, 1) != 0
+    let map = s.mappings[mode.mapping]
+    let half = size / 2
+    for c in 0..channels {
+        let floor = s.floors[map.floors[map.group[c].to_u64()]]
+        d.vorbis.drawn[c] = floor.read(b, mut at, s.books, mut d.vorbis.heights[c * 65..c * 65 + 65])
+        std.slice.fill(mut d.vorbis.spectra[c * stride..c * stride + half], 0.0)
+    }
+    let quiet: [bool; 8] = [true; 8]
+    for c in 0..channels { quiet[c] = !d.vorbis.drawn[c] }
+    for (a, z) in map.pairs {
+        if !quiet[a] || !quiet[z] {
+            quiet[a] = false
+            quiet[z] = false
+        }
+    }
+    for g in 0..map.residues.len() {
+        // The channels of this group.
+        let (who, count): ([u64; 8], u64) = ([0; 8], 0)
+        for c in 0..channels {
+            if map.group[c].to_u64() == g {
+                who[count] = c
+                count += 1
+            }
+        }
+        if count > 0 { s.residues[map.residues[g]].read(b, mut at, s.books, who[0..count], quiet, half, stride, mut d.vorbis) }
+    }
+    for p in 0..map.pairs.len() {
+        let (a, z) = map.pairs[map.pairs.len() - 1 - p]
+        uncouple(mut d.vorbis.spectra, a * stride, z * stride, half)
+    }
+    // Nothing is made of the first packet but the half that the next one needs.
+    let before = if d.vorbis.fresh { 0 } else { d.vorbis.before }
+    let made = if before == 0 { 0 } else { before / 4 + size / 4 }
+    for c in 0..channels {
+        let o = c * stride
+        if d.vorbis.drawn[c] {
+            let floor = s.floors[map.floors[map.group[c].to_u64()]]
+            floor.apply(s.heights, d.vorbis.heights[c * 65..c * 65 + 65], mut d.vorbis.spectra[o..o + half])
+        } else {
+            std.slice.fill(mut d.vorbis.spectra[o..o + half], 0.0)
+        }
+        if mode.long { d.vorbis.long.inverse(d.vorbis.spectra[o..o + half], mut d.vorbis.wave) } else {
+            d.vorbis.short.inverse(d.vorbis.spectra[o..o + half], mut d.vorbis.wave[0..size])
+        }
+        if made > 0 {
+            for i in 0..made { d.block[o + i] = if i < before / 2 { d.vorbis.tails[o + i] } else { 0.0 } }
+            rise(s.slope(before == s.long && mode.long), d.vorbis.wave[0..half], mut d.block[o..o + made])
+        }
+        fall(s.slope(next_long), d.vorbis.wave[half..size], mut d.vorbis.tails[o..o + half])
+    }
+    d.vorbis.before = size
+    d.vorbis.fresh = false
+    made
+}
+
+fn Setup.slope(s: Setup, long: bool) -> [f32] { if long { s.long_slope.view_of() } else { s.short_slope.view_of() } }
+
+/// Lays the first half of a wave, rising along `slope`, over what the last packet left. Both end
+/// where the wave is in its middle.
+fn rise(slope: [f32], wave: [f32], mut out: [f32]) {
+    let start = wave.len / 2 - slope.len / 2
+    let to = out.len - (wave.len - start)
+    for i in 0..slope.len { out[to + i] += wave[start + i] * slope[i] }
+    for i in slope.len..wave.len - start { out[to + i] += wave[start + i] }
+}
+
+/// Keeps the second half of a wave, falling along `slope`.
+fn fall(slope: [f32], wave: [f32], mut out: [f32]) {
+    let start = wave.len / 2 - slope.len / 2
+    for i in 0..start { out[i] = wave[i] }
+    for i in 0..slope.len { out[start + i] = wave[start + i] * slope[slope.len - 1 - i] }
+    for i in start + slope.len..wave.len { out[i] = 0.0 }
+}
+
+/// Splits loudness and difference into the two channels they were made of.
+fn uncouple(mut x: [f32], a: u64, z: u64, count: u64) {
+    for i in 0..count {
+        let (size, angle) = (x[a + i], x[z + i])
+        if size > 0.0 {
+            if angle > 0.0 { x[z + i] = size - angle } else {
+                x[z + i] = size
+                x[a + i] = size + angle
+            }
+        } else if angle > 0.0 { x[z + i] = size + angle } else {
+            x[z + i] = size
+            x[a + i] = size - angle
+        }
+    }
+}
+
+/// Reads a curve's heights, with -1 for places that lie on the line between others. Says whether
+/// there is a curve at all; without one the channel is silent.
+fn Floor.read(f: Floor, b: [u8], mut at: Bits, books: Vec<Book>, mut y: [i32]) -> bool {
+    if at.low(b, 1) == 0 { return false }
+    let range = match f.scale { 1 => 256i32, 2 => 128, 3 => 86, _ => 64 }
+    let wide = width_of((range - 1).to_u64())
+    y[0] = at.low(b, wide).to_i32()
+    y[1] = at.low(b, wide).to_i32()
+    let to: u64 = 2
+    for g in f.groups {
+        let c = g.to_u64()
+        let bits = f.picks[c].to_u32()
+        let pick: u64 = 0
+        if bits > 0 { pick = books[f.masters[c]].next(b, mut at) ?? return false }
+        for _ in 0..f.sizes[c] {
+            let book = f.books[c][pick & (1u64 << bits) - 1]
+            pick = pick >> bits
+            y[to] = if book == NO_BOOK { 0 } else { (books[book].next(b, mut at) ?? return false).to_i32() }
+            to += 1
+        }
+    }
+    if at.over() { return false }
+    // Each height was stored as how far it lies from the line between its neighbours.
+    let used: [bool; 65] = [false; 65]
+    used[0] = true
+    used[1] = true
+    let kept: [i32; 65] = [0; 65]
+    kept[0] = y[0]
+    kept[1] = y[1]
+    for i in 2..f.places.len() {
+        let (low, high) = (f.lows[i].to_u64(), f.highs[i].to_u64())
+        let guess = on_line(f.places[low], kept[low], f.places[high], kept[high], f.places[i])
+        let off = y[i]
+        let (above, below) = (range - guess, guess)
+        let room = std.num.min(above, below) * 2
+        kept[i] = guess
+        if off != 0 {
+            used[low] = true
+            used[high] = true
+            used[i] = true
+            kept[i] = if off >= room { if above > below { off } else { range - off - 1 } } else if off & 1 != 0 { guess - (off + 1) / 2 } else { guess + off / 2 }
+            // Only a broken file leaves the range.
+            kept[i] = std.num.clamp(kept[i], 0, range - 1)
+        }
+    }
+    for i in 0..f.places.len() { y[i] = if used[i] { kept[i] } else { -1 } }
+    true
+}
+
+fn on_line(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    let off = (y1 - y0).abs() * (x - x0) / (x1 - x0)
+    if y1 < y0 { y0 - off } else { y0 + off }
+}
+
+/// Multiplies a spectrum by the curve.
+fn Floor.apply(f: Floor, heights: [f32], y: [i32], mut spectrum: [f32]) {
+    let n = spectrum.len.to_i32()
+    let (x0, y0) = (0i32, y[0] * f.scale)
+    for k in 1..f.order.len() {
+        let i = f.order[k].to_u64()
+        if y[i] < 0 { continue }
+        let (x1, y1) = (f.places[i], y[i] * f.scale)
+        let (wide, base) = (x1 - x0, (y1 - y0) / (x1 - x0))
+        let (rest, step) = ((y1 - y0).abs() - base.abs() * wide, if y1 < y0 { base - 1 } else { base + 1 })
+        let (at, err) = (y0, 0i32)
+        for x in x0..std.num.min(x1, n) {
+            spectrum[x.to_u64()] *= heights[std.num.clamp(at, 0, 255).to_u64()]
+            err += rest
+            if err >= wide {
+                err -= wide
+                at += step
+            } else { at += base }
+        }
+        x0 = x1
+        y0 = y1
+    }
+    for x in std.num.min(x0, n)..n { spectrum[x.to_u64()] *= heights[std.num.clamp(y0, 0, 255).to_u64()] }
+}
+
+/// Adds the fine detail of a spectrum for the channels in `who`, up to where the packet ends.
+fn Residue.read(r: Residue, b: [u8], mut at: Bits, books: Vec<Book>, who: [u64], quiet: [bool; 8], half: u64, stride: u64, mut v: Overlap) {
+    // The second kind holds all channels as one, and is there if any of them is.
+    let (one, any) = (r.kind == 2, false)
+    for c in who { any = any || !quiet[c] }
+    if !any { return }
+    let size = if one { half * who.len } else { half }
+    let (from, to) = (std.num.min(r.from, size), std.num.min(r.to, size))
+    let parts = (to - from) / r.part
+    if parts == 0 { return }
+    let master = books[r.master]
+    let (rows, width) = (if one { 1u64 } else { who.len }, v.classes.len() / v.drawn.len())
+    if one { std.slice.fill(mut v.mixed[0..size], 0.0) }
+    for pass in 0..8u64 {
+        let p: u64 = 0
+        while p < parts {
+            if pass == 0 {
+                for j in 0..rows {
+                    if !one && quiet[who[j]] { continue }
+                    let Some(all) = master.next(b, mut at) else {
+                        if one { v.unmix(who, half, stride) }
+                        return
+                    }
+                    for i in 0..master.dims {
+                        v.classes[j * width + p + master.dims - 1 - i] = (all % r.classes).to_u8()
+                        all = all / r.classes
+                    }
+                }
+            }
+            for _ in 0..master.dims {
+                if p >= parts { break }
+                for j in 0..rows {
+                    if !one && quiet[who[j]] { continue }
+                    let k = r.books[v.classes[j * width + p].to_u64()][pass]
+                    if k == NO_BOOK { continue }
+                    let start = from + p * r.part
+                    let good = if one { books[k].add(b, mut at, false, mut v.mixed[start..start + r.part]) } else {
+                        books[k].add(b, mut at, r.kind == 0, mut v.spectra[who[j] * stride + start..who[j] * stride + start + r.part])
+                    }
+                    if !good {
+                        if one { v.unmix(who, half, stride) }
+                        return
+                    }
+                }
+                p += 1
+            }
+        }
+    }
+    if one { v.unmix(who, half, stride) }
+}
+
+/// Deals out what was read for all channels as one.
+fn Overlap.unmix(mut v: Overlap, who: [u64], half: u64, stride: u64) {
+    for j in 0..who.len {
+        let o = who[j] * stride
+        for i in 0..half { v.spectra[o + i] = v.mixed[i * who.len + j] }
+    }
+}
+
+/// Adds vectors until `out` is full, one after another or `spread` over it. Says whether there were
+/// enough.
+fn Book.add(k: Book, b: [u8], mut at: Bits, spread: bool, mut out: [f32]) -> bool {
+    let count = out.len / k.dims
+    for i in 0..count {
+        let e = k.next(b, mut at) ?? return false
+        let vector = k.vectors[e * k.dims..(e + 1) * k.dims]
+        if spread { for d in 0..k.dims { out[i + d * count] += vector[d] } } else {
+            for d in 0..k.dims { out[i * k.dims + d] += vector[d] }
+        }
+    }
+    true
+}

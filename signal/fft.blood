@@ -1,0 +1,124 @@
+/// Fourier transforms, for lapped codecs and for looking at spectra.
+namespace artery.signal
+
+/// The tables for transforms of one size.
+pub struct Fft {
+    pub size: u64
+    priv cos: Vec<f32>
+    priv sin: Vec<f32>
+    priv swap: Vec<u32>
+}
+
+pub fn Fft.new(size: u64) -> Fft requires size >= 2 && size & (size - 1) == 0 {
+    let (cos, sin): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(size / 2), Vec.with_capacity(size / 2))
+    for i in 0..size / 2 {
+        let angle: f64 = -std.f64.TAU * i.to_f64() / size.to_f64()
+        cos.push(angle.cos().to_f32())
+        sin.push(angle.sin().to_f32())
+    }
+    let swap: Vec<u32> = Vec.with_capacity(size)
+    for i in 0..size {
+        let (from, to, left) = (i, 0u64, size)
+        while left > 1 {
+            to = to << 1 | from & 1
+            from = from >> 1
+            left = left >> 1
+        }
+        swap.push(to.to_u32())
+    }
+    Fft { size: size, cos: cos, sin: sin, swap: swap }
+}
+
+/// Transforms in place, without scaling: `X[k]` is the sum of `x[n] * exp(-2πikn/size)`.
+pub fn Fft.run(f: Fft, mut re: [f32], mut im: [f32]) requires re.len == f.size && im.len == f.size {
+    for i in 0..f.size {
+        let j = f.swap[i].to_u64()
+        if j > i {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let half: u64 = 1
+    while half < f.size {
+        let stride = f.size / (half * 2)
+        let start: u64 = 0
+        while start < f.size {
+            for k in 0..half {
+                let (c, s) = (f.cos[k * stride], f.sin[k * stride])
+                let (a, b) = (start + k, start + k + half)
+                let (x, y): (f32, f32) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c)
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] = re[a] + x
+                im[a] = im[a] + y
+            }
+            start += half * 2
+        }
+        half = half * 2
+    }
+}
+
+/// How strong each frequency from 0 to half the rate is, so that a full sine reads 1 wherever it
+/// lies. A Blackman-Harris window keeps what leaks from it below -92 dB four bins away.
+pub fn spectrum(samples: [f32]) -> Vec<f32> requires samples.len >= 2 && samples.len & (samples.len - 1) == 0 {
+    let n = samples.len
+    let (re, im): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(n), Vec.filled(n, 0.0))
+    for i in 0..n {
+        let t: f64 = std.f64.TAU * i.to_f64() / n.to_f64()
+        let window: f64 = 0.35875 - 0.48829 * t.cos() + 0.14128 * (2.0 * t).cos() - 0.01168 * (3.0 * t).cos()
+        re.push(samples[i] * window.to_f32())
+    }
+    let f = Fft.new(n)
+    f.run(mut re, mut im)
+    let out: Vec<f32> = Vec.with_capacity(n / 2 + 1)
+    for k in 0..n / 2 + 1 { out.push((re[k] * re[k] + im[k] * im[k]).sqrt() * 2.0 / (0.35875 * n.to_f32())) }
+    out
+}
+
+/// The lapped transform of Vorbis and its kin: `size / 2` numbers become `size` samples, which
+/// add up to sound once windowed and laid half over their neighbours.
+pub struct Lapped {
+    pub size: u64
+    priv fft: Fft
+    priv cos: Vec<f32>
+    priv sin: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+}
+
+pub fn Lapped.new(size: u64) -> Lapped requires size >= 16 && size & (size - 1) == 0 {
+    let quarter = size / 4
+    let (cos, sin): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..quarter {
+        let angle: f64 = std.f64.TAU * (i.to_f64() + 0.125) / size.to_f64()
+        cos.push(angle.cos().to_f32())
+        sin.push(angle.sin().to_f32())
+    }
+    Lapped { size: size, fft: Fft.new(quarter), cos: cos, sin: sin, re: Vec.filled(quarter, 0.0), im: Vec.filled(quarter, 0.0) }
+}
+
+/// Fills `out[n]` with the sum of `x[k] * cos(2π/size * (n + 1/2 + size/4) * (k + 1/2))`.
+pub fn Lapped.inverse(mut l: Lapped, x: [f32], mut out: [f32]) requires x.len == l.size / 2 && out.len == l.size {
+    let (half, quarter) = (l.size / 2, l.size / 4)
+    for i in 0..quarter {
+        // Even places from the front go with odd ones from the back.
+        let (a, b) = (x[2 * i], x[half - 1 - 2 * i])
+        l.re[i] = a * l.cos[i] + b * l.sin[i]
+        l.im[i] = b * l.cos[i] - a * l.sin[i]
+    }
+    l.fft.run(mut l.re, mut l.im)
+    // The middle half of the output, folded, then its mirrors.
+    for i in 0..quarter {
+        let (re, im): (f32, f32) = (l.re[i] * l.cos[i] + l.im[i] * l.sin[i], l.im[i] * l.cos[i] - l.re[i] * l.sin[i])
+        let (even, odd) = (2 * i, half - 1 - 2 * i)
+        out[quarter + even] = im
+        out[quarter + odd] = -re
+    }
+    for i in 0..quarter {
+        out[i] = -out[half - 1 - i]
+        out[l.size - 1 - i] = out[half + i]
+    }
+}

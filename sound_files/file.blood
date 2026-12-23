@@ -1,0 +1,246 @@
+/// Sound files.
+///
+/// `File.open` takes in a file and learns where everything in it lies. A `Decoder` then makes sound
+/// of it bit by bit and can jump to any sample, so music needs little more memory than its file.
+/// No file can do worse than fail with a reason, whatever is in it.
+namespace artery.sound_files
+
+/// Why a file cannot be read: it breaks its format's rules, or uses what is not known here.
+@derive(Eq) pub enum Error { Broken { what: str }, Unknown { what: str } }
+
+/// A named place in a sound, in samples from its start.
+pub struct Mark { pub name: str, pub at: u64 }
+
+pub struct Info {
+    /// Samples a second.
+    pub rate: u32
+    /// Channels in the file. A `Decoder` folds more than two into left and right.
+    pub channels: u32
+    /// Samples in each channel.
+    pub frames: u64
+    /// The part that the file asks to repeat, from its first sample to the one after its last.
+    pub loop_part: Option<(u64, u64)> = .None
+    pub marks: Vec<Mark>
+}
+
+@derive(Copy, Eq) enum Format { Wav, Flac, Vorbis, Mp3, Qoa }
+
+/// A piece of a file that is decoded at once: where its bytes lie, and the sample its sound starts at.
+@derive(Copy) struct Unit { at: u64, end: u64, frame: u64 }
+
+/// A sound file, still packed.
+pub struct File {
+    pub info: Info
+    format: Format
+    bytes: Vec<u8>
+    units: Vec<Unit>
+    /// Samples that decoding makes before the sound begins.
+    lead: u64
+    wav: Wave
+    setup: Setup
+}
+
+/// Makes sound of a `File`.
+pub struct Decoder {
+    /// The sample that `next` starts at.
+    pub at: u64
+    /// Decoded sound, one channel after another, `stride` apart, of which `from..to` is still to give.
+    block: Vec<f32>
+    stride: u64
+    from: u64
+    to: u64
+    /// The next unit to decode.
+    unit: u64
+    vorbis: Overlap
+    mp3: Mp3
+    whole: Vec<i32>
+}
+
+/// All of a sound, unpacked.
+pub struct Samples { pub info: Info, pub left: Vec<f32>, pub right: Vec<f32> }
+
+/// Takes in a file, whose kind it finds out from what is in it.
+pub fn File.open(bytes: [u8]) -> File fails { Error } {
+    let at = after_tag(bytes)
+    let rest = bytes[at..bytes.len]
+    if rest.len < 4 { fail Error.Broken { what: "the file is empty" } }
+    if rest.starts_with(b"RIFF") || rest.starts_with(b"RF64") { return open_wav(rest)? }
+    if rest.starts_with(b"fLaC") { return open_flac(rest)? }
+    if rest.starts_with(b"OggS") { return open_vorbis(rest)? }
+    if rest.starts_with(b"qoaf") { return open_qoa(rest)? }
+    if rest[0] == 0xFF && rest[1] >= 0xE0 { return open_mp3(rest)? }
+    fail Error.Unknown { what: "the file is neither WAV, FLAC, Ogg Vorbis, MP3 nor QOA" }
+}
+
+/// Where an ID3 tag at the front ends.
+fn after_tag(bytes: [u8]) -> u64 {
+    if bytes.len < 10 || !bytes.starts_with(b"ID3") { return 0 }
+    let size: u64 = 10
+    for i in 0..4u64 { size += (bytes[6 + i] & 0x7F).to_u64() << (21 - 7 * i) }
+    if bytes[5] & 0x10 != 0 { size += 10 }
+    std.num.min(size, bytes.len)
+}
+
+fn File.make(move info: Info, format: Format, move bytes: Vec<u8>) -> File {
+    File { info: move info, format: format, bytes: move bytes, units: [], lead: 0, wav: Wave {}, setup: Setup.none() }
+}
+
+fn push_all(mut out: Vec<u8>, bytes: [u8]) {
+    let at = out.len()
+    std.Vec.resize_u8(mut out, at + bytes.len, 0)
+    std.Vec.copy_from_slice(mut out, at, bytes, 0, bytes.len)
+}
+
+/// Bytes with room to spare behind them.
+fn padded(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len + SPARE)
+    push_all(mut out, bytes)
+    for _ in 0..SPARE { out.push(0) }
+    out
+}
+
+/// How many bytes a file takes in memory.
+pub fn File.size(f: File) -> u64 { f.bytes.len() }
+
+/// A decoder at the start of the sound. Decoding allocates nothing after this.
+pub fn File.decoder(f: File) -> Decoder {
+    let stride: u64 = match f.format {
+        .Wav => WAV_BLOCK, .Flac => f.wav.block, .Vorbis => f.setup.long / 2, .Mp3 => 1152, .Qoa => QOA_BLOCK
+    }
+    let channels = f.info.channels.to_u64()
+    let d = Decoder {
+        at: 0, block: Vec.filled(stride * channels, 0.0), stride: stride, from: 0, to: 0, unit: 0, vorbis: Overlap.none(), mp3: Mp3.none()
+        whole: if f.format is .Flac { Vec.filled(stride * channels, 0) } else { [] }
+    }
+    if f.format is .Vorbis { d.vorbis = Overlap.new(f.setup, channels) }
+    if f.format is .Mp3 { d.mp3 = Mp3.new() }
+    f.begin(mut d, 0)
+    d
+}
+
+/// Goes to the sample `frame`, or to the end when there are not that many.
+pub fn File.seek(f: File, mut d: Decoder, frame: u64) {
+    let frame = std.num.min(frame, f.info.frames)
+    if frame == d.at { return }
+    if frame > d.at && frame - d.at < d.to - d.from {
+        d.from += frame - d.at
+        d.at = frame
+        return
+    }
+    f.begin(mut d, frame)
+}
+
+/// Makes ready to decode from `frame`.
+fn File.begin(f: File, mut d: Decoder, frame: u64) {
+    d.at = frame
+    d.from = 0
+    d.to = 0
+    if f.units.is_empty() { return }
+    // The last unit that begins at or before the sample.
+    let (low, high) = (0u64, f.units.len())
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if f.units[middle].frame <= frame + f.lead { low = middle } else { high = middle }
+    }
+    // What came before a unit sounds on in it, for some formats.
+    d.unit = low - std.num.min(low, match f.format { .Vorbis => 1u64, .Mp3 => MP3_RUN, _ => 0 })
+    d.vorbis.fresh = true
+    d.mp3.forget()
+}
+
+/// Fills `left` and `right` with the sound that comes next, and says how much there was: less than
+/// their length only at the end. A sound of one channel fills both alike.
+pub fn File.next(f: File, mut d: Decoder, mut left: [f32], mut right: [f32]) -> u64 fails { Error } requires left.len == right.len {
+    let count = std.num.min(left.len, f.info.frames - d.at)
+    let done: u64 = 0
+    while done < count {
+        if d.from >= d.to {
+            f.decode(mut d)?
+            continue
+        }
+        let n = std.num.min(count - done, d.to - d.from)
+        f.fold(d.block, d.stride, d.from, mut left[done..done + n], mut right[done..done + n])
+        d.from += n
+        d.at += n
+        done += n
+    }
+    count
+}
+
+/// Decodes a unit into the block, and leaves in it what is at or after `d.at`.
+fn File.decode(f: File, mut d: Decoder) fails { Error } {
+    if f.format is .Wav {
+        d.to = f.wav_block(d.at, mut d.block, d.stride)
+        d.from = 0
+        return
+    }
+    if d.unit >= f.units.len() { fail Error.Broken { what: "the sound ends too soon" } }
+    let unit = f.units[d.unit]
+    let made = match f.format {
+        .Flac => f.flac_block(unit, mut d)?
+        .Vorbis => f.vorbis_block(unit, mut d)?
+        .Mp3 => f.mp3_block(unit, mut d)?
+        _ => f.qoa_block(unit, mut d.block, d.stride)?
+    }
+    d.unit += 1
+    let place = d.at + f.lead
+    d.from = if place > unit.frame { std.num.min(place - unit.frame, made) } else { 0 }
+    d.to = made
+}
+
+/// Where a channel is heard: at the left or right with some loudness each.
+fn File.role(f: File, channel: u64) -> (f32, f32) {
+    let (left, right, middle, none): ((f32, f32), (f32, f32), (f32, f32), (f32, f32)) = ((1.0, 0.0), (0.0, 1.0), (0.707, 0.707), (0.0, 0.0))
+    let (back_left, back_right): ((f32, f32), (f32, f32)) = ((0.707, 0.0), (0.0, 0.707))
+    let n = f.info.channels
+    if f.format is .Vorbis && n != 4 {
+        return match channel {
+            0 => left, 1 => middle, 2 => right, 3 => back_left, 4 => back_right
+            5 => if n == 7 { middle } else if n == 8 { back_left } else { none }
+            6 => if n == 8 { back_right } else { none }
+            _ => none
+        }
+    }
+    match channel {
+        0 => left, 1 => right
+        2 => if n == 4 { back_left } else { middle }
+        3 => if n == 4 { back_right } else if n == 5 { back_left } else { none }
+        4 => if n == 5 { back_right } else if n == 7 { middle } else { back_left }
+        5 => if n == 7 { back_left } else { back_right }
+        6 => if n == 7 { back_right } else { back_left }
+        _ => if channel == 7 { back_right } else { none }
+    }
+}
+
+fn File.fold(f: File, block: [f32], stride: u64, from: u64, mut left: [f32], mut right: [f32]) {
+    let n = f.info.channels.to_u64()
+    if n <= 2 {
+        let (a, b) = (block[from..from + left.len], block[(n - 1) * stride + from..(n - 1) * stride + from + left.len])
+        for i in 0..left.len {
+            left[i] = a[i]
+            right[i] = b[i]
+        }
+        return
+    }
+    for i in 0..left.len {
+        left[i] = 0.0
+        right[i] = 0.0
+    }
+    for c in 0..n {
+        let (l, r) = f.role(c)
+        let part = block[c * stride + from..c * stride + from + left.len]
+        for i in 0..left.len {
+            left[i] += part[i] * l
+            right[i] += part[i] * r
+        }
+    }
+}
+
+/// Unpacks all of a file.
+pub fn read(bytes: [u8]) -> Samples fails { Error } {
+    let f = File.open(bytes)?
+    let d = f.decoder()
+    let (left, right): (Vec<f32>, Vec<f32>) = (Vec.filled(f.info.frames, 0.0), Vec.filled(f.info.frames, 0.0))
+    f.next(mut d, mut left, mut right)?
+    Samples { info: Info { marks: [Mark { name: m.name.clone(), at: m.at } for m in f.info.marks], ..f.info }, left: left, right: right }
+}

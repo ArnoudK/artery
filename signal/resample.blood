@@ -1,0 +1,148 @@
+/// Reading sound at any speed without aliasing.
+///
+/// Each sample made is a sum over those around it, weighed by a windowed sinc. When sound is read
+/// faster than it was made, the sinc widens, so that what would fold back is gone before it can.
+namespace artery.signal
+
+/// The fastest that sound can be read.
+pub const FASTEST: f64 = 8.0
+/// Samples the narrowest sum takes in. What folds back from above half the rate is 78 dB down,
+/// but for the last tenth of the spectrum, above 19 kHz at a rate of 48000.
+const NARROWEST: u64 = 24
+/// Places between two samples with weights of their own. Others lie on a line between them.
+const PLACES: u64 = 128
+/// Widths of the sinc for each doubling of speed.
+const WIDTHS: u64 = 8
+
+struct Weights {
+    /// How many samples a sum takes in, a multiple of 8.
+    taps: u64
+    places: u64
+    /// `taps` weights for each place, with one place more than there are.
+    rows: Vec<f32>
+}
+
+/// The weights for every speed. They are the same for all sounds, so one serves a program.
+pub struct Reader { priv widths: Vec<Weights> }
+
+fn bessel(x: f64) -> f64 {
+    let (sum, term, n) = (1.0f64, 1.0f64, 1.0f64)
+    while term > sum * 1e-12 {
+        term = term * (x / (2.0 * n)) * (x / (2.0 * n))
+        sum += term
+        n += 1.0
+    }
+    sum
+}
+
+pub fn Reader.new() -> Reader {
+    let widths: Vec<Weights> = []
+    for i in 0..=WIDTHS * 3 {
+        let narrow: f64 = 2.0f64.pow(-(i.to_f64()) / WIDTHS.to_f64())
+        let taps = ((NARROWEST.to_f64() / narrow / 8.0 - 1e-9).ceil() * 8.0).to_u64()
+        let places = (PLACES.to_f64() * narrow).ceil().to_u64()
+        let rows: Vec<f32> = Vec.with_capacity(taps * (places + 1))
+        let reach: f64 = NARROWEST.to_f64() / narrow / 2.0
+        for p in 0..=places {
+            let sum: f64 = 0.0
+            let row: Vec<f64> = []
+            for t in 0..taps {
+                let away: f64 = t.to_f64() - (taps / 2 - 1).to_f64() - p.to_f64() / places.to_f64()
+                let x: f64 = std.f64.PI * away * narrow
+                let sinc: f64 = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x }
+                let edge: f64 = away / reach
+                let w: f64 = if edge.abs() >= 1.0 { 0.0 } else { sinc * bessel(7.86 * (1.0 - edge * edge).sqrt()) }
+                row.push(w)
+                sum += w
+            }
+            for w in row { rows.push((w / sum).to_f32()) }
+        }
+        widths.push(Weights { taps: taps, places: places, rows: rows })
+    }
+    Reader { widths: widths }
+}
+
+/// Which width reads at `step` samples for each one made.
+pub fn Reader.width(r: Reader, step: f64) -> u64 requires step > 0.0 && step <= FASTEST {
+    if step <= 1.0 { 0 } else { (step.log2() * WIDTHS.to_f64() - 1e-6).ceil().to_u64() }
+}
+
+/// How many samples a width takes in before the place it reads, and how many after.
+pub fn Reader.reach(r: Reader, width: u64) -> (u64, u64) { (r.widths[width].taps / 2 - 1, r.widths[width].taps / 2) }
+
+/// Fills `out` with `input` as it is at `at`, `at + step` and so on, where `at` counts samples from
+/// the front of `input`. All that the width reaches must be there.
+pub fn Reader.read(r: Reader, width: u64, input: [f32], at: f64, step: f64, mut out: [f32]) requires at >= 0.0 && at < 4294967296.0 {
+    if step == 1.0 && at.floor() == at {
+        let from = at.to_u64()
+        let part = input[from..from + out.len]
+        for i in 0..out.len { out[i] = part[i] }
+        return
+    }
+    let w = r.widths[width]
+    // Counted in parts of 2^-32 of a sample, which is as fine as sound needs and quick to split.
+    let (place, on) = ((at * 4294967296.0).to_u64(), (step * 4294967296.0).round().to_u64())
+    if width == 0 { narrow(w.rows, input, place, on, mut out) } else { wide(w.rows, w.taps, w.places, input, place, on, mut out) }
+}
+
+@overflow(wrap)
+fn narrow(rows: [f32], input: [f32], from: u64, on: u64, mut out: [f32]) {
+    let place = from
+    for i in 0..out.len {
+        let (fine, start) = ((place & 0xFFFFFFFF) * PLACES, (place >> 32) - (NARROWEST / 2 - 1))
+        let part = std.simd.f32x8.splat((fine >> 8 & 0xFFFFFF).to_i32().to_f32() * PART)
+        let row = (fine >> 32) * NARROWEST
+        let (w, x) = (rows[row..row + 2 * NARROWEST], input[start..start + NARROWEST])
+        out[i] = total(std.simd.f32x8.add(std.simd.f32x8.add(eight(w, 0, NARROWEST, part, x), eight(w, 8, NARROWEST, part, x)), eight(w, 16, NARROWEST, part, x)))
+        place = place + on
+    }
+}
+
+@overflow(wrap)
+fn wide(rows: [f32], taps: u64, places: u64, input: [f32], from: u64, on: u64, mut out: [f32]) {
+    let place = from
+    for i in 0..out.len {
+        let (fine, start) = ((place & 0xFFFFFFFF) * places, (place >> 32) - (taps / 2 - 1))
+        let part = std.simd.f32x8.splat((fine >> 8 & 0xFFFFFF).to_i32().to_f32() * PART)
+        let row = (fine >> 32) * taps
+        let (w, x) = (rows[row..row + 2 * taps], input[start..start + taps])
+        let (sum, t) = (std.simd.f32x8.splat(0.0), 0u64)
+        while t < taps {
+            sum = std.simd.f32x8.add(sum, eight(w, t, taps, part, x))
+            t = t + 8
+        }
+        out[i] = total(sum)
+        place = place + on
+    }
+}
+
+const PART: f32 = 0.000000059604645
+
+/// Eight samples by their weights, which lie `part` of the way from one row to the next.
+@inline(always)
+fn eight(rows: [f32], at: u64, taps: u64, part: simd<f32, 8>, input: [f32]) -> simd<f32, 8> {
+    let near = std.simd.f32x8.load_slice(rows, at)
+    let weight = std.simd.f32x8.add(near, std.simd.f32x8.mul(part, std.simd.f32x8.sub(std.simd.f32x8.load_slice(rows, taps + at), near)))
+    std.simd.f32x8.mul(weight, std.simd.f32x8.load_slice(input, at))
+}
+
+/// `samples` made anew for another rate.
+pub fn convert(r: Reader, samples: [f32], from: f32, to: f32) -> Vec<f32> requires from > 0.0 && to > 0.0 && from <= to * 8.0
+{
+    assert samples.len < 0xFFFFFF00u64
+    let step: f64 = from.to_f64() / to.to_f64()
+    let width = r.width(step)
+    let (before, after) = r.reach(width)
+    let padded: Vec<f32> = Vec.filled(samples.len + before + after + 16, 0.0)
+    for i in 0..samples.len { padded[before + i] = samples[i] }
+    let out: Vec<f32> = Vec.filled((samples.len.to_f64() / step).ceil().to_u64(), 0.0)
+    r.read(width, padded, before.to_f64(), step, mut out)
+    out
+}
+
+/// The sum of the lanes, by halves, which is faster than one after another.
+@inline(always)
+fn total(v: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x8.to_array(v)
+    ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]))
+}

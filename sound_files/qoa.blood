@@ -1,0 +1,163 @@
+/// QOA, "the quite okay audio format": a fifth of plain 16-bit samples, and almost free to unpack.
+/// After the specification at qoaformat.org.
+namespace artery.sound_files
+
+/// Samples of each channel in a block, and in the slices it is made of.
+const QOA_BLOCK: u64 = 5120
+const QOA_SLICE: u64 = 20
+
+fn slices(samples: u64) -> u64 { (samples + QOA_SLICE - 1) / QOA_SLICE }
+
+/// How loud each of the 16 scales is.
+const QOA_SCALES: [i32; 16] = [1, 7, 21, 45, 84, 138, 211, 304, 421, 562, 731, 928, 1157, 1419, 1715, 2048]
+
+/// What 3 bits stand for at some scale: 0.75, 2.5, 4.5 or 7 times it, up or down.
+@inline
+fn unpack(scale: u64, code: u32) -> i32 {
+    let s = QOA_SCALES[scale]
+    let size = match code >> 1 { 0 => (s * 3 + 2) / 4, 1 => (s * 5 + 1) / 2, 2 => (s * 9 + 1) / 2, _ => s * 7 }
+    if code & 1 != 0 { -size } else { size }
+}
+
+/// Guesses the next sample from the last four, and learns from how wrong it was.
+@derive(Copy) struct Guess { past: [i32; 4], weights: [i32; 4] }
+
+@inline @overflow(wrap)
+fn Guess.next(g: Guess) -> i32 {
+    (g.past[0] * g.weights[0] + g.past[1] * g.weights[1] + g.past[2] * g.weights[2] + g.past[3] * g.weights[3]) >> 13
+}
+
+@inline @overflow(wrap)
+fn Guess.learn(mut g: Guess, sample: i32, wrong: i32) {
+    let by = wrong >> 4
+    for i in 0..4u64 { g.weights[i] = g.weights[i] + (if g.past[i] < 0 { -by } else { by }) }
+    g.past = [g.past[1], g.past[2], g.past[3], sample]
+}
+
+fn open_qoa(b: [u8]) -> File fails { Error } {
+    if b.len < 16 { fail Error.Broken { what: "the QOA is cut short" } }
+    let frames = std.bytes.load_u32_be(b, 4).to_u64()
+    let (channels, rate) = (b[8].to_u64(), std.bytes.load_u32_be(b, 8) & 0xFFFFFF)
+    if frames == 0 { fail Error.Unknown { what: "a QOA of unknown length" } }
+    if channels == 0 || channels > 8 || rate == 0 { fail Error.Broken { what: "the QOA has impossible channels or rate" } }
+    let f = File.make(Info { rate: rate, channels: channels.to_u32(), frames: frames, marks: [] }, .Qoa, padded(b))
+    let (at, frame) = (8u64, 0u64)
+    while frame < frames {
+        if at + 8 + 16 * channels > b.len { fail Error.Broken { what: "the QOA is cut short" } }
+        let (count, size) = (std.bytes.load_u16_be(b, at + 4).to_u64(), std.bytes.load_u16_be(b, at + 6).to_u64())
+        let want = std.num.min(frames - frame, QOA_BLOCK)
+        if std.bytes.load_u32_be(b, at) != (channels.to_u32() << 24 | rate) || count != want || size != 8 + channels * (16 + 8 * slices(count)) {
+            fail Error.Broken { what: "the QOA has a block of another kind" }
+        }
+        if at + size > b.len { fail Error.Broken { what: "the QOA is cut short" } }
+        f.units.push(Unit { at: at + 8, end: at + size, frame: frame })
+        at += size
+        frame += count
+    }
+    f
+}
+
+fn File.qoa_block(f: File, unit: Unit, mut out: [f32], stride: u64) -> u64 fails { Error } {
+    let b: [u8] = f.bytes
+    let channels = f.info.channels.to_u64()
+    let count = std.num.min(f.info.frames - unit.frame, QOA_BLOCK)
+    for c in 0..channels {
+        let g = Guess { past: [0, 0, 0, 0], weights: [0, 0, 0, 0] }
+        for i in 0..4u64 {
+            g.past[i] = std.bytes.load_u16_be(b, unit.at + c * 16 + i * 2).to_i16().to_i32()
+            g.weights[i] = std.bytes.load_u16_be(b, unit.at + c * 16 + 8 + i * 2).to_i16().to_i32()
+        }
+        let (from, slice) = (0u64, unit.at + channels * 16 + c * 8)
+        while from < count {
+            let bits = std.bytes.load_u64_be(b, slice)
+            let scale = bits >> 60
+            for i in 0..std.num.min(QOA_SLICE, count - from) {
+                let wrong = unpack(scale, (bits >> (57 - i * 3) & 7).to_u32())
+                let sample = std.num.clamp(g.next().wrapping_add(wrong), -32768, 32767)
+                g.learn(sample, wrong)
+                out[c * stride + from + i] = sample.to_f32() / 32768.0
+            }
+            from += QOA_SLICE
+            slice += channels * 8
+        }
+    }
+    count
+}
+
+/// Packs sound as QOA, to keep it small in memory or on disk. An empty `right` makes one channel.
+pub fn write_qoa(rate: u32, left: [f32], right: [f32]) -> Vec<u8> requires left.len > 0 && (right.len == 0 || right.len == left.len) {
+    let channels = if right.len == 0 { 1u64 } else { 2 }
+    let out: Vec<u8> = []
+    push_all(mut out, b"qoaf")
+    big(mut out, left.len, 4)
+    let start = Guess { past: [0, 0, 0, 0], weights: [0, 0, -8192, 16384] }
+    let guesses = [start, start]
+    let from: u64 = 0
+    while from < left.len {
+        let count = std.num.min(QOA_BLOCK, left.len - from)
+        big(mut out, channels, 1)
+        big(mut out, rate.to_u64(), 3)
+        big(mut out, count, 2)
+        big(mut out, 8 + channels * (16 + 8 * slices(count)), 2)
+        for c in 0..channels {
+            for v in guesses[c].past { big(mut out, (v & 0xFFFF).to_u64(), 2) }
+            for v in guesses[c].weights { big(mut out, (v & 0xFFFF).to_u64(), 2) }
+        }
+        let at = from
+        while at < from + count {
+            let n = std.num.min(QOA_SLICE, from + count - at)
+            for c in 0..channels {
+                let part = if c == 0 { left[at..at + n] } else { right[at..at + n] }
+                big(mut out, pack_slice(part, mut guesses[c]), 8)
+            }
+            at += n
+        }
+        from += count
+    }
+    out
+}
+
+fn big(mut out: Vec<u8>, v: u64, bytes: u64) { for i in 0..bytes { out.push((v >> (8 * (bytes - 1 - i)) & 0xFF).to_u8()) } }
+
+/// Tries every scale and keeps the one that errs least.
+fn pack_slice(samples: [f32], mut guess: Guess) -> u64 {
+    let (best, best_bits, best_guess) = (std.f64.MAX, 0u64, guess)
+    for scale in 0..16u64 {
+        let (g, bits, off) = (guess, scale, 0.0f64)
+        for x in samples {
+            let want = (x.max(-1.0).min(1.0) * 32767.0).round().to_i32()
+            let next = g.next()
+            let code = nearest(want.wrapping_sub(next), scale)
+            let wrong = unpack(scale, code)
+            let sample = std.num.clamp(next.wrapping_add(wrong), -32768, 32767)
+            // Weights that grow large make later guesses wild, so they count as error too.
+            let heavy: f64 = 0.0
+            for w in g.weights { heavy += w.to_f64() * w.to_f64() }
+            let much = (heavy / 262144.0 - 2303.0).max(0.0)
+            let miss = (want - sample).to_f64()
+            off += miss * miss + much * much
+            if off > best { break }
+            g.learn(sample, wrong)
+            bits = bits << 3 | code.to_u64()
+        }
+        if off < best {
+            best = off
+            best_bits = bits << (QOA_SLICE - samples.len) * 3
+            best_guess = g
+        }
+    }
+    guess = best_guess
+    best_bits
+}
+
+fn nearest(wrong: i32, scale: u64) -> u32 {
+    let (best, code) = (std.i64.MAX, 0u32)
+    for c in 0..8u32 {
+        let off = (unpack(scale, c).to_i64() - wrong.to_i64()).abs()
+        if off < best {
+            best = off
+            code = c
+        }
+    }
+    code
+}

@@ -1,0 +1,182 @@
+namespace artery.sound_files
+
+const REFERENCES: [str; 16] = ["stereo.ogg", "mono.ogg", "six.ogg", "stereo.mp3", "mono.mp3", "joint.mp3", "sided.mp3", "mixed.mp3", "deep.flac", "stereo.flac", "ima.wav",
+    "alaw.wav", "mulaw.wav", "s24.wav", "f64.wav", "u8.wav"]
+
+fn sample_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("sound_files/samples/$name")? }
+
+@overflow(wrap)
+fn roll(mut state: u64, below: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % below
+}
+
+test "files sound as they do in ffmpeg" {
+    provide { std.sys.Host } {
+        for name in REFERENCES {
+            let s = read(sample_file(name)?)?
+            let want = sample_file("$name.want")?
+            assert s.info.frames == s.left.len()
+            for i in 0..std.num.min(want.len() / 8, (s.left.len() + 28) / 29) {
+                let (l, r) = (std.f32.from_bits(std.bytes.load_u32_le(want, i * 8)), std.f32.from_bits(std.bytes.load_u32_le(want, i * 8 + 4)))
+                // Louder than 1, rounding grows with the loudness.
+                assert (s.left[i * 29] - l).abs() < 0.00001 && (s.right[i * 29] - r).abs() < 0.00001
+            }
+        }
+    }
+}
+
+test "marks and loops are found" {
+    provide { std.sys.Host } {
+        let s = read(sample_file("marks.wav")?)?
+        assert s.info.loop_part == .Some((100, 900)) && s.info.marks.len() == 2
+        assert s.info.marks[0].name == "verse" && s.info.marks[0].at == 250 && s.info.marks[1].name == "drop" && s.info.marks[1].at == 600
+        assert read(sample_file("mono.flac")?)?.info.loop_part == .Some((1000, 21000))
+    }
+}
+
+test "a jump lands on the sample asked for" (seed: u64) {
+    provide { std.sys.Host } {
+        let state = seed + 7
+        let name = REFERENCES[seed % REFERENCES.len]
+        let bytes = sample_file(name)?
+        let (s, f) = (read(bytes)?, File.open(bytes)?)
+        let d = f.decoder()
+        for _ in 0..30 {
+            let to = roll(mut state, f.info.frames + 1)
+            f.seek(mut d, to)
+            for _ in 0..3 {
+                let n = roll(mut state, 3000) + 1
+                let (left, right): (Vec<f32>, Vec<f32>) = (Vec.filled(n, 9.0), Vec.filled(n, 9.0))
+                let (from, before) = (d.at, std.perf.heap_allocs())
+                let made = f.next(mut d, mut left, mut right)?
+                let spent = std.perf.heap_allocs() - before
+                assert spent == 0
+                assert made == std.num.min(n, f.info.frames - from) && d.at == from + made
+                for i in 0..made { assert (left[i] - s.left[from + i]).abs() < 0.000001 && (right[i] - s.right[from + i]).abs() < 0.000001 }
+            }
+        }
+    }
+}
+
+test "WAV and QOA come back as they were written" (seed: u64) {
+    let state = seed + 1
+    let n = roll(mut state, 12000) + 1
+    let (left, right): (Vec<f32>, Vec<f32>) = ([], [])
+    let loud: f32 = roll(mut state, 100).to_f32() / 100.0
+    for i in 0..n {
+        left.push((i.to_f32() * 0.03).sin() * loud)
+        right.push(roll(mut state, 65536).to_f32() / 32768.0 - 1.0)
+    }
+    let s = read(write_wav(44100, left, right, true))?
+    assert s.info.rate == 44100 && s.info.channels == 2 && s.left == left && s.right == right
+    let half = read(write_wav(8000, left, [], false))?
+    for i in 0..n { assert (half.left[i] - left[i]).abs() < 0.00005 && half.right[i] == half.left[i] }
+    let packed = write_qoa(48000, left, right)
+    assert packed.len() < n * 4 / 4 + 100
+    let q = read(packed)?
+    assert q.info.frames == n
+    let off: f64 = 0.0
+    for i in 0..n { off += (q.left[i] - left[i]).to_f64() * (q.left[i] - left[i]).to_f64() }
+    // A sine is easy to guess, so little is lost of it.
+    assert (off / n.to_f64()).sqrt() < 0.003
+}
+
+/// Opens and plays what may be nonsense. Anything but a trap will do.
+fn survive(bytes: [u8]) {
+    try {
+        let f = File.open(bytes)?
+        survive_file(f)
+    } catch { Error.Broken { what } => { assert what != "" }, Error.Unknown { what } => { assert what != "" } }
+}
+
+fn survive_file(f: File) {
+    let d = f.decoder()
+    let (left, right): ([f32; 700], [f32; 700]) = ([0.0; 700], [0.0; 700])
+    try {
+        for _ in 0..150 {
+            if f.next(mut d, mut left, mut right)? == 0 { break }
+            for x in left { assert x.is_finite() }
+        }
+        f.seek(mut d, f.info.frames / 2)
+        let _ = f.next(mut d, mut left, mut right)?
+    } catch { Error.Broken { what } => { assert what != "" }, Error.Unknown { what } => { assert what != "" } }
+}
+
+fn hurt(mut bytes: Vec<u8>, mut state: u64, from: u64, to: u64) {
+    if to <= from { return }
+    for _ in 0..roll(mut state, 6) + 1 {
+        let at = from + roll(mut state, to - from)
+        bytes[at] = match roll(mut state, 4) { 0 => 0xFF, 1 => 0, 2 => bytes[at] ^ (1u8 << roll(mut state, 8).to_u8()), _ => roll(mut state, 256).to_u8() }
+    }
+}
+
+test "no hostile file does harm" (seed: u64) {
+    provide { std.sys.Host } {
+        let state = seed * 977 + 13
+        for _ in 0..4 {
+            let bytes = sample_file(REFERENCES[roll(mut state, REFERENCES.len)])?
+            for _ in 0..4 {
+                let b = bytes.clone()
+                // Mostly the front, where the numbers stand that all else depends on.
+                let end = if roll(mut state, 3) == 0 { b.len() } else { 120 }
+                hurt(mut b, mut state, 0, end)
+                let left = roll(mut state, b.len() * 3)
+                if left < b.len() { b.truncate(left) }
+                survive(b)
+            }
+        }
+        let junk: Vec<u8> = []
+        for _ in 0..roll(mut state, 400) { junk.push(roll(mut state, 256).to_u8()) }
+        for head in ["RIFF", "fLaC", "OggS", "qoaf", "ID3"] {
+            let b = std.bytes.of_str(head)
+            push_all(mut b, junk)
+            survive(b)
+        }
+    }
+}
+
+test "nothing behind a good checksum does harm" (seed: u64) {
+    provide { std.sys.Host } {
+        let state = seed * 31 + 5
+        for _ in 0..2 {
+            let b = sample_file(["stereo.ogg", "mono.ogg", "six.ogg"][roll(mut state, 3)])?
+            // Damage pages of the file, and give them the sums they should have.
+            let at: u64 = 0
+            while at < b.len() {
+                let head = 27 + b[at + 26].to_u64()
+                let size = head
+                for s in b.view_of()[at + 27..at + head] { size += s.to_u64() }
+                if roll(mut state, 3) == 0 {
+                    hurt(mut b, mut state, at + head, at + size)
+                    let sum = ogg_crc(b.view_of()[at..at + size])
+                    for i in 0..4u64 { b[at + 22 + i] = (sum >> (8 * i).to_u32() & 0xFF).to_u8() }
+                }
+                at += size
+            }
+            survive(b)
+        }
+        for name in ["stereo.flac", "deep.flac"] {
+            let f = File.open(sample_file(name)?)?
+            for k in 0..std.num.min(f.units.len(), 8) {
+                let u = f.units[k]
+                let head = flac_head(f.bytes, u.at) ?? FlacHead { count: 0, layout: 0, bits: 0, number: 0, moving: false, size: 0 }
+                hurt(mut f.bytes, mut state, u.at + head.size, u.end - 2)
+                // The sum is looked for where the frame seems to end, so try the frame's parts by themselves too.
+                let at = Bits.of(u.at + head.size, u.end)
+                let out: Vec<i32> = Vec.filled(head.count, 0)
+                try { for _ in 0..2 { subframe(f.bytes, mut at, roll(mut state, 24) + 1, mut out)? } } catch { Error.Broken { what } => { assert what != "" }, Error.Unknown { what } => { assert what != "" } }
+            }
+            survive_file(f)
+        }
+    }
+}
+
+pub fn bench_unpack_qoa(mut b: std.perf.Bencher) -> u64 {
+    let left: Vec<f32> = []
+    for i in 0..48000u64 { left.push((i.to_f32() * 0.05).sin()) }
+    let bytes = write_qoa(48000, left, [])
+    let sum: u64 = 0
+    while b.step() { sum += (try { read(bytes)?.left.len() } catch { Error.Broken { .. } => 0, Error.Unknown { .. } => 0 }) }
+    sum
+}

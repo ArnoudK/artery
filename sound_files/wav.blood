@@ -1,0 +1,209 @@
+/// WAV: plain samples of 8 to 64 bits, whole or floating, A-law, μ-law, and IMA ADPCM.
+namespace artery.sound_files
+
+/// Samples unpacked at once.
+const WAV_BLOCK: u64 = 256
+
+@derive(Copy, Eq) enum Packing { Whole, Float, ALaw, MuLaw, Ima }
+
+/// How a WAV's samples lie. `block` serves FLAC too: the samples in its largest block.
+@derive(Copy) struct Wave {
+    packing: Packing = Packing.Whole
+    /// Bytes for a sample of one channel.
+    width: u64 = 0
+    /// Bytes between one sample and the next of the same channel, or in a block of ADPCM.
+    align: u64 = 0
+    block: u64 = 0
+}
+
+fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+fn open_wav(b: [u8]) -> File fails { Error } {
+    if b.len < 12 || !b[8..12].eq(b"WAVE") { fail Error.Unknown { what: "a RIFF file without sound" } }
+    let (format, data): (Option<(u64, u64)>, Option<(u64, u64)>) = (.None, .None)
+    let (large, fact): (u64, Option<u64>) = (0, .None)
+    let (cues, names, sampler): (Option<(u64, u64)>, Option<(u64, u64)>, Option<(u64, u64)>) = (.None, .None, .None)
+    let at: u64 = 12
+    while at + 8 <= b.len {
+        let name = b[at..at + 4]
+        let size = u32_at(b, at + 4)
+        // The size of large data stands in a chunk of its own. Data that was never finished has none.
+        if name.eq(b"data") && size == 0xFFFFFFFF { size = if large != 0 { large } else { b.len - at - 8 } }
+        let (from, end) = (at + 8, std.num.min(at + 8 + std.num.min(size, b.len), b.len))
+        if name.eq(b"data") {
+            if data is .None { data = .Some((from, end)) }
+        } else if name.eq(b"fmt ") {
+            format = .Some((from, end))
+        } else if name.eq(b"ds64") && end - from >= 16 {
+            large = std.bytes.load_u64_le(b, from + 8)
+        } else if name.eq(b"fact") && end - from >= 4 {
+            fact = .Some(u32_at(b, from))
+        } else if name.eq(b"cue ") {
+            cues = .Some((from, end))
+        } else if name.eq(b"smpl") {
+            sampler = .Some((from, end))
+        } else if name.eq(b"LIST") && end - from >= 4 && b[from..from + 4].eq(b"adtl") {
+            names = .Some((from + 4, end))
+        }
+        at = end + (size & 1)
+    }
+    let .Some((f, f_end)) = format else { fail Error.Broken { what: "the WAV does not say how its samples lie" } }
+    let .Some((from, end)) = data else { fail Error.Broken { what: "the WAV holds no samples" } }
+    if f_end - f < 16 { fail Error.Broken { what: "the WAV does not say how its samples lie" } }
+    let (tag, channels, rate, align, bits) = (u16_at(b, f), u16_at(b, f + 2), u32_at(b, f + 4), u16_at(b, f + 12), u16_at(b, f + 14))
+    if tag == 0xFFFE && f_end - f >= 26 { tag = u16_at(b, f + 24) }
+    if channels == 0 || channels > 8 { fail Error.Unknown { what: "a WAV of more than 8 channels" } }
+    if rate == 0 || rate > 768000 { fail Error.Broken { what: "the WAV has an impossible rate" } }
+    let width = (bits + 7) / 8
+    let packing: Packing = match tag {
+        1 => .Whole, 3 => .Float, 6 => .ALaw, 7 => .MuLaw, 0x11 => .Ima
+        _ => { fail Error.Unknown { what: "a WAV packed in a way not known here" } }
+    }
+    let good = match packing { .Whole => width >= 1 && width <= 4, .Float => bits == 32 || bits == 64, .Ima => bits == 4, _ => bits == 8 }
+    if !good { fail Error.Unknown { what: "a WAV with samples of an odd size" } }
+    let info = Info { rate: rate.to_u32(), channels: channels.to_u32(), frames: 0, marks: [] }
+    let layout = Wave { packing: packing, width: width, align: width * channels }
+    if packing is .Ima {
+        // A block starts with 4 bytes for each channel, then has 4 bytes, 8 samples, for each in turn.
+        if align < 4 * channels || align % (4 * channels) != 0 || align > 65536 { fail Error.Broken { what: "the WAV has blocks of an impossible size" } }
+        let made = (align / channels - 4) * 2 + 1
+        layout = Wave { packing: packing, width: 0, align: align, block: made }
+        info.frames = (end - from) / align * made
+        if fact is .Some(n) && n < info.frames { info.frames = n }
+    } else {
+        info.frames = (end - from) / layout.align
+    }
+    if cues is .Some((c, c_end)) && c_end - c >= 4 {
+        for i in 0..std.num.min(u32_at(b, c), (c_end - c - 4) / 24) {
+            let cue = c + 4 + i * 24
+            let mark = Mark { name: label(b, names, u32_at(b, cue)), at: u32_at(b, cue + 20) }
+            if mark.at <= info.frames { info.marks.push(mark) }
+        }
+        info.marks.sort_by { (x: Mark, y: Mark) -> Ordering => x.at.cmp(y.at) }
+    }
+    if sampler is .Some((s, s_end)) && s_end - s >= 60 && u32_at(b, s + 28) > 0 {
+        let (first, last) = (u32_at(b, s + 44), u32_at(b, s + 48))
+        if first <= last && last < info.frames { info.loop_part = .Some((first, last + 1)) }
+    }
+    let out = File.make(move info, .Wav, padded(b[from..end]))
+    out.wav = layout
+    out
+}
+
+/// The name that a list of labels gives a cue.
+fn label(b: [u8], names: Option<(u64, u64)>, id: u64) -> str {
+    let .Some((at, end)) = names else { return "" }
+    while at + 12 <= end {
+        let size = u32_at(b, at + 4)
+        let stop = std.num.min(at + 8 + size, end)
+        if b[at..at + 4].eq(b"labl") && u32_at(b, at + 8) == id && stop > at + 12 {
+            let to = at + 12
+            while to < stop && b[to] != 0 { to += 1 }
+            return std.text.from_utf8_lossy(b[at + 12..to])
+        }
+        at = at + 8 + size + (size & 1)
+    }
+    ""
+}
+
+/// Unpacks from sample `frame` on, and says how many it made.
+fn File.wav_block(f: File, frame: u64, mut out: [f32], stride: u64) -> u64 {
+    let w = f.wav
+    let channels = f.info.channels.to_u64()
+    if w.packing is .Ima { return ima_block(f.bytes, w, channels, frame, mut out, stride) }
+    let count = std.num.min(stride, f.info.frames - frame)
+    let b: [u8] = f.bytes
+    for c in 0..channels {
+        let (from, to) = (frame * w.align + c * w.width, c * stride)
+        for i in 0..count { out[to + i] = sample(b, from + i * w.align, w) }
+    }
+    count
+}
+
+@inline
+fn sample(b: [u8], at: u64, w: Wave) -> f32 {
+    match w.packing {
+        .Whole => match w.width {
+            1 => (b[at].to_f32() - 128.0) / 128.0
+            2 => std.bytes.load_u16_le(b, at).to_i16().to_f32() / 32768.0
+            3 => (std.bytes.load_u32_le(b, at) << 8).to_i32().to_f32() / 2147483648.0
+            _ => std.bytes.load_u32_le(b, at).to_i32().to_f32() / 2147483648.0
+        }
+        .Float => tame(if w.width == 4 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) } else { std.f64.from_bits(std.bytes.load_u64_le(b, at)).to_f32() })
+        .ALaw => {
+            let x = (b[at] ^ 0x55).to_i32()
+            let (part, power) = (x & 15, x >> 4 & 7)
+            let size = if power == 0 { part * 16 + 8 } else { (part * 16 + 264) << (power - 1) }
+            (if x & 128 != 0 { size } else { -size }).to_f32() / 32768.0
+        }
+        _ => {
+            let x = (~b[at]).to_i32()
+            let size = (((x & 15) << 3) + 132 << (x >> 4 & 7)) - 132
+            (if x & 128 != 0 { -size } else { size }).to_f32() / 32768.0
+        }
+    }
+}
+
+/// What is no number would spoil all it is mixed with, so it becomes silence, and nothing is louder
+/// than any true recording.
+fn tame(x: f32) -> f32 { if x.is_finite() { x.max(-64.0).min(64.0) } else { 0.0 } }
+
+const IMA_STEPS: [i32; 89] = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385,
+    24623, 27086, 29794, 32767]
+const IMA_TURNS: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+/// Unpacks what a block of IMA ADPCM holds from sample `frame` on.
+fn ima_block(b: [u8], w: Wave, channels: u64, frame: u64, mut out: [f32], stride: u64) -> u64 {
+    let (start, skip) = (frame / w.block * w.align, frame % w.block)
+    let count = std.num.min(stride, w.block - skip)
+    for c in 0..channels {
+        let head = start + c * 4
+        let value = std.bytes.load_u16_le(b, head).to_i16().to_i32()
+        let index = std.num.min(b[head + 2].to_i32(), 88)
+        for i in 0..skip + count {
+            if i > 0 {
+                let group = (i - 1) / 8
+                let byte = b[start + channels * 4 * (group + 1) + c * 4 + (i - 1) % 8 / 2]
+                let code = (if (i - 1) & 1 == 0 { byte & 15 } else { byte >> 4 }).to_i32()
+                let step = IMA_STEPS[index.to_u64()]
+                let change = step >> 3
+                if code & 1 != 0 { change += step >> 2 }
+                if code & 2 != 0 { change += step >> 1 }
+                if code & 4 != 0 { change += step }
+                value = std.num.clamp(if code & 8 != 0 { value - change } else { value + change }, -32768, 32767)
+                index = std.num.clamp(index + IMA_TURNS[(code & 7).to_u64()], 0, 88)
+            }
+            if i >= skip { out[c * stride + i - skip] = value.to_f32() / 32768.0 }
+        }
+    }
+    count
+}
+
+/// Sound as a WAV of 32-bit floating samples, or of 16-bit whole ones. An empty `right` makes one
+/// channel.
+pub fn write_wav(rate: u32, left: [f32], right: [f32], floating: bool) -> Vec<u8> requires right.len == 0 || right.len == left.len {
+    let channels = if right.len == 0 { 1u32 } else { 2 }
+    let width = if floating { 4u32 } else { 2 }
+    let size = left.len.to_u32() * channels * width
+    let out: Vec<u8> = Vec.with_capacity(44 + size.to_u64())
+    push_all(mut out, b"RIFF")
+    word(mut out, 36 + size, 4)
+    push_all(mut out, b"WAVEfmt ")
+    for (v, n) in [(16u32, 4u64), (if floating { 3 } else { 1 }, 2), (channels, 2), (rate, 4), (rate * channels * width, 4), (channels * width, 2), (width * 8, 2)] {
+        word(mut out, v, n)
+    }
+    push_all(mut out, b"data")
+    word(mut out, size, 4)
+    for i in 0..left.len {
+        for c in 0..channels.to_u64() {
+            let x = if c == 0 { left[i] } else { right[i] }
+            if floating { word(mut out, x.to_bits(), 4) } else { word(mut out, ((x.max(-1.0).min(1.0) * 32767.0).round().to_i32() & 0xFFFF).to_u32(), 2) }
+        }
+    }
+    out
+}
+
+fn word(mut out: Vec<u8>, v: u32, bytes: u64) { for i in 0..bytes { out.push((v >> (8 * i).to_u32() & 0xFF).to_u8()) } }

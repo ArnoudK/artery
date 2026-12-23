@@ -1,0 +1,412 @@
+/// What an Ogg Vorbis file says before its sound: how it is cut into packets, and the tables that
+/// they are packed with. After the Vorbis I specification.
+namespace artery.sound_files
+
+/// A code that gives often used numbers few bits, and what vectors the numbers stand for.
+struct Book {
+    dims: u64
+    /// By the 10 bits that come next: a number, and how long its code is in the highest 8 bits. 0
+    /// for codes that are longer.
+    short: Vec<u32>
+    /// Longer codes, the first bit as the highest, in order, and what each stands for, as in `short`.
+    long: Vec<u32>
+    long_marks: Vec<u32>
+    vectors: Vec<f32>
+}
+
+const BOOK_BITS: u32 = 10
+
+/// A curve of the loudness over the spectrum, given by its height at some places.
+struct Floor {
+    groups: Vec<u8>
+    /// For each class: how many places it has, the bits that choose among its books, the book that
+    /// says which, and those books, where 255 is none.
+    sizes: [u64; 16]
+    picks: [u64; 16]
+    masters: [u64; 16]
+    books: [[u64; 8]; 16]
+    scale: i32
+    range_bits: u64
+    places: Vec<i32>
+    /// The places in order, and for each the nearest on either side among those before it.
+    order: Vec<u32>
+    lows: Vec<u32>
+    highs: Vec<u32>
+}
+
+struct Residue { kind: u32, from: u64, to: u64, part: u64, classes: u64, master: u64, books: Vec<[u64; 8]> }
+struct Mapping { pairs: Vec<(u64, u64)>, group: Vec<u8>, floors: Vec<u64>, residues: Vec<u64> }
+@derive(Copy) struct Mode { long: bool, mapping: u64 }
+
+const NO_BOOK: u64 = 255
+
+struct Setup {
+    short: u64
+    long: u64
+    books: Vec<Book>
+    floors: Vec<Floor>
+    residues: Vec<Residue>
+    mappings: Vec<Mapping>
+    modes: Vec<Mode>
+    short_slope: Vec<f32>
+    long_slope: Vec<f32>
+    /// How loud each step of a floor is. For MP3, the numbers up to 8206 raised to 4/3.
+    heights: Vec<f32>
+}
+
+fn Setup.none() -> Setup {
+    Setup { short: 0, long: 0, books: [], floors: [], residues: [], mappings: [], modes: [], short_slope: [], long_slope: [], heights: [] }
+}
+
+/// How many bits it takes to write `v`.
+fn width_of(v: u64) -> u64 { 64 - v.leading_zeros() }
+
+fn open_vorbis(b: [u8]) -> File fails { Error } {
+    // Take the packets out of their pages, and note where each lies and which pages say how far they reach.
+    let (bytes, ends): (Vec<u8>, Vec<u64>) = ([], [])
+    let reached: Vec<(u64, u64)> = []
+    let (at, serial, finished): (u64, Option<u32>, bool) = (0, .None, false)
+    while at + 27 <= b.len {
+        if !b[at..at + 4].eq(b"OggS") || b[at + 4] != 0 { fail Error.Broken { what: "the Ogg has something between its pages" } }
+        let count = b[at + 26].to_u64()
+        let head = at + 27 + count
+        if head > b.len { fail Error.Broken { what: "the Ogg is cut short" } }
+        let size: u64 = 0
+        for s in b[at + 27..head] { size += s.to_u64() }
+        if head + size > b.len { fail Error.Broken { what: "the Ogg is cut short" } }
+        let mine = std.bytes.load_u32_le(b, at + 14)
+        let first = b[at + 5] & 2 != 0
+        if first && serial is .None && size >= 7 && b[head..head + 7].eq(b"\x01vorbis") { serial = .Some(mine) }
+        if first && size >= 8 && b[head..head + 8].eq(b"OpusHead") { fail Error.Unknown { what: "an Ogg with Opus in it, which is not read" } }
+        if first && ends.len() > 3 { fail Error.Unknown { what: "an Ogg of several sounds in a row" } }
+        if serial is .Some(s) && s == mine && !finished {
+            if ogg_crc(b[at..head + size]) != std.bytes.load_u32_le(b, at + 22) { fail Error.Broken { what: "the Ogg has a damaged page" } }
+            let from = head
+            for s in b[at + 27..head] {
+                push_all(mut bytes, b[from..from + s.to_u64()])
+                from += s.to_u64()
+                if s < 255 { ends.push(bytes.len()) }
+            }
+            let place = std.bytes.load_u64_le(b, at + 6)
+            if place != std.u64.MAX { reached.push((ends.len(), place)) }
+            if b[at + 5] & 4 != 0 { finished = true }
+        }
+        at = head + size
+    }
+    if serial is .None { fail Error.Unknown { what: "an Ogg without Vorbis in it" } }
+    if ends.len() < 4 || ends[0] < 30 { fail Error.Broken { what: "the Vorbis has no sound" } }
+    for _ in 0..SPARE { bytes.push(0) }
+    let (channels, rate) = (bytes[11].to_u32(), std.bytes.load_u32_le(bytes, 12))
+    let (short, long) = (1u64 << (bytes[28] & 15).to_u64(), 1u64 << (bytes[28] >> 4).to_u64())
+    if std.bytes.load_u32_le(bytes, 7) != 0 || channels == 0 || rate == 0 || short < 64 || long < short || long > 8192 {
+        fail Error.Broken { what: "the Vorbis begins with impossible numbers" }
+    }
+    if channels > 8 { fail Error.Unknown { what: "a Vorbis of more than 8 channels" } }
+    let info = Info { rate: rate, channels: channels, frames: 0, marks: [] }
+    if ends[1] - ends[0] > 7 { comments(bytes[ends[0] + 7..ends[1]], mut info) }
+    let f = File.make(move info, .Vorbis, [])
+    f.setup = read_setup(bytes, Bits.of(ends[1], ends[2]), channels.to_u64())?
+    f.setup.short = short
+    f.setup.long = long
+    f.setup.short_slope = slope(short)
+    f.setup.long_slope = slope(long)
+    for i in 0..256u64 { f.setup.heights.push(10.0f64.pow((i.to_f64() - 255.0) * 7.0 / 256.0).to_f32()) }
+    // Each packet makes a quarter of its own size and a quarter of that of the one before.
+    let (frame, before): (u64, u64) = (0, 0)
+    let choice = width_of(f.setup.modes.len() - 1)
+    for i in 3..ends.len() {
+        let bits = Bits.of(ends[i - 1], ends[i])
+        // Empty packets, and those of another kind, hold no sound.
+        if bits.low(bytes, 1) != 0 { continue }
+        let mode = bits.low(bytes, choice).to_u64()
+        if bits.over() { continue }
+        if mode >= f.setup.modes.len() { fail Error.Broken { what: "the Vorbis has a packet of no known mode" } }
+        let size = if f.setup.modes[mode].long { long } else { short }
+        f.units.push(Unit { at: ends[i - 1], end: ends[i], frame: frame })
+        if before != 0 { frame += before / 4 + size / 4 }
+        before = size
+        // The first page that ends with sound says where the sound starts.
+        if reached.len() > 0 {
+            for (packets, place) in reached {
+                if packets == i + 1 && f.lead == 0 && f.info.frames == 0 && place > 0 && packets < ends.len() {
+                    if place < frame { f.lead = frame - place }
+                    f.info.frames = 1
+                }
+            }
+        }
+    }
+    let (_, last) = reached[reached.len() - 1]
+    f.info.frames = std.num.min(last, frame - f.lead)
+    if f.info.frames == 0 { fail Error.Broken { what: "the Vorbis has no sound" } }
+    f.bytes = move bytes
+    f.info.keep_loop()
+    f
+}
+
+/// The rising half of a window.
+fn slope(size: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(size / 2)
+    for i in 0..size / 2 {
+        let s: f64 = ((i.to_f64() + 0.5) / size.to_f64() * std.f64.PI).sin()
+        out.push((s * s * std.f64.PI / 2.0).sin().to_f32())
+    }
+    out
+}
+
+fn ogg_crc(page: [u8]) -> u32 {
+    let table: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let r = i.to_u32() << 24
+        for _ in 0..8 { r = if r & 0x80000000 != 0 { r << 1 ^ 0x04C11DB7 } else { r << 1 } }
+        table[i] = r
+    }
+    let crc: u32 = 0
+    for i in 0..page.len {
+        // The sum itself counts as zeros.
+        let x = if i >= 22 && i < 26 { 0u32 } else { page[i].to_u32() }
+        crc = crc << 8 ^ table[(crc >> 24 ^ x).to_u64()]
+    }
+    crc
+}
+
+fn broken_setup() -> Error { Error.Broken { what: "the Vorbis has impossible tables" } }
+
+fn read_setup(b: [u8], bits: Bits, channels: u64) -> Setup fails { Error } {
+    let at = bits
+    if at.low(b, 8) != 5 || at.low(b, 24) != 0x726F76 || at.low(b, 24) != 0x736962 { fail Error.Broken { what: "the Vorbis has no tables" } }
+    let s = Setup.none()
+    let count = at.low(b, 8) + 1
+    for _ in 0..count { s.books.push(read_book(b, mut at)?) }
+    let books = s.books.len()
+    count = at.low(b, 6) + 1
+    for _ in 0..count { if at.low(b, 16) != 0 { fail broken_setup() } }
+    count = at.low(b, 6) + 1
+    for _ in 0..count { s.floors.push(read_floor(b, mut at, books)?) }
+    count = at.low(b, 6) + 1
+    for _ in 0..count { s.residues.push(read_residue(b, mut at, s.books)?) }
+    count = at.low(b, 6) + 1
+    for _ in 0..count {
+        if at.low(b, 16) != 0 { fail broken_setup() }
+        let groups = if at.low(b, 1) != 0 { at.low(b, 4).to_u64() + 1 } else { 1u64 }
+        let m = Mapping { pairs: [], group: [], floors: [], residues: [] }
+        if at.low(b, 1) != 0 {
+            let (pairs, wide) = (at.low(b, 8) + 1, width_of(channels - 1))
+            for _ in 0..pairs {
+                let (size, angle) = (at.low(b, wide).to_u64(), at.low(b, wide).to_u64())
+                if size == angle || size >= channels || angle >= channels { fail broken_setup() }
+                m.pairs.push((size, angle))
+            }
+        }
+        if at.low(b, 2) != 0 { fail broken_setup() }
+        for _ in 0..channels {
+            let g = if groups > 1 { at.low(b, 4) } else { 0 }
+            if g.to_u64() >= groups { fail broken_setup() }
+            m.group.push(g.to_u8())
+        }
+        for _ in 0..groups {
+            at.low(b, 8)
+            let (floor, residue) = (at.low(b, 8).to_u64(), at.low(b, 8).to_u64())
+            if floor >= s.floors.len() || residue >= s.residues.len() { fail broken_setup() }
+            m.floors.push(floor)
+            m.residues.push(residue)
+        }
+        s.mappings.push(move m)
+    }
+    count = at.low(b, 6) + 1
+    for _ in 0..count {
+        let long = at.low(b, 1) != 0
+        if at.low(b, 32) != 0 { fail broken_setup() }
+        let mapping = at.low(b, 8).to_u64()
+        if mapping >= s.mappings.len() { fail broken_setup() }
+        s.modes.push(Mode { long: long, mapping: mapping })
+    }
+    if at.low(b, 1) != 1 || at.over() { fail broken_setup() }
+    s
+}
+
+fn read_book(b: [u8], mut at: Bits) -> Book fails { Error } {
+    if at.low(b, 24) != 0x564342 { fail broken_setup() }
+    let (dims, entries) = (at.low(b, 16).to_u64(), at.low(b, 24).to_u64())
+    // No file made in earnest comes near this, and one that is not could ask for all memory.
+    if entries == 0 || entries > 1 << 20 || dims * entries > 1 << 22 { fail broken_setup() }
+    let lengths: Vec<u8> = Vec.with_capacity(entries)
+    if at.low(b, 1) != 0 {
+        let length = at.low(b, 5) + 1
+        while lengths.len() < entries {
+            let n = at.low(b, width_of(entries - lengths.len())).to_u64()
+            if n > entries - lengths.len() || length > 32 || at.over() { fail broken_setup() }
+            for _ in 0..n { lengths.push(length.to_u8()) }
+            length += 1
+        }
+    } else {
+        let sparse = at.low(b, 1) != 0
+        for _ in 0..entries {
+            if at.over() { fail broken_setup() }
+            lengths.push(if sparse && at.low(b, 1) == 0 { 0 } else { (at.low(b, 5) + 1).to_u8() })
+        }
+    }
+    let book = Book { dims: dims, short: Vec.filled(1 << BOOK_BITS.to_u64(), 0), long: [], long_marks: [], vectors: [] }
+    place_codes(lengths, mut book)?
+    let lookup = at.low(b, 4)
+    if lookup > 2 { fail broken_setup() }
+    if lookup > 0 {
+        if dims == 0 { fail broken_setup() }
+        let (low, step) = (vorbis_float(at.low(b, 32)), vorbis_float(at.low(b, 32)))
+        let width = at.low(b, 4).to_u64() + 1
+        let chain = at.low(b, 1) != 0
+        let count = if lookup == 2 { entries * dims } else { root(entries, dims) }
+        let steps: Vec<f32> = Vec.with_capacity(count)
+        for _ in 0..count { steps.push(at.low(b, width).to_f32()) }
+        if at.over() { fail broken_setup() }
+        for e in 0..entries {
+            let (last, over): (f32, u64) = (0.0, 1)
+            for d in 0..dims {
+                let k = if lookup == 2 { e * dims + d } else { e / over % count }
+                let v: f32 = steps[k] * step + low + last
+                if chain { last = v }
+                book.vectors.push(v)
+                if lookup == 1 { over = std.num.min(over * count, 1 << 32) }
+            }
+        }
+    }
+    book
+}
+
+/// The most that can be raised to `dims` without passing `entries`.
+fn root(entries: u64, dims: u64) -> u64 {
+    let r: u64 = 1
+    loop {
+        let all: u64 = 1
+        for _ in 0..dims {
+            all = all * (r + 1)
+            if all > entries { return r }
+        }
+        r += 1
+    }
+}
+
+fn vorbis_float(x: u32) -> f32 {
+    let size = (x & 0x1FFFFF).to_f64()
+    ((if x >> 31 != 0 { -size } else { size }) * 2.0f64.pow((x >> 21 & 0x3FF).to_f64() - 788.0)).to_f32()
+}
+
+/// Gives each number the lowest code of its length that is free, in turn.
+fn place_codes(lengths: [u8], mut book: Book) fails { Error } {
+    // The next free code of each length, the first bit as the highest of 32. 0 when none is.
+    let (free, used): ([u32; 33], u64) = ([0; 33], 0)
+    let long: Vec<(u32, u32)> = []
+    for i in 0..lengths.len {
+        let length = lengths[i].to_u64()
+        if length == 0 { continue }
+        let code: u32 = 0
+        if used == 0 {
+            for l in 1..=length { free[l] = 1u32 << (32 - l).to_u32() }
+        } else {
+            let from = length
+            while from > 0 && free[from] == 0 { from -= 1 }
+            if from == 0 { fail broken_setup() }
+            code = free[from]
+            free[from] = 0
+            for l in from + 1..=length { free[l] = code + (1u32 << (32 - l).to_u32()) }
+        }
+        used += 1
+        let mark = i.to_u32() | length.to_u32() << 24
+        if length <= BOOK_BITS.to_u64() {
+            let k = code.reverse_bits().to_u64()
+            while k < book.short.len() {
+                book.short[k] = mark
+                k += 1u64 << length
+            }
+        } else { long.push((code, mark)) }
+    }
+    // A code for a single number may be read as either bit.
+    if used == 1 { for x in mut book.short { if x == 0 && long.is_empty() { x = book_only(lengths) } } }
+    book.keep_long(mut long)
+}
+
+fn Book.keep_long(mut k: Book, mut long: Vec<(u32, u32)>) {
+    long.sort_by { (x: (u32, u32), y: (u32, u32)) -> Ordering => x.0.cmp(y.0) }
+    for (code, mark) in long {
+        k.long.push(code)
+        k.long_marks.push(mark)
+    }
+}
+
+fn book_only(lengths: [u8]) -> u32 {
+    for i in 0..lengths.len { if lengths[i] != 0 { return i.to_u32() | lengths[i].to_u32() << 24 } }
+    0
+}
+
+fn read_floor(b: [u8], mut at: Bits, books: u64) -> Floor fails { Error } {
+    let kind = at.low(b, 16)
+    if kind == 0 { fail Error.Unknown { what: "a Vorbis from before 2001" } }
+    if kind != 1 { fail broken_setup() }
+    let f = Floor {
+        groups: [], sizes: [0; 16], picks: [0; 16], masters: [0; 16], books: [[NO_BOOK; 8]; 16], scale: 0, range_bits: 0, places: [], order: [], lows: [], highs: []
+    }
+    let (groups, most) = (at.low(b, 5), 0u64)
+    for _ in 0..groups {
+        let g = at.low(b, 4)
+        f.groups.push(g.to_u8())
+        most = std.num.max(most, g.to_u64() + 1)
+    }
+    for c in 0..most {
+        f.sizes[c] = at.low(b, 3).to_u64() + 1
+        f.picks[c] = at.low(b, 2).to_u64()
+        if f.picks[c] > 0 {
+            f.masters[c] = at.low(b, 8).to_u64()
+            if f.masters[c] >= books { fail broken_setup() }
+        }
+        for k in 0..1u64 << f.picks[c] {
+            let book = at.low(b, 8).to_u64()
+            if book > books { fail broken_setup() }
+            f.books[c][k] = if book == 0 { NO_BOOK } else { book - 1 }
+        }
+    }
+    f.scale = at.low(b, 2).to_i32() + 1
+    f.range_bits = at.low(b, 4).to_u64()
+    f.places.push(0)
+    f.places.push(1i32 << f.range_bits.to_i32())
+    for g in f.groups { for _ in 0..f.sizes[g.to_u64()] { f.places.push(at.low(b, f.range_bits).to_i32()) } }
+    if at.over() || f.places.len() > 65 { fail broken_setup() }
+    for i in 0..f.places.len() {
+        f.order.push(i.to_u32())
+        let (low, high) = (0u64, 1u64)
+        for j in 0..i {
+            if f.places[j] == f.places[i] { fail broken_setup() }
+            if i < 2 { continue }
+            if f.places[j] < f.places[i] && f.places[j] > f.places[low] { low = j }
+            if f.places[j] > f.places[i] && f.places[j] < f.places[high] { high = j }
+        }
+        f.lows.push(low.to_u32())
+        f.highs.push(high.to_u32())
+    }
+    let places = std.mem.take(mut f.places)
+    f.order.sort_by { (x: u32, y: u32) -> Ordering => places[x.to_u64()].cmp(places[y.to_u64()]) }
+    f.places = move places
+    f
+}
+
+fn read_residue(b: [u8], mut at: Bits, books: Vec<Book>) -> Residue fails { Error } {
+    let r = Residue {
+        kind: at.low(b, 16), from: at.low(b, 24).to_u64(), to: at.low(b, 24).to_u64(), part: at.low(b, 24).to_u64() + 1, classes: at.low(b, 6).to_u64() + 1
+        master: at.low(b, 8).to_u64(), books: []
+    }
+    if r.kind > 2 || r.master >= books.len() || r.to < r.from || books[r.master].dims == 0 { fail broken_setup() }
+    let passes: Vec<u32> = []
+    for _ in 0..r.classes {
+        let low = at.low(b, 3)
+        passes.push(low | (if at.low(b, 1) != 0 { at.low(b, 5) << 3 } else { 0 }))
+    }
+    for p in passes {
+        let row: [u64; 8] = [NO_BOOK; 8]
+        for k in 0..8u64 {
+            if p >> k.to_u32() & 1 == 0 { continue }
+            row[k] = at.low(b, 8).to_u64()
+            // A book of vectors must fill a part evenly.
+            if row[k] >= books.len() || books[row[k]].vectors.is_empty() || r.part % books[row[k]].dims != 0 { fail broken_setup() }
+        }
+        r.books.push(row)
+    }
+    r
+}

@@ -1,0 +1,262 @@
+/// FLAC of up to 8 channels and 24 bits, as RFC 9639 has it.
+namespace artery.sound_files
+
+fn crc8(b: [u8]) -> u32 {
+    let crc: u32 = 0
+    for x in b {
+        crc = crc ^ x.to_u32()
+        for _ in 0..8 { crc = if crc & 0x80 != 0 { (crc << 1 ^ 0x07) & 0xFF } else { crc << 1 } }
+    }
+    crc
+}
+
+fn crc16(b: [u8]) -> u32 {
+    let crc: u32 = 0
+    for x in b {
+        // Eight steps of the polynomial x^16 + x^15 + x^2 + 1 at once.
+        let t = (crc >> 8 ^ x.to_u32()) & 0xFF
+        let odd = (t ^ t >> 4) & 0xF
+        odd = (odd ^ odd >> 2) & 3
+        odd = (odd ^ odd >> 1) & 1
+        crc = (crc << 8 ^ t << 1 ^ t << 2 ^ (if odd != 0 { 0x8003 } else { 0 })) & 0xFFFF
+    }
+    crc
+}
+
+@derive(Copy) struct FlacHead { count: u64, layout: u32, bits: u32, number: u64, moving: bool, size: u64 }
+
+/// The head of a frame at `at`, if one is there. Bits of 0 mean those of the whole stream.
+fn flac_head(b: [u8], at: u64) -> Option<FlacHead> {
+    if at + 16 > b.len || b[at] != 0xFF || b[at + 1] & 0xFE != 0xF8 { return .None }
+    let (sizes, more) = (b[at + 2], b[at + 3])
+    if sizes >> 4 == 0 || sizes & 15 == 15 || more >> 4 > 10 || more & 1 != 0 { return .None }
+    let to = at + 4
+    let first = b[to]
+    to += 1
+    let number = first.to_u64()
+    if first >= 0x80 {
+        let extra: u64 = if first >= 0xFE { 6 } else if first >= 0xFC { 5 } else if first >= 0xF8 { 4 } else if first >= 0xF0 { 3 } else if first >= 0xE0 { 2 } else if first >= 0xC0 { 1 } else { 0 }
+        if extra == 0 || first == 0xFF { return .None }
+        number = if extra == 6 { 0 } else { number & (1u64 << (6 - extra)) - 1 }
+        for _ in 0..extra {
+            if b[to] & 0xC0 != 0x80 { return .None }
+            number = number << 6 | (b[to] & 0x3F).to_u64()
+            to += 1
+        }
+    }
+    let code = (sizes >> 4).to_u64()
+    let count: u64 = match code {
+        1 => 192
+        2 => 576, 3 => 1152, 4 => 2304, 5 => 4608
+        6 => {
+            to += 1
+            b[to - 1].to_u64() + 1
+        }
+        7 => {
+            to += 2
+            std.bytes.load_u16_be(b, to - 2).to_u64() + 1
+        }
+        _ => 256u64 << (code - 8)
+    }
+    to += match sizes & 15 { 12 => 1u64, 13 => 2, 14 => 2, _ => 0 }
+    if crc8(b[at..to]) != b[to].to_u32() { return .None }
+    let bits: u32 = match more >> 1 & 7 { 0 => 0, 1 => 8, 2 => 12, 4 => 16, 5 => 20, 6 => 24, _ => { return .None } }
+    .Some(FlacHead { count: count, layout: (more >> 4).to_u32(), bits: bits, number: number, moving: b[at + 1] & 1 != 0, size: to + 1 - at })
+}
+
+fn open_flac(b: [u8]) -> File fails { Error } {
+    let (at, last) = (4u64, false)
+    if b.len < 42 || b[4] & 0x7F != 0 { fail Error.Broken { what: "the FLAC does not begin with what it holds" } }
+    let (most, packed) = (std.bytes.load_u16_be(b, 10).to_u64(), std.bytes.load_u64_be(b, 18))
+    let (rate, channels, bits, frames) = ((packed >> 44).to_u32(), (packed >> 41 & 7).to_u32() + 1, (packed >> 36 & 31) + 1, packed & 0xFFFFFFFFF)
+    if rate == 0 || most < 16 { fail Error.Broken { what: "the FLAC has an impossible rate or block" } }
+    if bits > 24 { fail Error.Unknown { what: "a FLAC of more than 24 bits" } }
+    let info = Info { rate: rate, channels: channels, frames: frames, marks: [] }
+    while !last {
+        if at + 4 > b.len { fail Error.Broken { what: "the FLAC is cut short" } }
+        let size = std.bytes.load_u32_be(b, at).to_u64() & 0xFFFFFF
+        last = b[at] & 0x80 != 0
+        if at + 4 + size > b.len { fail Error.Broken { what: "the FLAC is cut short" } }
+        if b[at] & 0x7F == 4 { comments(b[at + 4..at + 4 + size], mut info) }
+        at += 4 + size
+    }
+    let f = File.make(move info, .Flac, padded(b))
+    f.wav = Wave { width: bits, block: most }
+    let (frame, number) = (0u64, 0u64)
+    let bytes: [u8] = b
+    while at < b.len {
+        let .Some(head) = flac_head(b, at) else {
+            // Tags may follow the last frame.
+            if at > 0 && frame > 0 && (frames == 0 || frame >= frames) { break }
+            fail Error.Broken { what: "the FLAC has a frame that is none" }
+        }
+        if head.number != (if head.moving { frame } else { number }) || head.count > most { fail Error.Broken { what: "the FLAC has a frame out of order" } }
+        frame += head.count
+        number += 1
+        // Where the next begins is not written, so look for a head that goes on from this one.
+        let end = at + head.size
+        loop {
+            end = bytes.find_byte(end, b.len, 0xFF)
+            if end >= b.len { break }
+            if flac_head(b, end) is .Some(next) && next.number == (if head.moving { frame } else { number }) { break }
+            end += 1
+        }
+        f.units.push(Unit { at: at, end: end, frame: frame - head.count })
+        at = end
+    }
+    if frames == 0 { f.info.frames = frame }
+    if frame < f.info.frames || frame == 0 { fail Error.Broken { what: "the FLAC is cut short" } }
+    f.info.keep_loop()
+    f
+}
+
+/// Drops a loop that does not lie in the sound.
+fn Info.keep_loop(mut i: Info) {
+    if i.loop_part is .Some((from, to)) && (from >= to || to > i.frames) { i.loop_part = .None }
+}
+
+/// Reads the loop that a comment block names, as `LOOPSTART` with `LOOPLENGTH` or `LOOPEND`.
+fn comments(b: [u8], mut info: Info) {
+    if b.len < 8 { return }
+    let at = 4 + u32_at(b, 0)
+    if at + 4 > b.len { return }
+    let count = u32_at(b, at)
+    at += 4
+    let (from, length, end): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+    for _ in 0..count {
+        if at + 4 > b.len { break }
+        let size = u32_at(b, at)
+        if at + 4 + size > b.len { break }
+        let text = b[at + 4..at + 4 + size]
+        if value(text, b"LOOPSTART") is .Some(v) { from = .Some(v) }
+        if value(text, b"LOOPLENGTH") is .Some(v) { length = .Some(v) }
+        if value(text, b"LOOPEND") is .Some(v) { end = .Some(v) }
+        at += 4 + size
+    }
+    if from is .Some(a) {
+        if length is .Some(n) { info.loop_part = .Some((a, a + n)) } else if end is .Some(e) { info.loop_part = .Some((a, e)) }
+    }
+}
+
+/// The number after `name=`, whatever the case of the name.
+fn value(text: [u8], name: [u8]) -> Option<u64> {
+    if text.len <= name.len + 1 || text.len > name.len + 13 || text[name.len] != '=' { return .None }
+    for i in 0..name.len { if text[i] & 0xDF != name[i] { return .None } }
+    let v: u64 = 0
+    for c in text[name.len + 1..text.len] {
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+fn File.flac_block(f: File, unit: Unit, mut d: Decoder) -> u64 fails { Error } {
+    let b: [u8] = f.bytes
+    let head = flac_head(b, unit.at) ?? fail Error.Broken { what: "the FLAC has a frame that is none" }
+    let bits = if head.bits == 0 { f.wav.width } else { head.bits.to_u64() }
+    let channels = if head.layout < 8 { head.layout.to_u64() + 1 } else { 2 }
+    if channels != f.info.channels.to_u64() || bits != f.wav.width { fail Error.Unknown { what: "a FLAC that changes on its way" } }
+    let at = Bits.of(unit.at + head.size, unit.end)
+    let n = head.count
+    for c in 0..channels {
+        // The channel that holds a difference needs a bit more.
+        let side = head.layout == 8 && c == 1 || head.layout == 9 && c == 0 || head.layout == 10 && c == 1
+        subframe(b, mut at, if side { bits + 1 } else { bits }, mut d.whole[c * d.stride..c * d.stride + n])?
+    }
+    let end = (at.at + 7) / 8
+    if at.over() || end + 2 > unit.end || crc16(b[unit.at..end]) != std.bytes.load_u16_be(b, end).to_u32() { fail Error.Broken { what: "the FLAC has a damaged frame" } }
+    if head.layout >= 8 { part_sides(head.layout, d.stride, n, mut d.whole) }
+    let scale: f32 = 1.0 / (1u32 << (bits - 1).to_u32()).to_f32()
+    for c in 0..channels {
+        let from = d.whole[c * d.stride..c * d.stride + n]
+        for i in 0..n { d.block[c * d.stride + i] = from[i].to_f32() * scale }
+    }
+    n
+}
+
+/// Makes left and right of what was stored as one of them, or their middle, and a difference.
+@overflow(wrap)
+fn part_sides(layout: u32, stride: u64, n: u64, mut whole: [i32]) {
+    for i in 0..n {
+        let (a, b) = (whole[i], whole[stride + i])
+        if layout == 8 { whole[stride + i] = a - b } else if layout == 9 { whole[i] = a + b } else {
+            let middle = a << 1 | b & 1
+            whole[i] = middle + b >> 1
+            whole[stride + i] = middle - b >> 1
+        }
+    }
+}
+
+const LINES: [[i64; 4]; 5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+
+@overflow(wrap)
+fn subframe(b: [u8], mut at: Bits, bits: u64, mut out: [i32]) fails { Error } {
+    let head = at.high(b, 8)
+    let kind = head >> 1 & 63
+    let wasted: u64 = if head & 1 != 0 { at.zeros(b).to_u64() + 1 } else { 0 }
+    if head & 0x80 != 0 || wasted >= bits { fail Error.Broken { what: "the FLAC has a damaged frame" } }
+    let bits = bits - wasted
+    if kind == 0 {
+        let v = at.high_signed(b, bits)
+        for x in mut out { x = v }
+    } else if kind == 1 {
+        for x in mut out { x = at.high_signed(b, bits) }
+    } else {
+        let order = if kind >= 32 { (kind - 31).to_u64() } else { (kind - 8).to_u64() }
+        if kind < 8 || kind > 12 && kind < 32 { fail Error.Unknown { what: "a FLAC frame of a kind not known" } }
+        if order > out.len { fail Error.Broken { what: "the FLAC has a damaged frame" } }
+        for i in 0..order { out[i] = at.high_signed(b, bits) }
+        let line: [i64; 32] = [0; 32]
+        let shift: u32 = 0
+        if kind >= 32 {
+            let width = at.high(b, 4).to_u64() + 1
+            shift = at.high(b, 5)
+            if width == 16 || shift >= 16 { fail Error.Broken { what: "the FLAC has a damaged frame" } }
+            for i in 0..order { line[i] = at.high_signed(b, width).to_i64() }
+        } else {
+            for i in 0..order { line[i] = LINES[order][i] }
+        }
+        leftovers(b, mut at, order, mut out)?
+        predict(line, order, shift, mut out)
+    }
+    if wasted > 0 { for x in mut out { x = x << wasted.to_i32() } }
+}
+
+/// Reads how far each sample lies from its guess.
+@overflow(wrap)
+fn leftovers(b: [u8], mut at: Bits, order: u64, mut out: [i32]) fails { Error } {
+    let method = at.high(b, 2)
+    let parts = 1u64 << at.high(b, 4).to_u64()
+    let size = out.len / parts
+    if method > 1 || out.len % parts != 0 || size < order { fail Error.Broken { what: "the FLAC has a damaged frame" } }
+    let width: u64 = if method == 0 { 4 } else { 5 }
+    let i = order
+    for p in 0..parts {
+        let rice = at.high(b, width).to_u64()
+        let end = (p + 1) * size
+        if at.over() { fail Error.Broken { what: "the FLAC has a damaged frame" } }
+        if rice == (1u64 << width) - 1 {
+            let plain = at.high(b, 5).to_u64()
+            while i < end {
+                out[i] = at.high_signed(b, plain)
+                i += 1
+            }
+        } else {
+            while i < end {
+                let v = at.zeros(b) << rice.to_u32() | at.high(b, rice)
+                out[i] = (v >> 1).to_i32() ^ (0 - (v & 1).to_i32())
+                i += 1
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn predict(line: [i64; 32], order: u64, shift: u32, mut out: [i32]) {
+    for i in order..out.len {
+        let sum: i64 = 0
+        let past = out[i - order..i]
+        for k in 0..order { sum = sum + line[k] * past[order - 1 - k].to_i64() }
+        out[i] = out[i] + (sum >> shift.to_i64()).to_i32()
+    }
+}

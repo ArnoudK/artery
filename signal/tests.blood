@@ -1,0 +1,165 @@
+namespace artery.signal
+
+fn next(mut state: u64) -> f32 { Noise.step(mut state) }
+
+test "the transform is the sum it stands for" (seed: u64) {
+    let state = seed * 77 + 5
+    let n = 1u64 << (seed % 6 + 1)
+    let (re, im): (Vec<f32>, Vec<f32>) = ([], [])
+    for _ in 0..n {
+        re.push(next(mut state))
+        im.push(next(mut state))
+    }
+    let (a, b) = (re.clone(), im.clone())
+    Fft.new(n).run(mut a, mut b)
+    for k in 0..n {
+        let (x, y) = (0.0f64, 0.0f64)
+        for i in 0..n {
+            let angle: f64 = -std.f64.TAU * (i * k % n).to_f64() / n.to_f64()
+            x += re[i].to_f64() * angle.cos() - im[i].to_f64() * angle.sin()
+            y += re[i].to_f64() * angle.sin() + im[i].to_f64() * angle.cos()
+        }
+        assert (a[k].to_f64() - x).abs() < 1e-4 && (b[k].to_f64() - y).abs() < 1e-4
+    }
+}
+
+test "the lapped transform is the sum it stands for" (seed: u64) {
+    let state = seed * 31 + 9
+    let n = 16u64 << (seed % 5)
+    let x: Vec<f32> = []
+    for _ in 0..n / 2 { x.push(next(mut state)) }
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let l = Lapped.new(n)
+    l.inverse(x, mut out)
+    for i in 0..n {
+        let sum: f64 = 0.0
+        for k in 0..n / 2 {
+            sum += x[k].to_f64() * (std.f64.TAU / n.to_f64() * (i.to_f64() + 0.5 + n.to_f64() / 4.0) * (k.to_f64() + 0.5)).cos()
+        }
+        assert (out[i].to_f64() - sum).abs() < 1e-3
+    }
+}
+
+/// A sine of a loudness of 1.
+fn sine(hz: f32, rate: f32, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { out.push((std.f64.TAU * hz.to_f64() * i.to_f64() / rate.to_f64()).sin().to_f32()) }
+    out
+}
+
+/// The loudest of a spectrum of sound at `rate` below `under`, but for what is near `hz`.
+fn stray(spectrum: [f32], hz: f32, rate: f32, under: f32) -> f32 {
+    let bin: f32 = rate / ((spectrum.len - 1) * 2).to_f32()
+    let most: f32 = 0.0
+    for k in 0..spectrum.len {
+        let at: f32 = k.to_f32() * bin
+        if at < under && (at - hz).abs() > bin * 5.0 { most = most.max(spectrum[k]) }
+    }
+    most
+}
+
+test "a spectrum shows a sine as loud as it is" {
+    let s = spectrum(sine(3000.0, 48000.0, 4096))
+    assert (s[256] - 1.0).abs() < 0.001 && stray(s, 3000.0, 48000.0, 24000.0) < 0.00003
+}
+
+test "sound read at any speed keeps its sines and folds nothing back" (seed: u64) {
+    let state = seed * 1013 + 3
+    let r = Reader.new()
+    let step: f64 = 2.0f64.pow(next(mut state).to_f64() * 3.0).min(FASTEST)
+    let width = r.width(step)
+    let (before, after) = r.reach(width)
+    let count: u64 = 8192
+    // Slowed down, the mirror of what lies right below half the rate comes into hearing.
+    let hz: f32 = (next(mut state) * 0.5 + 0.5) * (if step < 1.0 { 18400.0 } else { 23000.0 }) + 100.0
+    let input = sine(hz, 48000.0, (count.to_f64() * step).to_u64() + before + after + 2)
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    r.read(width, input, before.to_f64() + 0.37, step, mut out)
+    let s = spectrum(out)
+    let heard: f32 = hz * step.to_f32()
+    // Below 18.5 kHz a sine passes at full strength, but for the eighth of an octave that a width covers.
+    if heard < 24000.0 * 0.7 {
+        let most: f32 = 0.0
+        for x in s { most = most.max(x) }
+        assert (most - 1.0).abs() < 0.13
+    }
+    assert stray(s, heard, 48000.0, 18500.0) < 0.00025
+}
+
+test "reading at speed 1 changes nothing, and between samples hardly" {
+    let r = Reader.new()
+    let state: u64 = 4
+    let input: Vec<f32> = []
+    for _ in 0..200 { input.push(next(mut state)) }
+    let out: Vec<f32> = Vec.filled(64, 0.0)
+    r.read(0, input, 40.0, 1.0, mut out)
+    for i in 0..64 { assert out[i] == input[40 + i] }
+    r.read(0, input, 40.000001, 1.0, mut out)
+    for i in 0..64 { assert (out[i] - input[40 + i]).abs() < 0.00001 }
+}
+
+test "filters do what theory says" (seed: u64) {
+    let state = seed * 71 + 1
+    let hz: f32 = 40.0 * 400.0f32.pow(next(mut state) * 0.5 + 0.5)
+    let q: f32 = 0.5 + (next(mut state) + 1.0) * 3.0
+    let db: f32 = next(mut state) * 20.0
+    for f in [Filter.None, .LowPass { hz, q }, .HighPass { hz, q }, .BandPass { hz, q }, .Notch { hz, q }, .Peak { hz, q, db }, .LowShelf { hz, db }, .HighShelf { hz, db }] {
+        let shape = f.at(48000.0)
+        // What an impulse makes, transformed, is the filter's gain everywhere.
+        let (re, im): (Vec<f32>, Vec<f32>) = (Vec.filled(32768, 0.0), Vec.filled(32768, 0.0))
+        re[0] = 1.0
+        let m = Memory {}
+        shape.run(mut m, mut re)
+        Fft.new(32768).run(mut re, mut im)
+        for k in 1..64u64 {
+            let bin = k * 250
+            let got: f32 = (re[bin] * re[bin] + im[bin] * im[bin]).sqrt()
+            let want = shape.gain(bin.to_f32() * 48000.0 / 32768.0, 48000.0)
+            assert (got - want).abs() < 0.01 * want.max(0.05)
+        }
+    }
+    let shelf = Filter.LowShelf { hz: 1000.0, db: 6.0 }.at(48000.0)
+    assert (to_db(shelf.gain(10.0, 48000.0)) - 6.0).abs() < 0.05 && to_db(shelf.gain(15000.0, 48000.0)).abs() < 0.1
+    assert (to_db(Filter.LowPass { hz: 500.0, q: FLAT }.at(48000.0).gain(500.0, 48000.0)) + 3.01).abs() < 0.02
+}
+
+test "a filter may be turned as wildly as one likes" (seed: u64) {
+    let state = seed + 400
+    let (m, shape) = (Memory {}, Filter.None.at(48000.0))
+    for _ in 0..300 {
+        let hz: f32 = 20.0 * 1000.0f32.pow(next(mut state) * 0.5 + 0.5)
+        let goal = if next(mut state) > 0.0 { Filter.LowPass { hz, q: FLAT } } else { Filter.HighPass { hz, q: FLAT } }
+        let block: Vec<f32> = []
+        for _ in 0..64 { block.push(next(mut state)) }
+        shape.glide(goal.at(48000.0), mut m, mut block)
+        shape = goal.at(48000.0)
+        for x in block { assert x.abs() < 6.0 }
+    }
+}
+
+test "noise has the slope of its colour and no other level" (seed: u64) {
+    for (colour, slope) in [(Colour.White, 0.0f32), (.Pink, -3.0), (.Brown, -6.0)] {
+        let n = Noise.new(colour, seed)
+        let (power, low, high) = (0.0f32, 0.0f32, 0.0f32)
+        for _ in 0..8 {
+            let block: Vec<f32> = []
+            for _ in 0..16384 { block.push(n.next()) }
+            for x in block { power += x * x }
+            let s = spectrum(block)
+            // An octave round 400 Hz, and one five octaves above it.
+            for k in 100..200u64 { low += s[k] * s[k] }
+            for k in 3200..6400u64 { high += s[k] * s[k] / 32.0 }
+        }
+        let loud: f32 = (power / 131072.0).sqrt()
+        assert loud > 0.2 && loud < 0.45
+        assert ((high / low).log10() * 10.0 / 5.0 - slope).abs() < 0.6
+    }
+}
+
+pub fn bench_read_a_second_a_little_fast(mut b: std.perf.Bencher) -> u64 {
+    let r = Reader.new()
+    let input = sine(500.0, 48000.0, 49000)
+    let out: Vec<f32> = Vec.filled(48000, 0.0)
+    while b.step() { r.read(0, input, 40.2, 0.99, mut out) }
+    out[17].to_bits().to_u64()
+}

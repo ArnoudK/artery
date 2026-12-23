@@ -1,0 +1,125 @@
+/// Second-order filters that can be turned while sound runs through them.
+///
+/// They are state-variable filters: what they remember is the sound itself and not something that
+/// depends on their numbers, so gliding from one shape to another neither clicks nor blows up.
+/// After Andrew Simper's "Linear Trapezoidal Integrated SVF".
+namespace artery.signal
+
+/// What a filter does. Frequencies are in hertz, and gains in decibels.
+@derive(Copy, Eq) pub enum Filter {
+    None
+    LowPass { hz: f32, q: f32 }
+    HighPass { hz: f32, q: f32 }
+    /// 0 dB at its middle.
+    BandPass { hz: f32, q: f32 }
+    Notch { hz: f32, q: f32 }
+    Peak { hz: f32, q: f32, db: f32 }
+    LowShelf { hz: f32, db: f32 }
+    HighShelf { hz: f32, db: f32 }
+}
+
+/// The q of a pass filter without a bump.
+pub const FLAT: f32 = 0.70710677
+
+/// A filter's numbers at some rate.
+@derive(Copy) pub struct Shape {
+    g: f32
+    k: f32
+    a1: f32
+    a2: f32
+    a3: f32
+    m0: f32
+    m1: f32
+    m2: f32
+}
+
+/// What a filter remembers of the sound.
+@derive(Copy) pub struct Memory { one: f32 = 0.0, two: f32 = 0.0 }
+
+fn Shape.make(g: f32, k: f32, m0: f32, m1: f32, m2: f32) -> Shape {
+    let a1: f32 = 1.0 / (1.0 + g * (g + k))
+    Shape { g: g, k: k, a1: a1, a2: g * a1, a3: g * g * a1, m0: m0, m1: m1, m2: m2 }
+}
+
+/// A filter for sound of `rate` samples a second. What lies above its half is brought below.
+pub fn Filter.at(f: Filter, rate: f32) -> Shape requires rate > 0.0 {
+    match f {
+        .None => Shape.make(1.0, 1.4142135, 1.0, 0.0, 0.0)
+        .LowPass { hz, q } => Shape.make(warp(hz, rate), 1.0 / q, 0.0, 0.0, 1.0)
+        .HighPass { hz, q } => Shape.make(warp(hz, rate), 1.0 / q, 1.0, -1.0 / q, -1.0)
+        .BandPass { hz, q } => Shape.make(warp(hz, rate), 1.0 / q, 0.0, 1.0 / q, 0.0)
+        .Notch { hz, q } => Shape.make(warp(hz, rate), 1.0 / q, 1.0, -1.0 / q, 0.0)
+        .Peak { hz, q, db } => {
+            let a = 10.0f32.pow(db / 40.0)
+            Shape.make(warp(hz, rate), 1.0 / (q * a), 1.0, (a * a - 1.0) / (q * a), 0.0)
+        }
+        .LowShelf { hz, db } => {
+            let a = 10.0f32.pow(db / 40.0)
+            Shape.make(warp(hz, rate) / a.sqrt(), 1.0 / FLAT, 1.0, (a - 1.0) / FLAT, a * a - 1.0)
+        }
+        .HighShelf { hz, db } => {
+            let a = 10.0f32.pow(db / 40.0)
+            Shape.make(warp(hz, rate) * a.sqrt(), 1.0 / FLAT, a * a, (1.0 - a) * a / FLAT, 1.0 - a * a)
+        }
+    }
+}
+
+fn warp(hz: f32, rate: f32) -> f32 { (std.f32.PI * hz.max(1.0).min(rate * 0.49) / rate).tan() }
+
+/// How much louder a sine of `hz` leaves the filter, by theory.
+pub fn Shape.gain(s: Shape, hz: f32, rate: f32) -> f32 {
+    // Where the sine lies on the analog filter's axis: s = i * w.
+    let w: f32 = (std.f32.PI * hz / rate).tan() / s.g
+    let (re, im): (f32, f32) = (1.0 - w * w, s.k * w)
+    let size: f32 = re * re + im * im
+    let (top_re, top_im) = (s.m2, s.m1 * w)
+    let (x, y): (f32, f32) = (s.m0 + (top_re * re + top_im * im) / size, (top_im * re - top_re * im) / size)
+    (x * x + y * y).sqrt()
+}
+
+@inline
+pub fn Shape.step(s: Shape, mut m: Memory, x: f32) -> f32 {
+    let v3: f32 = x - m.two
+    let v1: f32 = s.a1 * m.one + s.a2 * v3
+    let v2: f32 = m.two + s.a2 * m.one + s.a3 * v3
+    m.one = 2.0 * v1 - m.one
+    m.two = 2.0 * v2 - m.two
+    s.m0 * x + s.m1 * v1 + s.m2 * v2
+}
+
+pub fn Shape.run(s: Shape, mut m: Memory, mut samples: [f32]) {
+    let held = m
+    for x in mut samples { x = s.step(mut held, x) }
+    m = held.settled()
+}
+
+/// Filters while turning evenly from one shape into another.
+pub fn Shape.glide(from: Shape, to: Shape, mut m: Memory, mut samples: [f32]) {
+    let held = m
+    let part: f32 = 1.0 / samples.len.to_f32()
+    let s = from
+    let (a1, a2, a3) = ((to.a1 - s.a1) * part, (to.a2 - s.a2) * part, (to.a3 - s.a3) * part)
+    let (m0, m1, m2) = ((to.m0 - s.m0) * part, (to.m1 - s.m1) * part, (to.m2 - s.m2) * part)
+    for x in mut samples {
+        s.a1 += a1
+        s.a2 += a2
+        s.a3 += a3
+        s.m0 += m0
+        s.m1 += m1
+        s.m2 += m2
+        x = s.step(mut held, x)
+    }
+    m = held.settled()
+}
+
+/// Lets go of what is too quiet to hear, since numbers next to 0 are slow to work with.
+@inline
+fn Memory.settled(m: Memory) -> Memory { if m.one.abs() + m.two.abs() < 1e-15 { Memory {} } else { m } }
+
+pub fn Shape.same(a: Shape, b: Shape) -> bool {
+    a.a1 == b.a1 && a.a2 == b.a2 && a.m0 == b.m0 && a.m1 == b.m1 && a.m2 == b.m2
+}
+
+/// Decibels as a factor, and back.
+pub fn from_db(db: f32) -> f32 { (db * 0.11512925).exp() }
+pub fn to_db(gain: f32) -> f32 { gain.max(1e-9).log10() * 20.0 }

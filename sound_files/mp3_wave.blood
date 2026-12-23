@@ -1,0 +1,205 @@
+/// From the spectrum of an MP3 to its sound.
+namespace artery.sound_files
+
+fn middle(mut x: [f32], from: u64, to: u64) {
+    for i in from..to {
+        let (m, s) = (x[i], x[576 + i])
+        x[i] = (m + s) * 0.70710677
+        x[576 + i] = (m - s) * 0.70710677
+    }
+}
+
+/// Makes left and right of what was stored as their middle and difference, or as one sound with a
+/// direction for each band.
+fn join(head: Mp3Head, a: Grain, z: Grain, places: [i32], mut x: [f32]) {
+    if !head.one_sided {
+        if head.middle { middle(mut x, 0, 576) }
+        return
+    }
+    // From the top down, bands have a direction as long as the right channel holds nothing there.
+    let rate = head.rate
+    let long: u64 = if z.kind != 2 { 22 } else if z.mixed { mixed_long(rate) } else { 0 }
+    let empty = [true, true, true]
+    if z.kind == 2 {
+        let first: u64 = if z.mixed { 3 } else { 0 }
+        for down in 0..13 - first {
+            let s = 12 - down
+            let (from, wide) = (MP3_SHORT[rate][s], MP3_SHORT[rate][s + 1] - MP3_SHORT[rate][s])
+            for w in 0..3u64 {
+                let (start, end) = (from * 3 + w * wide, from * 3 + (w + 1) * wide)
+                empty[w] = empty[w] && nothing(x[576 + start..576 + end])
+                // The highest band has no place of its own and takes that of the one below.
+                let place = places[long + (std.num.min(s, 11) - first) * 3 + w]
+                side(head, place, z.packing, empty[w], start, end, mut x)
+            }
+        }
+    }
+    let none = empty[0] && empty[1] && empty[2]
+    for down in 0..long {
+        let s = long - 1 - down
+        let (start, end) = (MP3_LONG[rate][s], MP3_LONG[rate][s + 1])
+        none = none && nothing(x[576 + start..576 + end])
+        side(head, places[std.num.min(s, 20)], z.packing, none, start, end, mut x)
+    }
+}
+
+fn nothing(x: [f32]) -> bool {
+    for v in x { if v != 0.0 { return false } }
+    true
+}
+
+/// Gives a band its direction, or treats it as a plain one when it has none.
+fn side(head: Mp3Head, place: i32, packing: u32, empty: bool, from: u64, to: u64, mut x: [f32]) {
+    if !empty || head.first && place >= 7 {
+        if head.middle { middle(mut x, from, to) }
+        return
+    }
+    let (l, r): (f32, f32) = (1.0, 1.0)
+    if head.first {
+        let part: f32 = (place.to_f32() * std.f32.PI / 12.0).tan()
+        l = if place == 6 { 1.0 } else { part / (1.0 + part) }
+        r = if place == 6 { 0.0 } else { 1.0 / (1.0 + part) }
+    } else {
+        let step: f32 = if packing & 1 != 0 { -0.5 } else { -0.25 }
+        let by: f32 = (step * ((place + 1) / 2).to_f32()).exp2()
+        if place & 1 != 0 { l = by } else { r = by }
+    }
+    for i in from..to {
+        let v = x[i]
+        x[i] = v * l
+        x[576 + i] = v * r
+    }
+}
+
+/// The tables of the filter banks.
+struct Mp3Bank {
+    /// For each line of a band the 18 different samples it makes in a long block, 24 apart.
+    long: Vec<f32>
+    /// For each of 6 lines the 12 samples it makes in a short block, windowed.
+    short: Vec<f32>
+    /// Four windows of 36 samples.
+    windows: Vec<f32>
+    /// For each of 32 bands, the 64 samples it makes.
+    bands: Vec<f32>
+    /// The window over 512 samples.
+    window: Vec<f32>
+    turn: [f32; 8]
+    keep: [f32; 8]
+}
+
+fn Mp3Bank.none() -> Mp3Bank { Mp3Bank { long: [], short: [], windows: [], bands: [], window: [], turn: [0.0; 8], keep: [0.0; 8] } }
+
+fn Mp3Bank.new() -> Mp3Bank {
+    let t = Mp3Bank.none()
+    let pi = std.f64.PI
+    for k in 0..18u64 {
+        // Samples 9 to 26. The first nine and the last nine mirror them.
+        for i in 9..33u64 { t.long.push(if i < 27 { (pi / 72.0 * ((2 * i + 19) * (2 * k + 1)).to_f64()).cos().to_f32() } else { 0.0 }) }
+    }
+    for k in 0..6u64 {
+        for i in 0..12u64 {
+            t.short.push(((pi / 24.0 * ((2 * i + 7) * (2 * k + 1)).to_f64()).cos() * (pi / 12.0 * (i.to_f64() + 0.5)).sin()).to_f32())
+        }
+    }
+    for kind in 0..4u64 {
+        for i in 0..36u64 {
+            let (whole, part): (f64, f64) = ((pi / 36.0 * (i.to_f64() + 0.5)).sin(), (pi / 12.0 * (i.to_f64() - 17.5)).sin())
+            let early: f64 = (pi / 12.0 * (i.to_f64() - 5.5)).sin()
+            t.windows.push((if kind == 1 && i >= 18 { if i < 24 { 1.0 } else if i < 30 { part } else { 0.0 } } else if kind == 3 && i < 18 {
+                if i < 6 { 0.0 } else if i < 12 { early } else { 1.0 }
+            } else { whole }).to_f32())
+        }
+    }
+    for k in 0..32u64 { for i in 0..64u64 { t.bands.push((pi / 64.0 * ((16 + i) * (2 * k + 1) % 128).to_f64()).cos().to_f32()) } }
+    for i in 0..512u64 {
+        let v = if i <= 256 { MP3_WINDOW[i] } else if i % 64 == 0 { MP3_WINDOW[512 - i] } else { -MP3_WINDOW[512 - i] }
+        t.window.push(v.to_f32() / 65536.0)
+    }
+    let turns: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+    for i in 0..8u64 {
+        let size: f64 = (1.0 + turns[i] * turns[i]).sqrt()
+        t.keep[i] = (1.0 / size).to_f32()
+        t.turn[i] = (turns[i] / size).to_f32()
+    }
+    t
+}
+
+/// Makes 576 samples of one channel's spectrum.
+fn Mp3.wave(mut m: Mp3, g: Grain, rate: u64, channel: u64, mut out: [f32]) {
+    let o = channel * 576
+    if g.kind == 2 {
+        // Short blocks come window by window in each band, and are wanted line by line.
+        for s in (if g.mixed { 3u64 } else { 0 })..13 {
+            let (from, wide) = (MP3_SHORT[rate][s] * 3, MP3_SHORT[rate][s + 1] - MP3_SHORT[rate][s])
+            for i in 0..wide { for w in 0..3u64 { m.work[from + i * 3 + w] = m.spectrum[o + from + w * wide + i] } }
+        }
+        for i in (if g.mixed { 36u64 } else { 0 })..576 { m.spectrum[o + i] = m.work[i] }
+    }
+    // Take out what neighbouring bands leaked into each other.
+    let long: u64 = if g.kind != 2 { 32 } else if g.mixed { 2 } else { 0 }
+    for band in 1..std.num.max(long, 1) {
+        for i in 0..8u64 {
+            let (low, high) = (o + band * 18 - 1 - i, o + band * 18 + i)
+            let (a, b) = (m.spectrum[low], m.spectrum[high])
+            m.spectrum[low] = a * m.bank.keep[i] - b * m.bank.turn[i]
+            m.spectrum[high] = b * m.bank.keep[i] + a * m.bank.turn[i]
+        }
+    }
+    for band in 0..32u64 {
+        let wave: [f32; 36] = [0.0; 36]
+        let x = m.spectrum[o + band * 18..o + band * 18 + 18]
+        if band < long { long_block(m.bank, x, if g.mixed { 0 } else { g.kind.to_u64() }, mut wave) } else { short_block(m.bank, x, mut wave) }
+        for i in 0..18u64 {
+            // Every other sample of every other band is turned over, as the bank needs.
+            let v: f32 = wave[i] + m.after[o + band * 18 + i]
+            m.work[i * 32 + band] = if band & i & 1 != 0 { -v } else { v }
+            m.after[o + band * 18 + i] = wave[18 + i]
+        }
+    }
+    let at = m.past_at
+    for i in 0..18u64 {
+        at = (at + 1024 - 64) % 1024
+        bank_step(m.bank, m.work[i * 32..i * 32 + 32], at, mut m.past[channel * 1024..channel * 1024 + 1024], mut out[i * 32..i * 32 + 32])
+    }
+}
+
+fn long_block(t: Mp3Bank, x: [f32], window: u64, mut wave: [f32]) {
+    let half: [f32; 24] = [0.0; 24]
+    for k in 0..18u64 {
+        let (v, row) = (x[k], t.long[k * 24..k * 24 + 24])
+        if v != 0.0 { for i in 0..24u64 { half[i] += v * row[i] } }
+    }
+    for i in 0..9u64 {
+        wave[i] = -half[8 - i]
+        wave[35 - i] = half[9 + i]
+    }
+    for i in 9..27u64 { wave[i] = half[i - 9] }
+    for i in 0..36u64 { wave[i] *= t.windows[window * 36 + i] }
+}
+
+/// Three small blocks, each a third later than the last.
+fn short_block(t: Mp3Bank, x: [f32], mut wave: [f32]) {
+    for w in 0..3u64 {
+        for k in 0..6u64 {
+            let v = x[k * 3 + w]
+            if v != 0.0 { for i in 0..12u64 { wave[6 + w * 6 + i] += v * t.short[k * 12 + i] } }
+        }
+    }
+}
+
+/// Makes 32 samples of one for each band. `past` holds the last 16 steps, the newest at `at`.
+fn bank_step(t: Mp3Bank, x: [f32], at: u64, mut past: [f32], mut out: [f32]) {
+    let made: [f32; 64] = [0.0; 64]
+    for k in 0..32u64 {
+        let (v, row) = (x[k], t.bands[k * 64..k * 64 + 64])
+        if v != 0.0 { for i in 0..64u64 { made[i] += v * row[i] } }
+    }
+    for i in 0..64u64 { past[at + i] = made[i] }
+    for j in 0..32u64 { out[j] = 0.0 }
+    for i in 0..8u64 {
+        let (one, two) = ((at + i * 128) % 1024, (at + i * 128 + 96) % 1024)
+        let (a, b) = (past[one..one + 32], past[two..two + 32])
+        let (u, w) = (t.window[i * 64..i * 64 + 32], t.window[i * 64 + 32..i * 64 + 64])
+        for j in 0..32u64 { out[j] += a[j] * u[j] + b[j] * w[j] }
+    }
+}
