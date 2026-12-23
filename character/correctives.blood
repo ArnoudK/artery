@@ -1,0 +1,218 @@
+/// Shape keys that bevel a joint as it bends: hinges and swings.
+namespace artery.character
+
+/// How a corrective joint turns: about one of its own axes, or to a direction.
+enum CorrectiveCurve {
+    Hinge { axis: u8, knots: Vec<f32> }
+    Swing { samples: Vec<math.Vec3> }
+}
+
+struct Corrective {
+    bone_chain: Vec<u32>
+    from_chain: Vec<u32>
+    rest: math.Quat
+    curve: CorrectiveCurve
+    /// The morph weight places of each corrective key, in key order.
+    targets: Vec<Vec<u64>>
+}
+
+struct RawHinge { key: str, angle: f32 }
+struct RawSwing { key: str, direction: math.Vec3 }
+struct RawCorrective {
+    from: str
+    /// 0 is X, 1 is Z, 2 is swing.
+    axis: u8
+    keys: Vec<RawHinge>
+    swings: Vec<RawSwing>
+    neutral: Vec<math.Vec3>
+}
+
+fn correctives_of(m: artery.model.Model, s: artery.animate.Skeleton) -> Vec<Corrective> fails { Broken } {
+    let out: Vec<Corrective> = []
+    for i in 0..m.nodes.len() {
+        let .Some(turns) = parse_correctives(m.nodes[i])? else { continue }
+        let name = m.nodes[i].name.clone()
+        for t in turns {
+            out.push(compile_corrective(m, s, i.to_u32(), name, t)?)
+        }
+    }
+    out
+}
+
+fn parse_correctives(n: artery.model.Node) -> Option<Vec<RawCorrective>> fails { Broken } {
+    let .Some(text) = n.extras else { return .None }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail bad("${n.name}: extras are not JSON") }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(list) = root.get("correctives") else { return .None }
+    if !list.is_array() { fail bad("${n.name}: `correctives` must be a list of turns") }
+    let turns: Vec<RawCorrective> = []
+    let it = list.elems()
+    while it.next(list) is .Some(t) {
+        if !t.is_object() { fail bad("${n.name}: a corrective turn must be an object") }
+        let raw = try { read_corrective(t)? } catch { Broken { reason } => fail bad("${n.name}: $reason") }
+        turns.push(move raw)
+    }
+    .Some(move turns)
+}
+
+fn read_corrective(t: std.json.DocNode) -> RawCorrective fails { Broken } {
+    let from = text_at(t, "from", "a corrective turn")?.clone()
+    if from == "" { fail bad("a corrective turn needs `from`") }
+    let axis_text = text_at(t, "axis", "the corrective turn from $from")?
+    let axis: u8 = if axis_text == "X" { 0 } else if axis_text == "Z" { 1 } else if axis_text == "swing" { 2 } else { fail bad("the corrective turn from $from needs axis X, Z or swing") }
+    let .Some(keys) = t.get("keys") else { fail bad("the corrective turn from $from needs a list of keys") }
+    if !keys.is_array() || keys.len() == 0 { fail bad("the corrective turn from $from has no keys") }
+    let raw = RawCorrective { from: from.clone(), axis: axis, keys: [], swings: [], neutral: [] }
+    let it = keys.elems()
+    while it.next(keys) is .Some(k) {
+        if !k.is_object() { fail bad("a key of the corrective turn from $from must be an object") }
+        let key = text_at(k, "key", "a key of the corrective turn from $from")?.clone()
+        if key == "" { fail bad("a key of the corrective turn from $from needs a name") }
+        for old in raw.keys { if old.key == key { fail bad("the corrective turn from $from repeats the key $key") } }
+        for old in raw.swings { if old.key == key { fail bad("the corrective turn from $from repeats the key $key") } }
+        if axis == 2 {
+            let what = "the corrective key $key"
+            let d = unit_vec(vec3_at(k, "direction", what)?, "direction of $what")?
+            for old in raw.swings { if old.direction.distance_sq(d) < 0.000000000001 { fail bad("$what duplicates another direction") } }
+            if d.distance_sq(math.Vec3.Y) < 0.000000000001 { fail bad("$what duplicates the rest direction") }
+            raw.swings.push(RawSwing { key: move key, direction: d })
+        } else {
+            let angle = number_at(k, "angle", "the corrective key $key")?
+            if !angle.is_finite() || angle == 0.0 { fail bad("the corrective key $key needs a finite nonzero angle") }
+            if raw.keys.len() > 0 && raw.keys[raw.keys.len() - 1].angle >= angle { fail bad("the corrective key $key needs an angle above the one before") }
+            raw.keys.push(RawHinge { key: move key, angle: angle })
+        }
+    }
+    if axis == 2 {
+        let .Some(neutral) = t.get("neutral") else { fail bad("the swing from $from needs a list of neutral directions") }
+        if !neutral.is_array() { fail bad("the swing from $from needs a list of neutral directions") }
+        let it = neutral.elems()
+        while it.next(neutral) is .Some(v) {
+            let d = try { unit_vec(vector_of(v, "a neutral direction")?, "a neutral direction")? } catch { Broken { reason } => fail bad("the swing from $from: $reason") }
+            for old in raw.swings { if old.direction.distance_sq(d) < 0.000000000001 { fail bad("the swing from $from has a duplicate direction") } }
+            if d.distance_sq(math.Vec3.Y) < 0.000000000001 { fail bad("the swing from $from has a direction that is rest") }
+            for old in raw.neutral { if old.distance_sq(d) < 0.000000000001 { fail bad("the swing from $from has a duplicate direction") } }
+            raw.neutral.push(d)
+        }
+    }
+    raw
+}
+
+fn compile_corrective(m: artery.model.Model, s: artery.animate.Skeleton, node: u32, owner: str, raw: RawCorrective) -> Corrective fails { Broken } {
+    let .Some(skin_at) = skin_with(m, node) else { fail bad("$owner: no skin uses this bone for its correctives") }
+    let skin = m.skins[skin_at]
+    let .Some(bi) = joint_in(m, skin, owner) else { fail bad("$owner: its skin does not have the bone") }
+    let .Some(fi) = joint_in(m, skin, raw.from) else { fail bad("$owner: correctives turn from ${raw.from}, which its skin does not have") }
+    if skin.inverse_rest.len() != skin.joints.len() { fail bad("$owner: the skin has no rest for each joint") }
+    let rb = transform_turn(skin.inverse_rest[bi], "$owner: the skin's rest for the bone is broken")?
+    let rf = transform_turn(skin.inverse_rest[fi], "$owner: the skin's rest for ${raw.from} is broken")?
+    // Paths from the root down, for the world turn of each bone.
+    let bone_chain = try { ancestors(m, node)? } catch { Broken { reason } => fail bad("$owner: $reason") }
+    let from_chain = try { ancestors(m, skin.joints[fi])? } catch { Broken { reason } => fail bad("$owner: ${raw.from}: $reason") }
+    bone_chain.reverse()
+    from_chain.reverse()
+    let curve: CorrectiveCurve = if raw.axis == 2 {
+        let samples: Vec<math.Vec3> = []
+        for k in raw.swings { samples.push(k.direction) }
+        for d in raw.neutral { samples.push(d) }
+        samples.push(math.Vec3.Y)
+        .Swing { samples: move samples }
+    } else {
+        let knots: Vec<f32> = []
+        for k in raw.keys { knots.push(k.angle) }
+        .Hinge { axis: raw.axis, knots: move knots }
+    }
+    let targets: Vec<Vec<u64>> = []
+    if raw.axis == 2 {
+        for k in raw.swings {
+            targets.push(morph_targets(m, s, k.key, owner)?)
+        }
+    } else {
+        for k in raw.keys {
+            targets.push(morph_targets(m, s, k.key, owner)?)
+        }
+    }
+    Corrective { bone_chain: move bone_chain, from_chain: move from_chain, rest: rb.mul(rf.conjugate()).normalize_or_identity(), curve: move curve, targets: move targets }
+}
+
+/// The places in the skeleton's morph weights that a named key fills, in every mesh that has it.
+fn morph_targets(m: artery.model.Model, s: artery.animate.Skeleton, key: str, owner: str) -> Vec<u64> fails { Broken } {
+    let out: Vec<u64> = []
+    for r in s.morphs {
+        let .Some(mesh_at) = m.nodes[r.node].mesh else { continue }
+        let mesh = m.meshes[mesh_at]
+        for j in 0..r.count {
+            if mesh.morphs[j.to_u64()].name == key { out.push(r.first.to_u64() + j.to_u64()) }
+        }
+    }
+    if out.len() == 0 { fail bad("$owner: no mesh has the morph $key for its correctives") }
+    out
+}
+
+/// The shortest rotation vector from +Y to `along`, in radians about each axis.
+fn swing_vec(along: math.Vec3) -> math.Vec3 {
+    let turn = math.Vec3.Y.cross(along)
+    let sin = turn.length()
+    if sin <= std.f32.EPSILON { return math.Vec3.ZERO }
+    turn.scale(sin.atan2(along.y) / sin)
+}
+
+/// One hinge knot's weight at `angle`, fading to the knot either side on the same side of rest.
+fn knot_weight(knots: [f32], angle: f32, index: u64) -> f32 {
+    let knot = knots[index]
+    let side = if knot < 0.0 { -1.0f32 } else { 1.0f32 }
+    let reached = angle * side
+    let at = knot * side
+    let toward_index: Option<u64> = if side > 0.0 { if index > 0 { .Some(index - 1) } else { .None } } else { if index + 1 < knots.len() { .Some(index + 1) } else { .None } }
+    let away_index: Option<u64> = if side > 0.0 { if index + 1 < knots.len() { .Some(index + 1) } else { .None } } else { if index > 0 { .Some(index - 1) } else { .None } }
+    let inner: f32 = if toward_index is .Some(other) {
+        let k = knots[other]
+        if (if k < 0.0 { -1.0f32 } else { 1.0f32 }) == side { k * side } else { 0.0 }
+    } else { 0.0 }
+    let outer: Option<f32> = if away_index is .Some(other) {
+        let k = knots[other]
+        if (if k < 0.0 { -1.0f32 } else { 1.0f32 }) == side { .Some(k * side) } else { .None }
+    } else { .None }
+    if reached <= inner { return 0.0 }
+    if reached <= at { return (reached - inner) / (at - inner) }
+    match outer {
+        .Some(o) => ((o - reached) / (o - at)).max(0.0)
+        .None => 1.0
+    }
+}
+
+/// Writes each corrective key's morph weights from the posed joints.
+fn correct_all(correctives: [Corrective], mut poses: [artery.world.Pose], mut weights: [f32]) {
+    for c in correctives {
+        let bone = path_turn(poses, c.bone_chain.view_of())
+        let from = path_turn(poses, c.from_chain.view_of())
+        let along = c.rest.mul(from.conjugate().mul(bone)).mul_vec3(math.Vec3.Y).normalize_or_zero()
+        match c.curve {
+            .Hinge { axis, knots } => {
+                let turned = swing_vec(along)
+                let angle = if axis == 0 { turned.x } else { turned.z }
+                for i in 0..knots.len() {
+                    write_targets(c.targets[i].view_of(), knot_weight(knots.view_of(), angle, i), mut weights)
+                }
+            }
+            .Swing { samples } => {
+                let exact: i64 = -1
+                let sum: f32 = 0.0
+                for i in 0..samples.len() {
+                    let squared = samples[i].distance_sq(along)
+                    if squared <= std.f32.MIN_POSITIVE { exact = i.to_i64(); break }
+                    sum += 1.0 / squared
+                }
+                for i in 0..c.targets.len() {
+                    let w: f32 = if exact >= 0 { if exact == i.to_i64() { 1.0 } else { 0.0 } } else { (1.0 / samples[i].distance_sq(along)) / sum }
+                    write_targets(c.targets[i].view_of(), w, mut weights)
+                }
+            }
+        }
+    }
+}
+
+fn write_targets(targets: [u64], weight: f32, mut weights: [f32]) {
+    for at in targets { weights[at] = weight }
+}

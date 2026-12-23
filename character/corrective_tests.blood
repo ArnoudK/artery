@@ -1,0 +1,260 @@
+/// Tests for corrective shapes and shape-driven joints.
+namespace artery.character
+
+fn hinge_model(turn: str, keys: [str]) -> artery.model.Model {
+    // root, upper, lower (turns), and a stray mesh node that carries the corrective morphs.
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = ([], [], [])
+    for (n, p, at) in [("root", artery.animate.NO_JOINT, v3(0.0, 0.0, 0.0)), ("upper", 0u32, v3(0.0, 1.0, 0.0)), ("lower", 1u32, v3(0.0, 0.3, 0.0))] {
+        names.push(n.clone())
+        parents.push(p)
+        rest.push(artery.world.Pose { at: at })
+    }
+    let (m, inv) = rested(names, parents, rest)
+    let mesh = artery.model.Mesh { name: "body", parts: [], morphs: [] }
+    for k in keys { mesh.morphs.push(artery.model.MorphName { name: k.clone(), weight: 0.0 }) }
+    m.meshes.push(move mesh)
+    m.nodes[0].mesh = .Some(0)
+    m.nodes[2].extras = .Some(turn.clone())
+    with_skin(m, inv)
+}
+
+fn hinge_turn(axis: str, knots: [f32], keys: [str]) -> str {
+    let out = r#"{"correctives":[{"from":"upper","axis":""#
+    out.push(axis)
+    out.push(r#"","keys":["#)
+    for i in 0..knots.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"angle\":${knots[i]},\"key\":\"${keys[i]}\"}")
+    }
+    out.push("]}]}")
+    out
+}
+
+fn swing_turn(keys: [str], dirs: [[f32; 3]], neutral: [[f32; 3]]) -> str {
+    let out = r#"{"correctives":[{"from":"upper","axis":"swing","neutral":["#
+    for i in 0..neutral.len() {
+        if i > 0 { out.push(",") }
+        out.push("[${neutral[i][0]},${neutral[i][1]},${neutral[i][2]}]")
+    }
+    out.push(r#"],"keys":["#)
+    for i in 0..keys.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"key\":\"${keys[i]}\",\"direction\":[${dirs[i][0]},${dirs[i][1]},${dirs[i][2]}]}")
+    }
+    out.push("]}]}")
+    out
+}
+
+fn all_zero(weights: [f32]) -> bool {
+    for w in weights { if w != 0.0 { return false } }
+    true
+}
+
+test "hinge correctives keep to their keys, stay continuous and are off at rest"(seed: u64) {
+    let order = [1.5707964f32, 2.1816616]
+    let keys = ["KneeBend", "KneeFold"]
+    let m = hinge_model(hinge_turn("X", order, keys), keys)
+    let c = Character.new(m)?
+    let weights: Vec<f32> = Vec.filled(2, 0.0)
+    let still = c.skeleton().rest.clone()
+    // Off at rest.
+    let poses = still.clone()
+    Character.pose(c, mut poses, mut weights)
+    assert all_zero(weights)
+    // Exact at each key, linear between, full past the last.
+    let angles = [0.0f32, 0.785, 1.5707964, 1.876, 2.1816616, 2.8, -0.7]
+    let expected: [[f32; 2]; 7] = [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [0.5, 0.5], [0.0, 1.0], [0.0, 1.0], [0.0, 0.0]]
+    for i in 0..angles.len() {
+        let poses = still.clone()
+        poses[2].turn = math.Quat.from_rotation_x(angles[i])
+        Character.pose(c, mut poses, mut weights)
+        assert (weights[0] - expected[i][0]).abs() < 0.002 && (weights[1] - expected[i][1]).abs() < 0.002
+    }
+    // A smooth sweep moves the weights smoothly.
+    let last = [0.0f32, 0.0f32]
+    for i in 0..400u64 {
+        let poses = still.clone()
+        poses[2].turn = math.Quat.from_rotation_x(-2.8 + 5.6 * i.to_f32() / 399.0)
+        Character.pose(c, mut poses, mut weights)
+        if i > 0 {
+            assert (weights[0] - last[0]).abs() < 0.03 && (weights[1] - last[1]).abs() < 0.03
+        }
+        assert weights[0] >= 0.0 && weights[0] <= 1.0 && weights[1] >= 0.0 && weights[1] <= 1.0
+        last[0] = weights[0]
+        last[1] = weights[1]
+    }
+}
+
+test "hinge and swing correctives read every axis and both sides of rest"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    // Negative knots first, positive later, about Z.
+    let keys = ["A", "B", "C"]
+    let order = [-2.2f32, -1.4, 0.6]
+    let m = hinge_model(hinge_turn("Z", order, keys), keys)
+    let c = Character.new(m)?
+    let still = c.skeleton().rest.clone()
+    let weights: Vec<f32> = Vec.filled(3, 0.0)
+    for _ in 0..100 {
+        let angle: f32 = d.between(-3.1, 3.1)
+        let poses = still.clone()
+        poses[2].turn = math.Quat.from_rotation_z(angle)
+        Character.pose(c, mut poses, mut weights)
+        // Compare with the knot formula written out slowly.
+        let want = knot_weights_slow(order, angle)
+        for k in 0..3 { assert (weights[k] - want[k]).abs() < 0.00001 }
+        // No weight from the other side of rest.
+        if angle > 0.0 { assert weights[0] == 0.0 && weights[1] == 0.0 }
+        if angle < 0.0 { assert weights[2] == 0.0 }
+    }
+    // Swing directions in three dimensions, with a neutral that turns every key off.
+    let s_keys = ["Out", "Front", "High"]
+    let dirs = [[1.0f32, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]]
+    let neutral = [[0.0f32, 0.0, 1.0]]
+    let ms = swing_model(s_keys, dirs, neutral)
+    let cs = Character.new(ms)?
+    let stills = cs.skeleton().rest.clone()
+    let ws: Vec<f32> = Vec.filled(3, 0.0)
+    let sample = [[1.0f32, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]]
+    for k in 0..3 {
+        let poses = stills.clone()
+        poses[2].turn = math.Quat.from_rotation_arc(math.Vec3.Y, v3(sample[k][0], sample[k][1], sample[k][2]))
+        Character.pose(cs, mut poses, mut ws)
+        for j in 0..3 { assert (ws[j] - (if j == k { 1.0 } else { 0.0 })).abs() < 0.002 }
+    }
+    let poses = stills.clone()
+    poses[2].turn = math.Quat.from_rotation_arc(math.Vec3.Y, v3(0.0, 0.0, 1.0))
+    Character.pose(cs, mut poses, mut ws)
+    for w in ws { assert w.abs() < 0.002 }
+    // Sweep the direction around all sides and see no jump.
+    let last = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0..720u64 {
+        let poses = stills.clone()
+        let angle: f32 = i.to_f32() / 720.0 * std.f32.TAU
+        poses[2].turn = math.Quat.from_axis_angle(v3(0.3, 0.4, 0.8660254).normalize_or_zero(), angle)
+        Character.pose(cs, mut poses, mut ws)
+        if i > 0 {
+            for j in 0..3 { assert (ws[j] - last[j]).abs() < 0.08 }
+        }
+        for j in 0..3 { assert ws[j] >= 0.0 && ws[j] <= 1.0; last[j] = ws[j] }
+    }
+}
+
+/// The hinge knot weights, written out slowly.
+fn knot_weights_slow(knots: [f32], angle: f32) -> [f32; 3] {
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..knots.len() {
+        let knot = knots[i]
+        let side = if knot < 0.0 { -1.0f32 } else { 1.0f32 }
+        let reached = angle * side
+        let at = knot * side
+        let inner: f32 = 0.0
+        let outer: Option<f32> = .None
+        for j in 0..knots.len() {
+            if j == i || (if knots[j] < 0.0 { -1.0f32 } else { 1.0f32 }) != side { continue }
+            let other = knots[j] * side
+            if other < at { inner = other } else {
+                let less = match outer {
+                    .Some(o) => other < o,
+                    .None => true
+                }
+                if less { outer = .Some(other) }
+            }
+        }
+        out[i] = if reached <= inner { 0.0 } else if reached <= at { (reached - inner) / (at - inner) } else { match outer { .Some(o) => ((o - reached) / (o - at)).max(0.0), .None => 1.0 } }
+    }
+    out
+}
+
+fn swing_model(keys: [str], dirs: [[f32; 3]], neutral: [[f32; 3]]) -> artery.model.Model {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = ([], [], [])
+    for (n, p, at) in [("root", artery.animate.NO_JOINT, v3(0.0, 0.0, 0.0)), ("upper", 0u32, v3(0.0, 1.0, 0.0)), ("lower", 1u32, v3(0.0, 0.3, 0.0))] {
+        names.push(n.clone())
+        parents.push(p)
+        rest.push(artery.world.Pose { at: at })
+    }
+    let (m, inv) = rested(names, parents, rest)
+    let mesh = artery.model.Mesh { name: "body", parts: [], morphs: [] }
+    for k in keys { mesh.morphs.push(artery.model.MorphName { name: k.clone(), weight: 0.0 }) }
+    m.meshes.push(move mesh)
+    m.nodes[0].mesh = .Some(0)
+    m.nodes[2].extras = .Some(swing_turn(keys, dirs, neutral))
+    with_skin(m, inv)
+}
+
+test "shape-driven joints add their keys and turn off at rest"(seed: u64) {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = ([], [], [])
+    for (n, p, at, turn) in [("root", artery.animate.NO_JOINT, v3(0.0, 0.0, 0.0), math.Quat.IDENTITY),
+        ("helper", 0u32, v3(0.2, 1.0, -0.3), math.Quat.from_rotation_z(std.f32.PI * 0.5)),
+        ("child", 1u32, v3(0.0, 0.4, 0.0), math.Quat.IDENTITY)] {
+        names.push(n.clone())
+        parents.push(p)
+        rest.push(artery.world.Pose { at: at, turn: turn })
+    }
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[1].extras = .Some(r#"{"shape_transform":{"entries":[
+        {"key":"Tall","translation":[0,0.2,0],"scale":[0.1,0,0]},
+        {"key":"Short","translation":[0,-0.1,0],"scale":[-0.05,0,0]}
+    ]},"shape_translation":{"key":"Other","along":0.08}}"#)
+    let c = Character.new(with_skin(m, inv))?
+    let still = c.skeleton().rest.clone()
+    let weights: Vec<f32> = []
+    let poses = still.clone()
+    Character.pose(c, mut poses, mut weights)
+    assert poses[1].at.distance(still[1].at) < 0.000001 && poses[1].scale.distance(still[1].scale) < 0.000001
+    c.set_key("Tall", 0.5)
+    c.set_key("Short", 1.0)
+    let poses = still.clone()
+    poses[1].turn = math.Quat.from_rotation_x(0.3)
+    Character.pose(c, mut poses, mut weights)
+    let turned = still[1].turn.mul_vec3(v3(0.0, 0.2, 0.0)).scale(0.5).add(still[1].turn.mul_vec3(v3(0.0, -0.1, 0.0)))
+    assert poses[1].at.distance(still[1].at.add(turned)) < 0.00001
+    let grown = v3(0.1, 0.0, 0.0).scale(0.5).add(v3(-0.05, 0.0, 0.0))
+    assert poses[1].scale.distance(still[1].scale.add(grown)) < 0.00001
+    assert turn_between(poses[1].turn, math.Quat.from_rotation_x(0.3)) < 0.00001
+    // Keys are additive and can be set back.
+    c.set_key("Other", 0.5)
+    let poses = still.clone()
+    Character.pose(c, mut poses, mut weights)
+    assert poses[1].at.distance(still[1].at.add(turned).add(still[1].turn.mul_vec3(v3(0.0, 1.0, 0.0)).scale(0.04))) < 0.00001
+    c.set_key("Tall", 0.0)
+    c.set_key("Short", 0.0)
+    c.set_key("Other", 0.0)
+    let poses = still.clone()
+    Character.pose(c, mut poses, mut weights)
+    assert poses[1].at.distance(still[1].at) < 0.00001
+}
+
+test "bad corrective and shape extras name the bone and reason" {
+    let keys = ["Bend"]
+    let m = hinge_model(r#"{"correctives":[{"from":"missing","axis":"X","keys":[{"angle":1.0,"key":"Bend"}]}]}"#, keys)
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("missing")
+
+    let m = hinge_model(r#"{"correctives":[{"from":"upper","axis":"Y","keys":[{"angle":1.0,"key":"Bend"}]}]}"#, keys)
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("axis")
+
+    let m = hinge_model(r#"{"correctives":[{"from":"upper","axis":"X","keys":[{"angle":0.0,"key":"Bend"}]}]}"#, keys)
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("zero")
+
+    let m = hinge_model(r#"{"correctives":[{"from":"upper","axis":"X","keys":[{"angle":2.0,"key":"Bend"},{"angle":1.0,"key":"Fold"}]}]}"#, keys)
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("above")
+
+    let m = hinge_model(r#"{"correctives":[{"from":"upper","axis":"X","keys":[{"angle":1.0,"key":"Missing"}]}]}"#, ["Bend"])
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("Missing")
+
+    let m = hinge_model(r#"{"correctives":[{"from":"upper","axis":"swing","neutral":[],"keys":[{"key":"Bend","direction":[0,1,0]}]}]}"#, keys)
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("rest")
+
+    let m = hinge_model(r#"{"correctives":[{"from":"upper","axis":"swing","keys":[{"key":"Bend","direction":[1,0,0]}]}]}"#, keys)
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("neutral")
+
+    let m = hinge_model(r#"{"shape_transform":{"entries":[{"key":"","translation":[0,0,0]}]}}"#, keys)
+    let why = error_of(m)
+    assert why.contains("lower") && why.contains("key")
+}
