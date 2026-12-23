@@ -1,0 +1,128 @@
+/// Models on their way to figures, their boxes and shapes for picking, and levels of detail.
+namespace artery.play
+
+struct TriMesh {
+    positions: Vec<math.Vec3>
+    indices: Vec<u32>
+}
+
+fn collect_node(m: artery.model.Model, node: u32, parent: math.Transform, mut trio: TriMesh) {
+    let n = m.nodes[node.to_u64()]
+    let here = parent.mul(n.rest.transform())
+    if n.mesh is .Some(x) {
+        let way = if n.skin is .Some(si) { model_rest_joint(m, m.skins[si.to_u64()]) } else { here }
+        for p in m.meshes[x.to_u64()].parts {
+            if p.indices.len() == 0 { continue }
+            let base = trio.positions.len().to_u32()
+            for v in p.positions { trio.positions.push(way.transform_point3(v)) }
+            for i in p.indices { trio.indices.push(base + i) }
+        }
+    }
+    for c in n.children { collect_node(m, c, here, mut trio) }
+}
+
+fn model_rest_joint(m: artery.model.Model, s: artery.model.Skin) -> math.Transform {
+    let (at, way) = (s.joints[0], math.Transform.IDENTITY)
+    while true {
+        let n = m.nodes[at.to_u64()]
+        way = n.rest.transform().mul(way)
+        let .Some(p) = n.parent else { break }
+        at = p
+    }
+    way.mul(s.inverse_rest[0])
+}
+
+fn model_tri_mesh(m: artery.model.Model) -> TriMesh {
+    let trio = TriMesh { positions: [], indices: [] }
+    for r in m.roots { collect_node(m, r, math.Transform.IDENTITY, mut trio) }
+    trio
+}
+
+fn model_mesh_box(t: TriMesh) -> (math.Vec3, math.Vec3) {
+    if t.positions.len() == 0 { return (math.Vec3.splat(1e30), math.Vec3.splat(-1e30)) }
+    let (low, high) = (t.positions[0], t.positions[0])
+    for p in t.positions { low = low.min(p); high = high.max(p) }
+    (low, high)
+}
+
+/// One model file that items use, and what came of it.
+struct ModelAsset {
+    path: str
+    asset: artery.assets.ModelId
+    /// 0 waiting, 1 ready, 2 failed.
+    state: u32
+    why: str
+    figure: Option<artery.figure.FigureId>
+    trio: TriMesh
+    low: math.Vec3
+    high: math.Vec3
+}
+
+fn refresh_model_state(mut s: Set, stage: artery.engine.Stage) {
+    for i in 0..s.model_assets.len() {
+        let a = s.model_assets[i]
+        if a.state != 0 { continue }
+        match stage.assets.model_state(a.asset) {
+            .Waiting => {}
+            .Ready => { s.model_assets[i].state = 1 }
+            .Failed { why } => {
+                s.model_assets[i].state = 2
+                s.model_assets[i].why = why.clone()
+            }
+        }
+    }
+}
+
+fn model_waiting(s: Set) -> bool {
+    for a in s.model_assets { if a.state == 0 { return true } }
+    false
+}
+
+/// Asks for a model file and returns its place in `model_assets`.
+fn ensure_model(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, path: str) -> u64 {
+    if s.models.lookup_str(path) is .Some(at) { return at }
+    let id = stage.assets.model(mut out.ask, path)
+    let at = s.model_assets.len()
+    s.model_assets.push(ModelAsset {
+        path: path.clone(), asset: id, state: 0, why: "", figure: .None
+        trio: TriMesh { positions: [], indices: [] }, low: math.Vec3.ZERO, high: math.Vec3.ZERO
+    })
+    let _ = s.models.insert(path.clone(), at)
+    at
+}
+
+fn load_model_figure(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, at: u64) -> bool {
+    if s.model_assets[at].state != 1 { return s.model_assets[at].state == 2 }
+    if s.model_assets[at].figure is .Some(_) { return true }
+    let id = s.model_assets[at].asset
+    let .Some(m) = stage.assets.take_model(id) else { return false }
+    let trio = model_tri_mesh(m)
+    let (low, high) = model_mesh_box(trio)
+    let figure = try {
+        stage.figures.add(move m)?
+    } catch { artery.figure.Unfit { what } => {
+        s.model_assets[at].state = 2
+        s.model_assets[at].why = what.clone()
+        return false
+    } }
+    s.model_assets[at].trio = move trio
+    s.model_assets[at].low = low
+    s.model_assets[at].high = high
+    s.model_assets[at].figure = .Some(figure)
+    true
+}
+
+fn model_problem(mut s: Set, item: u64, path: str) {
+    let .Some(at) = s.models.lookup_str(path) else { return }
+    let a = s.model_assets[at]
+    if a.state == 2 {
+        s.add_fault(item, "model", "$path: ${a.why}")
+    }
+}
+
+fn model_part_paths(p: ModelPart) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(p.file.clone())
+    for d in p.details { out.push(d.file.clone()) }
+    out
+}

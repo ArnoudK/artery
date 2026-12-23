@@ -1,0 +1,257 @@
+/// What a ray meets first, by the real shape of what items show.
+namespace artery.play
+
+@derive(Copy) struct PickHit { t: f32, normal: math.Vec3 }
+
+fn ray_box(o: math.Vec3, d: math.Vec3, half: math.Vec3) -> Option<PickHit> {
+    let (tmin, tmax) = (-1000000000.0f32, 1000000000.0f32)
+    let (axis, sign) = (0u32, 1.0f32)
+    let os = [o.x, o.y, o.z]
+    let ds = [d.x, d.y, d.z]
+    let hs = [half.x, half.y, half.z]
+    for i in 0..3u64 {
+        let (oi, di, hi) = (os[i], ds[i], hs[i])
+        if di.abs() < 0.00000001 {
+            if oi < -hi || oi > hi { return .None }
+        } else {
+            let t1 = (-hi - oi) / di
+            let t2 = (hi - oi) / di
+            let lo = t1.min(t2)
+            let hi_t = t1.max(t2)
+            if lo > tmin { tmin = lo; axis = i.to_u32(); sign = if t1 > t2 { 1.0 } else { -1.0 } }
+            tmax = tmax.min(hi_t)
+            if tmin > tmax { return .None }
+        }
+    }
+    if tmax < 0.0 { return .None }
+    let t = if tmin >= 0.0 { tmin } else { 0.0 }
+    let n = if axis == 0 { v3(sign, 0.0, 0.0) } else if axis == 1 { v3(0.0, sign, 0.0) } else { v3(0.0, 0.0, sign) }
+    .Some(PickHit { t: t, normal: n })
+}
+
+fn ray_ellipsoid(o: math.Vec3, d: math.Vec3, radii: math.Vec3) -> Option<PickHit> {
+    if radii.x <= 0.0 || radii.y <= 0.0 || radii.z <= 0.0 { return .None }
+    let (ox, oy, oz) = (o.x / radii.x, o.y / radii.y, o.z / radii.z)
+    let (dx, dy, dz) = (d.x / radii.x, d.y / radii.y, d.z / radii.z)
+    let a = dx * dx + dy * dy + dz * dz
+    let b = 2.0 * (ox * dx + oy * dy + oz * dz)
+    let c = ox * ox + oy * oy + oz * oz - 1.0
+    let disc = b * b - 4.0 * a * c
+    if a < 0.000000000001 || disc < 0.0 { return .None }
+    let root = disc.sqrt()
+    let t = (-b - root) / (2.0 * a)
+    let t2 = (-b + root) / (2.0 * a)
+    let tt = if t >= 0.0 { t } else if t2 >= 0.0 { t2 } else { return .None }
+    let p = o.add(d.scale(tt))
+    let n = v3(p.x / (radii.x * radii.x), p.y / (radii.y * radii.y), p.z / (radii.z * radii.z)).normalize_or_zero()
+    .Some(PickHit { t: tt, normal: n })
+}
+
+fn ray_cylinder(o: math.Vec3, d: math.Vec3, radius: f32, height: f32) -> Option<PickHit> {
+    let half = height * 0.5
+    let (a, b, c) = (d.x * d.x + d.z * d.z, 2.0 * (o.x * d.x + o.z * d.z), o.x * o.x + o.z * o.z - radius * radius)
+    let best: Option<PickHit> = .None
+    if a > 0.000000000001 {
+        let disc = b * b - 4.0 * a * c
+        if disc >= 0.0 {
+            let r = disc.sqrt()
+            for t in [(-b - r) / (2.0 * a), (-b + r) / (2.0 * a)] {
+                if t < 0.0 { continue }
+                let y = o.y + d.y * t
+                if y >= -half && y <= half {
+                    let p = o.add(d.scale(t))
+                    let n = v3(p.x, 0.0, p.z).normalize_or_zero()
+                    if best is .None || t < (best ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t { best = .Some(PickHit { t: t, normal: n }) }
+                }
+            }
+        }
+    }
+    if d.y.abs() > 0.00000001 {
+        for sy in [-half, half] {
+            let t = (sy - o.y) / d.y
+            if t < 0.0 { continue }
+            let p = o.add(d.scale(t))
+            if p.x * p.x + p.z * p.z <= radius * radius {
+                if best is .None || t < (best ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t {
+                    best = .Some(PickHit { t: t, normal: v3(0.0, if sy < 0.0 { -1.0 } else { 1.0 }, 0.0) })
+                }
+            }
+        }
+    }
+    best
+}
+
+fn ray_capsule(o: math.Vec3, d: math.Vec3, radius: f32, height: f32) -> Option<PickHit> {
+    let half: f32 = (height * 0.5 - radius).max(0.0)
+    let best = ray_cylinder(o, d, radius, half * 2.0)
+    for sy in [-half, half] {
+        let oo = o.sub(v3(0.0, sy, 0.0))
+        if ray_ellipsoid(oo, d, v3(radius, radius, radius)) is .Some(h) {
+            let p = oo.add(d.scale(h.t))
+            if sy >= 0.0 {
+                if p.y < 0.0 { continue }
+            } else if p.y > 0.0 { continue }
+            if best is .None || h.t < (best ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t { best = .Some(h) }
+        }
+    }
+    best
+}
+
+fn ray_cone(o: math.Vec3, d: math.Vec3, radius: f32, height: f32) -> Option<PickHit> {
+    let half = height * 0.5
+    // y = half is the apex, y = -half the base.
+    let k = 1.0 / (2.0 * half)
+    // x^2 + z^2 = (radius * (0.5 - y * k))^2
+    let yr = 0.5 - o.y * k
+    let dy = -d.y * k
+    let (a, b, c) = (d.x * d.x + d.z * d.z - radius * radius * dy * dy,
+        2.0 * (o.x * d.x + o.z * d.z - radius * radius * yr * dy),
+        o.x * o.x + o.z * o.z - radius * radius * yr * yr)
+    let best: Option<PickHit> = .None
+    if a.abs() > 0.000000000001 {
+        let disc = b * b - 4.0 * a * c
+        if disc >= 0.0 {
+            let r = disc.sqrt()
+            for t in [(-b - r) / (2.0 * a), (-b + r) / (2.0 * a)] {
+                if t < 0.0 { continue }
+                let y = o.y + d.y * t
+                if y >= -half && y <= half {
+                    let p = o.add(d.scale(t))
+                    let f: f32 = (half - y) / height
+                    let n = v3(p.x, f * radius / (2.0 * half), p.z).normalize_or_zero()
+                    if best is .None || t < (best ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t { best = .Some(PickHit { t: t, normal: n }) }
+                }
+            }
+        }
+    }
+    if d.y.abs() > 0.00000001 {
+        let t = (-half - o.y) / d.y
+        if t >= 0.0 {
+            let p = o.add(d.scale(t))
+            if p.x * p.x + p.z * p.z <= radius * radius {
+                if best is .None || t < (best ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t {
+                    best = .Some(PickHit { t: t, normal: v3(0.0, -1.0, 0.0) })
+                }
+            }
+        }
+    }
+    best
+}
+
+fn ray_plane(o: math.Vec3, d: math.Vec3, x: f32, z: f32) -> Option<PickHit> {
+    if d.y.abs() < 0.00000001 { return .None }
+    let t = -o.y / d.y
+    if t < 0.0 { return .None }
+    let p = o.add(d.scale(t))
+    if p.x.abs() > x * 0.5 || p.z.abs() > z * 0.5 { return .None }
+    .Some(PickHit { t: t, normal: v3(0.0, if d.y < 0.0 { 1.0 } else { -1.0 }, 0.0) })
+}
+
+fn ray_shape(form: str, size: math.Vec3, o: math.Vec3, d: math.Vec3) -> Option<PickHit> {
+    match form {
+        "ball" => ray_ellipsoid(o, d, size.scale(0.5))
+        "cylinder" => ray_cylinder(o, d, size.x * 0.5, size.y)
+        "capsule" => ray_capsule(o, d, size.x * 0.5, size.y)
+        "cone" => ray_cone(o, d, size.x * 0.5, size.y)
+        "plane" => ray_plane(o, d, size.x, size.z)
+        _ => ray_box(o, d, size.scale(0.5))
+    }
+}
+
+fn ray_triangles(o: math.Vec3, d: math.Vec3, trio: TriMesh) -> Option<PickHit> {
+    let best: Option<PickHit> = .None
+    let i = 0u64
+    while i + 2 < trio.indices.len() {
+        let (ia, ib, ic) = (trio.indices[i].to_u64(), trio.indices[i + 1].to_u64(), trio.indices[i + 2].to_u64())
+        i += 3
+        if ia >= trio.positions.len() || ib >= trio.positions.len() || ic >= trio.positions.len() { continue }
+        let (a, b, c) = (trio.positions[ia], trio.positions[ib], trio.positions[ic])
+        let (e1, e2) = (b.sub(a), c.sub(a))
+        let p = d.cross(e2)
+        let det = e1.dot(p)
+        if det.abs() < 0.00000001 { continue }
+        let inv = 1.0 / det
+        let s = o.sub(a)
+        let u = s.dot(p) * inv
+        if u < 0.0 || u > 1.0 { continue }
+        let q = s.cross(e1)
+        let v = d.dot(q) * inv
+        if v < 0.0 || u + v > 1.0 { continue }
+        let t = e2.dot(q) * inv
+        if t < 0.0 { continue }
+        if best is .None || t < (best ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t {
+            let n = e1.cross(e2).normalize_or_zero()
+            let nn = if n.dot(d) > 0.0 { n.neg() } else { n }
+            best = .Some(PickHit { t: t, normal: nn })
+        }
+    }
+    best
+}
+
+fn world_normal(inv: math.Transform, n: math.Vec3) -> math.Vec3 {
+    v3(n.dot(inv.x_axis), n.dot(inv.y_axis), n.dot(inv.z_axis)).normalize_or_zero()
+}
+
+/// What a ray meets first, by its real shape: item, distance, normal.
+pub fn Set.pick(s: Set, stage: artery.engine.Stage, from: math.Vec3, along: math.Vec3) -> Option<(u64, f32, math.Vec3)> {
+    if along.length_sq() < 0.000000000001 { return .None }
+    let length = along.length()
+    let hit: Option<(u64, f32, math.Vec3)> = .None
+
+    // Bodies and colliders the physics space knows.
+    let q = artery.physics.Query.new()
+    let filter = artery.physics.Filter {}
+    let got = q.ray(stage.space, from, along, filter)
+    if got is .Some(_) {
+        for h in q.hits {
+            let e = stage.whose(h.body)
+            if e == artery.world.NOBODY { continue }
+            if s.item(e) is .Some(item) {
+                if hit is .None || h.distance < (hit ?? (0u64, 1e30, math.Vec3.ZERO)).1 {
+                    hit = .Some((item, h.distance, h.normal))
+                }
+            }
+        }
+    }
+
+    // Shapes and models drawn without physics.
+    for rec in s.records {
+        let world = rec.world
+        let .Some(inv) = world.try_inverse() else { continue }
+        let lo = inv.transform_point3(from)
+        let ld = inv.transform_vector3(along)
+        let best_local: Option<PickHit> = .None
+        if rec.has_shape {
+            let shape: Option<ShapePart> = read_part(rec.item, "shape")
+            if shape is .Some(sp) {
+                let size = v3(sp.size[0], sp.size[1], sp.size[2])
+                if ray_shape(sp.form, size, lo, ld) is .Some(h) { best_local = .Some(h) }
+            }
+        }
+        if rec.marker {
+            if ray_box(lo, ld, v3(0.25, 0.25, 0.25)) is .Some(h) {
+                if best_local is .None || h.t < (best_local ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t { best_local = .Some(h) }
+            }
+        }
+        let model: Option<ModelPart> = read_part(rec.item, "model")
+        if model is .Some(mp) {
+            if s.models.lookup_str(mp.file) is .Some(at) {
+                let trio = s.model_assets[at].trio
+                if trio.indices.len() > 0 {
+                    if ray_triangles(lo, ld, trio) is .Some(h) {
+                        if best_local is .None || h.t < (best_local ?? PickHit { t: 1e30, normal: math.Vec3.ZERO }).t { best_local = .Some(h) }
+                    }
+                }
+            }
+        }
+        if best_local is .Some(h) {
+            if h.t >= 0.0 && h.t <= 1.0 {
+                let dist = h.t * length
+                if hit is .None || dist < (hit ?? (0u64, 1e30, math.Vec3.ZERO)).1 {
+                    hit = .Some((rec.id, dist, world_normal(inv, h.normal)))
+                }
+            }
+        }
+    }
+    hit
+}

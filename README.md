@@ -42,6 +42,7 @@ In the browser the files are in `assets`, beside the page.
 | --- | --- |
 | `engine` | The standard parts joined into a stage, so that a small game is a short program |
 | `level` | Levels as plain files: items with places, parents and parts, what each kind of part holds, checks, and edits that can be undone |
+| `play` | Turns a level file into a living world on a stage: follows edits, loads what parts need, draws the rest, and picks by real shape |
 | `terrain` | Ground as tiles of heights and layers: files, a country generator, brushes, paths, queries and drawing |
 | `scatter` | Rules for planting, grass blades, instanced trees, bushes and rocks with levels of detail and impostors |
 | `water` | Waves, seas, lakes, ponds and rivers: how they look, move, and their surface for buoyancy |

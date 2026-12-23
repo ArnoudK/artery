@@ -1,0 +1,526 @@
+/// Levels on a stage: a level file becomes a living world that follows its file as it is edited.
+namespace artery.play
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn entity_key(e: artery.world.Entity) -> u64 { e.slot.to_u64() | e.age.to_u64() << 32 }
+
+fn quat_of_axes(t: math.Transform, sx: f32, sy: f32, sz: f32) -> math.Quat {
+    let x = if sx > 0.0000001 { t.x_axis.scale(1.0 / sx) } else { math.Vec3.X }
+    let y = if sy > 0.0000001 { t.y_axis.scale(1.0 / sy) } else { math.Vec3.Y }
+    let z = if sz > 0.0000001 { t.z_axis.scale(1.0 / sz) } else { math.Vec3.Z }
+    let trace = x.x + y.y + z.z
+    let q: math.Quat = if trace > 0.0 {
+        let s: f32 = (trace + 1.0).sqrt() * 2.0
+        math.Quat { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: 0.25 * s }
+    } else if x.x > y.y && x.x > z.z {
+        let s: f32 = (1.0 + x.x - y.y - z.z).sqrt() * 2.0
+        math.Quat { x: 0.25 * s, y: (y.x + x.y) / s, z: (z.x + x.z) / s, w: (y.z - z.y) / s }
+    } else if y.y > z.z {
+        let s: f32 = (1.0 + y.y - x.x - z.z).sqrt() * 2.0
+        math.Quat { x: (y.x + x.y) / s, y: 0.25 * s, z: (z.y + y.z) / s, w: (z.x - x.z) / s }
+    } else {
+        let s: f32 = (1.0 + z.z - x.x - y.y).sqrt() * 2.0
+        math.Quat { x: (z.x + x.z) / s, y: (z.y + y.z) / s, z: 0.25 * s, w: (x.y - y.x) / s }
+    }
+    q.normalize_or_identity()
+}
+
+fn pose_of(t: math.Transform) -> artery.world.Pose {
+    let (sx, sy, sz) = (t.x_axis.length(), t.y_axis.length(), t.z_axis.length())
+    artery.world.Pose { at: t.translation, turn: quat_of_axes(t, sx, sy, sz), scale: v3(sx, sy, sz) }
+}
+
+@derive(Copy) struct LodInst { distance: f32, figure: artery.figure.FigureId, instance: artery.figure.InstanceId }
+
+struct Record {
+    id: u64
+    entity: artery.world.Entity
+    item: artery.level.Item
+    world: math.Transform
+    shape_mesh: Option<artery.render.MeshId>
+    paint_mat: Option<artery.render.MaterialId>
+    has_shape: bool
+    shape_low: math.Vec3
+    shape_high: math.Vec3
+    model_lods: Vec<LodInst>
+    model_low: math.Vec3
+    model_high: math.Vec3
+    has_model_box: bool
+    model_draw_distance: f32
+    marker: bool
+    had_sun: bool
+    low: math.Vec3
+    high: math.Vec3
+    bounded: bool
+}
+
+/// A level that stands on a stage.
+pub struct Set {
+    records: Vec<Record>
+    by_item: Map<u64, u64>
+    by_entity: Map<u64, u64>
+    children: Map<u64, Vec<u64>>
+    faults: Vec<artery.level.Fault>
+    meshes: Map<str, u64>
+    mesh_ids: Vec<artery.render.MeshId>
+    materials: Map<str, u64>
+    material_ids: Vec<artery.render.MaterialId>
+    models: Map<str, u64>
+    model_assets: Vec<ModelAsset>
+    pending: Vec<u64>
+    marker_mesh: Option<artery.render.MeshId>
+    marker_mat: Option<artery.render.MaterialId>
+}
+
+pub fn Set.new() -> Set {
+    Set {
+        records: [], by_item: Map.new(), by_entity: Map.new(), children: Map.new(), faults: []
+        meshes: Map.new(), mesh_ids: [], materials: Map.new(), material_ids: []
+        models: Map.new(), model_assets: [], pending: [], marker_mesh: .None, marker_mat: .None
+    }
+}
+
+fn Set.add_fault(mut s: Set, item: u64, part: str, why: str) {
+    for f in s.faults {
+        if f.item == item && f.part == part && f.why == why { return }
+    }
+    s.faults.push(artery.level.Fault { item: item, part: part.clone(), why: why.clone() })
+}
+
+fn target_ids(l: artery.level.Level, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ids.len() > 0 {
+        for id in ids { out.push(id) }
+    } else {
+        for x in l.items() { out.push(x.id) }
+    }
+    out
+}
+
+/// Asks for the files that these items need. `ready` says when all have come, `problems` what is
+/// wrong, by item. Give no ids for all items.
+pub fn Set.want(mut s: Set, l: artery.level.Level, kinds: artery.level.Kinds, ids: [u64], mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    s.faults = l.faults(kinds)
+    let list = target_ids(l, ids)
+    for id in list {
+        let .Some(row) = l.row(id) else { continue }
+        let x = l.items()[row].clone()
+        for p in x.parts {
+            if p.kind == "model" {
+                let mp: Option<ModelPart> = try { .Some(p.read<ModelPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if mp is .Some(m) {
+                    for path in model_part_paths(m) { let _ = ensure_model(mut s, mut stage, mut out, path); }
+                }
+            }
+        }
+    }
+    refresh_model_state(mut s, stage)
+    refresh_asset_faults(mut s, l)
+}
+
+fn refresh_asset_faults(mut s: Set, l: artery.level.Level) {
+    for x in l.items() {
+        for p in x.parts {
+            if p.kind == "model" {
+                let mp: Option<ModelPart> = try { .Some(p.read<ModelPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if mp is .Some(m) {
+                    for path in model_part_paths(m) { model_problem(mut s, x.id, path.clone()) }
+                }
+            }
+        }
+    }
+}
+
+/// Whether every file asked for has arrived or failed.
+pub fn Set.ready(s: Set, stage: artery.engine.Stage) -> bool {
+    for a in s.model_assets {
+        match stage.assets.model_state(a.asset) {
+            .Waiting => { return false }
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn Set.problems(s: Set) -> [artery.level.Fault] { s.faults }
+
+fn find_record(s: Set, id: u64) -> Option<u64> { s.by_item.lookup(id) }
+
+pub fn Set.entity(s: Set, item: u64) -> Option<artery.world.Entity> {
+    let .Some(row) = s.by_item.lookup(item) else { return .None }
+    .Some(s.records[row ].entity)
+}
+
+pub fn Set.item(s: Set, e: artery.world.Entity) -> Option<u64> {
+    let .Some(row) = s.by_entity.lookup(entity_key(e)) else { return .None }
+    let rec = s.records[row ]
+    if rec.entity == e { .Some(rec.id) } else { .None }
+}
+
+/// Makes the stage agree with the level for these items: new, changed or gone. Others stay
+/// untouched. Give no ids to take in the whole level and let go of what left it.
+pub fn Set.follow(mut s: Set, l: artery.level.Level, ids: [u64], mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let list = target_ids(l, ids)
+    if ids.len() == 0 {
+        let gone: Vec<u64> = []
+        for rec in s.records { if !l.has(rec.id) { gone.push(rec.id) } }
+        for id in gone { remove_record(mut s, id, mut stage) }
+    }
+    for id in list {
+        if !l.has(id) {
+            remove_record(mut s, id, mut stage)
+        } else {
+            update_record(mut s, l, id, mut stage, mut out)
+        }
+    }
+    resolve_models(mut s, mut stage, mut out)
+}
+
+fn remove_from_parent(mut s: Set, id: u64, parent: u64) {
+    if parent == artery.level.NOTHING { return }
+    if s.children.remove(parent) is .Some(list) {
+        let kept: Vec<u64> = []
+        for c in list { if c != id { kept.push(c) } }
+        if kept.len() > 0 { let _ = s.children.insert(parent, kept) }
+    }
+}
+
+fn add_to_parent(mut s: Set, id: u64, parent: u64) {
+    if parent == artery.level.NOTHING { return }
+    if s.children.remove(parent) is .Some(list) {
+        if !list.contains(id) { list.push(id) }
+        let _ = s.children.insert(parent, move list)
+    } else {
+        let list: Vec<u64> = [id]
+        let _ = s.children.insert(parent, list)
+    }
+}
+
+fn despawn_lods(mut s: Set, row: u64, mut stage: artery.engine.Stage) {
+    let lods = std.mem.take(mut s.records[row].model_lods)
+    for lod in lods {
+        if stage.figures.has(lod.instance) { stage.figures.despawn(lod.instance) }
+    }
+}
+
+fn remove_record(mut s: Set, id: u64, mut stage: artery.engine.Stage) {
+    let .Some(at) = s.by_item.lookup(id) else { return }
+    let row = at
+    let had_sun = s.records[row].had_sun
+    let parent = s.records[row].item.parent
+    let entity = s.records[row].entity
+    if had_sun { stage.scene.light = artery.render.Light.at(10.0, 172.0, 0.87) }
+    despawn_lods(mut s, row, mut stage)
+    let _ = s.by_entity.remove(entity_key(entity))
+    remove_from_parent(mut s, id, parent)
+    let _ = s.children.remove(id)
+    stage.end(entity)
+    stage.sweep()
+    let last = s.records.len() - 1
+    if row != last {
+        let moved = s.records[last].id
+        s.records.swap(row, last)
+        let _ = s.by_item.insert(moved, row)
+    }
+    s.records.truncate(last)
+    let _ = s.by_item.remove(id)
+}
+
+fn update_descendants(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.engine.Stage) {
+    let kids: Vec<u64> = []
+    if s.children.lookup(id) is .Some(list) { for c in list { kids.push(c) } }
+    for cid in kids {
+        let .Some(crow) = s.by_item.lookup(cid) else { continue }
+        let row = crow
+        let tr = l.placed(cid)
+        s.records[row].world = tr
+        let e = s.records[row].entity
+        stage.jump_to(e, pose_of(tr))
+        update_descendants(mut s, l, cid, mut stage)
+    }
+}
+
+fn update_record(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let .Some(lrow) = l.row(id) else { return }
+    let new_item = l.items()[lrow].clone()
+    let tr = l.placed(id)
+    let pose = pose_of(tr)
+    let old_row = s.by_item.lookup(id)
+    let row = if old_row is .Some(r) {
+        r
+    } else {
+        let e = stage.spawn(pose)
+        let old = artery.level.Item { id: new_item.id, name: new_item.name.clone(), parent: new_item.parent, pose: new_item.pose, parts: [] }
+        let r = s.records.len()
+        s.records.push(Record {
+            id: id, entity: e, item: old, world: tr
+            shape_mesh: .None, paint_mat: .None, has_shape: false, shape_low: math.Vec3.ZERO, shape_high: math.Vec3.ZERO
+            model_lods: [], model_low: math.Vec3.ZERO, model_high: math.Vec3.ZERO, has_model_box: false, model_draw_distance: 0.0
+            marker: false, had_sun: false, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
+        })
+        let _ = s.by_item.insert(id, r)
+        let _ = s.by_entity.insert(entity_key(e), r)
+        r
+    }
+    let old_item = s.records[row ].item.clone()
+    let moved = old_item.parent != new_item.parent || old_item.pose.at != new_item.pose.at || old_item.pose.turn != new_item.pose.turn || old_item.pose.scale != new_item.pose.scale || old_row is .None
+    if moved {
+        let e = s.records[row ].entity
+        stage.jump_to(e, pose)
+        if old_item.parent != new_item.parent {
+            remove_from_parent(mut s, id, old_item.parent)
+            add_to_parent(mut s, id, new_item.parent)
+        }
+        s.records[row ].world = tr
+        update_descendants(mut s, l, id, mut stage)
+    }
+    sync_parts(mut s, row, old_item, new_item, mut stage, mut out)
+    s.records[row ].item = l.items()[lrow].clone()
+}
+
+fn part_changed(old: artery.level.Item, new: artery.level.Item, kind: str) -> bool {
+    let oi = old.find(kind)
+    let ni = new.find(kind)
+    if oi is .None && ni is .None { return false }
+    if oi is .None || ni is .None { return true }
+    old.parts[oi ?? 0].value != new.parts[ni ?? 0].value
+}
+
+fn read_part<T: std.Json>(x: artery.level.Item, kind: str) -> Option<T> {
+    let .Some(k) = x.find(kind) else { return .None }
+    try { .Some(x.parts[k].read<T>()?) } catch { artery.level.Bad { .. } => .None }
+}
+
+fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let e = s.records[row ].entity
+    let id = s.records[row ].id
+    let shape_changed = part_changed(old, new, "shape")
+    let paint_changed = part_changed(old, new, "paint")
+    let model_changed = part_changed(old, new, "model")
+    let lamp_changed = part_changed(old, new, "lamp")
+    let sun_changed = part_changed(old, new, "sun")
+
+    if shape_changed {
+        let shape: Option<ShapePart> = read_part(new, "shape")
+        if shape is .Some(sp) {
+            if sp.size[0] <= 0.0 || sp.size[1] <= 0.0 || sp.size[2] <= 0.0 {
+                s.add_fault(id, "shape", "needs a positive size")
+                s.records[row ].shape_mesh = .None
+                s.records[row ].has_shape = false
+            } else {
+                let size = v3(sp.size[0], sp.size[1], sp.size[2])
+                s.records[row ].shape_mesh = shape_mesh_id(mut s, mut stage, mut out, sp.form, size)
+                let (lo, hi) = shape_box(sp.form, size)
+                s.records[row ].shape_low = lo
+                s.records[row ].shape_high = hi
+                s.records[row ].has_shape = true
+            }
+        } else {
+            s.records[row ].shape_mesh = .None
+            s.records[row ].has_shape = false
+        }
+    }
+    if paint_changed {
+        let paint: Option<PaintPart> = read_part(new, "paint")
+        s.records[row ].paint_mat = if paint is .Some(p) { .Some(paint_material(mut s, mut stage, mut out, p)) } else { .None }
+    }
+    if shape_changed || paint_changed {
+        refresh_bounds(mut s, row)
+        refresh_prop(mut s, mut stage, mut out, row)
+    }
+    if model_changed {
+        despawn_lods(mut s, row, mut stage)
+        s.records[row ].has_model_box = false
+        s.records[row ].model_low = math.Vec3.ZERO
+        s.records[row ].model_high = math.Vec3.ZERO
+        if new.find("model") is .Some(_) {
+            let model: Option<ModelPart> = read_part(new, "model")
+            if model is .Some(mp) {
+                s.records[row ].model_draw_distance = mp.draw_distance
+                for path in model_part_paths(mp) { let _ = ensure_model(mut s, mut stage, mut out, path); }
+                let pending = std.mem.take(mut s.pending)
+                if !pending.contains(id) { pending.push(id) }
+                s.pending = move pending
+            }
+        }
+    }
+    if lamp_changed {
+        let lamp: Option<LampPart> = read_part(new, "lamp")
+        if lamp is .Some(lp) {
+            match lamp_of(lp) {
+                .Some(l) => stage.lamps.put(e, l)
+                .None => { let _ = stage.lamps.remove(e); s.add_fault(id, "lamp", "needs a direction for a spot") }
+            }
+        } else { let _ = stage.lamps.remove(e) }
+    }
+    if sun_changed {
+        let sun: Option<SunPart> = read_part(new, "sun")
+        if sun is .Some(sp) {
+            if apply_sun(mut stage.scene.light, sp) {
+                s.records[row ].had_sun = true
+            } else { s.add_fault(id, "sun", "needs a direction") }
+        } else {
+            if s.records[row ].had_sun { stage.scene.light = artery.render.Light.at(10.0, 172.0, 0.87) }
+            s.records[row ].had_sun = false
+        }
+    }
+}
+
+fn refresh_bounds(mut s: Set, row: u64) {
+    let rec = s.records[row ]
+    let (any, low, high) = (false, math.Vec3.ZERO, math.Vec3.ZERO)
+    if rec.has_shape {
+        any = true
+        low = rec.shape_low
+        high = rec.shape_high
+    }
+    if rec.has_model_box {
+        if any { low = low.min(rec.model_low); high = high.max(rec.model_high) }
+        else { any = true; low = rec.model_low; high = rec.model_high }
+    }
+    if rec.marker {
+        let m = v3(-0.25, -0.25, -0.25)
+        let n = v3(0.25, 0.25, 0.25)
+        if any { low = low.min(m); high = high.max(n) } else { any = true; low = m; high = n }
+    }
+    s.records[row ].low = low
+    s.records[row ].high = high
+    s.records[row ].bounded = any
+}
+
+fn marker_ids(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) -> (artery.render.MeshId, artery.render.MaterialId) {
+    if s.marker_mesh is .None {
+        let mesh = stage.renderer.add_mesh(mut out.gpu, artery.render.Mesh.block(v3(0.5, 0.5, 0.5), 0.04))
+        s.marker_mesh = .Some(mesh)
+    }
+    if s.marker_mat is .None {
+        let m = artery.render.Material.plain(v3(1.0, 0.05, 0.6), 0.5, 0.0)
+        m.emission = v3(2.5, 0.05, 1.2)
+        let mat = stage.renderer.add_material(mut out.gpu, m)
+        s.marker_mat = .Some(mat)
+    }
+    match (s.marker_mesh, s.marker_mat) {
+        (.Some(mesh), .Some(mat)) => (mesh, mat)
+        _ => {
+            assert false
+            let mesh = artery.render.MeshId { at: 0 }
+            (mesh, mesh)
+        }
+    }
+}
+
+fn refresh_prop(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, row: u64) {
+    let rec = s.records[row ]
+    if rec.marker {
+        let (mesh, mat) = marker_ids(mut s, mut stage, mut out)
+        stage.props.put(rec.entity, artery.engine.Prop { mesh: mesh, material: mat })
+    } else if rec.shape_mesh is .Some(mesh) && rec.paint_mat is .Some(mat) {
+        stage.props.put(rec.entity, artery.engine.Prop { mesh: mesh, material: mat })
+    } else {
+        let _ = stage.props.remove(rec.entity)
+    }
+}
+
+/// Loads what is ready and gives items their model instances; failed files show a marker.
+fn resolve_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    refresh_model_state(mut s, stage)
+    let ids = std.mem.take(mut s.pending)
+    let waiting: Vec<u64> = []
+    for id in ids {
+        let .Some(at) = s.by_item.lookup(id) else { continue }
+        let row = at
+        let item = s.records[row].item.clone()
+        if item.find("model") is .None { continue }
+        let model: Option<ModelPart> = read_part(item, "model")
+        let .Some(mp) = model else { continue }
+        let paths = model_part_paths(mp)
+        let all: Vec<u64> = []
+        for path in paths { all.push(ensure_model(mut s, mut stage, mut out, path.clone())) }
+        refresh_model_state(mut s, stage)
+        let is_waiting = false
+        let failed = false
+        let why = ""
+        for a in all {
+            let st = s.model_assets[a].state
+            if st == 0 { is_waiting = true }
+            if st == 2 { failed = true; why = s.model_assets[a].why.clone() }
+        }
+        if is_waiting { waiting.push(id); continue }
+        if failed {
+            despawn_lods(mut s, row, mut stage)
+            s.records[row].marker = true
+            s.records[row].has_model_box = false
+            s.add_fault(id, "model", why.clone())
+            refresh_bounds(mut s, row)
+            refresh_prop(mut s, mut stage, mut out, row)
+            continue
+        }
+        let e = s.records[row].entity
+        let world = stage.places.world(e) ?? s.records[row].world
+        let lods: Vec<LodInst> = []
+        let bad = false
+        for i in 0..all.len() {
+            let a = all[i]
+            if !load_model_figure(mut s, mut stage, mut out, a) {
+                bad = true
+                why = s.model_assets[a].why.clone()
+                break
+            }
+            let .Some(fig) = s.model_assets[a].figure else { continue }
+            let dist: f32 = if i == 0 { 0.0 } else { mp.details[i - 1].distance }
+            let inst = stage.figures.spawn(fig, world)
+            lods.push(LodInst { distance: dist, figure: fig, instance: inst })
+        }
+        if bad {
+            for lod in lods { if stage.figures.has(lod.instance) { stage.figures.despawn(lod.instance) } }
+            s.records[row].marker = true
+            s.records[row].has_model_box = false
+            s.add_fault(id, "model", why.clone())
+        } else {
+            let main = all[0]
+            let (lo, hi) = (s.model_assets[main].low, s.model_assets[main].high)
+            s.records[row].model_low = lo
+            s.records[row].model_high = hi
+            s.records[row].has_model_box = hi.x >= lo.x && hi.y >= lo.y && hi.z >= lo.z
+            s.records[row].model_lods = move lods
+            s.records[row].marker = false
+            s.records[row].model_draw_distance = mp.draw_distance
+        }
+        refresh_bounds(mut s, row)
+        refresh_prop(mut s, mut stage, mut out, row)
+    }
+    s.pending = move waiting
+}
+
+/// Once for each picture: what the stage does not draw by itself.
+pub fn Set.draw(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render.Camera, seconds: f32, mut out: artery.app.Output) {
+    resolve_models(mut s, mut stage, mut out)
+    let eye = camera.eye
+    for row in 0..s.records.len() {
+        let e = s.records[row].entity
+        let world = stage.places.world(e) ?? s.records[row].world
+        s.records[row].world = world
+        let dist = world.translation.distance(eye)
+        let draw_distance = s.records[row].model_draw_distance
+        let lods = s.records[row].model_lods
+        if lods.len() == 0 { continue }
+        // The coarsest level whose distance is reached.
+        let pick = 0u64
+        for i in 0..lods.len() { if lods[i].distance <= dist { pick = i } }
+        let hidden = draw_distance > 0.0 && dist > draw_distance
+        for i in 0..lods.len() {
+            let inst = lods[i].instance
+            if !stage.figures.has(inst) { continue }
+            stage.figures.move_to(inst, world)
+            stage.figures.show(inst, !hidden && i == pick)
+        }
+    }
+}
+
+/// The box around what an item shows, in the item's own space.
+pub fn Set.bounds(s: Set, item: u64) -> Option<(math.Vec3, math.Vec3)> {
+    let .Some(at) = s.by_item.lookup(item) else { return .None }
+    let rec = s.records[at ]
+    if rec.bounded { .Some((rec.low, rec.high)) } else { .None }
+}

@@ -46,6 +46,8 @@ A `Kind` says what a part holds: its fields, each with a `Form`, a line of help 
 
 All changes to an open level go through `Editing.change`, which refuses to leave an item without its parent, keeps the way back, and joins a drag into one step. `take_touched` tells whatever shows the level which items to look at again.
 
+`artery.play` puts a level on a stage. `Set.want` asks for the files items need, `Set.ready` says when no ask waits, `Set.problems` gives faults by item, and `Set.follow` makes the stage match the level for the ids it is given (none for all), leaving other items alone. An item whose file is missing or broken keeps its place with a marker. `Set.draw` adds what is not entities, such as terrain, plants, water and effects. `Set.entity` and `Set.item` join items to entities, `Set.bounds` gives an item's box in its own space, and `Set.pick` finds what a ray meets first by the real shape of what an item shows. `kinds()` describes every kind the engine knows, and a game adds its own to the same `Kinds`.
+
 ## The world
 
 A game writes its own world: a structure with `Entities`, `Places` and a `Table` for each kind of data. Systems are functions over the tables they need. After despawning, give every table `sweep(entities.gone())`, then call `forget`.
