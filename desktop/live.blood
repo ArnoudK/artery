@@ -11,27 +11,34 @@ struct Session {
     speakers: Speakers
     pacer: Pacer = Pacer {}
     vsync: bool = true
-    /// Nanoseconds between frames at least, and when the next may begin.
+    /// Nanoseconds between frames at least, and when the last was to begin.
     limit: u64 = 0
-    due: u64 = 0
+    began: u64 = 0
     record: Option<Recording> = .None
     replay: Option<Recording> = .None
-    /// The requests for the program's own files, while it is recorded, and what came, in a replay.
+    /// The events of a replay's next frame.
+    coming: Vec<u32>
+    /// The requests for the program's own files, in a recording or a replay, and what came of them.
     own: Vec<u32>
     arrived: Map<u32, Vec<u32>>
     times: artery.app.Times = artery.app.Times {}
     quit: bool = false
 }
 
-fn live<P: artery.app.Program, W: Desktop>(move w: W, title: str, o: Options, saves: str, move replay: Option<Recording>) -> u8
+fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: str, move replay: Option<Recording>) -> u8
     needs { Player, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     let first = w.state()
     if Screen.open(first.width, first.height, 1) == 0 { return failed() }
     let features = if replay is .Some(r) { r.words[2] } else { Screen.features() }
     let s = Session {
-        out: artery.app.Output.new(), input: artery.app.Input.new(), events: [], pads: Pads { all: [] }, speakers: Speakers.open(title, o.sound), own: []
+        out: artery.app.Output.new(), input: artery.app.Input.new(), events: [], pads: Pads { all: [] }, speakers: Speakers.open(title, o.sound), own: [], coming: []
         arrived: Map.new(), replay: move replay
+    }
+    if s.replay is .Some(_) {
+        // A replay goes by the recording's clock and not by the screen's.
+        s.vsync = false
+        Screen.vsync(0)
     }
     if o.record != "" { s.record = .Some(Recording.new(features)) }
     let program: P = artery.app.Program.start<P>(artery.app.Host.read(features, SOUND_RATE), mut s.out)
@@ -41,109 +48,167 @@ fn live<P: artery.app.Program, W: Desktop>(move w: W, title: str, o: Options, sa
     let code: u8 = 0
     scope {
         // Saves have a thread to themselves, so that they happen in their order.
-        let keeper = fork { work(keeps, done, o.assets, saves) }
-        let readers = [fork { work(reads, done, o.assets, saves) }, fork { work(reads, done, o.assets, saves) }, fork { work(reads, done, o.assets, saves) }]
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        workers.push_linear(fork { work(keeps, done, o.assets, saves) })
+        for _ in 0..3u32 { workers.push_linear(fork { work(reads, done, o.assets, saves) }) }
         let talks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         while s.begin(mut program, mut w, done) {
-            if !s.frame(mut program, w) {
+            if !s.frame(mut program, mut w) {
                 code = failed()
                 break
             }
             for (kind, a) in asked(s.out.ask.words) {
                 match kind {
                     artery.app.ASK_READ => {
-                        if s.record is .Some(_) { s.own.push(a[0]) }
+                        if s.record is .Some(_) || s.replay is .Some(_) { s.own.push(a[0]) }
                         let _ = reads.send(.Read { id: a[0], path: text_at(a[1..a.len()]) })
                     }
                     artery.app.ASK_CONNECT => {
                         if s.replay is .Some(_) { continue }
-                        let (id, url) = (a[0], text_at(a[1..a.len()]))
-                        lines.with { mut all => all.push(Line { id: id, sending: [] }) }
-                        talks.push_linear(fork { converse(id, url, lines, done) })
+                        let id = a[0]
+                        lines.with { mut all => all.push(Line { id: id, url: text_at(a[1..a.len()]), sending: [] }) }
+                        talks.push_linear(fork { converse(id, lines, done) })
                     }
+                    artery.app.ASK_QUIT => { s.quit = true }
                     _ => { if s.replay is .None { s.answer(kind, a, mut w, keeps, lines) } }
                 }
-                if kind == artery.app.ASK_QUIT { s.quit = true }
             }
             s.out.begin()
         }
         Native.sound_close()
         reads.close()
         keeps.close()
-        std.tasks.Task.join_ok(move keeper)
-        for r in move readers { std.tasks.Task.join_ok(move r) }
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
         if s.record is .Some(r) { if !write_file(o.record, bytes_of(r.words)) { code = complain("${o.record} could not be written") } }
-        if !hang_up(talks.len(), lines, done) { Native.exit(code.to_u32()) }
+        if !hang_up(lines, done) { Native.exit(code.to_u32()) }
         std.Vec.drain_with(move talks) { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move reads)
     std.sync.Channel.release(move keeps)
     std.sync.Channel.release(move done)
+    let _ = std.sync.Mutex.into_inner(move lines)
     Screen.close()
     w.close()
     let why = window_error()
     if why != "" { complain(why) } else { code }
 }
 
-/// Ends all connections. Answers whether every thread that held one is about to end.
-fn hang_up(talks: u64, lines: std.sync.Mutex<Vec<Line>>, done: std.sync.Channel<Vec<u32>>) -> bool {
-    if talks == 0 { return true }
-    let open = lines.with { mut all =>
-        for l in mut all { l.over = true }
-        all.len()
-    }
-    while open > 0 {
-        match done.recv_timeout(600_000_000) {
-            .Ok(words) => { if words[0] == artery.app.EVENT_CONNECTION && words[3] == 0 { open -= 1 } }
-            .Err(_) => return false
+/// Ends all connections. Answers whether every one did in a short while.
+fn hang_up(lines: std.sync.Mutex<Vec<Line>>, done: std.sync.Channel<Vec<u32>>) -> bool {
+    for _ in 0..120u32 {
+        let open = lines.with { mut all =>
+            for l in mut all { l.over = true }
+            all.len()
         }
+        if open == 0 { return true }
+        let _ = done.recv_timeout(5_000_000)
     }
-    true
+    false
+}
+
+/// Does what the program asked for, but for files and new connections.
+fn Session.answer(mut s: Session, kind: u32, a: [u32], mut w: Window, keeps: std.sync.Channel<Job>, lines: std.sync.Mutex<Vec<Line>>) needs { Player } {
+    match kind {
+        artery.app.ASK_STORE => {
+            let bytes = 1 + (a[0].to_u64() + 3) / 4
+            let _ = keeps.send(.Store { name: text_at(a), bytes: carried(a[bytes..a.len]) })
+        }
+        artery.app.ASK_RECALL => { let _ = keeps.send(.Recall { id: a[0], name: text_at(a[1..a.len]) }) }
+        artery.app.ASK_FORGET => { let _ = keeps.send(.Forget { name: text_at(a) }) }
+        artery.app.ASK_CAPTURE => { w.capture(a[0] != 0, mut s.events) }
+        artery.app.ASK_FULLSCREEN => { w.fullscreen(a[0] != 0) }
+        artery.app.ASK_RUMBLE => { s.pads.rumble(a[0], std.f32.from_bits(a[1]), std.f32.from_bits(a[2]), std.f32.from_bits(a[3])) }
+        artery.app.ASK_COPY => { w.offer(carried(a)) }
+        artery.app.ASK_CURSOR => { w.cursor(CURSORS[a[0].to_u64()]) }
+        artery.app.ASK_TYPING => { w.typing(a[0] != 0, std.f32.from_bits(a[1]), std.f32.from_bits(a[2]), std.f32.from_bits(a[3]), std.f32.from_bits(a[4])) }
+        artery.app.ASK_SEND => {
+            let bytes = carried(a[1..a.len])
+            lines.with { mut all => for l in mut all { if l.id == a[0] { l.sending.push(bytes.clone()) } } }
+        }
+        artery.app.ASK_HANG_UP => { lines.with { mut all => for l in mut all { if l.id == a[0] { l.over = true } } } }
+        artery.app.ASK_VSYNC => {
+            s.vsync = a[0] != 0
+            Screen.vsync(a[0])
+        }
+        artery.app.ASK_FRAME_LIMIT => { s.limit = if a[0] == 0 { 0 } else { 1_000_000_000 / a[0].to_u64() } }
+        artery.app.ASK_WINDOW_SIZE => { w.size(a[0], a[1]) }
+        _ => { assert false }
+    }
+}
+
+const CURSORS: [artery.app.Cursor; 10] = [.Arrow, .Hidden, .Hand, .Text, .Cross, .Move, .SizeAcross, .SizeDown, .Wait, .Forbidden]
+
+/// The nanoseconds that must pass from the last frame to the next.
+fn Session.gap(s: Session, refresh: f32) -> u64 {
+    if s.coming.len() > 4 && s.coming[0] == artery.app.EVENT_FRAME { return nanoseconds(std.f32.from_bits(s.coming[4]).to_f64()) }
+    // A limit at about what the screen does anyway would only miss pictures now and then.
+    if s.vsync && refresh > 0.0 && s.limit.to_f64() * refresh.to_f64() < 1.03e9 { 0 } else { s.limit }
 }
 
 /// Waits for the moment of the next frame, with the sound kept going. Answers false at the end.
-fn Session.begin<P: artery.app.Program, W: Desktop>(mut s: Session, mut program: P, mut w: W, done: std.sync.Channel<Vec<u32>>) -> bool
-    needs { Player, std.sys.Clock, std.sys.Fs }
+fn Session.begin<P: artery.app.Program>(mut s: Session, mut program: P, mut w: Window, done: std.sync.Channel<Vec<u32>>) -> bool
+    needs { Player, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
-    let began = std.sys.Clock.now()
+    let waiting = std.sys.Clock.now()
+    if std.mem.take(mut s.replay) is .Some(r) {
+        let .Some(events) = r.next() else { return false }
+        s.coming = move events
+        s.replay = .Some(move r)
+    }
     loop {
         w.take(mut s.events)
         s.pads.take(std.sys.Clock.now(), mut s.events)
+        while done.try_recv() is .Ok(words) {
+            if s.replay is .Some(_) { s.arrived.insert(words[2], move words) } else { for word in words { s.events.push(word) } }
+        }
         let (now, state) = (std.sys.Clock.now(), w.state())
         if state.closed || s.quit { return false }
+        let due = s.began + s.gap(state.refresh)
         // Nobody sees the window, whether the desktop says so or only asks for no pictures.
-        let still = state.hidden || now > began + 500_000_000
+        let still = state.hidden || now > waiting + 500_000_000 + (due - s.began)
         if !still { s.speakers.fill(mut program, now) }
-        if !state.hidden && now >= s.due && (state.ready || !s.vsync) { break }
-        let wait: u64 = if still { 50_000 } else if state.ready || !s.vsync { std.num.min((s.due - std.num.min(now, s.due)) / 1000, 2000) } else { 2000 }
-        w.wait(wait.to_u32())
-    }
-    let now = std.sys.Clock.now()
-    s.due = if s.limit > 0 && now < s.due + s.limit { s.due + s.limit } else { now + s.limit }
-    s.times.wait = seconds(now - began).to_f32()
-    while done.try_recv() is .Ok(words) {
-        if s.replay is .Some(_) { s.arrived.insert(words[2], move words) } else {
-            if words[0] == artery.app.EVENT_CONNECTION && words[3] == 0 { /* The line is dropped with its last request. */ }
-            for word in words { s.events.push(word) }
+        let ready = state.ready || !s.vsync
+        if !state.hidden && now >= due && ready {
+            let .Some(id) = put_files(mut s.coming, s.arrived) else {
+                s.began = if now < due + (due - s.began) { due } else { now }
+                s.times.wait = seconds(now - waiting).to_f32()
+                return true
+            }
+            if !s.own.contains(id) {
+                std.sys.Stdio.eprintln("the recording has file $id, which the program did not ask for")
+                return false
+            }
         }
+        w.wait((if still { 50_000u64 } else if ready { std.num.min((due - std.num.min(now, due)) / 1000, 2000) } else { 2000 }).to_u32())
     }
-    true
 }
 
 /// Runs one frame and shows its picture.
-fn Session.frame<P: artery.app.Program, W: Desktop>(mut s: Session, mut program: P, mut w: W) -> bool needs { Player, std.sys.Clock } {
+fn Session.frame<P: artery.app.Program>(mut s: Session, mut program: P, mut w: Window) -> bool needs { Player, std.sys.Clock } {
     let (now, state) = (std.sys.Clock.now(), w.state())
-    let passed = s.pacer.step(now, if s.vsync && s.limit == 0 { state.refresh } else { 0.0 })
+    let passed = s.pacer.step(now, if s.vsync && s.gap(state.refresh) == 0 { state.refresh } else { 0.0 })
     s.times.refresh = state.refresh
     s.times.sound = s.speakers.late
     s.times.dry_spells = s.speakers.dry_spells
     let t = s.times
     let events: Vec<u32> = []
-    put(mut events, artery.app.EVENT_FRAME, [state.width, state.height, passed.to_bits(), state.density.to_bits()])
-    put(mut events, artery.app.EVENT_TIMES, [t.program.to_bits(), t.play.to_bits(), t.wait.to_bits(), t.refresh.to_bits(), t.sound.to_bits(), t.dry_spells])
-    for word in s.events { events.push(word) }
+    if s.replay is .Some(_) {
+        events = std.mem.take(mut s.coming)
+        if events.len() > 5 && events[0] == artery.app.EVENT_FRAME {
+            events[2] = state.width
+            events[3] = state.height
+            events[5] = state.density.to_bits()
+        }
+    } else {
+        put(mut events, artery.app.EVENT_FRAME, [state.width, state.height, passed.to_bits(), state.density.to_bits()])
+        put(mut events, artery.app.EVENT_TIMES, [t.program.to_bits(), t.play.to_bits(), t.wait.to_bits(), t.refresh.to_bits(), t.sound.to_bits(), t.dry_spells])
+        for word in s.events { events.push(word) }
+    }
     s.events.clear()
-    if s.record is .Some(mut r) { r.add(events, s.own) }
+    if std.mem.take(mut s.record) is .Some(r) {
+        r.add(events, s.own)
+        s.record = .Some(move r)
+    }
     s.input.read(events)
     program.frame(s.input, mut s.out)
     let made = std.sys.Clock.now()
