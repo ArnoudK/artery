@@ -209,6 +209,24 @@ Grass, flowers, bushes, trees and rocks planted by rules on a terrain. It needs 
 | `wind` | number | | how strongly grass bends in wind |
 | `rules` | list of rules | | what grows where: `kind` (`grass`, `flower`, `bush`, `tree`, `rock`), `variant`, `layer` (255 any), bands `height`, `slope`, `flow`, `curve`, `density`, `spacing`, `cluster_scale`, `cluster_cover`, `low_size`, `high_size` |
 
+## water
+
+A body of water. `sea` is open water at `level`; `basin` is an ellipse centred on the item's place with `size` width and depth; `river` flows through world `points` (x, water level, z) with `half` width. Waves are deterministic from `seed`; `water.step` is driven by pictures.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `kind` | `sea`, `basin` or `river` | | the shape of the body |
+| `level` | number | m | water height for a sea or basin |
+| `size` | 2 numbers | m | basin width and depth |
+| `points` | list of 3 numbers | m | river control points x, water level, z |
+| `half`, `flow` | number | m, m/s | river half width and speed |
+| `waves` | `calm`, `sea`, `lake`, `river` | | the wave spectrum |
+| `seed` | whole | | seed of the waves |
+| `wave_height` | number | m | height of the waves |
+| `shallow`, `deep`, `murk`, `foam` | colours | linear | water look |
+| `roughness`, `shore_depth`, `distortion`, `caustic`, `ripple`, `foam_amount`, `crest_foam`, `flow_foam`, `deep_distance` | number | | water look |
+| `detail` | `low`, `medium`, `high` | | how much work the water takes |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.
