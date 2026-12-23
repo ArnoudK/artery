@@ -38,6 +38,14 @@ Files, saves and messages are asked for through `Output.ask` and arrive in a lat
 
 A program that cannot go on calls `Requests.fail` with the reason, with or without a stage.
 
+## Levels
+
+A level is a file `.level.json` that `artery.level` reads and writes: `{"version": 1, "items": [...]}`. An item has an `id` of 16 digits that never changes, a `name`, a `parent` or `null`, `at`, `turn` and `scale` in its parent, and `parts`, an object with one member for each kind of part it has. Every part stands on a line of its own, and the same level always gives the same text, so changes read well in git. Files are named by their path within the project and items by their id, as text.
+
+A `Kind` says what a part holds: its fields, each with a `Form`, a line of help and what a newly added one begins with. The engine describes its kinds and a game adds its own to the same `Kinds`. `Level.faults` checks a level against them, `Level.files` lists what it needs, and an editor draws its fields from them. Every field is always written, and a file with one missing, unknown or out of its bounds is refused. A game reads a part with `Part.read<T>` into a structure that derives `std.Json` and has the same field names; lists of numbers are `Vec<f32>` there.
+
+All changes to an open level go through `Editing.change`, which refuses to leave an item without its parent, keeps the way back, and joins a drag into one step. `take_touched` tells whatever shows the level which items to look at again.
+
 ## The world
 
 A game writes its own world: a structure with `Entities`, `Places` and a `Table` for each kind of data. Systems are functions over the tables they need. After despawning, give every table `sweep(entities.gone())`, then call `forget`.

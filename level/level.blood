@@ -1,0 +1,184 @@
+/// A level: items in an order, each with a name, a place in its parent and its parts. In a file it is
+/// JSON with a line for each part, so that a change shows as a change of a few lines.
+namespace artery.level
+
+pub const VERSION: u64 = 1
+/// No item, as the parent of those that have none.
+pub const NOTHING: u64 = 0
+
+/// Why a level cannot be read or changed.
+pub struct Bad { pub why: str }
+
+/// One kind of data on an item. `value` is an object whose fields the `Kind` of that name describes.
+pub struct Part { pub kind: str, pub value: std.json.Value }
+
+pub struct Item {
+    /// Never 0, and never changes. Other items name it by this.
+    pub id: u64
+    pub name: str
+    pub parent: u64 = 0
+    /// Where it is in its parent.
+    pub pose: artery.world.Pose = artery.world.Pose {}
+    pub parts: Vec<Part> = []
+}
+
+pub struct Level {
+    priv items: Vec<Item>
+    priv rows: Map<u64, u64>
+}
+
+pub fn Level.new() -> Level { Level { items: [], rows: Map.new() } }
+
+/// All items. A parent may stand after its children; children stand in the order they are shown.
+pub fn Level.items(l: Level) -> [Item] { l.items }
+pub fn Level.has(l: Level, id: u64) -> bool { l.rows.contains(id) }
+pub fn Level.row(l: Level, id: u64) -> Option<u64> { l.rows.lookup(id) }
+
+/// An id that no item has.
+pub fn Level.fresh(l: Level, mut dice: artery.world.Dice) -> u64 {
+    loop {
+        let id = dice.roll().to_u64() << 32 | dice.roll().to_u64()
+        if id != NOTHING && !l.has(id) { return id }
+    }
+}
+
+pub fn Level.children(l: Level, of: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in l.items { if x.parent == of { out.push(x.id) } }
+    out
+}
+
+/// Where an item is in the level. Its parents must be there and make no ring, which `faults` tells.
+pub fn Level.placed(l: Level, id: u64) -> math.Transform {
+    let at = math.Transform.IDENTITY
+    let next = id
+    while l.rows.lookup(next) is .Some(row) {
+        at = l.items[row].pose.transform().mul(at)
+        next = l.items[row].parent
+    }
+    at
+}
+
+/// Whether `id` is `above` or anywhere below it.
+pub fn Level.within(l: Level, id: u64, above: u64) -> bool {
+    let next = id
+    for _ in 0..l.items.len() + 1 {
+        if next == above { return true }
+        let .Some(row) = l.rows.lookup(next) else { return false }
+        next = l.items[row].parent
+    }
+    false
+}
+
+fn Level.count_rows(mut l: Level, from: u64) { for i in from..l.items.len() { let _ = l.rows.insert(l.items[i].id, i) } }
+
+/// Puts an item in, at `row` if it is new, or in the place of the one with its id.
+pub fn Level.put(mut l: Level, move item: Item, row: u64) requires item.id != 0 {
+    if l.rows.lookup(item.id) is .Some(old) {
+        l.items[old] = item
+        return
+    }
+    let at = std.num.min(row, l.items.len())
+    try { l.items.insert(at, item)? } catch { std.NotFound { .. } => assert false }
+    l.count_rows(at)
+}
+
+/// Takes one item out and gives it back with its row. Its children stay, so take those first.
+pub fn Level.take(mut l: Level, id: u64) -> Option<(Item, u64)> {
+    let .Some(row) = l.rows.lookup(id) else { return .None }
+    let _ = l.rows.remove(id)
+    let item = try { l.items.remove(row)? } catch { std.NotFound { .. } => return .None }
+    l.count_rows(row)
+    .Some((item, row))
+}
+
+pub fn Item.find(i: Item, kind: str) -> Option<u64> {
+    for k in 0..i.parts.len() { if i.parts[k].kind == kind { return .Some(k) } }
+    .None
+}
+
+/// Reads a part into a structure that derives `std.Json`.
+pub fn Part.read<T: std.Json>(p: Part) -> T fails { Bad } {
+    try { std.json.decode<T>(p.value.encode())? } catch { std.json.Bad { .. } => fail Bad { why: "a part ${p.kind} is not as its structure wants it" } }
+}
+
+/// A part from a structure that derives `std.Json`.
+pub fn Part.of<T: std.Json>(kind: str, x: T) -> Part fails { Bad } {
+    try { Part { kind: kind.clone(), value: std.json.Value.parse(std.json.encode(x))? } } catch { std.json.Bad { .. } => fail Bad { why: "a part $kind holds a number that no file can" } }
+}
+
+/// An id as files hold it: 16 digits.
+pub fn id_text(id: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.text.Builder.new()
+    for i in 0..16u64 {
+        let d = id >> (60 - i * 4) & 15
+        out.push_str(digits[d..d + 1])
+    }
+    out.finish()
+}
+
+pub fn read_id(t: str) -> Option<u64> {
+    if t.len != 16 { return .None }
+    let id: u64 = 0
+    for i in 0..16u64 {
+        let c = t.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        id = id << 4 | digit.to_u64()
+    }
+    if id == NOTHING { .None } else { .Some(id) }
+}
+
+/// Something wrong with a level. `item` is 0 when it is about the whole.
+pub struct Fault { pub item: u64, pub part: str, pub why: str }
+
+/// All that is wrong: parents that are not there or make a ring, parts of unknown kinds or there twice,
+/// fields that do not fit, and items named that are not there.
+pub fn Level.faults(l: Level, kinds: Kinds) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    // 1 for those whose way up is known to end.
+    let sound: Vec<bool> = []
+    for _ in l.items { sound.push(false) }
+    for i in 0..l.items.len() {
+        let x = l.items[i]
+        if x.parent != NOTHING && !l.has(x.parent) { out.push(Fault { item: x.id, part: "", why: "its parent ${id_text(x.parent)} is not there" }) }
+        let (next, steps) = (i, 0u64)
+        let way: Vec<u64> = []
+        while !sound[next] && steps <= l.items.len() {
+            way.push(next)
+            steps += 1
+            let .Some(up) = l.rows.lookup(l.items[next].parent) else { break }
+            next = up
+        }
+        if steps > l.items.len() { out.push(Fault { item: x.id, part: "", why: "its parents make a ring" }) } else { for w in way { sound[w] = true } }
+        for k in 0..x.parts.len() {
+            let p = x.parts[k]
+            for j in 0..k { if x.parts[j].kind == p.kind { out.push(Fault { item: x.id, part: p.kind.clone(), why: "is there twice" }) } }
+            let .Some(at) = kinds.find(p.kind) else {
+                out.push(Fault { item: x.id, part: p.kind.clone(), why: "is of no known kind" })
+                continue
+            }
+            if misfit_fields(kinds.list[at].fields, p.value) is .Some(why) {
+                out.push(Fault { item: x.id, part: p.kind.clone(), why: why })
+                continue
+            }
+            let (items, files): (Vec<u64>, Vec<str>) = ([], [])
+            for f in kinds.list[at].fields { if p.value.get_view(f.name) is .Some(v) { mentions(f.form, v, mut items, mut files) } }
+            for id in items { if !l.has(id) { out.push(Fault { item: x.id, part: p.kind.clone(), why: "names the item ${id_text(id)}, which is not there" }) } }
+        }
+    }
+    out
+}
+
+/// The files that a level needs, each once.
+pub fn Level.files(l: Level, kinds: Kinds) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for x in l.items { for p in x.parts {
+        let .Some(at) = kinds.find(p.kind) else { continue }
+        let (items, files): (Vec<u64>, Vec<str>) = ([], [])
+        for f in kinds.list[at].fields { if p.value.get_view(f.name) is .Some(v) { mentions(f.form, v, mut items, mut files) } }
+        for f in files { if !seen.contains(f) { let _ = seen.insert(f.clone(), true); out.push(f.clone()) } }
+    } }
+    out
+}

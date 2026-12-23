@@ -1,0 +1,165 @@
+/// What parts there are and what each holds. The engine describes its parts and a game describes its
+/// own, and from that come the checks of a file and the fields an editor shows.
+namespace artery.level
+
+/// What a value may be. Numbers are finite, and every field is always written.
+pub enum Form {
+    Flag
+    Number { low: f64, high: f64, unit: str }
+    Whole { low: i64, high: i64 }
+    Text
+    /// One of these words.
+    Choice { of: Vec<str> }
+    /// So many numbers in a list, 2 to 4.
+    Numbers { count: u64, unit: str }
+    /// Red, green and blue as light, linear, from 0 to 1. More than 1 only where light is meant.
+    Color
+    /// A file of the project by its path, which ends in one of these.
+    File { ends: Vec<str> }
+    /// Another item by its id.
+    Item
+    /// `null`, or the first of `of`.
+    Maybe { of: Vec<Form> }
+    /// Any number of the first of `of`.
+    List { of: Vec<Form> }
+    Group { fields: Vec<Field> }
+}
+
+pub struct Field {
+    /// As it stands in the file, and as the structure that reads it calls it.
+    pub name: str
+    /// One line for whoever edits it.
+    pub help: str
+    pub form: Form
+    /// What a part that is newly added in an editor begins with. A file that lacks a field is refused.
+    pub first: std.json.Value
+}
+
+pub struct Kind {
+    pub name: str
+    pub help: str
+    /// The heading under which an editor offers it.
+    pub group: str
+    pub fields: Vec<Field>
+}
+
+pub struct Kinds { pub list: Vec<Kind> }
+
+pub fn Kinds.new() -> Kinds { Kinds { list: [] } }
+
+/// Adds a kind of part. Its name must be new, its fields' names differ, and what they begin with fit.
+pub fn Kinds.add(mut k: Kinds, move kind: Kind) {
+    assert kind.name.len > 0 && k.find(kind.name) is .None
+    for i in 0..kind.fields.len() {
+        assert misfit(kind.fields[i].form, kind.fields[i].first) is .None
+        for j in 0..i { assert kind.fields[i].name != kind.fields[j].name }
+    }
+    k.list.push(kind)
+}
+
+/// Where in `list` a kind is.
+pub fn Kinds.find(k: Kinds, name: str) -> Option<u64> {
+    for i in 0..k.list.len() { if k.list[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A part as an editor adds it.
+pub fn Kind.fresh(k: Kind) -> Part {
+    let pairs: Vec<(str, std.json.Value)> = []
+    for f in k.fields { pairs.push((f.name.clone(), f.first.clone())) }
+    Part { kind: k.name.clone(), value: artery.store.object(pairs) }
+}
+
+fn at_field(name: str, why: str) -> Option<str> { .Some(if why.starts_with(".") || why.starts_with("[") { ".$name$why" } else { ".$name $why" }) }
+
+fn misfit_fields(fields: [Field], v: std.json.Value) -> Option<str> {
+    let .Object { keys, .. } = v else { return .Some("must be an object") }
+    for f in fields {
+        let .Some(inner) = v.get_view(f.name) else { return at_field(f.name, "is missing") }
+        if misfit(f.form, inner) is .Some(why) { return at_field(f.name, why) }
+    }
+    for i in 0..keys.len() {
+        let known = false
+        for f in fields { if f.name == keys[i] { known = true } }
+        if !known { return at_field(keys[i], "is not known") }
+        for j in 0..i { if keys[i] == keys[j] { return at_field(keys[i], "is there twice") } }
+    }
+    .None
+}
+
+fn numbers_misfit(v: std.json.Value, count: u64) -> Option<str> {
+    if !v.is_array() || v.len() != count { return .Some("must be $count numbers") }
+    for i in 0..count {
+        let n: Option<f64> = if v.at_view(i) is .Some(x) { x.as_f64() } else { .None }
+        if n is .Some(x) && x.is_finite() && x.abs() <= 3.0e38 { continue }
+        return .Some("must be $count numbers")
+    }
+    .None
+}
+
+/// Why a value is not of a form, beginning with the way to the culprit, or nothing when it is.
+pub fn misfit(form: Form, v: std.json.Value) -> Option<str> {
+    match form {
+        .Flag => if v.is_bool() { .None } else { .Some("must be true or false") }
+        .Number { low, high, .. } => {
+            let .Some(x) = v.as_f64() else { return .Some("must be a number") }
+            if x >= low && x <= high { .None } else { .Some("must be from $low to $high, not $x") }
+        }
+        .Whole { low, high } => {
+            let .Some(x) = v.as_i64() else { return .Some("must be a whole number") }
+            if x >= low && x <= high { .None } else { .Some("must be from $low to $high, not $x") }
+        }
+        .Text => if v.is_str() { .None } else { .Some("must be text") }
+        .Choice { of } => {
+            let .Some(x) = v.as_str() else { return .Some("must be text") }
+            for word in of { if word == x { return .None } }
+            let all = ""
+            for word in of { all = if all == "" { word.clone() } else { "$all, $word" } }
+            .Some("must be one of $all, not $x")
+        }
+        .Numbers { count, .. } => numbers_misfit(v, count)
+        .Color => {
+            if numbers_misfit(v, 3) is .Some(why) { return .Some(why) }
+            for i in 0..3u64 { if v.at_view(i) is .Some(x) && (x.as_f64() ?? -1.0) < 0.0 { return .Some("must not be below 0") } }
+            .None
+        }
+        .File { ends } => {
+            let .Some(x) = v.as_str() else { return .Some("must be the path of a file") }
+            if !is_path(x) { return .Some("must be a path within the project, not $x") }
+            for end in ends { if x.ends_with(end) { return .None } }
+            .Some("cannot be $x, by the end of its name")
+        }
+        .Item => {
+            let .Some(x) = v.as_str() else { return .Some("must be the id of an item") }
+            if read_id(x) is .Some(_) { .None } else { .Some("must be the id of an item, not $x") }
+        }
+        .Maybe { of } => if v.is_null() { .None } else { misfit(of[0], v) }
+        .List { of } => {
+            if !v.is_array() { return .Some("must be a list") }
+            for i in 0..v.len() {
+                if v.at_view(i) is .Some(x) && misfit(of[0], x) is .Some(why) { return .Some(if why.starts_with(".") || why.starts_with("[") { "[$i]$why" } else { "[$i] $why" }) }
+            }
+            .None
+        }
+        .Group { fields } => misfit_fields(fields, v)
+    }
+}
+
+/// Whether a path stays within the project: names with single `/` between them, none of them `..`.
+pub fn is_path(p: str) -> bool {
+    if p.len == 0 || p.contains("\\") || p.contains(":") { return false }
+    for name in p.split("/") { if name == "" || name == "." || name == ".." { return false } }
+    true
+}
+
+/// Every item and every file that a value names, by its form.
+pub fn mentions(form: Form, v: std.json.Value, mut items: Vec<u64>, mut files: Vec<str>) {
+    match form {
+        .Item => if v.as_str() is .Some(x) && read_id(x) is .Some(id) { items.push(id) }
+        .File { .. } => if v.as_str() is .Some(x) { files.push(x) }
+        .Maybe { of } => if !v.is_null() { mentions(of[0], v, mut items, mut files) }
+        .List { of } => for i in 0..v.len() { if v.at_view(i) is .Some(x) { mentions(of[0], x, mut items, mut files) } }
+        .Group { fields } => for f in fields { if v.get_view(f.name) is .Some(x) { mentions(f.form, x, mut items, mut files) } }
+        _ => {}
+    }
+}
