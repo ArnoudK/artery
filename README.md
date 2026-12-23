@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, First Light, a scene that shows them working, glTF models and the loading and drawing of them, and animation of figures. Physics, sound and an editor are still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, a scene that shows them working, glTF models and the loading and drawing of them, and animation of figures. Sound and an editor are still to come.
 
 ## Building
 
@@ -41,6 +41,7 @@ In the browser the files are in `assets`, beside the page.
 | Folder | What it does |
 | --- | --- |
 | `world` | Entities and their data, places and what hangs from them, fixed steps, seeded chance |
+| `physics` | Rigid bodies, joints, terrain, queries, checkpoints, capsule movement and ray wheels |
 | `model` | 3D models as plain data, PNG, JPEG and WebP images, and coarser levels of a mesh |
 | `gltf` | Reads glTF 2.0 files into models, a little at a time |
 | `assets` | Loads models, pictures and texts over many frames, each once |
@@ -56,6 +57,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
 | `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
+| `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw at the pointer or press space to hit the wall |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 
