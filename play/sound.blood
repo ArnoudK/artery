@@ -1,0 +1,149 @@
+/// Sounds from level parts, played and moved through the stage's mixer.
+namespace artery.play
+
+struct SoundAsset {
+    path: str
+    asset: artery.assets.FileId
+    /// 0 waiting, 1 ready, 2 failed.
+    state: u32
+    why: str
+    version: u64
+    clip: Option<u32>
+}
+
+fn ensure_sound(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, path: str) -> u64 {
+    if s.sound_files.lookup_str(path) is .Some(at) { return at }
+    let id = stage.assets.file(mut out.ask, path)
+    let at = s.sound_assets.len()
+    s.sound_assets.push(SoundAsset { path: path.clone(), asset: id, state: 0, why: "", version: 0, clip: .None })
+    let _ = s.sound_files.insert(path.clone(), at)
+    at
+}
+
+fn refresh_sounds(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    for i in 0..s.sound_assets.len() {
+        let asset = s.sound_assets[i].asset
+        let state = s.sound_assets[i].state
+        if state == 2 { continue }
+        match stage.assets.file_state(asset) {
+            .Waiting => {}
+            .Failed { why } => {
+                s.sound_assets[i].state = 2
+                s.sound_assets[i].why = why.clone()
+            }
+            .Ready => {
+                let version = stage.assets.file_version(asset)
+                if s.sound_assets[i].state == 0 {
+                    let bytes = stage.assets.look_file(asset).to_owned()
+                    let clip: Option<u32> = try { .Some(stage.mixer.add_file(bytes)?) } catch {
+                        artery.sound_files.Error.Broken { what } => { s.sound_assets[i].state = 2; s.sound_assets[i].why = what.clone(); .None }
+                        artery.sound_files.Error.Unknown { what } => { s.sound_assets[i].state = 2; s.sound_assets[i].why = what.clone(); .None }
+                    }
+                    if clip is .Some(c) {
+                        s.sound_assets[i].state = 1
+                        s.sound_assets[i].version = version
+                        s.sound_assets[i].clip = clip
+                    }
+                } else if version != s.sound_assets[i].version {
+                    if s.sound_assets[i].clip is .Some(c) {
+                        let bytes = stage.assets.look_file(asset).to_owned()
+                        try {
+                            stage.mixer.set_file(c, move bytes)?
+                            s.sound_assets[i].version = version
+                            s.sound_assets[i].why = ""
+                        } catch { artery.sound.Bad { what } => { s.sound_assets[i].why = what.clone() } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn channel_bus(mut s: Set, mut stage: artery.engine.Stage, name: str) -> u32 {
+    for b in s.sound_buses { if b.0 == name { return b.1 } }
+    let bus: u32 = try { stage.mixer.add_bus(0, 1.0)? } catch { artery.sound.Bad { .. } => 0 }
+    s.sound_buses.push((name.clone(), bus))
+    bus
+}
+
+fn stop_voice(mut s: Set, row: u64, mut stage: artery.engine.Stage) {
+    if s.records[row].sound_voice is .Some(v) {
+        if stage.mixer.playing(v) { try { stage.mixer.stop(v, 0.05)? } catch { artery.sound.Bad { .. } => {} } }
+        s.records[row].sound_voice = .None
+    }
+}
+
+fn sync_sound(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if !part_changed(old, new, "sound") { return }
+    stop_voice(mut s, row, mut stage)
+    s.records[row].sound_asset = .None
+    s.records[row].sound_started = false
+    let id = s.records[row].id
+    let sp: Option<SoundPart> = read_part(new, "sound")
+    if sp is .Some(p) {
+        if p.file == "" {
+            s.records[row].marker = true
+            s.add_fault(id, "sound", "no sound chosen")
+            refresh_bounds(mut s, row)
+            refresh_prop(mut s, mut stage, mut out, row)
+        } else {
+            let at = ensure_sound(mut s, mut stage, mut out, p.file.clone())
+            s.records[row].sound_asset = .Some(at)
+        }
+    }
+}
+
+fn resolve_sounds(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    refresh_sounds(mut s, mut stage, mut out)
+    for row in 0..s.records.len() {
+        let .Some(a) = s.records[row].sound_asset else { continue }
+        if s.sound_assets[a].state == 2 {
+            let why = s.sound_assets[a].why.clone()
+            let id = s.records[row].id
+            s.records[row].marker = true
+            s.add_fault(id, "sound", why.clone())
+            refresh_bounds(mut s, row)
+            refresh_prop(mut s, mut stage, mut out, row)
+            continue
+        }
+        if s.sound_assets[a].state != 1 { continue }
+        if s.records[row].sound_started { continue }
+        let item = s.records[row].item.clone()
+        let sp: Option<SoundPart> = read_part(item, "sound")
+        let .Some(p) = sp else { continue }
+        if !p.autoplay { continue }
+        let .Some(clip) = s.sound_assets[a].clip else { continue }
+        let id = s.records[row].id
+        let world = s.records[row].world
+        let bus = channel_bus(mut s, mut stage, p.channel.clone())
+        let spec = artery.sound.Spec {
+            clip: clip, bus: bus, gain: p.volume, pitch: p.pitch, spatial: p.spatial
+            looping: artery.sound.Looping { repeat: if p.looping { .Forever } else { .Once } }
+        }
+        if p.spatial {
+            spec.space.position = world.translation
+            spec.space.distance = artery.sound.Distance { near: p.reach, far: p.reach * 64.0, curve: .Inverse }
+        }
+        let voice: Option<u64> = try { .Some(stage.mixer.play(spec)?) } catch { artery.sound.Bad { what } => {
+            s.add_fault(id, "sound", what.clone()); .None
+        } }
+        if voice is .Some(v) {
+            s.records[row].sound_voice = .Some(v)
+            s.records[row].sound_at = world.translation
+            s.records[row].sound_started = true
+        }
+    }
+}
+
+fn draw_sounds(mut s: Set, mut stage: artery.engine.Stage, seconds: f32) {
+    for row in 0..s.records.len() {
+        let .Some(v) = s.records[row].sound_voice else { continue }
+        if !stage.mixer.playing(v) { s.records[row].sound_voice = .None; continue }
+        let e = s.records[row].entity
+        let at = (stage.places.world(e) ?? s.records[row].world).translation
+        let before = s.records[row].sound_at
+        let speed = if seconds > 0.0 { at.sub(before).scale(1.0 / seconds) } else { math.Vec3.ZERO }
+        try { stage.mixer.set_position(v, at, speed)? } catch { artery.sound.Bad { .. } => {} }
+        s.records[row].sound_at = at
+    }
+}

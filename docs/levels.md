@@ -238,6 +238,21 @@ A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `spark
 | `burst` | whole | | extra particles made at once at the start |
 | `duration` | number | s | seconds it lasts; 0 keeps the preset's own |
 
+## sound
+
+A sound played at the item's place. Files are WAV, FLAC, Ogg Vorbis, MP3 or QOA; they are read as they play. An empty `file` says `no sound chosen` and shows a marker.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `file` | path ending `.wav`, `.ogg`, `.flac`, `.mp3` or `.qoa` | | the sound; empty means none chosen |
+| `volume` | 0 to 4 | | loudness as a factor of the file's own |
+| `pitch` | 0.25 to 4 | | playback speed and pitch |
+| `looping` | true/false | | repeat for ever |
+| `autoplay` | true/false | | start when the file is ready |
+| `spatial` | true/false | | heard from the item's place |
+| `reach` | number | m | metres at full volume; halves with each doubling beyond |
+| `channel` | `effects`, `ambience`, `voice` or `music` | | which bus it plays on |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.

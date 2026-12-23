@@ -52,6 +52,10 @@ struct Record {
     plants: Option<PlantsState>
     water: Option<WaterState>
     effect: Option<u32>
+    sound_asset: Option<u64>
+    sound_voice: Option<u64>
+    sound_started: bool
+    sound_at: math.Vec3
     body: Option<artery.physics.BodyId>
     shape: Option<artery.physics.ShapeId>
     has_collider: bool
@@ -93,6 +97,9 @@ pub struct Set {
     sun_item: Option<u64>
     views: Vec<u64>
     fx: Option<FxState>
+    sound_files: Map<str, u64>
+    sound_assets: Vec<SoundAsset>
+    sound_buses: Vec<(str, u32)>
     kind_index: Map<str, u64>
     kind_rows: Vec<(str, Vec<u64>)>
     empty_items: Vec<u64>
@@ -107,6 +114,7 @@ pub fn Set.new() -> Set {
         meshes: Map.new(), mesh_ids: [], materials: Map.new(), material_ids: []
         models: Map.new(), model_assets: [], texts: Map.new(), text_assets: [], figure_specs: [], figure_keys: []
         pending_figures: [], pending: [], env: .None, sun: .None, sun_item: .None, views: [], fx: .None
+        sound_files: Map.new(), sound_assets: [], sound_buses: []
         kind_index: Map.new(), kind_rows: [], empty_items: [], empty_tags: [], marker_mesh: .None, marker_mat: .None
     }
 }
@@ -142,6 +150,22 @@ pub fn Set.want(mut s: Set, l: artery.level.Level, kinds: artery.level.Kinds, id
                 if mp is .Some(m) {
                     if m.file == "" { s.add_fault(id, "model", "no model chosen") }
                     else { for path in model_part_paths(m) { let _ = ensure_model(mut s, mut stage, mut out, path); } }
+                }
+            }
+            if p.kind == "sound" {
+                let sp: Option<SoundPart> = try { .Some(p.read<SoundPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if sp is .Some(snd) {
+                    if snd.file == "" { s.add_fault(id, "sound", "no sound chosen") }
+                    else { let _ = ensure_sound(mut s, mut stage, mut out, snd.file.clone()); }
+                }
+            }
+            if p.kind == "sound" {
+                let sp: Option<SoundPart> = try { .Some(p.read<SoundPart>()?) } catch { artery.level.Bad { .. } => .None }
+                if sp is .Some(snd) {
+                    if snd.file == "" { s.add_fault(x.id, "sound", "no sound chosen") }
+                    else if s.sound_files.lookup_str(snd.file) is .Some(sa) {
+                        if s.sound_assets[sa].state == 2 { s.add_fault(x.id, "sound", "${snd.file}: ${s.sound_assets[sa].why}") }
+                    }
                 }
             }
             if p.kind == "figure" {
@@ -197,6 +221,12 @@ pub fn Set.ready(s: Set, stage: artery.engine.Stage) -> bool {
         }
     }
     if !texts_ready(s, stage) { return false }
+    for a in s.sound_assets {
+        match stage.assets.file_state(a.asset) {
+            .Waiting => { return false }
+            _ => {}
+        }
+    }
     true
 }
 
@@ -233,6 +263,7 @@ pub fn Set.follow(mut s: Set, l: artery.level.Level, ids: [u64], mut stage: arte
     }
     resolve_models(mut s, mut stage, mut out)
     resolve_figures(mut s, mut stage, mut out)
+    resolve_sounds(mut s, mut stage, mut out)
 }
 
 fn remove_from_parent(mut s: Set, id: u64, parent: u64) {
@@ -274,6 +305,7 @@ fn remove_record(mut s: Set, id: u64, mut stage: artery.engine.Stage) {
     remove_view(mut s, id)
     apply_environment(s, mut stage)
     despawn_lods(mut s, row, mut stage)
+    stop_voice(mut s, row, mut stage)
     despawn_figure(mut s, row, mut stage)
     despawn_body(mut s, row, mut stage)
     s.records[row].terrain = .None
@@ -325,7 +357,8 @@ fn update_record(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.e
             id: id, entity: e, item: old, world: tr
             shape_mesh: .None, paint_mat: .None, has_shape: false, shape_low: math.Vec3.ZERO, shape_high: math.Vec3.ZERO
             model_lods: [], model_low: math.Vec3.ZERO, model_high: math.Vec3.ZERO, has_model_box: false, model_draw_distance: 0.0
-            terrain: .None, plants: .None, water: .None, effect: .None, body: .None, shape: .None, has_collider: false, collider_low: math.Vec3.ZERO, collider_high: math.Vec3.ZERO
+            terrain: .None, plants: .None, water: .None, effect: .None
+            sound_asset: .None, sound_voice: .None, sound_started: false, sound_at: math.Vec3.ZERO, body: .None, shape: .None, has_collider: false, collider_low: math.Vec3.ZERO, collider_high: math.Vec3.ZERO
             tags: [], path_index: 0, marker: false, figure: .None, model_fit: math.Transform.IDENTITY, had_sun: false, follow_now: 0.0, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
         })
         let _ = s.by_item.insert(id, r)
@@ -527,6 +560,7 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
     sync_plants(mut s, row, old, new, mut stage, mut out)
     sync_water(mut s, row, old, new, mut stage, mut out)
     sync_effect(mut s, row, old, new, mut stage, mut out)
+    sync_sound(mut s, row, old, new, mut stage, mut out)
 }
 
 fn refresh_bounds(mut s: Set, row: u64) {
@@ -672,6 +706,8 @@ pub fn Set.draw(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rende
     draw_plants(mut s, mut stage, camera, mut out)
     draw_waters(mut s, mut stage, seconds, mut out)
     draw_effects(mut s, mut stage, camera, seconds, mut out)
+    resolve_sounds(mut s, mut stage, mut out)
+    draw_sounds(mut s, mut stage, seconds)
     let eye = camera.eye
     for row in 0..s.records.len() {
         let e = s.records[row].entity
