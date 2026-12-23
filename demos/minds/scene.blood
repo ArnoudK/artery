@@ -1,0 +1,488 @@
+/// The square: walkers come from outside through four narrow doors to stalls inside, queueing at
+/// each door. Guards patrol and use sight cones, utility choice and fading memory to chase; those
+/// near a guard run faster and turn amber. Floor ribbons show the next way a walker will take and
+/// the gems above heads show why: blue walking, amber fleeing, purple queueing, grey waiting,
+/// teal patrol, red chase, gold search.
+namespace artery.minds
+
+const PEDS: u32 = 180
+const GUARDS: u32 = 8
+const PATH_SEGS: u32 = 6
+const DOOR: f32 = 0.6
+const WALL: f32 = 8.0
+const HALL: f32 = 15.0
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn flat(v: math.Vec3) -> math.Vec2 { math.Vec2.new(v.x, v.z) }
+
+fn wall_piece(mut l: artery.navigate.Land, x0: f32, z0: f32, x1: f32, z1: f32) {
+    let _ = l.add(artery.navigate.Piece.Box {
+        low: v3(x0, 0.0, z0), high: v3(x1, 2.4, z1), area: artery.navigate.BLOCKED
+    });
+}
+
+fn build_land() -> artery.navigate.Land {
+    let man = artery.navigate.Body { radius: 0.3, height: 1.8, step: 0.4, slope: 0.8 }
+    let l = artery.navigate.Land.new(0.25, [man])
+    l.add(artery.navigate.Piece.Heights { at: v3(-HALL, 0.0, -HALL), spacing: HALL * 2.0, across: 2, heights: [0.0, 0.0, 0.0, 0.0], area: artery.navigate.WALK })
+    let t = 0.1
+    for s in [-1.0f32, 1.0] {
+        // Walls along Z with doors at z = 0.
+        wall_piece(mut l, s * WALL - t, -HALL, s * WALL + t, -DOOR)
+        wall_piece(mut l, s * WALL - t, DOOR, s * WALL + t, HALL)
+        // Walls along X with doors at x = 0.
+        wall_piece(mut l, -HALL, s * WALL - t, -DOOR, s * WALL + t)
+        wall_piece(mut l, DOOR, s * WALL - t, HALL, s * WALL + t)
+    }
+    // Four stalls inside, away from the door lines.
+    for sx in [-1.0f32, 1.0] { for sz in [-1.0f32, 1.0] {
+        wall_piece(mut l, sx * 4.6 - 0.7, sz * 4.6 - 0.7, sx * 4.6 + 0.7, sz * 4.6 + 0.7)
+    } }
+    while l.build(16, v3(0.0, 0.0, 0.0)) > 0 {}
+    l
+}
+
+struct Guard {
+    e: artery.world.Entity,
+    brain: artery.mind.Machine,
+    mem: artery.mind.Memory,
+    target: Option<u32>,
+    patrol: u32,
+    wait: artery.mind.Timer,
+    seen: bool,
+}
+
+pub struct Scene {
+    renderer: artery.render.Renderer
+    land: artery.navigate.Land
+    crowd: artery.crowd.Crowd
+    clock: artery.world.Clock
+    fields: Vec<u32>,
+    peds: Vec<artery.world.Entity>,
+    base_speed: Vec<f32>,
+    flee_until: Vec<u64>,
+    guards: Vec<Guard>,
+    scenery: Vec<artery.render.Thing>,
+    things: Vec<artery.render.Thing>,
+    mats: Vec<artery.render.MaterialId>,
+    cube: artery.render.MeshId,
+    plane: artery.render.MeshId,
+    ball: artery.render.MeshId,
+    light: artery.render.Light,
+    caught: u32,
+}
+
+fn never(_g: u32) -> bool { false }
+
+fn guard_brain() -> (artery.mind.Machine, u32, u32, u32) {
+    let m = artery.mind.Machine.new()
+    let root = m.root
+    let patrol = m.add(root)
+    let chase = m.add(root)
+    let search = m.add(root)
+    m.initial(root, patrol)
+    m.on(patrol, 1, chase, artery.mind.NONE)
+    m.on(patrol, 2, search, artery.mind.NONE)
+    m.on(chase, 3, patrol, artery.mind.NONE)
+    m.on(chase, 2, search, artery.mind.NONE)
+    m.on(search, 1, chase, artery.mind.NONE)
+    m.on(search, 3, patrol, artery.mind.NONE)
+    m.start()
+    (m, patrol, chase, search)
+}
+
+fn plain(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, red: u8, green: u8, blue: u8, rough: u8) -> artery.render.MaterialId {
+    let (color, normal, surface): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for _ in 0..16 {
+        for v in [red, green, blue, 255] { color.push(v) }
+        for v in [128u8, 128, 255, 255] { normal.push(v) }
+        for v in [255u8, rough, 0, 255] { surface.push(v) }
+    }
+    r.add_material(mut gpu, artery.render.Material { width: 4, height: 4, color: color, normal: normal, surface: surface, size: math.Vec2.ONE })
+}
+
+fn paving(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> artery.render.MaterialId {
+    let (color, normal, surface): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let d = artery.world.Dice { state: 31 }
+    for y in 0..64 {
+        for x in 0..64 {
+            let edge = if x % 8 == 0 || y % 8 == 0 { 70u32 } else if (x + y) % 2 == 0 { 10u32 } else { 0 }
+            let c = (170u32 + d.below(28)).saturating_sub(edge)
+            for v in [c, c - 8, c - 22, 255] { color.push(v.to_u8()) }
+            for v in [128u8, 128, 255, 255] { normal.push(v) }
+            for v in [255u8, 205, 0, 255] { surface.push(v) }
+        }
+    }
+    r.add_material(mut gpu, artery.render.Material { width: 64, height: 64, color: color, normal: normal, surface: surface, size: math.Vec2.ONE.scale(4.0) })
+}
+
+fn plaza(r: artery.render.Renderer) -> Vec<artery.render.Thing> {
+    let _ = r
+    let out: Vec<artery.render.Thing> = []
+    out
+}
+
+/// A flat ribbon from one point to another, at height `y`, no wider than `width`.
+fn ribbon(at: math.Vec3, to: math.Vec3, width: f32, y: f32) -> math.Transform {
+    let dx = to.x - at.x
+    let dz = to.z - at.z
+    let len = (dx * dx + dz * dz).sqrt()
+    if len < 0.03 { return math.Transform.from_scale_rotation_translation(v3(0.001, 0.001, 0.001), math.Quat.IDENTITY, at) }
+    let quat = math.Quat.from_rotation_y(dx.atan2(dz))
+    let mid = v3((at.x + to.x) * 0.5, y, (at.z + to.z) * 0.5)
+    math.Transform.from_scale_rotation_translation(v3(width, 1.0, len), quat, mid)
+}
+
+fn place_at(at: math.Vec3, size: math.Vec3, turn: f32) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(size, math.Quat.from_rotation_y(turn), at)
+}
+
+fn guard_state(p: Scene, gi: u64) -> u32 { p.guards[gi].brain.current }
+
+fn guard_phase(p: Scene, gi: u64) -> u32 {
+    let g = p.guards[gi]
+    if g.brain.current == 2 { 1 } else if g.brain.current == 3 { 2 } else { 0 }
+}
+
+fn patrol_point(gi: u32, step: u32) -> math.Vec3 {
+    let a: f32 = (gi.to_f32() + step.to_f32() * 0.5) * std.f32.TAU / GUARDS.to_f32()
+    v3(a.cos() * 5.2, 0.0, a.sin() * 5.2)
+}
+
+fn nearest_face(w: artery.crowd.Walker) -> math.Vec2 { math.Vec2.new(w.facing.sin(), w.facing.cos()) }
+
+/// Looks through a guard's eyes and chooses what to chase, using a utility menu over the visible.
+fn guard_scan(mut p: Scene, gi: u64) {
+    let e = p.guards[gi].e
+    let .Some(row) = p.crowd.walkers.row(e) else { return }
+    let w = p.crowd.walkers.rows[row]
+    let mesh = p.land.meshes[0]
+    let gspot = w.spot
+    let sight = artery.mind.Sight { range: 9.0, half: 0.8 }
+    let face = nearest_face(w)
+    let eye = v3(gspot.at.x, 0.0, gspot.at.z)
+    let menu = artery.mind.Menu.new()
+    for i in 0..PEDS {
+        let .Some(prow) = p.crowd.walkers.row(p.peds[i.to_u64()]) else { continue }
+        let pw = p.crowd.walkers.rows[prow]
+        let far = flat(pw.spot.at).distance(flat(gspot.at))
+        if far > sight.range + 0.4 || far < 0.05 { continue }
+        let target = v3(pw.spot.at.x, 0.0, pw.spot.at.z)
+        let seen = sight.sees(eye, face, target, 0.3, { _a: math.Vec3, b: math.Vec3 => mesh.sees(gspot, math.Vec2.new(b.x, b.z)) })
+        if !seen { continue }
+        let dish = menu.dish(i)
+        menu.add_term(dish, artery.mind.Term { source: 0, curve: artery.mind.Curve.Smooth { low: 0.05, high: 0.95 }, weight: 1.0 })
+        let input: [f32] = [1.0 - far / sight.range]
+        if menu.pick(input) is .Some(found) && found.action == i { p.guards[gi].target = .Some(i) }
+        p.guards[gi].mem.remember(i, pw.spot.at, p.clock.tick, 1.0)
+    }
+    // A fresh menu per scan is small; use a cleaner single pick over what was scored.
+    let best: Option<u32> = .None
+    let best_far: f32 = 999.0
+    for i in 0..PEDS {
+        let .Some(prow) = p.crowd.walkers.row(p.peds[i.to_u64()]) else { continue }
+        let pw = p.crowd.walkers.rows[prow]
+        let far = flat(pw.spot.at).distance(flat(gspot.at))
+        if far > sight.range + 0.4 || far < 0.05 { continue }
+        let target = v3(pw.spot.at.x, 0.0, pw.spot.at.z)
+        let seen = sight.sees(eye, face, target, 0.3, { _a: math.Vec3, b: math.Vec3 => mesh.sees(gspot, math.Vec2.new(b.x, b.z)) })
+        if seen && far < best_far { best_far = far; best = .Some(i) }
+    }
+    let g = p.guards[gi]
+    let tick = p.clock.tick
+    let state = g.brain.current
+    if best is .Some(i) {
+        p.guards[gi].target = best
+        p.guards[gi].seen = true
+        p.guards[gi].mem.remember(i, p.crowd.walkers.rows[p.crowd.walkers.row(p.peds[i.to_u64()]) ?? 0].spot.at, tick, 1.0)
+        if state != 2 { let _ = p.guards[gi].brain.send(1, never) }
+    } else {
+        p.guards[gi].seen = false
+        if state == 1 { let _ = p.guards[gi].brain.send(3, never) }
+        else if state == 2 {
+            let .Some(t) = p.guards[gi].target else { let _ = p.guards[gi].brain.send(2, never); return }
+            let sure = p.guards[gi].mem.sure_of(t, tick, 120)
+            if sure < 0.2 { let _ = p.guards[gi].brain.send(3, never) }
+        } else if state == 3 {
+            let .Some(t) = p.guards[gi].target else { let _ = p.guards[gi].brain.send(2, never); return }
+            if p.guards[gi].mem.sure_of(t, tick, 120) < 0.08 { let _ = p.guards[gi].brain.send(2, never) }
+        }
+    }
+}
+
+fn guard_act(mut p: Scene, gi: u64) {
+    let g = p.guards[gi]
+    let e = g.e
+    let tick = p.clock.tick
+    let state = g.brain.current
+    if state == 1 {
+        // Patrol in a slow ring, picking a new point when idle or on a timer.
+        let .Some(row) = p.crowd.walkers.row(e) else { return }
+        let w = p.crowd.walkers.rows[row]
+        let (at, arrived) = (flat(w.spot.at), w.state is .Idle | .Arrived | .Stranded | .Asking)
+        let point = patrol_point(gi.to_u32(), p.guards[gi].patrol)
+        let near = at.distance(flat(point)) < 0.7
+        if arrived || near { p.guards[gi].patrol += 1; p.crowd.go(e, patrol_point(gi.to_u32(), p.guards[gi].patrol)) }
+        else if tick % 60 == gi { p.crowd.go(e, point) }
+    } else if state == 2 {
+        // Chase the remembered target, or stop at where it was last seen.
+        let .Some(t) = g.target else { let _ = p.guards[gi].brain.send(2, never); return }
+        let .Some(prow) = p.crowd.walkers.row(p.peds[t.to_u64()]) else { return }
+        let pw = p.crowd.walkers.rows[prow]
+        let pt = pw.spot.at
+        let .Some(grow) = p.crowd.walkers.row(e) else { return }
+        let gw = p.crowd.walkers.rows[grow]
+        if flat(gw.spot.at).distance(flat(pt)) < 1.15 {
+            // Caught: the pedestrian runs and the guard looks around.
+            p.flee_until[t.to_u64()] = tick + 180
+            p.caught += 1
+            p.guards[gi].target = .None
+            let _ = p.guards[gi].brain.send(2, never)
+        } else if tick % 12 == gi {
+            let goal = if pw.state is .Arrived | .Idle | .Stranded { g.mem.recall(t, tick, 120) } else { let tr = artery.mind.Trace { who: t, at: pt, seen_at: tick, sure: 1.0 }; Option.Some(tr) }
+            if goal is .Some(tr) { p.crowd.go(e, tr.at) }
+        }
+    } else if state == 3 {
+        // Search where memory says it went, then go back to patrol.
+        let .Some(t) = g.target else { let _ = p.guards[gi].brain.send(3, never); return }
+        if tick % 30 == gi {
+            if g.mem.recall(t, tick, 120) is .Some(tr) { p.crowd.go(e, tr.at) }
+        }
+        if tick % 90 == gi && tick > 0 { let _ = p.guards[gi].brain.send(3, never) }
+    }
+}
+
+fn step_world(mut p: Scene) {
+    let mesh = p.land.meshes[0]
+    let tick = p.clock.tick
+    // Pedestrians near a guard, or caught, run and turn amber.
+    for i in 0..PEDS {
+        let e = p.peds[i.to_u64()]
+        let .Some(pr) = p.crowd.walkers.row(e) else { continue }
+        let at = p.crowd.walkers.rows[pr].spot.at
+        let scared = p.flee_until[i.to_u64()] > tick
+        if !scared {
+            for gi in 0..GUARDS {
+                let .Some(gr) = p.crowd.walkers.row(p.guards[gi.to_u64()].e) else { continue }
+                let ga = p.crowd.walkers.rows[gr].spot.at
+                if flat(ga).distance(flat(at)) < 3.6 { scared = true; break }
+            }
+        }
+        if scared {
+            if p.flee_until[i.to_u64()] <= tick { p.flee_until[i.to_u64()] = tick + 90 }
+            p.crowd.walkers.rows[pr].gait.speed = p.base_speed[i.to_u64()] * 1.45
+        } else {
+            p.crowd.walkers.rows[pr].gait.speed = p.base_speed[i.to_u64()]
+        }
+    }
+    for gi in 0..GUARDS {
+        if tick % 4 == gi.to_u64() % 4 { guard_scan(mut p, gi.to_u64()) }
+        guard_act(mut p, gi.to_u64())
+    }
+    p.crowd.step(mesh, p.clock.step)
+}
+
+fn push_thing(p: Scene, mesh: artery.render.MeshId, material: artery.render.MaterialId, place: math.Transform) {
+    let _ = p
+    let _ = mesh
+    let _ = material
+    let _ = place
+}
+
+fn add_scenery(mut p: Scene, mesh: artery.render.MeshId, mat: u64, at: math.Vec3, size: math.Vec3, turn: f32) {
+    p.scenery.push(artery.render.Thing { mesh: mesh, material: p.mats[mat], place: place_at(at, size, turn) })
+}
+
+fn ped_reason(p: Scene, i: u64) -> u32 {
+    let e = p.peds[i]
+    let .Some(row) = p.crowd.walkers.row(e) else { return 3 }
+    if p.flee_until[i] > p.clock.tick { return 1 }
+    let st = p.crowd.walkers.rows[row].state
+    if st is .Yielding | .Crossing { .. } { return 2 }
+    if st is .Idle | .Stranded | .Asking { return 3 }
+    0
+}
+
+fn update_picture(mut p: Scene) {
+    let mesh = p.land.meshes[0]
+    p.things.clear()
+    for t in p.scenery { p.things.push(t) }
+    // Pedestrians: body, reason gem and a ribbon along the next part of the way.
+    for i in 0..PEDS {
+        let e = p.peds[i.to_u64()]
+        let .Some(row) = p.crowd.walkers.row(e) else { continue }
+        let w = p.crowd.walkers.rows[row]
+        let reason = ped_reason(p, i.to_u64())
+        let at = w.spot.at
+        let turn = w.facing
+        let r = w.gait.radius
+        p.things.push(artery.render.Thing { mesh: p.ball, material: p.mats[(3 + (i % 5)).to_u64()], place: place_at(v3(at.x, 0.78, at.z), v3(r * 2.0, 1.55, r * 2.0), turn) })
+        p.things.push(artery.render.Thing { mesh: p.cube, material: p.mats[(8 + reason).to_u64()], place: place_at(v3(at.x, 2.05, at.z), v3(0.30, 0.30, 0.30), turn) })
+        let lead = v3(at.x + w.facing.sin() * 0.8, 0.0, at.z + w.facing.cos() * 0.8)
+        if w.aim is .Along(field) {
+            if p.crowd.fields[field.to_u64()].lead(mesh, w.spot) is .Some(l) { lead = l.at }
+        } else if w.path.len() > 0 && w.next < w.path.len() { lead = w.path[w.next].at }
+        let id = (at.x - lead.x) * (at.x - lead.x) + (at.z - lead.z) * (at.z - lead.z)
+        let to = if id > 6.0 { v3(at.x + (lead.x - at.x) * 2.4 / id.sqrt(), 0.0, at.z + (lead.z - at.z) * 2.4 / id.sqrt()) } else { lead }
+        p.things.push(artery.render.Thing { mesh: p.plane, material: p.mats[(8 + reason).to_u64()], place: ribbon(at, to, 0.11, 0.035) })
+    }
+    // Guards: uniform, phase gem, path, sight cone edges and the thread to whoever is chased.
+    for gi in 0..GUARDS {
+        let g = p.guards[gi]
+        let .Some(row) = p.crowd.walkers.row(g.e) else { continue }
+        let w = p.crowd.walkers.rows[row]
+        let phase = guard_phase(p, gi.to_u64())
+        let at = w.spot.at
+        p.things.push(artery.render.Thing { mesh: p.ball, material: p.mats[15], place: place_at(v3(at.x, 0.9, at.z), v3(0.7, 1.8, 0.7), w.facing) })
+        let gmat: u64 = if phase == 1 { 13 } else if phase == 2 { 7 } else { 12 }
+        p.things.push(artery.render.Thing { mesh: p.cube, material: p.mats[gmat], place: place_at(v3(at.x, 2.35, at.z), v3(0.28, 0.28, 0.28), w.facing) })
+        // Path ribbons from the guard's search path.
+        let drawn: u32 = 0
+        if w.path.len() > 0 {
+            for k in w.next..w.path.len() {
+                if drawn >= PATH_SEGS - 1 { break }
+                let a = if k == w.next { at } else { w.path[k - 1].at }
+                let b = w.path[k].at
+                p.things.push(artery.render.Thing { mesh: p.plane, material: p.mats[gmat], place: ribbon(a, b, 0.11, 0.05) })
+                drawn += 1
+            }
+        }
+        while drawn < PATH_SEGS - 1 {
+            p.things.push(artery.render.Thing { mesh: p.plane, material: p.mats[gmat], place: math.Transform.from_scale_rotation_translation(v3(0.001, 0.001, 0.001), math.Quat.IDENTITY, at) })
+            drawn += 1
+        }
+        // Sight cone edges and target thread.
+        let face = nearest_face(w)
+        let half = 0.8f32
+        for sign in [-1.0f32, 1.0] {
+            let a = std.f32.PI * 0.0 + sign * half
+            let (sin, cos) = (face.x * a.cos() - face.y * a.sin(), face.x * a.sin() + face.y * a.cos())
+            let end = v3(at.x + sin * 9.0, 0.0, at.z + cos * 9.0)
+            let clipped = mesh.ray(w.spot, flat(end)).spot.at
+            p.things.push(artery.render.Thing { mesh: p.plane, material: p.mats[17], place: ribbon(at, clipped, 0.06, 0.03) })
+        }
+        let target_line = math.Transform.from_scale_rotation_translation(v3(0.001, 0.001, 0.001), math.Quat.IDENTITY, at)
+        if phase == 1 && g.target is .Some(t) && p.crowd.walkers.row(p.peds[t.to_u64()]) is .Some(prow) {
+            target_line = ribbon(at, p.crowd.walkers.rows[prow].spot.at, 0.10, 0.06)
+        }
+        p.things.push(artery.render.Thing { mesh: p.plane, material: p.mats[14], place: target_line })
+    }
+}
+
+impl artery.app.Program for Scene {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
+        let _ = host
+        let land = build_land()
+        let mesh = land.meshes[0]
+        let renderer = artery.render.Renderer.new(mut out.gpu)
+        let mats: Vec<artery.render.MaterialId> = [
+            paving(mut renderer, mut out.gpu),
+            plain(mut renderer, mut out.gpu, 176, 166, 146, 210),
+            plain(mut renderer, mut out.gpu, 132, 74, 48, 170),
+            plain(mut renderer, mut out.gpu, 74, 118, 184, 155),
+            plain(mut renderer, mut out.gpu, 196, 136, 68, 155),
+            plain(mut renderer, mut out.gpu, 92, 152, 118, 155),
+            plain(mut renderer, mut out.gpu, 164, 92, 154, 155),
+            plain(mut renderer, mut out.gpu, 188, 176, 88, 155),
+            plain(mut renderer, mut out.gpu, 86, 158, 222, 95),
+            plain(mut renderer, mut out.gpu, 244, 158, 50, 90),
+            plain(mut renderer, mut out.gpu, 148, 104, 224, 110),
+            plain(mut renderer, mut out.gpu, 130, 140, 150, 190),
+            plain(mut renderer, mut out.gpu, 66, 176, 178, 120),
+            plain(mut renderer, mut out.gpu, 222, 58, 54, 95),
+            plain(mut renderer, mut out.gpu, 240, 72, 58, 110),
+            plain(mut renderer, mut out.gpu, 36, 46, 74, 150),
+            plain(mut renderer, mut out.gpu, 20, 28, 42, 180),
+            plain(mut renderer, mut out.gpu, 184, 150, 90, 170),
+            plain(mut renderer, mut out.gpu, 112, 154, 96, 224),
+        ]
+        let cube = renderer.add_mesh(mut out.gpu, artery.render.Mesh.block(v3(1.0, 1.0, 1.0), 0.06))
+        let plane = renderer.add_mesh(mut out.gpu, artery.render.Mesh.plane(1.0))
+        let ball = renderer.add_mesh(mut out.gpu, artery.render.Mesh.sphere(0.5, 14))
+        let light = artery.render.Light {
+            to_sun: v3(0.55, 0.78, 0.30).normalize_or_zero(), sun: v3(9.5, 8.0, 7.0), zenith: v3(0.22, 0.42, 0.95),
+            horizon: v3(1.05, 1.0, 0.95), ground: v3(0.30, 0.26, 0.22), haze: 0.004, exposure: 0.62, contrast: 1.12, saturation: 1.12
+        }
+        let crowd = artery.crowd.Crowd.new()
+        let goals: [math.Vec3; 4] = [v3(-2.8, 0.0, -2.8), v3(2.8, 0.0, -2.8), v3(-2.8, 0.0, 2.8), v3(2.8, 0.0, 2.8)]
+        let fields: Vec<u32> = []
+        for goal in goals {
+            if crowd.add_field(mesh, goal, 120.0) is .Some(f) { fields.push(f) }
+        }
+        let dice = artery.world.Dice { state: 41 }
+        let peds: Vec<artery.world.Entity> = []
+        let base_speed: Vec<f32> = []
+        let flee_until: Vec<u64> = []
+        for i in 0..PEDS {
+            let x = 0.0f32
+            let z = 0.0f32
+            for turn in 0..64u32 {
+                let tx = dice.between(-13.6, 13.6)
+                let tz = dice.between(-13.6, 13.6)
+                if ((tx.abs() < WALL + 1.1 && tz.abs() < WALL + 1.1) || tx.abs() > 14.1 || tz.abs() > 14.1) { continue }
+                x = tx; z = tz; break
+            }
+            let .Some(spot) = mesh.nearest(v3(x, 0.0, z), 1.2) else { continue }
+            let e = artery.world.Entity { slot: i, age: 0 }
+            let speed = dice.between(1.1, 1.6)
+            let r = dice.between(0.23, 0.29)
+            if crowd.add(mesh, e, spot.at, artery.crowd.Gait { radius: r, speed: speed }) {
+                peds.push(e)
+                base_speed.push(speed)
+                flee_until.push(0)
+                crowd.follow(e, fields[dice.below(fields.len().to_u32()).to_u64()])
+            }
+        }
+        let guards: Vec<Guard> = []
+        for gi in 0..GUARDS {
+            let a: f32 = gi.to_f32() * std.f32.TAU / GUARDS.to_f32()
+            let .Some(spot) = mesh.nearest(v3(a.cos() * 5.2, 0.0, a.sin() * 5.2), 1.5) else { continue }
+            let e = artery.world.Entity { slot: 1000 + gi, age: 0 }
+            if !crowd.add(mesh, e, spot.at, artery.crowd.Gait { radius: 0.33, speed: 2.0, weight: 1.5 }) { continue }
+            let (brain, p1, c2, s3) = guard_brain()
+            let _ = (p1, c2, s3)
+            guards.push(Guard { e: e, brain: brain, mem: artery.mind.Memory.new(), target: .None, patrol: 0, wait: artery.mind.Timer.steps(0), seen: false })
+            crowd.go(e, patrol_point(gi, 1))
+        }
+        let scene = Scene {
+            renderer: move renderer, land: move land, crowd: crowd, clock: artery.world.Clock.new(30), fields: move fields, peds: move peds,
+            base_speed: move base_speed, flee_until: move flee_until, guards: move guards, scenery: [], things: Vec.with_capacity(1024),
+            mats: move mats, cube: cube, plane: plane, ball: ball, light: light, caught: 0
+        }
+        // Scenery: paving, walls, stalls and a short bar of reason colours on the paving.
+        scene.scenery.push(artery.render.Thing { mesh: plane, material: scene.mats[18], place: place_at(v3(0.0, 0.0, 0.0), v3(HALL * 2.0, 1.0, HALL * 2.0), 0.0) })
+        scene.scenery.push(artery.render.Thing { mesh: plane, material: scene.mats[0], place: place_at(v3(0.0, 0.006, 0.0), v3(WALL * 2.0, 1.0, WALL * 2.0), 0.0) })
+        for s in [-1.0f32, 1.0] {
+            for z in [-1.0f32, 1.0] { add_scenery(mut scene, cube, 1, v3(s * WALL, 1.2, z * (DOOR + (HALL - DOOR) * 0.5)), v3(0.22, 2.4, HALL - DOOR), 0.0) }
+            for x in [-1.0f32, 1.0] { add_scenery(mut scene, cube, 1, v3(x * (DOOR + (HALL - DOOR) * 0.5), 1.2, s * WALL), v3(HALL - DOOR, 2.4, 0.22), 0.0) }
+            // Low caps over the four doors.
+            add_scenery(mut scene, cube, 1, v3(s * WALL, 2.55, 0.0), v3(0.36, 0.3, DOOR * 2.0), 0.0)
+            add_scenery(mut scene, cube, 1, v3(0.0, 2.55, s * WALL), v3(DOOR * 2.0, 0.3, 0.36), 0.0)
+        }
+        for sx in [-1.0f32, 1.0] { for sz in [-1.0f32, 1.0] {
+            add_scenery(mut scene, cube, 2, v3(sx * 4.6, 0.6, sz * 4.6), v3(1.4, 1.2, 1.4), 0.785)
+            add_scenery(mut scene, cube, 16, v3(sx * 4.6, 1.42, sz * 4.6), v3(1.9, 0.14, 1.9), 0.785)
+        } }
+        // Reason key: five tiles with gems above, from left: walking, fleeing, queueing, waiting, chase.
+        let key = [8u64, 9, 10, 11, 13];
+        let names = [3u64, 4, 5, 6, 7];
+        for k in 0..5u64 {
+            add_scenery(mut scene, cube, names[k], v3(-6.8 + k.to_f32() * 0.85, 0.25, -7.1), v3(0.55, 0.5, 0.55), 0.0)
+            add_scenery(mut scene, cube, key[k], v3(-6.8 + k.to_f32() * 0.85, 0.95, -7.1), v3(0.32, 0.32, 0.32), 0.0)
+        }
+        scene
+    }
+
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
+        let count = p.clock.advance(input.seconds)
+        for _ in 0..count {
+            step_world(mut p)
+            p.clock.count()
+        }
+        update_picture(mut p)
+        let camera = artery.render.Camera { eye: v3(13.8, 17.5, 19.6), target: v3(0.0, 0.0, 0.0), fov: 0.78 }
+        p.renderer.draw(mut out.gpu, input.width, input.height, input.seconds, camera, p.light, p.things, [])
+    }
+
+    fn sound(mut p: Self, mut samples: [f32]) { for sample in mut samples { sample = 0.0 } }
+}

@@ -86,3 +86,12 @@ Level 0 is the truth: `Ground.height`, `spot`, `masks` and `ray` answer from it,
 ## Scatter
 
 `artery.scatter.Rule` says which kind of plant or stone grows, on which layers and bands of slope, height, flow and curvature, how densely, how far apart, in what clusters and by what density map. `gather` over a rectangle gives the same `Plant`s wherever it is asked, in world-anchored cells, so chunks agree. `Grass` grows chunks of blades near the eye, simplified and faded with distance, bent by wind and by `Sphere`s such as players; `Plants` draws bushes, trees and rocks from procedural meshes with near and middle levels and baked billboard impostors far off.
+
+
+## Paths, crowds, minds and stores
+
+`artery.navigate` turns triangles and height grids into walked tiles and ways; a `Link` crosses what is not walked. `artery.crowd` holds walkers on one mesh: its written wishes drive a steering step and `Gait.carried` lets something else own the motion. Gates are found by the crowd as walkers meet narrow places, so no game declares doors.
+
+`artery.mind` is plain data stepped by the game: `Machine`, `Tree`, `Menu`, `Planner` and `Run` take their callbacks as arguments and keep their state in numbers. They save and inspect without a world. `Field` and `Search` are the same for histories: query, never own.
+
+`artery.store` reads and writes `std.json.Value` trees; a game's types only derive `std.Json` (and `std.Json` decides unknown and missing fields for that type). A world document carries a version, the `Entities` snapshot, and named tables; a `Policy` says whether unknown sections and missing tables are refused or passed over. Binary form is tagged length-prefixed values with checked lengths and depth; text is JSON. `Patch` states only changed leaves, and `Prefabs` merge bases and bake nested `prefab` references.
