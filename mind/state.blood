@@ -1,0 +1,223 @@
+/// A hierarchical state machine as plain data: states form a tree, transitions sit on states and
+/// are found by walking up from the current leaf.
+namespace artery.mind
+
+@derive(Copy) pub struct Link { pub event: u32, pub guard: u32, pub to: u32 }
+
+pub struct State { pub parent: u32, pub initial: u32, pub links: Vec<Link> }
+
+pub struct Machine {
+    pub states: Vec<State>,
+    pub root: u32,
+    /// Leaf that runs now.
+    pub current: u32,
+    /// States exited and entered by the last dispatch, in order.
+    pub exited: Vec<u32>,
+    pub entered: Vec<u32>,
+    pub took: u32,
+    pub sent: u32,
+}
+
+pub fn Machine.new() -> Machine {
+    let m = Machine { states: [State { parent: NONE, initial: NONE, links: [] }], root: 0, current: 0, exited: [], entered: [], took: 0, sent: 0 }
+    m
+}
+
+pub fn Machine.add(mut m: Machine, parent: u32) -> u32 requires parent < m.states.len() {
+    m.states.push(State { parent: parent, initial: NONE, links: [] })
+    (m.states.len() - 1).to_u32()
+}
+
+pub fn Machine.initial(mut m: Machine, state: u32, child: u32) { m.states[state.to_u64()].initial = child }
+
+/// A transition taken when `event` comes and `guard` says true; `NONE` for the guard is always true.
+pub fn Machine.on(mut m: Machine, state: u32, event: u32, to: u32, guard: u32) {
+    m.states[state.to_u64()].links.push(Link { event: event, guard: guard, to: to })
+}
+
+/// Enters the root and follows initial states down.
+pub fn Machine.start(mut m: Machine) {
+    m.exited.clear()
+    m.entered.clear()
+    let s = m.root
+    m.entered.push(s)
+    m.current = m.descend(s)
+}
+
+fn Machine.descend(mut m: Machine, state: u32) -> u32 {
+    let s = state
+    for turn in 0..64u32 {
+        let child = m.states[s.to_u64()].initial
+        if child == NONE || child == s { break }
+        m.entered.push(child)
+        s = child
+    }
+    s
+}
+
+/// The path from the current leaf to the root.
+pub fn Machine.path(m: Machine) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let s = m.current
+    for turn in 0..64u32 {
+        out.push(s)
+        let p = m.states[s.to_u64()].parent
+        if p == NONE { break }
+        s = p
+    }
+    out
+}
+
+pub fn Machine.is_in(m: Machine, state: u32) -> bool { m.path().contains(state) }
+
+/// The deepest state that is an ancestor of both, or NONE.
+fn Machine.common(m: Machine, a: u32, b: u32) -> u32 {
+    let path = m.path()
+    let up = b
+    for turn in 0..64u32 {
+        let check = if a == up { true } else {
+            let x = m.current
+            let found = false
+            for turn in 0..64u32 {
+                if x == up { found = true; break }
+                let p = m.states[x.to_u64()].parent
+                if p == NONE { break }
+                x = p
+            }
+            found
+        }
+        if check { return up }
+        let p = m.states[up.to_u64()].parent
+        if p == NONE { return NONE }
+        up = p
+    }
+    NONE
+}
+
+/// Sends an event. Answers whether a transition was taken; each state from the leaf up is asked
+/// in turn, and within a state links are tried in the order they were added.
+pub fn Machine.send(mut m: Machine, event: u32, check: (u32) -> bool) -> bool {
+    m.sent += 1
+    m.exited.clear()
+    m.entered.clear()
+    let leaf = m.current
+    let from = leaf
+    let chosen: Link = Link { event: 0, guard: NONE, to: NONE }
+    let used = false
+    for turn in 0..64u32 {
+        for l in m.states[from.to_u64()].links {
+            if l.event == event && (l.guard == NONE || check(l.guard)) {
+                chosen = l
+                used = true
+                break
+            }
+        }
+        if used { break }
+        let p = m.states[from.to_u64()].parent
+        if p == NONE { break }
+        from = p
+    }
+    if !used { return false }
+    let target = chosen.to
+    // Find the deepest state of the old path that is the target or above it.
+    let meet = NONE
+    let old = leaf
+    for turn in 0..64u32 {
+        if old == target { meet = target; break }
+        // Is old an ancestor of target?
+        let x = target
+        let anc = false
+        for turn in 0..64u32 {
+            if x == old { anc = true; break }
+            let p = m.states[x.to_u64()].parent
+            if p == NONE { break }
+            x = p
+        }
+        if anc { meet = old; break }
+        let p = m.states[old.to_u64()].parent
+        if p == NONE { break }
+        old = p
+    }
+    if meet == NONE { return false }
+    // Exit up to the meet, unless the target is the leaf itself, which is left and entered anew.
+    let x = leaf
+    if target == leaf { m.exited.push(x) }
+    else {
+        for turn in 0..64u32 {
+            if x == meet { break }
+            m.exited.push(x)
+            let p = m.states[x.to_u64()].parent
+            if p == NONE { break }
+            x = p
+        }
+    }
+    // Enter from the meet down to the target.
+    let stack: Vec<u32> = []
+    let y = target
+    for turn in 0..64u32 {
+        if y == meet { break }
+        stack.push(y)
+        let p = m.states[y.to_u64()].parent
+        if p == NONE { break }
+        y = p
+    }
+    if target != leaf && meet == target { stack.push(target) }
+    if target == leaf { stack.push(leaf) }
+    stack.reverse()
+    for s in stack { m.entered.push(s) }
+    if m.entered.len() > 0 { m.current = m.descend(m.entered[m.entered.len() - 1]) }
+    m.took += 1
+    true
+}
+
+/// Takes a transition at once, without an event.
+pub fn Machine.go(mut m: Machine, target: u32) -> bool {
+    let leaf = m.current
+    m.exited.clear()
+    m.entered.clear()
+    let meet = NONE
+    let old = leaf
+    for turn in 0..64u32 {
+        if old == target { meet = target; break }
+        let x = target
+        let anc = false
+        for turn in 0..64u32 {
+            if x == old { anc = true; break }
+            let p = m.states[x.to_u64()].parent
+            if p == NONE { break }
+            x = p
+        }
+        if anc { meet = old; break }
+        let p = m.states[old.to_u64()].parent
+        if p == NONE { break }
+        old = p
+    }
+    if meet == NONE { return false }
+    let x = leaf
+    if target == leaf { m.exited.push(x) }
+    else {
+        for turn in 0..64u32 {
+            if x == meet { break }
+            m.exited.push(x)
+            let p = m.states[x.to_u64()].parent
+            if p == NONE { break }
+            x = p
+        }
+    }
+    let stack: Vec<u32> = []
+    let y = target
+    for turn in 0..64u32 {
+        if y == meet { break }
+        stack.push(y)
+        let p = m.states[y.to_u64()].parent
+        if p == NONE { break }
+        y = p
+    }
+    if target != leaf && meet == target { stack.push(target) }
+    if target == leaf { stack.push(leaf) }
+    stack.reverse()
+    for s in stack { m.entered.push(s) }
+    if m.entered.len() > 0 { m.current = m.descend(m.entered[m.entered.len() - 1]) }
+    m.took += 1
+    true
+}

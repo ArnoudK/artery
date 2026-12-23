@@ -1,0 +1,133 @@
+/// Seeing, hearing and remembering for characters. What blocks sight and what muffles sound is
+/// given by the game as plain functions, so the mind needs no world of its own.
+namespace artery.mind
+
+@derive(Copy) pub struct Sight {
+    /// Far beyond this a thing cannot be seen.
+    pub range: f32 = 24.0
+    /// Half the cone in radians.
+    pub half: f32 = 0.9
+}
+
+/// Whether a thing of `radius` at `target` is in cone and line of sight of eyes at `eye` looking
+/// along the flat direction `face`. `clear` answers whether a straight line is unobstructed.
+pub fn Sight.sees(s: Sight, eye: math.Vec3, face: math.Vec2, target: math.Vec3, radius: f32, clear: (math.Vec3, math.Vec3) -> bool) -> bool {
+    let dx = target.x - eye.x
+    let dz = target.z - eye.z
+    let far = (dx * dx + dz * dz).sqrt()
+    if far > s.range + radius { return false }
+    if far <= radius { return true }
+    if far > 0.0001 && face.length_sq() > 0.0001 {
+        let f = face.normalize_or_zero()
+        let dot = (dx * f.x + dz * f.y) / far
+        let allow = (s.half + radius / far).min(std.f32.PI)
+        if dot < allow.cos() { return false }
+    }
+    clear(eye, target)
+}
+
+/// Something that made a sound.
+@derive(Copy) pub struct Noise { pub source: u32, pub at: math.Vec3, pub loudness: f32, pub range: f32 }
+
+/// A sound as heard: weaker with distance, and muffled by whatever lies between.
+@derive(Copy) pub struct Heard { pub source: u32, pub at: math.Vec3, pub strength: f32 }
+
+/// What one at `ear` hears from `noises`, strongest first; ties keep source order. `muffle` gives
+/// the share of sound that gets through from one point to another, 0 to 1.
+pub fn hear(ear: math.Vec3, noises: [Noise], muffle: (math.Vec3, math.Vec3) -> f32) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    for n in noises {
+        let dx = n.at.x - ear.x
+        let dy = n.at.y - ear.y
+        let dz = n.at.z - ear.z
+        let far = (dx * dx + dy * dy + dz * dz).sqrt()
+        if far > n.range || n.loudness <= 0.0 { continue }
+        let fall = 1.0 / (1.0 + (far * far) / (n.range * n.range * 0.25 + 0.0001))
+        let strength = n.loudness * fall * muffle(n.at, ear).max(0.0).min(1.0)
+        if strength > 0.0001 { out.push(Heard { source: n.source, at: n.at, strength: strength }) }
+    }
+    out.sort_by { a, b => if a.strength > b.strength { .Less } else if a.strength < b.strength { .Greater } else if a.source < b.source { .Less } else if a.source > b.source { .Greater } else { .Equal } }
+    out
+}
+
+/// One thing remembered, and when it was last seen.
+@derive(Copy) pub struct Trace {
+    pub who: u32,
+    pub at: math.Vec3,
+    pub seen_at: u64,
+    /// How sure it was at `seen_at`, 0 to 1.
+    pub sure: f32,
+}
+
+/// What a character remembers. Certainty fades with elapsed steps; stale traces may be pruned.
+pub struct Memory { pub traces: Vec<Trace> }
+
+pub fn Memory.new() -> Memory { Memory { traces: [] } }
+
+/// Notes where something was, replacing an older note of it at once with the new certainty.
+pub fn Memory.remember(mut m: Memory, who: u32, at: math.Vec3, tick: u64, sure: f32) {
+    let s = sure.max(0.0).min(1.0)
+    for i in 0..m.traces.len() {
+        if m.traces[i].who == who {
+            m.traces[i] = Trace { who: who, at: at, seen_at: tick, sure: s }
+            return
+        }
+    }
+    m.traces.push(Trace { who: who, at: at, seen_at: tick, sure: s })
+}
+
+/// How sure the character still is at `tick`, when `half_life` steps cut it in half.
+pub fn Memory.sure_of(m: Memory, who: u32, tick: u64, half_life: u32) -> f32 {
+    for t in m.traces {
+        if t.who == who {
+            return t.sure * fade(tick.saturating_sub(t.seen_at), half_life)
+        }
+    }
+    0.0
+}
+
+pub fn Memory.recall(m: Memory, who: u32, tick: u64, half_life: u32) -> Option<Trace> {
+    for t in m.traces {
+        if t.who == who {
+            let now = Trace { who: t.who, at: t.at, seen_at: t.seen_at, sure: t.sure * fade(tick.saturating_sub(t.seen_at), half_life) }
+            if now.sure > 0.0 { return .Some(now) }
+            return .None
+        }
+    }
+    .None
+}
+
+fn fade(elapsed: u64, half_life: u32) -> f32 {
+    if half_life == 0 { return if elapsed == 0 { 1.0 } else { 0.0 } }
+    let half = elapsed.to_f32() / half_life.to_f32()
+    0.5f32.pow(half)
+}
+
+/// Forgets what is less certain than `least` at `tick`.
+pub fn Memory.prune(mut m: Memory, tick: u64, half_life: u32, least: f32) -> u64 {
+    let kept = 0u64
+    let i: u64 = 0
+    while i < m.traces.len() {
+        let t = m.traces[i]
+        if t.sure * fade(tick.saturating_sub(t.seen_at), half_life) < least {
+            let last = m.traces.len() - 1
+            m.traces[i] = m.traces[last]
+            m.traces.truncate(last)
+        } else { i += 1 }
+    }
+    m.traces.len() - kept
+}
+
+/// The most certain trace at `tick`, if any is at least `least` sure.
+pub fn Memory.best(m: Memory, tick: u64, half_life: u32, least: f32) -> Option<Trace> {
+    let best: Option<Trace> = .None
+    for t in m.traces {
+        let s = t.sure * fade(tick.saturating_sub(t.seen_at), half_life)
+        if s < least { continue }
+        let now = Trace { who: t.who, at: t.at, seen_at: t.seen_at, sure: s }
+        if best is .Some(b) {
+            if s > b.sure || (s == b.sure && t.who < b.who) { best = .Some(now) }
+        } else { best = .Some(now) }
+    }
+    best
+}

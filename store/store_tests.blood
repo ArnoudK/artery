@@ -1,0 +1,285 @@
+namespace artery.store
+
+@derive(std.Json, Copy, Eq) pub struct Item { pub kind: u32, pub owner: artery.world.Entity, pub on: bool }
+
+priv fn item_of(kind: u32, owner: artery.world.Entity) -> Item { Item { kind: kind, owner: owner, on: true } }
+
+priv fn expect_fault(ok: bool, f: Fault) {
+    assert ok
+    let _ = f
+}
+
+test "values keep numbers and text through compact bytes and pretty text" {
+    let doc = object([
+        ("name", text("gate")),
+        ("n", number_i(-42)),
+        ("big", number_u(18446744073709551615u64)),
+        ("pi", number_f(3.5)),
+        ("ok", flag(true)),
+        ("none", .Null),
+        ("list", list([number_u(1), text("two"), .Null])),
+    ])
+    let raw = compact(doc.clone())
+    let pretty = pretty(doc.clone())
+    assert pretty.contains("\n") && !raw.contains("\n")
+    let again = parse(raw)?
+    assert compact(again) == raw && compact(parse(pretty)?) == raw
+    let bin = encode(doc.clone())
+    let back = decode(bin)?
+    assert compact(back) == raw
+    let .Some(nv) = get(doc.clone(), "n") else { assert false; return }
+    assert compact(nv) == compact(number_i(-42))
+    assert has(doc.clone(), "name") && !has(doc.clone(), "missing")
+    let putted = put(doc.clone(), "n", number_u(7))
+    let .Some(pv) = get(putted.clone(), "n") else { assert false; return }
+    assert compact(pv) == compact(number_u(7))
+    let removed = remove(putted, "ok")
+    assert !has(removed, "ok") && removed.len() == 6
+    let (keys, values) = members(doc)
+    assert keys.len() == 7 && values.len() == 7
+}
+
+priv fn bad_binary(data: [u8]) -> bool {
+    let failed = true
+    try { let _ = decode(data)?; false } catch { _ => true }
+}
+
+test "hostile bytes always fail with a reason and never trap" {
+    let good = encode(object([("a", list([number_u(1), text("x")]))]))
+    assert bad_binary([])
+    assert bad_binary([65u8, 82, 82, 1, 0, 0])
+    let wrong = [65u8, 82, 83, 99, 0, 0]
+    let why: Option<Fault> = try { let _ = decode(wrong)?; Option.None } catch { e => Option.Some(e) }
+    assert why is .Some(Fault.BadVersion { found: 99, wanted: 1 })
+    for k in 0..good.len() { assert bad_binary(good[0..k]) }
+    let longer = good.clone()
+    longer.push(0)
+    assert bad_binary(longer)
+    // A length varint longer than the whole document is refused before being paid for.
+    assert bad_binary([65u8, 82, 83, 1, 0, 4, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])
+    // Number tag with text that is not a number.
+    assert bad_binary([65u8, 82, 83, 1, 0, 3, 3, 97, 98, 99])
+    // Nesting deeper than allowed.
+    let deep: std.json.Value = .Null
+    for i in 0..70u32 { deep = list([deep.clone()]) }
+    let deep_bytes = encode(deep)
+    let deep_err: Option<Fault> = try { let _ = decode(deep_bytes)?; Option.None } catch { e => Option.Some(e) }
+    assert deep_err is .Some(Fault.TooDeep)
+    // Random bytes with the right magic never trap.
+    let dice = artery.world.Dice { state: 77 }
+    for turn in 0..200u32 {
+        let junk: Vec<u8> = [65u8, 82, 83, 1, 0]
+        for i in 0..dice.below(40) { junk.push((dice.below(256)).to_u8()) }
+        let _ = bad_binary(junk)
+    }
+    assert bad_binary([255u8])
+}
+
+test "plain differences are small, carry what changed, and apply to the same tree" {
+    let before = object([
+        ("name", text("town")),
+        ("units", list([
+            object([("id", number_u(1)), ("hp", number_u(10)), ("at", list([number_u(0), number_u(0)]))]),
+            object([("id", number_u(2)), ("hp", number_u(5)), ("at", list([number_u(3), number_u(4)]))]),
+        ])),
+        ("old", flag(true)),
+    ])
+    let after = object([
+        ("name", text("town")),
+        ("units", list([
+            object([("id", number_u(1)), ("hp", number_u(8)), ("at", list([number_u(0), number_u(0)]))]),
+            object([("id", number_u(2)), ("hp", number_u(5)), ("at", list([number_u(3), number_u(9)]))]),
+        ])),
+        ("fresh", text("door")),
+    ])
+    let p = difference(before.clone(), after.clone())
+    assert p.changes.len() == 4
+    let rebuilt = apply(before.clone(), p.clone())?
+    assert compact(rebuilt) == compact(after.clone())
+    let pbytes = Patch.bytes(p.clone())
+    let ptext = Patch.text(p.clone())
+    assert pbytes.len() < encode(after.clone()).len() + 200
+    let p2 = patch_from_bytes(pbytes)?
+    let p3 = patch_from_text(ptext)?
+    assert compact(apply(before.clone(), p2)?) == compact(after.clone())
+    assert compact(apply(before.clone(), p3)?) == compact(after.clone())
+    let none = difference(before.clone(), before.clone())
+    assert none.changes.len() == 0
+    assert compact(apply(after.clone(), none)?) == compact(after.clone())
+    // A malformed patch refuses.
+    let bad = [65u8, 82, 83, 1, 0, 6, 1, 97, 98]
+    let refused = try { let _ = patch_from_bytes(bad)?; false } catch { _ => true }
+    assert refused
+}
+
+test "prefabs extend, nest and override without writing code per type" {
+    let p = Prefabs.new()
+    let base = p.add("wall", object([("hp", number_u(10)), ("tags", list([text("hard"), text("stone")])), ("look", object([("rough", flag(true))]))]))
+    let brick = p.extends("brick", base, object([("hp", number_u(20)), ("look", object([("rough", flag(false)), ("warm", flag(true))]))]))
+    let guard = p.add("guard", object([("hp", number_u(5)), ("armed", flag(true))]))
+    let room = p.add("room", object([("parts", list([object([("prefab", number_u(brick.to_u64()))]), object([("prefab", number_u(guard.to_u64())), ("override", object([("hp", number_u(9))]))])]))]))
+    let baked = p.bake(room, object([("name", text("hall"))]))?
+    let .Some(name_v) = get(baked.clone(), "name") else { assert false; return }
+    assert compact(name_v) == compact(text("hall"))
+    let .Some(parts_v) = get(baked.clone(), "parts") else { assert false; return }
+    if parts_v is .List { items } {
+        assert items.len() == 2
+        let first = items[0].clone()
+        let .Some(hp_v) = get(first.clone(), "hp") else { assert false; return }
+        assert compact(hp_v) == compact(number_u(20))
+        let .Some(look) = get(first.clone(), "look") else { assert false; return }
+        assert get(look.clone(), "rough") is .Some(rv) && compact(rv) == compact(flag(false)) && get(look, "warm") is .Some(wv) && compact(wv) == compact(flag(true))
+        assert get(first.clone(), "tags").is_some() || has(first, "tags")
+        let second = items[1].clone()
+        assert get(second.clone(), "hp") is .Some(shp) && compact(shp) == compact(number_u(9)) && get(second.clone(), "armed") is .Some(sa) && compact(sa) == compact(flag(true))
+        assert !has(second, "prefab") && !has(first, "prefab")
+        assert !has(first, "override")
+    }
+    assert Prefabs.find(p.clone(), "brick").is_some()
+    let missing = try { let _ = p.bake(99, .Null)?; false } catch { Fault.PrefabMissing { which } => which == 99, _ => false }
+    assert missing
+    let cyc = Prefabs.new()
+    let id = cyc.add("loop", object([("prefab", number_u(0))]))
+    assert id == 0
+    let looped = try { let _ = cyc.bake(0, .Null)?; false } catch { Fault.PrefabCycle { .. } => true, _ => false }
+    assert looped
+}
+
+test "a saved world keeps its entities, references, tables and version, and can be read a part at a time" {
+    let es = artery.world.Entities.new()
+    let a = es.spawn()
+    let b = es.spawn()
+    let gone = es.spawn()
+    es.despawn(gone)
+    let items: artery.world.Table<Item> = artery.world.Table.new()
+    items.put(a, item_of(3, b))
+    items.put(b, item_of(4, a))
+    let others: artery.world.Table<u32> = artery.world.Table.new()
+    others.put(a, 77)
+    let saver = Saver.new(es, VERSION)
+    saver.add_table("items", items)?
+    saver.add_table("others", others)?
+    let bytes = saver.bytes()
+    let text_form = saver.text()
+    assert bytes.len() < text_form.len()
+    assert text_form.contains("\"version\"")
+    let loader = Loader.bytes(bytes, Policy {})?
+    assert loader.version == VERSION
+    let es2 = loader.entities()?
+    assert es2.len() == 2 && es2.has(a) && es2.has(b) && !es2.has(gone)
+    assert es2.gone().len() == 1 && es2.gone()[0] == gone
+    // Loading a table is one part; tables can come over separate frames.
+    let items2: artery.world.Table<Item> = artery.world.Table.new()
+    let others2: artery.world.Table<u32> = artery.world.Table.new()
+    let names = loader.names()
+    assert names.len() == 2 && names.contains("items") && names.contains("others")
+    let rows = loader.take_table("items", mut items2)?
+    assert rows == 2 && items2.len() == 2
+    let .Some(row_a) = items2.row(a) else { assert false; return }
+    let ia = items2.rows[row_a]
+    assert ia.kind == 3 && ia.owner == b && ia.on
+    let .Some(row_b) = items2.row(b) else { assert false; return }
+    assert items2.rows[row_b].owner == a
+    let rows2 = loader.take_table("others", mut others2)?
+    assert rows2 == 1
+    let .Some(rr) = others2.row(a) else { assert false; return }
+    assert others2.rows[rr] == 77
+    assert loader.loaded.len() == 2
+    // Text form loads the same world.
+    let tloader = Loader.text(text_form.clone(), Policy {})?
+    let es3 = tloader.entities()?
+    assert es3.len() == 2 && es3.has(a) && es3.has(b)
+    let items3: artery.world.Table<Item> = artery.world.Table.new()
+    assert tloader.take_table("items", mut items3)? == 2
+    let .Some(row3) = items3.row(b) else { assert false; return }
+    assert items3.rows[row3].kind == 4
+    // Missing tables follow the policy, never silently.
+    let empty: artery.world.Table<u32> = artery.world.Table.new()
+    let failed = try { let _ = tloader.take_table("missing", mut empty)?; false } catch { Fault.Missing { .. } => true, _ => false }
+    assert failed
+    let tloader2 = Loader.text(text_form.clone(), Policy { missing: .Empty })?
+    assert tloader2.take_table("missing", mut empty)? == 0
+}
+
+test "unknown members and versions fail with a reason unless the game lets them pass" {
+    let es = artery.world.Entities.new()
+    let a = es.spawn()
+    let items: artery.world.Table<u32> = artery.world.Table.new()
+    items.put(a, 5)
+    let saver = Saver.new(es, VERSION)
+    saver.add_table("things", items)?
+    let doc = saver.finish()
+    // Extra top-level key and extra row key.
+    let .Some(tables) = get(doc.clone(), "tables") else { assert false; return }
+    let .Some(section) = get(tables.clone(), "things") else { assert false; return }
+    let .Some(rows) = get(section.clone(), "rows") else { assert false; return }
+    let row = if rows is .List { items: rs } { rs[0].clone() } else { std.json.Value.Null }
+    let dirty_row = put(row.clone(), "extra", flag(true))
+    let dirty_rows = if rows is .List { items: rs } {
+        let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        out.push(dirty_row)
+        for i in 1..rs.len() { out.push(rs[i].clone()) }
+        std.json.Value.List { items: out }
+    } else { std.json.Value.Null }
+    let dirty_tables = put(tables.clone(), "things", put(section.clone(), "rows", dirty_rows.clone()))
+    let dirty_doc = put(put(doc.clone(), "moon", number_u(1)), "tables", dirty_tables.clone())
+    let raw = pretty(dirty_doc.clone())
+    let failed = try { let _ = Loader.text(raw, Policy {})?; false } catch { Fault.Unknown { .. } => true, _ => false }
+    assert failed
+    let lenient = Loader.text(raw.clone(), Policy { unknown: .Skip })?
+    assert lenient.unknown_keys == ["moon"]
+    let es2 = lenient.entities()?
+    assert es2.has(a)
+    let things: artery.world.Table<u32> = artery.world.Table.new()
+    assert lenient.take_table("things", mut things)? == 1
+    let strict_row = Loader.text(pretty(put(doc.clone(), "tables", put(tables, "things", put(section, "rows", dirty_rows)))), Policy {})?
+    let _ = strict_row.entities()?
+    let refused_row = try { let _ = strict_row.take_table("things", mut things)?; false } catch { Fault.Unknown { .. } => true, _ => false }
+    assert refused_row
+    let strict_saver = Saver.new(es, VERSION)
+    strict_saver.add_table("things", items)?
+    let clean = strict_saver.text()
+    let clean_loader = Loader.text(clean, Policy {})?
+    let things2: artery.world.Table<u32> = artery.world.Table.new()
+    assert clean_loader.take_table("things", mut things2)? == 1
+    // Version is checked before anything is trusted.
+    let wrong_doc = put(doc.clone(), "version", number_u(99))
+    let bad = try { let _ = Loader.text(pretty(wrong_doc), Policy {})?; false } catch { Fault.BadVersion { found, wanted } => found == 99 && wanted == VERSION, _ => false }
+    assert bad
+    let bad_text = try { let _ = Loader.text("{", Policy {})?; false } catch { Fault.NotJson => true, _ => false }
+    assert bad_text
+    // Typed rows refuse data that does not fit the game type.
+    let item_saver = Saver.new(es, VERSION)
+    item_saver.add_table("items", items)?
+    let item_doc = item_saver.finish()
+    let .Some(itables) = get(item_doc.clone(), "tables") else { assert false; return }
+    let owner_v = list([number_u(a.slot.to_u64()), number_u(a.age.to_u64())])
+    let bad_row = object([("owner", owner_v), ("row", object([("wrong", number_u(1))]))])
+    let bad_section = object([("rows", list([bad_row]))])
+    let corrupt = put(item_doc.clone(), "tables", put(itables, "items", bad_section))
+    let cloader = Loader.text(pretty(corrupt), Policy {})?
+    let _ = cloader.entities()?
+    let bad_items: artery.world.Table<Item> = artery.world.Table.new()
+    let bad_data = try { let _ = cloader.take_table("items", mut bad_items) ?; false } catch { Fault.BadData { .. } => true, _ => false }
+    assert bad_data
+}
+
+test "derived game types round trip through tables and keep their entity references" {
+    let es = artery.world.Entities.new()
+    let a = es.spawn()
+    let b = es.spawn()
+    let t: artery.world.Table<Item> = artery.world.Table.new()
+    t.put(a, item_of(7, b))
+    let saver = Saver.new(es, VERSION)
+    saver.add_table("items", t)?
+    let loader = Loader.bytes(saver.bytes(), Policy {})?
+    let es2 = loader.entities()?
+    let t2: artery.world.Table<Item> = artery.world.Table.new()
+    assert loader.take_table("items", mut t2)? == 1
+    let .Some(row) = t2.row(a) else { assert false; return }
+    assert es2.has(a) && es2.has(b) && t2.rows[row].owner == b && t2.rows[row].kind == 7
+    // A value of the game type encodes and decodes by its derive alone.
+    let v = to_value(item_of(9, b))?
+    let back: Item = from_value<Item>(v)?
+    assert back == item_of(9, b)
+}

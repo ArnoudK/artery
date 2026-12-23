@@ -1,0 +1,255 @@
+/// Behaviour trees as plain data. A step walks from the root with a node budget; a running node
+/// stays running, and a selector that finds a better child first cuts off what ran before.
+namespace artery.mind
+
+
+@derive(Copy, Eq) pub enum Status { Running, Succeeded, Failed }
+@derive(Copy) pub enum Kind {
+    /// Runs action `id` through the action callback until it ends.
+    Act { id: u32 },
+    /// Waits this many steps.
+    Wait { steps: u32 },
+    /// Asks the condition callback.
+    Test { id: u32 },
+    /// Runs children in order until one fails.
+    Seq { start: u32, count: u32 },
+    /// Runs children in order until one succeeds.
+    Sel { start: u32, count: u32 },
+    Invert { child: u32 },
+    /// Runs the child up to `times` times.
+    Repeat { child: u32, times: u32 },
+    /// Fails at once unless the condition holds, then runs the child.
+    Guard { id: u32, child: u32 },
+}
+
+struct TNode { kind: Kind, status: Status, cursor: u32, left: u32, runs: u32, fresh: bool }
+
+/// A tree keeps its node states from step to step, so a running branch resumes where it was.
+pub struct Tree {
+    nodes: Vec<TNode>,
+    kids: Vec<u32>,
+    /// The path from root to the leaf being worked on, and the nodes currently running.
+    pub active: Vec<u32>,
+    pub visits: u32,
+    pub aborts: u32,
+    pub last_aborted: Vec<u32>,
+    pub root: u32,
+}
+
+pub fn Tree.new() -> Tree {
+    let nodes: Vec<TNode> = []
+    nodes.push(TNode { kind: Kind.Act { id: 0 }, status: .Succeeded, cursor: 0, left: 0, runs: 0, fresh: false })
+    Tree { nodes: nodes, kids: [], active: [], visits: 0, aborts: 0, last_aborted: [], root: 0 }
+}
+
+priv fn Tree.add_node(mut t: Tree, kind: Kind) -> u32 {
+    t.nodes.push(TNode { kind: kind, status: .Succeeded, cursor: 0, left: 0, runs: 0, fresh: false })
+    (t.nodes.len() - 1).to_u32()
+}
+
+pub fn Tree.act(mut t: Tree, id: u32) -> u32 { t.add_node(Kind.Act { id: id }) }
+pub fn Tree.wait(mut t: Tree, steps: u32) -> u32 { t.add_node(Kind.Wait { steps: steps }) }
+pub fn Tree.test(mut t: Tree, id: u32) -> u32 { t.add_node(Kind.Test { id: id }) }
+pub fn Tree.invert(mut t: Tree, child: u32) -> u32 { t.add_node(Kind.Invert { child: child }) }
+pub fn Tree.repeat(mut t: Tree, child: u32, times: u32) -> u32 { t.add_node(Kind.Repeat { child: child, times: times }) }
+pub fn Tree.guard(mut t: Tree, id: u32, child: u32) -> u32 { t.add_node(Kind.Guard { id: id, child: child }) }
+pub fn Tree.seq(mut t: Tree, children: [u32]) -> u32 {
+    let start = t.kids.len().to_u32()
+    for c in children { t.kids.push(c) }
+    t.add_node(Kind.Seq { start: start, count: children.len.to_u32() })
+}
+pub fn Tree.sel(mut t: Tree, children: [u32]) -> u32 {
+    let start = t.kids.len().to_u32()
+    for c in children { t.kids.push(c) }
+    t.add_node(Kind.Sel { start: start, count: children.len.to_u32() })
+}
+pub fn Tree.set_root(mut t: Tree, id: u32) { t.root = id }
+
+/// Drops the running state of a node and all below it, and records what was cut off.
+fn Tree.abort(mut t: Tree, id: u32) {
+    let stack: Vec<u32> = [id]
+    while stack.len() > 0 {
+        let x = stack.pop() ?? NONE
+        if x == NONE { break }
+        let node = t.nodes[x.to_u64()]
+        if node.fresh || node.status == .Running {
+            t.last_aborted.push(x)
+            t.nodes[x.to_u64()].fresh = false
+            t.nodes[x.to_u64()].status = .Failed
+            t.nodes[x.to_u64()].cursor = 0
+            t.nodes[x.to_u64()].left = 0
+            t.nodes[x.to_u64()].runs = 0
+            t.aborts += 1
+            match node.kind {
+                .Seq { start, count } | .Sel { start, count } => {
+                    for i in 0..count { stack.push(t.kids[(start + i).to_u64()]) }
+                },
+                .Invert { child } | .Repeat { child, .. } | .Guard { child, .. } => stack.push(child),
+                _ => (),
+            }
+        }
+    }
+}
+
+fn Tree.node_status(t: Tree, id: u32) -> Status { t.nodes[id.to_u64()].status }
+
+/// Advances the tree by `ticks` steps, visiting at most `budget` nodes, and answers the root's
+/// status. Actions are asked through `act`; tests through `test`.
+pub fn Tree.step(mut t: Tree, ticks: u32, budget: u32, act: (u32) -> Status, check: (u32) -> bool) -> Status {
+    t.last_aborted.clear()
+    t.visits = 0
+    let left = budget
+    let result = t.run(t.root, ticks, mut left, act, check)
+    t.visits = budget - left
+    t.active.clear()
+    let path: Vec<u32> = [t.root]
+    let id = t.root
+    for turn in 0..64u32 {
+        t.active.push(id)
+        let next = NONE
+        match t.nodes[id.to_u64()].kind {
+            .Seq { start, count } | .Sel { start, count } => {
+                let c = t.nodes[id.to_u64()].cursor
+                if c < count { next = t.kids[(start + c).to_u64()] }
+            },
+            .Invert { child } | .Repeat { child, .. } | .Guard { child, .. } => next = child,
+            _ => (),
+        }
+        if next == NONE || t.nodes[next.to_u64()].status != .Running { break }
+        id = next
+    }
+    result
+}
+
+fn Tree.run(mut t: Tree, id: u32, ticks: u32, mut budget: u32, act: (u32) -> Status, check: (u32) -> bool) -> Status {
+    if budget == 0 { return .Running }
+    budget -= 1
+    let fresh = t.nodes[id.to_u64()].fresh == false && t.nodes[id.to_u64()].status != .Running
+    let kind = t.nodes[id.to_u64()].kind
+    match kind {
+        .Act { id: a } => {
+            let status = act(a)
+            t.nodes[id.to_u64()].status = status
+            t.nodes[id.to_u64()].fresh = status == .Running
+            status
+        },
+        .Wait { steps } => {
+            if fresh { t.nodes[id.to_u64()].left = steps }
+            t.nodes[id.to_u64()].fresh = true
+            let left = t.nodes[id.to_u64()].left.saturating_sub(ticks)
+            t.nodes[id.to_u64()].left = left
+            let all = if left == 0 { .Succeeded } else { .Running }
+            t.nodes[id.to_u64()].status = all
+            if all != .Running { t.nodes[id.to_u64()].fresh = false }
+            all
+        },
+        .Test { id: c } => {
+            let all = if check(c) { .Succeeded } else { .Failed }
+            t.nodes[id.to_u64()].status = all
+            t.nodes[id.to_u64()].fresh = false
+            all
+        },
+        .Seq { start, count } => {
+            if fresh { t.nodes[id.to_u64()].cursor = 0 }
+            t.nodes[id.to_u64()].fresh = true
+            let i = t.nodes[id.to_u64()].cursor
+            if i >= count {
+                t.nodes[id.to_u64()].status = .Succeeded
+                t.nodes[id.to_u64()].fresh = false
+                return .Succeeded
+            }
+            let child = t.kids[(start + i).to_u64()]
+            let s = t.run(child, ticks, mut budget, act, check)
+            t.nodes[id.to_u64()].status = s
+            if s == .Running { return .Running }
+            if s == .Failed {
+                t.abort(id)
+                t.nodes[id.to_u64()].status = .Failed
+                t.nodes[id.to_u64()].fresh = false
+                return .Failed
+            }
+            t.nodes[id.to_u64()].cursor = i + 1
+            if i + 1 >= count {
+                t.nodes[id.to_u64()].status = .Succeeded
+                t.nodes[id.to_u64()].fresh = false
+                return .Succeeded
+            }
+            // Continue in the same step if the budget still allows.
+            t.run(id, ticks, mut budget, act, check)
+        },
+        .Sel { start, count } => {
+            if fresh { t.nodes[id.to_u64()].cursor = 0 }
+            t.nodes[id.to_u64()].fresh = true
+            let i = t.nodes[id.to_u64()].cursor
+            if i >= count {
+                t.nodes[id.to_u64()].status = .Failed
+                t.nodes[id.to_u64()].fresh = false
+                return .Failed
+            }
+            let child = t.kids[(start + i).to_u64()]
+            let s = t.run(child, ticks, mut budget, act, check)
+            if s == .Running {
+                // A lower child never runs while a higher one runs; when it succeeds later, cut
+                // anything below this one that was left running.
+                t.nodes[id.to_u64()].status = .Running
+                return .Running
+            }
+            if s == .Failed {
+                t.nodes[id.to_u64()].cursor = i + 1
+                if i + 1 >= count {
+                    t.nodes[id.to_u64()].status = .Failed
+                    t.nodes[id.to_u64()].fresh = false
+                    return .Failed
+                }
+                return t.run(id, ticks, mut budget, act, check)
+            }
+            // This child succeeded: cut off lower children and everything after them.
+            for k in (i + 1)..count {
+                let c = t.kids[(start + k).to_u64()]
+                if t.nodes[c.to_u64()].fresh || t.nodes[c.to_u64()].status == .Running { t.abort(c) }
+            }
+            // Re-run from the start next time this selector is entered.
+            t.nodes[id.to_u64()].cursor = 0
+            t.nodes[id.to_u64()].status = .Succeeded
+            t.nodes[id.to_u64()].fresh = false
+            .Succeeded
+        },
+        .Invert { child } => {
+            let s = t.run(child, ticks, mut budget, act, check)
+            let all = match s { .Running => .Running, .Succeeded => .Failed, .Failed => .Succeeded }
+            t.nodes[id.to_u64()].status = all
+            t.nodes[id.to_u64()].fresh = all == .Running
+            if all != .Running && fresh { t.abort(child) }
+            all
+        },
+        .Repeat { child, times } => {
+            if fresh { t.nodes[id.to_u64()].runs = 0 }
+            t.nodes[id.to_u64()].fresh = true
+            if times == 0 { t.nodes[id.to_u64()].status = .Succeeded; t.nodes[id.to_u64()].fresh = false; return .Succeeded }
+            let r = t.nodes[id.to_u64()].runs
+            if r >= times { t.nodes[id.to_u64()].status = .Succeeded; t.nodes[id.to_u64()].fresh = false; return .Succeeded }
+            let s = t.run(child, ticks, mut budget, act, check)
+            if s == .Running { t.nodes[id.to_u64()].status = .Running; return .Running }
+            if s == .Failed { t.abort(child); t.nodes[id.to_u64()].status = .Failed; t.nodes[id.to_u64()].fresh = false; return .Failed }
+            t.nodes[id.to_u64()].runs = r + 1
+            // Reset the child for its next run.
+            t.abort(child)
+            t.nodes[child.to_u64()].status = .Succeeded
+            t.nodes[child.to_u64()].fresh = false
+            if r + 1 >= times { t.nodes[id.to_u64()].status = .Succeeded; t.nodes[id.to_u64()].fresh = false; return .Succeeded }
+            .Running
+        },
+        .Guard { id: g, child } => {
+            if !check(g) {
+                if t.nodes[child.to_u64()].fresh || t.nodes[child.to_u64()].status == .Running { t.abort(child) }
+                t.nodes[id.to_u64()].status = .Failed
+                t.nodes[id.to_u64()].fresh = false
+                return .Failed
+            }
+            let s = t.run(child, ticks, mut budget, act, check)
+            t.nodes[id.to_u64()].status = s
+            t.nodes[id.to_u64()].fresh = s == .Running
+            s
+        },
+    }
+}

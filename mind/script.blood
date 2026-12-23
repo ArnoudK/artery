@@ -1,0 +1,262 @@
+/// Scripted sequences for cutscenes and tutorials: do, wait, all together, a race, and until.
+/// A run is plain numbers, advances a little each step with a node budget, and saves and restores
+/// itself as bytes so a sequence carries on after a game is loaded.
+namespace artery.mind
+
+
+@derive(Copy, Eq) pub enum Op {
+    /// Runs action `id` through the action callback until it says done.
+    Do { id: u32 },
+    /// Waits `steps` steps.
+    Wait { steps: u32 },
+    /// Runs children one after another.
+    Seq { start: u32, count: u32 },
+    /// Runs every child each step; all must succeed.
+    All { start: u32, count: u32 },
+    /// Runs every child each step; the first to succeed wins and the others stop.
+    Race { start: u32, count: u32 },
+    /// Repeats inner until test `gate` says true, at most `steps` steps.
+    Until { inner: u32, gate: u32, steps: u32 },
+}
+
+/// A script is a tree of ops with its children in one flat list.
+pub struct Script { pub ops: Vec<Op>, pub kids: Vec<u32>, pub root: u32 }
+
+pub fn Script.new() -> Script { Script { ops: [Op.Do { id: 0 }], kids: [], root: 0 } }
+
+priv fn Script.add(mut s: Script, op: Op) -> u32 { s.ops.push(op); (s.ops.len() - 1).to_u32() }
+pub fn Script.do(mut s: Script, id: u32) -> u32 { s.add(Op.Do { id: id }) }
+pub fn Script.wait(mut s: Script, steps: u32) -> u32 { s.add(Op.Wait { steps: steps }) }
+pub fn Script.seq(mut s: Script, kids: [u32]) -> u32 {
+    let start = s.kids.len().to_u32()
+    for k in kids { s.kids.push(k) }
+    s.add(Op.Seq { start: start, count: kids.len().to_u32() })
+}
+pub fn Script.all(mut s: Script, kids: [u32]) -> u32 {
+    let start = s.kids.len().to_u32()
+    for k in kids { s.kids.push(k) }
+    s.add(Op.All { start: start, count: kids.len().to_u32() })
+}
+pub fn Script.race(mut s: Script, kids: [u32]) -> u32 {
+    let start = s.kids.len().to_u32()
+    for k in kids { s.kids.push(k) }
+    s.add(Op.Race { start: start, count: kids.len().to_u32() })
+}
+pub fn Script.until(mut s: Script, inner: u32, gate: u32, steps: u32) -> u32 { s.add(Op.Until { inner: inner, gate: gate, steps: steps }) }
+pub fn Script.set_root(mut s: Script, root: u32) { s.root = root }
+
+/// What one op remembers between steps. Plain numbers, so it encodes and restores as is.
+@derive(Copy, Eq)
+struct Step { status: Status, cursor: u32, left: u32, elapsed: u32, done: u64, started: bool }
+
+/// A running script. `snap` and `restore` save its progress without depending on anything else.
+pub struct Run {
+    pub script: Script,
+    steps: Vec<Step>,
+    pub state: Status,
+    pub tick: u64,
+}
+
+pub fn Run.new(script: Script) -> Run {
+    let steps: Vec<Step> = []
+    for i in 0..script.ops.len() { steps.push(Step { status: .Succeeded, cursor: 0, left: 0, elapsed: 0, done: 0, started: false }) }
+    Run { script: script.clone(), steps: steps, state: .Running, tick: 0 }
+}
+
+fn Run.fresh(r: Run, id: u32) -> bool {
+    let s = r.steps[id.to_u64()]
+    !s.started && s.status != .Running
+}
+
+fn Run.cut(mut r: Run, id: u32) {
+    let op = r.script.ops[id.to_u64()]
+    r.steps[id.to_u64()] = Step { status: .Failed, cursor: 0, left: 0, elapsed: 0, done: 0, started: false }
+    match op {
+        .Seq { start, count } | .All { start, count } | .Race { start, count } => {
+            for i in 0..count { r.cut(r.script.kids[(start + i).to_u64()]) }
+        },
+        .Until { inner, .. } => r.cut(inner),
+        _ => (),
+    }
+}
+
+/// Advances the run one world step, visiting at most `budget` ops. Actions are asked through `act`
+/// and tests through `test`.
+pub fn Run.step(mut r: Run, budget: u32, act: (u32) -> Status, check: (u32) -> bool) -> Status {
+    if r.state != .Running { return r.state }
+    r.tick += 1
+    let left = budget
+    r.state = r.advance(r.script.root, mut left, act, check)
+    r.state
+}
+
+fn Run.advance(mut r: Run, id: u32, mut budget: u32, act: (u32) -> Status, check: (u32) -> bool) -> Status {
+    if budget == 0 { return .Running }
+    budget -= 1
+    let op = r.script.ops[id.to_u64()]
+    let fresh = r.fresh(id)
+    match op {
+        .Do { id: a } => {
+            let s = act(a)
+            r.steps[id.to_u64()].status = s
+            r.steps[id.to_u64()].started = s == .Running
+            s
+        },
+        .Wait { steps } => {
+            if fresh { r.steps[id.to_u64()].left = steps }
+            let left = r.steps[id.to_u64()].left
+            if left == 0 {
+                r.steps[id.to_u64()].status = .Succeeded
+                r.steps[id.to_u64()].started = false
+                return .Succeeded
+            }
+            r.steps[id.to_u64()].left = left - 1
+            r.steps[id.to_u64()].started = true
+            if left == 1 {
+                r.steps[id.to_u64()].status = .Succeeded
+                r.steps[id.to_u64()].started = false
+                return .Succeeded
+            }
+            r.steps[id.to_u64()].status = .Running
+            .Running
+        },
+        .Seq { start, count } => {
+            if fresh { r.steps[id.to_u64()].cursor = 0 }
+            let i = r.steps[id.to_u64()].cursor
+            if i >= count { r.steps[id.to_u64()].status = .Succeeded; r.steps[id.to_u64()].started = false; return .Succeeded }
+            let s = r.advance(r.script.kids[(start + i).to_u64()], mut budget, act, check)
+            if s == .Running { r.steps[id.to_u64()].started = true; r.steps[id.to_u64()].status = .Running; return .Running }
+            if s == .Failed {
+                r.cut(id)
+                r.steps[id.to_u64()].status = .Failed
+                r.steps[id.to_u64()].started = false
+                return .Failed
+            }
+            r.steps[id.to_u64()].cursor = i + 1
+            r.steps[id.to_u64()].started = true
+            if i + 1 >= count {
+                r.steps[id.to_u64()].status = .Succeeded
+                r.steps[id.to_u64()].started = false
+                return .Succeeded
+            }
+            .Running
+        },
+        .All { start, count } => {
+            if fresh { r.steps[id.to_u64()].done = 0 }
+            let done = r.steps[id.to_u64()].done
+            for i in 0..count {
+                if done & (1u64 << i.to_u64()) != 0 { continue }
+                let c = r.script.kids[(start + i).to_u64()]
+                let s = r.advance(c, mut budget, act, check)
+                if s == .Failed { r.cut(id); r.steps[id.to_u64()].status = .Failed; r.steps[id.to_u64()].started = false; return .Failed }
+                if s == .Succeeded { done |= 1u64 << i.to_u64() }
+            }
+            r.steps[id.to_u64()].done = done
+            r.steps[id.to_u64()].started = true
+            let all = if count == 0 || done == (1u64 << count.to_u64()) - 1u64 { .Succeeded } else { .Running }
+            r.steps[id.to_u64()].status = all
+            if all != .Running { r.steps[id.to_u64()].started = false }
+            all
+        },
+        .Race { start, count } => {
+            let won = NONE
+            let failed = 0u32
+            for i in 0..count {
+                let c = r.script.kids[(start + i).to_u64()]
+                let s = r.advance(c, mut budget, act, check)
+                if s == .Succeeded { won = c; break }
+                if s == .Failed { failed += 1 }
+            }
+            if won != NONE {
+                for i in 0..count {
+                    let c = r.script.kids[(start + i).to_u64()]
+                    if c != won { r.cut(c) }
+                }
+                r.steps[id.to_u64()].status = .Succeeded
+                r.steps[id.to_u64()].started = false
+                return .Succeeded
+            }
+            if failed >= count {
+                r.steps[id.to_u64()].status = .Failed
+                r.steps[id.to_u64()].started = false
+                return .Failed
+            }
+            r.steps[id.to_u64()].status = .Running
+            r.steps[id.to_u64()].started = true
+            .Running
+        },
+        .Until { inner, gate, steps } => {
+            if fresh { r.steps[id.to_u64()].elapsed = 0 }
+            if check(gate) {
+                r.cut(inner)
+                r.steps[id.to_u64()].status = .Succeeded
+                r.steps[id.to_u64()].started = false
+                return .Succeeded
+            }
+            let t = r.steps[id.to_u64()].elapsed
+            if t >= steps {
+                r.cut(inner)
+                r.steps[id.to_u64()].status = .Failed
+                r.steps[id.to_u64()].started = false
+                return .Failed
+            }
+            r.steps[id.to_u64()].elapsed = t + 1
+            let s = r.advance(inner, mut budget, act, check)
+            if s == .Failed { r.cut(inner); r.steps[id.to_u64()].status = .Running; r.steps[id.to_u64()].started = true; return .Running }
+            r.steps[id.to_u64()].status = .Running
+            r.steps[id.to_u64()].started = true
+            .Running
+        },
+    }
+}
+
+/// All the state of the run, in a fixed little-endian form: version, tick, root state, then each
+/// step's status, cursor, left, elapsed, done and started.
+pub fn Run.snap(r: Run) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1u8)
+    write_u64(mut out, r.tick)
+    write_u32(mut out, r.script.ops.len().to_u32())
+    out.push(status_byte(r.state))
+    for s in r.steps {
+        out.push(status_byte(s.status))
+        write_u32(mut out, s.cursor)
+        write_u32(mut out, s.left)
+        write_u32(mut out, s.elapsed)
+        write_u64(mut out, s.done)
+        out.push(if s.started { 1u8 } else { 0u8 })
+    }
+    out
+}
+
+/// Restores a run for `script` from `bytes`, or answers false when they do not fit.
+pub fn Run.restore(mut r: Run, bytes: [u8]) -> bool {
+    if bytes.len < 10 || bytes[0] != 1 { return false }
+    let tick = read_u64(bytes, 1)
+    let count = read_u32(bytes, 9).to_u64()
+    if count != r.script.ops.len() || bytes.len() != 14 + count * 22 { return false }
+    let .Some(state) = status_from(bytes[13]) else { return false }
+    let steps: Vec<Step> = []
+    let at = 14u64
+    for i in 0..count {
+        let .Some(st) = status_from(bytes[at]) else { return false }
+        at += 1
+        let cursor = read_u32(bytes, at); at += 4
+        let left = read_u32(bytes, at); at += 4
+        let elapsed = read_u32(bytes, at); at += 4
+        let done = read_u64(bytes, at); at += 8
+        let started = bytes[at] != 0; at += 1
+        steps.push(Step { status: st, cursor: cursor, left: left, elapsed: elapsed, done: done, started: started })
+    }
+    r.tick = tick
+    r.state = state
+    r.steps = move steps
+    true
+}
+
+fn status_byte(s: Status) -> u8 { match s { .Running => 0u8, .Succeeded => 1u8, .Failed => 2u8 } }
+fn status_from(b: u8) -> Option<Status> { if b == 0 { .Some(.Running) } else if b == 1 { .Some(.Succeeded) } else if b == 2 { .Some(.Failed) } else { .None } }
+fn write_u32(mut out: Vec<u8>, v: u32) { for i in 0..4u64 { out.push((v >> (i * 8).to_u32()).to_u8()) } }
+fn write_u64(mut out: Vec<u8>, v: u64) { for i in 0..8u64 { out.push((v >> (i * 8).to_u32()).to_u8()) } }
+fn read_u32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+fn read_u64(b: [u8], at: u64) -> u64 { read_u32(b, at).to_u64() | (read_u32(b, at + 4).to_u64() << 32) }

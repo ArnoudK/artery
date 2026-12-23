@@ -1,0 +1,257 @@
+/// Differences between two value trees, small enough to send: only changed leaves are named.
+namespace artery.store
+
+/// One step of a path in a tree, by object member or list position.
+pub enum Step {
+    Field { name: str }
+    Index { at: u32 }
+}
+
+/// One edit to a tree.
+pub enum Change {
+    Set { path: Vec<Step>, value: std.json.Value }
+    Remove { path: Vec<Step> }
+}
+
+pub struct Patch { pub changes: Vec<Change> }
+pub fn Patch.new() -> Patch { Patch { changes: [] } }
+
+fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    // Value derives Eq; compare through a structural equality helper so strings and numbers are exact.
+    if a is .Null { return b is .Null }
+    if a is .Bool { value: va } { return b is .Bool { value: vb } && va == vb }
+    if a is .Number { value: va } { return b is .Number { value: vb } && va.text == vb.text }
+    if a is .Str { value: va } { return b is .Str { value: vb } && va == vb }
+    if a is .List { items: ia } {
+        if b is .List { items: ib } {
+            if ia.len() != ib.len() { return false }
+            for i in 0..ia.len() { if !same(ia[i], ib[i]) { return false } }
+            return true
+        }
+        return false
+    }
+    if a is .Object { keys: ka, values: va } {
+        if b is .Object { keys: kb, values: vb } {
+            if ka.len() != kb.len() { return false }
+            for i in 0..ka.len() {
+                if ka[i] != kb[i] || !same(va[i], vb[i]) { return false }
+            }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+fn with_step(path: Vec<Step>, step: Step) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..path.len() { out.push(path[i].clone()) }
+    out.push(step.clone())
+    out.clone()
+}
+
+fn Patch.walk_diff(mut p: Patch, path: Vec<Step>, a: std.json.Value, b: std.json.Value) {
+    if same(a, b) { return }
+    if a is .Object { keys: ka, values: va } {
+        if b is .Object { keys: kb, values: vb } {
+            for i in 0..ka.len() {
+                let key = ka[i]
+                let in_b = false
+                for j in 0..kb.len() { if kb[j] == key { in_b = true; break } }
+                if !in_b {
+                    p.changes.push(Change.Remove { path: with_step(path, Step.Field { name: key.clone() }) })
+                } else {
+                    for j in 0..kb.len() {
+                        if kb[j] == key {
+                            p.diff_at(path, Step.Field { name: key.clone() }, va[i].clone(), vb[j].clone())
+                            break
+                        }
+                    }
+                }
+            }
+            for j in 0..kb.len() {
+                let key = kb[j]
+                let in_a = false
+                for i in 0..ka.len() { if ka[i] == key { in_a = true; break } }
+                if !in_a {
+                    p.changes.push(Change.Set { path: with_step(path, Step.Field { name: key.clone() }), value: vb[j].clone() })
+                }
+            }
+            return
+        }
+    }
+    if a is .List { items: ia } {
+        if b is .List { items: ib } {
+            if ia.len() == ib.len() {
+                for i in 0..ia.len() { p.diff_at(path, Step.Index { at: i.to_u32() }, ia[i].clone(), ib[i].clone()) }
+                return
+            }
+        }
+    }
+    p.changes.push(Change.Set { path: path.clone(), value: b.clone() })
+}
+
+fn Patch.diff_at(mut p: Patch, path: Vec<Step>, step: Step, a: std.json.Value, b: std.json.Value) {
+    let next = with_step(path, step)
+    p.walk_diff(next, a, b)
+}
+
+/// The changes that turn `before` into `after`.
+pub fn difference(before: std.json.Value, after: std.json.Value) -> Patch {
+    let p = Patch.new()
+    p.walk_diff([], before, after)
+    p
+}
+
+fn set_at(v: std.json.Value, path: [Step], index: u64, value: std.json.Value) -> std.json.Value fails { Fault } {
+    if index >= path.len { return value.clone() }
+    let step = path[index].clone()
+    if step is .Field { name } {
+        let (keys, values) = members(v.clone())
+        let out_k: buf<str> = std.buf.new<str>()
+        let out_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let found = false
+        for i in 0..keys.len() {
+            out_k.push(keys[i].clone())
+            if keys[i] == name {
+                out_v.push(set_at(values[i].clone(), path, index + 1, value.clone())?)
+                found = true
+            } else {
+                out_v.push(values[i].clone())
+            }
+        }
+        if !found {
+            out_k.push(name.clone())
+            out_v.push(set_at(empty_object(), path, index + 1, value.clone())?)
+        }
+        return .Object { keys: out_k, values: out_v }
+    }
+    if step is .Index { at } {
+        if !(v is .List { .. }) { fail Fault.BadShape { what: 1 } }
+        let (keys, values) = members(v.clone())
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        // members gives objects; for a list rebuild from the list directly.
+        if v is .List { items: old } {
+            for i in 0..old.len() { items.push(old[i].clone()) }
+        }
+        if at.to_u64() >= items.len() {
+            while items.len() <= at.to_u64() { items.push(.Null) }
+        }
+        items[at.to_u64()] = set_at(items[at.to_u64()].clone(), path, index + 1, value.clone())?
+        return .List { items: items }
+    }
+    return v.clone()
+}
+
+fn remove_at(v: std.json.Value, path: [Step], index: u64) -> std.json.Value fails { Fault } {
+    if index >= path.len { return .Null }
+    let step = path[index].clone()
+    if step is .Field { name } {
+        if !(v is .Object { .. }) { fail Fault.BadShape { what: 2 } }
+        let (keys, values) = members(v.clone())
+        let kept_k: buf<str> = std.buf.new<str>()
+        let kept_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..keys.len() {
+            if keys[i] != name {
+                kept_k.push(keys[i].clone())
+                kept_v.push(values[i].clone())
+            } else if index + 1 < path.len {
+                kept_k.push(keys[i].clone())
+                kept_v.push(remove_at(values[i].clone(), path, index + 1)?)
+            }
+        }
+        return .Object { keys: kept_k, values: kept_v }
+    }
+    if step is .Index { at } {
+        if !(v is .List { .. }) { fail Fault.BadShape { what: 3 } }
+        if v is .List { items: old } {
+            let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..old.len() {
+                if i.to_u32() != at { kept.push(old[i].clone()) }
+                else if index + 1 < path.len { kept.push(remove_at(old[i].clone(), path, index + 1)?) }
+            }
+            return .List { items: kept }
+        }
+    }
+    fail Fault.BadShape { what: 3 }
+}
+
+/// Applies each change in order to a clone of `tree`.
+pub fn apply(tree: std.json.Value, patch: Patch) -> std.json.Value fails { Fault } {
+    let out = tree.clone()
+    for ci in 0..patch.changes.len() {
+        match patch.changes[ci].clone() {
+            .Set { path, value } => { out = set_at(out.clone(), path.clone(), 0, value.clone())? },
+            .Remove { path } => { out = remove_at(out.clone(), path.clone(), 0)? },
+        }
+    }
+    out.clone()
+}
+
+/// A patch as plain data: a list of `{"path":[...],"value":...}` or `{"path":[...],"remove":true}`.
+pub fn Patch.to_value(p: Patch) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for ci in 0..p.changes.len() {
+        let c = p.changes[ci].clone()
+        let steps: Vec<std.json.Value> = []
+        match c {
+            .Set { path, value } => {
+                for si in 0..path.len() {
+                    match path[si].clone() {
+                        .Field { name } => steps.push(object([("field", text(name))])),
+                        .Index { at } => steps.push(object([("index", number_u(at.to_u64()))])),
+                    }
+                }
+                items.push(object([("path", list(steps)), ("value", value)]))
+            },
+            .Remove { path } => {
+                for si in 0..path.len() {
+                    match path[si].clone() {
+                        .Field { name } => steps.push(object([("field", text(name))])),
+                        .Index { at } => steps.push(object([("index", number_u(at.to_u64()))])),
+                    }
+                }
+                items.push(object([("path", list(steps)), ("remove", flag(true))]))
+            },
+        }
+    }
+    list(items)
+}
+
+pub fn Patch.from_value(v: std.json.Value) -> Patch fails { Fault } {
+    let p = Patch.new()
+    if !(v is .List { .. }) { fail Fault.BadShape { what: 4 } }
+    if v is .List { items } {
+        for ii in 0..items.len() {
+            let item = items[ii].clone()
+            if !(item is .Object { .. }) { fail Fault.BadShape { what: 5 } }
+            let .Some(path_v) = get(item.clone(), "path") else { fail Fault.BadShape { what: 6 } }
+            if !(path_v is .List { .. }) { fail Fault.BadShape { what: 7 } }
+            let path: Vec<Step> = []
+            if path_v is .List { items: steps } {
+                for si in 0..steps.len() {
+                    let s = steps[si].clone()
+                    if get(s.clone(), "field") is .Some(name_v) {
+                        let .Some(name) = name_v.clone().as_str() else { fail Fault.BadShape { what: 8 } }
+                        path.push(Step.Field { name: name.clone() })
+                    } else if get(s.clone(), "index") is .Some(at_v) {
+                        let .Some(at) = at_v.clone().as_u64() else { fail Fault.BadShape { what: 9 } }
+                        path.push(Step.Index { at: at.to_u32() })
+                    } else { fail Fault.BadShape { what: 10 } }
+                }
+            }
+            if get(item.clone(), "remove") is .Some(rm) && rm.as_bool() == .Some(true) {
+                p.changes.push(Change.Remove { path: path })
+            } else if get(item.clone(), "value") is .Some(val) {
+                p.changes.push(Change.Set { path: path, value: val })
+            } else { fail Fault.BadShape { what: 11 } }
+        }
+    }
+    p
+}
+
+/// Sends a patch as compact bytes.
+pub fn Patch.bytes(p: Patch) -> Vec<u8> { encode(p.to_value()) }
+pub fn Patch.text(p: Patch) -> str { compact(p.to_value()) }
+pub fn patch_from_bytes(bytes: [u8]) -> Patch fails { Fault } { let p = Patch.from_value(decode(bytes)?)?; return p }
+pub fn patch_from_text(s: str) -> Patch fails { Fault } { let p = Patch.from_value(parse(s)?)?; return p }

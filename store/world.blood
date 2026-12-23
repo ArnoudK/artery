@@ -1,0 +1,219 @@
+/// Saving and loading whole worlds as documents that carry a version, the entities, and named
+/// tables of game data. Game types only derive `std.Json`; no per-type code is needed here.
+///
+/// ```blood
+/// let saver = Saver.new(world.entities, 1)
+/// saver.add_table("health", world.health)
+/// let bytes = saver.bytes()
+/// // later, possibly over several frames:
+/// let loader = Loader.bytes(bytes, Policy {})
+/// world.entities = loader.entities()
+/// loader.take_table("health", mut world.health)
+/// ```
+namespace artery.store
+
+pub const VERSION: u32 = 1
+
+/// What to do with a member of the document the loader does not know.
+@derive(Copy, Eq) pub enum Unknown { Fail, Skip }
+
+/// What to do when a section the game asks for is absent from the document.
+@derive(Copy, Eq) pub enum Missing { Fail, Empty }
+
+@derive(Copy) pub struct Policy { pub unknown: Unknown = Unknown.Fail, pub missing: Missing = Missing.Fail }
+
+/// Encodes one derived value as a JSON tree.
+pub fn to_value<T: std.Json>(x: T) -> std.json.Value fails { Fault } {
+    let raw = std.json.encode(x)
+    parse(raw)?
+}
+
+/// Decodes one derived value from a JSON tree, keeping every refusal the type declares.
+pub fn from_value<T: std.Json>(v: std.json.Value) -> T fails { Fault } {
+    let raw = compact(v)
+    let got = try { std.json.decode<T>(raw)? } catch { std.json.Bad { at, .. } => fail Fault.BadData { at: at } }
+    return got
+}
+
+fn snapshot_value(es: artery.world.Entities) -> std.json.Value {
+    let s = es.snapshot()
+    let ages: Vec<std.json.Value> = []
+    for x in s.ages { ages.push(number_u(x.to_u64())) }
+    let alive: Vec<std.json.Value> = []
+    for x in s.alive { alive.push(flag(x)) }
+    let free: Vec<std.json.Value> = []
+    for x in s.free { free.push(number_u(x.to_u64())) }
+    let gone: Vec<std.json.Value> = []
+    for x in s.gone { gone.push(list([number_u(x.slot.to_u64()), number_u(x.age.to_u64())])) }
+    object([
+        ("ages", list(ages)), ("alive", list(alive)), ("free", list(free)), ("count", number_u(s.count)), ("gone", list(gone)),
+    ])
+}
+
+fn table_shape() -> std.json.Value {
+    object([("rows", list([]))])
+}
+
+/// Builds a world document with the entity list and any number of tables.
+pub struct Saver { root: std.json.Value }
+
+pub fn Saver.new(es: artery.world.Entities, version: u32) -> Saver {
+    Saver { root: object([
+        ("version", number_u(version.to_u64())),
+        ("entities", snapshot_value(es)),
+        ("tables", empty_object()),
+    ]) }
+}
+
+/// Adds one table of rows, each with the entity it belongs to.
+pub fn Saver.add_table<T: std.Json + std.Clone>(mut s: Saver, name: str, table: artery.world.Table<T>) fails { Fault } {
+    let rows: Vec<std.json.Value> = []
+    for i in 0..table.rows.len() {
+        let owner = table.owners[i]
+        let row = to_value<T>(table.rows[i].clone())?
+        rows.push(object([
+            ("owner", list([number_u(owner.slot.to_u64()), number_u(owner.age.to_u64())])),
+            ("row", row),
+        ]))
+    }
+    let section = object([("rows", list(rows))])
+    let tables = get(s.root, "tables") ?? empty_object()
+    s.root = put(s.root.clone(), "tables", put(tables.clone(), name, section))
+}
+
+pub fn Saver.finish(s: Saver) -> std.json.Value { s.root.clone() }
+pub fn Saver.text(s: Saver) -> str { pretty(s.root.clone()) }
+pub fn Saver.bytes(s: Saver) -> Vec<u8> { encode(s.root.clone()) }
+
+/// Reads a world document a table at a time; each `take_table` is one part of a scene.
+pub struct Loader {
+    root: std.json.Value,
+    policy: Policy,
+    pub version: u32,
+    pub unknown_keys: Vec<str>,
+    pub loaded: Vec<str>,
+}
+
+fn check_root(move root: std.json.Value, policy: Policy) -> Loader fails { Fault } {
+    if !(root is .Object { .. }) { fail Fault.BadShape { what: 1 } }
+    let .Some(ver_v) = get(root, "version") else { fail Fault.BadShape { what: 2 } }
+    let .Some(ver) = as_u64(ver_v) else { fail Fault.BadShape { what: 3 } }
+    if ver.to_u32().to_u64() != ver { fail Fault.BadShape { what: 3 } }
+    if ver.to_u32() != VERSION { fail Fault.BadVersion { found: ver.to_u32(), wanted: VERSION } }
+    for i in 0..2u64 {
+        let key = if i == 0 { "entities" } else { "tables" }
+        if get(root, key) is .None { fail Fault.BadShape { what: 4 } }
+    }
+    let unknown: Vec<str> = []
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k != "version" && k != "entities" && k != "tables" {
+                if policy.unknown == .Fail { fail Fault.Unknown { which: i.to_u32() } }
+                unknown.push(k.clone())
+            }
+        }
+    }
+    Loader { root: move root, policy: policy, version: ver.to_u32(), unknown_keys: unknown, loaded: [] }
+}
+
+/// Reads compact bytes with the given policy.
+pub fn Loader.bytes(bytes: [u8], policy: Policy) -> Loader fails { Fault } {
+    check_root(move decode(bytes)?, policy)?
+}
+
+/// Reads readable text with the given policy.
+pub fn Loader.text(s: str, policy: Policy) -> Loader fails { Fault } {
+    check_root(move parse(s)?, policy)?
+}
+
+/// Puts the saved entities back exactly, so references kept in game data still point at them.
+pub fn Loader.entities(l: Loader) -> artery.world.Entities fails { Fault } {
+    let .Some(ev) = get(l.root, "entities") else { fail Fault.BadShape { what: 5 } }
+    if !(ev is .Object { .. }) { fail Fault.BadShape { what: 6 } }
+    let .Some(ages_v) = get(ev, "ages") else { fail Fault.BadShape { what: 7 } }
+    let .Some(alive_v) = get(ev, "alive") else { fail Fault.BadShape { what: 8 } }
+    let .Some(free_v) = get(ev, "free") else { fail Fault.BadShape { what: 9 } }
+    let .Some(count_v) = get(ev, "count") else { fail Fault.BadShape { what: 10 } }
+    let .Some(gone_v) = get(ev, "gone") else { fail Fault.BadShape { what: 11 } }
+    if !(ages_v is .List { .. }) || !(alive_v is .List { .. }) || !(free_v is .List { .. }) || !(gone_v is .List { .. }) {
+        fail Fault.BadShape { what: 12 }
+    }
+    let ages: Vec<u32> = []
+    let alive: Vec<bool> = []
+    let free: Vec<u32> = []
+    let gone: Vec<artery.world.Entity> = []
+    if ages_v is .List { items } { for i in 0..items.len() { let .Some(n) = as_u64(items[i].clone()) else { fail Fault.BadShape { what: 13 } }; ages.push(n.to_u32()) } }
+    if alive_v is .List { items } { for i in 0..items.len() { let .Some(b) = items[i].clone().as_bool() else { fail Fault.BadShape { what: 14 } }; alive.push(b) } }
+    if free_v is .List { items } { for i in 0..items.len() { let .Some(n) = as_u64(items[i].clone()) else { fail Fault.BadShape { what: 15 } }; free.push(n.to_u32()) } }
+    if gone_v is .List { items } {
+        for k in 0..items.len() {
+            let x = items[k].clone()
+            if !(x is .List { .. }) { fail Fault.BadShape { what: 16 } }
+            if x is .List { items: pair } {
+                if pair.len() != 2 { fail Fault.BadShape { what: 17 } }
+                let .Some(slot) = as_u64(pair[0].clone()) else { fail Fault.BadShape { what: 18 } }
+                let .Some(age) = as_u64(pair[1].clone()) else { fail Fault.BadShape { what: 19 } }
+                gone.push(artery.world.Entity { slot: slot.to_u32(), age: age.to_u32() })
+            }
+        }
+    }
+    if ages.len() != alive.len() { fail Fault.BadShape { what: 20 } }
+    let .Some(count) = as_u64(count_v) else { fail Fault.BadShape { what: 21 } }
+    let es = artery.world.Entities.new()
+    es.restore(artery.world.Snapshot { ages: move ages, alive: move alive, free: move free, count: count, gone: move gone })
+    es
+}
+
+/// The names of all tables in the document, in the order they were written.
+pub fn Loader.names(l: Loader) -> Vec<str> {
+    let out: Vec<str> = []
+    if get(l.root, "tables") is .Some(tv) && tv is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out
+}
+
+/// Loads one table into `table`, replacing what it held; answers how many rows came.
+pub fn Loader.take_table<T: std.Json>(mut l: Loader, name: str, mut table: artery.world.Table<T>) -> u64 fails { Fault } {
+    let tables = get(l.root, "tables") ?? empty_object()
+    let .Some(section) = get(tables, name) else {
+        if l.policy.missing == .Empty { table.clear(); return 0 }
+        fail Fault.Missing { which: 0 }
+    }
+    let .Some(rows_v) = get(section, "rows") else { fail Fault.BadShape { what: 22 } }
+    if !(rows_v is .List { .. }) { fail Fault.BadShape { what: 23 } }
+    table.clear()
+    let count: u64 = 0
+    if rows_v is .List { items: rows } {
+        for ri in 0..rows.len() {
+            let item = rows[ri].clone()
+            if !(item is .Object { .. }) { fail Fault.BadShape { what: 24 } }
+            let .Some(owner_v) = get(item, "owner") else { fail Fault.BadShape { what: 25 } }
+            let .Some(row_v) = get(item, "row") else { fail Fault.BadShape { what: 26 } }
+            let _ = inner_unknown(item.clone(), l.policy)?
+            if !(owner_v is .List { .. }) { fail Fault.BadShape { what: 27 } }
+            if owner_v is .List { items: pair } {
+                if pair.len() != 2 { fail Fault.BadShape { what: 28 } }
+                let .Some(slot) = as_u64(pair[0]) else { fail Fault.BadShape { what: 29 } }
+                let .Some(age) = as_u64(pair[1]) else { fail Fault.BadShape { what: 30 } }
+                let owner = artery.world.Entity { slot: slot.to_u32(), age: age.to_u32() }
+                if owner == artery.world.NOBODY { fail Fault.BadShape { what: 31 } }
+                let value: T = from_value<T>(row_v)?
+                table.put(owner, move value)
+                count += 1
+            }
+        }
+    }
+    l.loaded.push(name.clone())
+    count
+}
+
+/// Refuses unknown keys in a table row when the policy says so.
+fn inner_unknown(item: std.json.Value, policy: Policy) -> bool fails { Fault } {
+    if policy.unknown == .Skip { return false }
+    if item is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != "owner" && keys[i] != "row" { fail Fault.Unknown { which: 32 } } }
+    }
+    false
+}

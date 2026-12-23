@@ -51,6 +51,10 @@ In the browser the files are in `assets`, beside the page.
 | `crowd` | People walking on a mesh: steering clear of each other, queues at narrow doors, and groups in ranks |
 | `mind` | Decisions as data: behaviour trees, state machines, utility scoring, planning, senses and scripted sequences |
 | `store` | Saving worlds, prefabs, diffs and scenes in compact bytes or readable text, built on `std.Json` derive |
+| `navigate` | Where bodies can walk, as meshes built tile by tile, and the shortest ways over them for one or for a crowd |
+| `crowd` | People walking on a mesh: steering clear of each other, queues at narrow doors, and groups in ranks |
+| `mind` | Decisions as data: behaviour trees, state machines, utility scoring, planning, senses and scripted sequences |
+| `store` | Saving worlds, prefabs, diffs and scenes in compact bytes or readable text, built on `std.Json` derive |
 | `physics` | Rigid bodies, joints, terrain, queries, checkpoints, capsule movement and ray wheels |
 | `model` | 3D models as plain data, PNG, JPEG and WebP images, and coarser levels of a mesh |
 | `gltf` | Reads glTF 2.0 files into models, a little at a time |

@@ -1,0 +1,130 @@
+/// Compact bytes for a `std.json.Value` tree. Strings and numbers are length-prefixed, lists and
+/// objects count their members; every length is checked against what is left before it is used.
+namespace artery.store
+
+pub const BIN_VERSION: u16 = 1
+pub const MOST_DEEP: u32 = 64
+pub const MOST_ITEMS: u64 = 1000000
+
+struct Cursor { at: u64 }
+
+fn put_len(mut out: Vec<u8>, n: u64) {
+    let x = n
+    loop {
+        let b = x & 127
+        x = x >> 7
+        if x == 0 { out.push(b.to_u8()); break }
+        out.push((b | 128).to_u8())
+    }
+}
+
+fn put_bytes(mut out: Vec<u8>, s: str) {
+    put_len(mut out, s.len())
+    for b in std.bytes.of_str(s) { out.push(b) }
+}
+
+fn put_value(mut out: Vec<u8>, v: std.json.Value, depth: u32) {
+    match v {
+        .Null => out.push(0),
+        .Bool { value } => out.push(if value { 2u8 } else { 1u8 }),
+        .Number { value } => { out.push(3); put_bytes(mut out, value.text) },
+        .Str { value } => { out.push(4); put_bytes(mut out, value) },
+        .List { items } => {
+            out.push(5)
+            put_len(mut out, items.len())
+            for i in 0..items.len() { put_value(mut out, items[i].clone(), depth + 1) }
+        },
+        .Object { keys, values } => {
+            out.push(6)
+            put_len(mut out, keys.len())
+            for i in 0..keys.len() {
+                put_bytes(mut out, keys[i])
+                put_value(mut out, values[i].clone(), depth + 1)
+            }
+        },
+    }
+}
+
+/// A whole value as compact bytes with a magic and version.
+pub fn encode(v: std.json.Value) -> Vec<u8> {
+    let out: Vec<u8> = [65, 82, 83]
+    out.push((BIN_VERSION & 255).to_u8())
+    out.push((BIN_VERSION >> 8).to_u8())
+    put_value(mut out, v, 0)
+    out
+}
+
+fn read_byte(bytes: [u8], mut c: Cursor) -> u8 fails { Fault } {
+    if c.at >= bytes.len { fail Fault.BadBytes { at: c.at } }
+    let b = bytes[c.at]
+    c.at += 1
+    b
+}
+
+fn read_len(bytes: [u8], mut c: Cursor) -> u64 fails { Fault } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    for i in 0..10u32 {
+        let b = read_byte(bytes, mut c)?
+        if shift >= 64 && b != 0 { fail Fault.BadBytes { at: c.at } }
+        n |= (b.to_u64() & 127) << shift
+        if b < 128 {
+            if n > MOST_ITEMS { fail Fault.TooLarge }
+            return n
+        }
+        shift += 7
+    }
+    fail Fault.TooLarge
+}
+
+fn read_bytes(bytes: [u8], mut c: Cursor) -> str fails { Fault } {
+    let n = read_len(bytes, mut c)?
+    if n > bytes.len - c.at { fail Fault.BadBytes { at: c.at } }
+    let start = c.at
+    c.at += n
+    try { std.text.from_utf8_slice(bytes[start..c.at])? } catch { std.Malformed { .. } => fail Fault.BadBytes { at: start } }
+}
+
+fn read_value(bytes: [u8], mut c: Cursor, depth: u32) -> std.json.Value fails { Fault } {
+    if depth > MOST_DEEP { fail Fault.TooDeep }
+    let tag = read_byte(bytes, mut c)?
+    match tag {
+        0u8 => .Null,
+        1u8 => .Bool { value: false },
+        2u8 => .Bool { value: true },
+        3u8 => {
+            let s = read_bytes(bytes, mut c)?
+            try { let _: f64 = std.json.decode<f64>(s)? } catch { std.json.Bad { .. } => fail Fault.BadBytes { at: c.at } }
+            .Number { value: std.json.Number { text: s } }
+        },
+        4u8 => .Str { value: read_bytes(bytes, mut c)? },
+        5u8 => {
+            let n = read_len(bytes, mut c)?
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n { items.push(read_value(bytes, mut c, depth + 1)?) }
+            .List { items: items }
+        },
+        6u8 => {
+            let n = read_len(bytes, mut c)?
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                keys.push(read_bytes(bytes, mut c)?)
+                values.push(read_value(bytes, mut c, depth + 1)?)
+            }
+            .Object { keys: keys, values: values }
+        },
+        _ => fail Fault.BadBytes { at: c.at - 1 },
+    }
+}
+
+/// Reads a value back, refusing wrong magic, version, truncation, trailing bytes or absurd nesting.
+pub fn decode(bytes: [u8]) -> std.json.Value fails { Fault } {
+    if bytes.len < 5 || bytes[0] != 65 || bytes[1] != 82 || bytes[2] != 83 { fail Fault.BadMagic }
+    let ver = bytes[3].to_u16() | (bytes[4].to_u16() << 8)
+    if ver != BIN_VERSION { fail Fault.BadVersion { found: ver.to_u32(), wanted: BIN_VERSION.to_u32() } }
+    let c = Cursor { at: 5 }
+    let v = read_value(bytes, mut c, 0)?
+    if c.at != bytes.len { fail Fault.BadBytes { at: c.at } }
+    v
+}

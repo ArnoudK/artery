@@ -1,0 +1,274 @@
+namespace artery.mind
+
+priv fn act_flex(id: u32) -> Status { if id == 99 { .Failed } else if id == 88 { .Running } else { .Succeeded } }
+priv fn act_script(id: u32) -> Status { if id == 3 { .Failed } else { .Succeeded } }
+priv fn act_succeed(_id: u32) -> Status { .Succeeded }
+priv fn check_two(id: u32) -> bool { id == 2 }
+priv fn check_four(id: u32) -> bool { id == 4 }
+priv fn check_nine(id: u32) -> bool { id == 9 }
+priv fn check_never(_id: u32) -> bool { false }
+priv fn clear_yes(_a: math.Vec3, _b: math.Vec3) -> bool { true }
+priv fn clear_no(_a: math.Vec3, _b: math.Vec3) -> bool { false }
+priv fn muffle_one(_a: math.Vec3, _b: math.Vec3) -> f32 { 1.0 }
+priv fn muffle_none(_a: math.Vec3, _b: math.Vec3) -> f32 { 0.0 }
+priv fn choice_for(seed: u64) -> u32 {
+    let dice = artery.world.Dice { state: seed }
+    let m = Menu.new()
+    for i in 0..8u32 {
+        let d = m.dish(i)
+        m.add_term(d, Term { source: 0, curve: Curve.Band { low: 0.2 + i.to_f32() * 0.05, high: 0.6, edge: 0.3 }, weight: dice.between(0.1, 2.0) })
+    }
+    let .Some(picked) = m.pick([dice.between(0.0, 1.0)]) else { return 99 }
+    picked.action
+}
+
+namespace artery.mind
+
+const IDLE: u32 = 1
+const RUN: u32 = 2
+const AIM: u32 = 3
+
+test "typed slots keep their kinds and defaults" {
+    let b = Board.new()
+    let (n, f, p, w, c) = (b.num(), b.flag(), b.point(), b.who(), b.count())
+    assert b.get_num(n) is .None && b.num_or(n, 7.5) == 7.5
+    b.put_num(n, 2.5)
+    b.put_flag(f, true)
+    b.put_point(p, math.Vec3.new(1.0, 2.0, 3.0))
+    let e = artery.world.Entity { slot: 4, age: 9 }
+    b.put_who(w, e)
+    b.put_count(c, 42)
+    assert b.get_num(n) == .Some(2.5) && b.get_flag(f) == .Some(true)
+    assert b.get_point(p) == .Some(math.Vec3.new(1.0, 2.0, 3.0))
+    assert b.get_who(w) == .Some(e) && b.get_count(c) == .Some(42)
+    let other = b.num()
+    assert b.get_num(other) is .None
+    b.drop_flag(f)
+    assert b.get_flag(f) is .None
+    b.clear()
+    assert b.get_num(n) is .None && b.get_who(w) is .None
+}
+
+test "timers, pulses and cooldowns count steps exactly" {
+    let t = Timer.steps(3)
+    assert !t.done() && t.left() == 3
+    assert !t.advance(1) && !t.advance(1) && t.advance(1) && t.done()
+    assert !t.advance(5) && t.advance(0) == false
+    t.reset(2)
+    assert t.advance(2)
+    let p = Pulse.every(4)
+    let hits: u32 = 0
+    for tick in 0..20u64 { if p.on(tick) { hits += 1 } }
+    assert hits == 5
+    let c = Cooldown.new()
+    assert c.ready(10) && c.take(10, 4)
+    assert !c.ready(13) && c.wait(13) == 1
+    assert c.take(14, 4) && c.wait(14) == 4
+    assert fires(0, 10, 3) == 3 && fires(1, 10, 3) == 3 && fires(5, 5, 2) == 0
+}
+
+test "curves and utility choices are deterministic and inspectable" {
+    assert Curve.Linear { low: 2.0, high: 6.0 }.at(0.0) == 0.0
+    assert (Curve.Linear { low: 2.0, high: 6.0 }.at(4.0) - 0.5).abs() < 0.00001
+    assert Curve.Smooth { low: 0.0, high: 1.0 }.at(0.5) == 0.5
+    assert Curve.Band { low: 2.0, high: 3.0, edge: 1.0 }.at(1.5) == 0.5
+    assert Curve.Power { power: 2.0 }.at(0.5) == 0.25
+    let m = Menu.new()
+    let a = m.dish(10)
+    let b = m.dish(20)
+    m.add_term(a, Term { source: 0, curve: Curve.Smooth { low: 0.0, high: 1.0 }, weight: 1.0 })
+    m.add_term(a, Term { source: 1, curve: Curve.Linear { low: 0.0, high: 1.0 }, weight: 1.0 })
+    m.add_term(b, Term { source: 0, curve: Curve.Linear { low: 0.0, high: 1.0 }, weight: 1.0 })
+    let .Some(pick) = m.pick([0.5, 0.5]) else { assert false; return }
+    assert pick.action == 10 && pick.score > 0.4999
+    let zero = m.dish(30)
+    m.add_term(zero, Term { source: 2, curve: Curve.Constant(0.0) })
+    let .Some(one) = m.pick([1.0, 1.0, 0.0]) else { assert false; return }
+    assert one.action == 10
+    let ranked = m.rank([1.0, 1.0, 0.0])
+    assert ranked.len() >= 3
+    for i in 1..ranked.len() { assert ranked[i - 1].score >= ranked[i].score }
+    let empty = Menu.new()
+    assert empty.pick([1.0]) is .None
+}
+
+test "plans find shortest action chains and carry on over budgets" {
+    let acts: [Action] = [
+        Action { name: 1, adds: fact(0), cost: 1.0 },
+        Action { name: 2, needs: fact(0), adds: fact(1), cost: 1.0 },
+        Action { name: 3, needs: fact(1), removes: fact(1), adds: fact(2), cost: 2.0 },
+        Action { name: 4, needs: fact(2), adds: fact(3), cost: 1.0 },
+        Action { name: 5, adds: fact(1), cost: 4.0 },
+        Action { name: 6, needs: fact(0), adds: fact(3), cost: 10.0 },
+    ]
+    let p = Planner.new(acts)
+    assert p.solve(0, fact(3), 0, 20) == .Found
+    let best = p.plan.clone()
+    assert best == [1u32, 2, 3, 4]
+    // The action using fact 1 first is too costly; avoiding fact 3 also finds none.
+    assert p.solve(0, fact(3), fact(3), 20) == .Failed
+    let q = Planner.new(acts)
+    q.begin(0, fact(3), 0)
+    let turns: u32 = 0
+    while q.step(2) == .Working { turns += 1 }
+    assert q.state == .Found && q.plan == [1u32, 2, 3, 4] && turns >= 2
+    let r = Planner.new(acts)
+    assert r.solve(fact(0), fact(0), 0, 10) == .Found && r.plan.len() == 0
+}
+
+test "behaviour trees run, succeed, fail and cut off what a higher branch overrides" {
+    let t = Tree.new()
+    let look = t.test(1)
+    let guard_fail = t.test(2)
+    let worker = t.act(10)
+    let wait = t.wait(2)
+    let ready = t.act(11)
+    let lower = t.seq([wait, ready])
+    let root = t.sel([t.guard(guard_fail, worker), lower])
+    t.set_root(root)
+    // guard test 2 is true? check(id) == id==guard_fail (false, test ids are 1 and 2; guard holds 2 -> true)
+    let s1 = t.step(1, 100, act_succeed, check_never)
+    assert s1 == .Running && t.visits >= 3
+    // Waiting one more step finishes wait, then ready; lower branch succeeds.
+    let s2 = t.step(1, 100, act_succeed, check_never)
+    assert s2 == .Succeeded
+    // A tree whose higher branch wins cuts off a running lower branch.
+    let u = Tree.new()
+    let w = u.wait(5)
+    let ever = u.act(88)
+    let running = u.seq([ever]) // act 88 returns Running
+    let top = u.sel([u.test(3), running, w])
+    u.set_root(top)
+    assert u.step(1, 100, act_flex, check_never) == .Running
+    // Budget limits work in a step.
+    let b = Tree.new()
+    let chain = b.seq([b.wait(1), b.wait(1), b.wait(1)])
+    b.set_root(chain)
+    let s = b.step(1, 1, act_succeed, check_two)
+    assert b.visits <= 1
+    let steps: u32 = 1
+    while b.step(1, 1, act_succeed, check_two) == .Running && steps < 20 { steps += 1 }
+    assert b.step(1, 50, act_succeed, check_two) == .Succeeded
+}
+
+test "hierarchical states enter and leave in order and fall through to parents" {
+    let m = Machine.new()
+    let root = m.root
+    let idle = m.add(root)
+    let run = m.add(root)
+    let aim = m.add(run)
+    let attack = m.add(run)
+    m.initial(root, idle)
+    m.initial(run, aim)
+    m.on(idle, 1, run, NONE)
+    m.on(run, 2, attack, NONE)
+    m.on(idle, 3, attack, 9)
+    m.on(root, 4, idle, NONE)
+    m.start()
+    assert m.current == idle && m.entered.len() == 2
+    m.exited.clear()
+    m.entered.clear()
+    assert m.send(1, check_never)
+    assert m.current == aim && m.exited == [idle] && m.entered == [run, aim]
+    m.exited.clear(); m.entered.clear()
+    // Event 2 is handled on the parent `run` and enters attack.
+    assert m.send(2, check_never) && m.current == attack && m.exited == [aim] && m.entered == [attack]
+    assert m.is_in(run) && m.is_in(root) && !m.is_in(idle)
+    // Guard 9 refuses, so event 3 does nothing from attack; from root parent event 4 goes home.
+    assert !m.send(3, check_never)
+    m.exited.clear(); m.entered.clear()
+    assert m.send(4, check_never) && m.current == idle && m.exited == [attack, run] && m.entered == [idle]
+    assert m.path() == [idle, root]
+    assert m.took == 3
+}
+
+test "sight cones, occlusion, hearing and fading memory obey their bounds" {
+    let s = Sight { range: 10.0, half: 0.5 }
+    let eye = math.Vec3.ZERO
+    let face = math.Vec2.new(0.0, 1.0)
+    assert s.sees(eye, face, math.Vec3.new(0.0, 0.0, 5.0), 0.2, clear_yes)
+    assert !s.sees(eye, face, math.Vec3.new(5.0, 0.0, 0.0), 0.2, clear_yes)
+    assert !s.sees(eye, face, math.Vec3.new(0.0, 0.0, 11.0), 0.2, clear_yes)
+    assert !s.sees(eye, face, math.Vec3.new(0.0, 0.0, 5.0), 0.2, clear_no)
+    assert s.sees(eye, face, math.Vec3.new(0.1, 0.0, 0.1), 0.2, clear_no)
+    let noises: [Noise] = [
+        Noise { source: 1, at: math.Vec3.new(2.0, 0.0, 0.0), loudness: 1.0, range: 10.0 },
+        Noise { source: 2, at: math.Vec3.new(0.5, 0.0, 0.0), loudness: 1.5, range: 10.0 },
+        Noise { source: 3, at: math.Vec3.new(20.0, 0.0, 0.0), loudness: 1.0, range: 10.0 },
+    ]
+    let heard = hear(eye, noises, muffle_one)
+    assert heard.len() == 2
+    assert heard[0].source == 2 && heard[0].strength > heard[1].strength
+    let muffled = hear(eye, noises, muffle_none)
+    assert muffled.len() == 0
+    let mem = Memory.new()
+    mem.remember(1, math.Vec3.new(3.0, 0.0, 1.0), 10, 1.0)
+    mem.remember(1, math.Vec3.new(3.0, 0.0, 1.0), 20, 1.0)
+    mem.remember(2, math.Vec3.new(1.0, 0.0, 1.0), 0, 0.5)
+    assert mem.sure_of(1, 20, 10) == 1.0
+    assert (mem.sure_of(1, 30, 10) - 0.5).abs() < 0.00001
+    assert (mem.sure_of(2, 10, 10) - 0.25).abs() < 0.00001
+    let .Some(best) = mem.best(10, 10, 0.2) else { assert false; return }
+    assert best.who == 1
+    assert mem.prune(20, 10, 0.2) == 1
+    assert mem.recall(2, 20, 10) is .None || (mem.recall(2, 20, 10) is .Some(r) && r.sure < 0.2)
+    assert mem.traces.len() == 1
+}
+
+test "scripts do, wait, race, run together and survive a snapshot" {
+    let s = Script.new()
+    let done_ok = s.do(1)
+    let wait = s.wait(2)
+    let root = s.seq([wait, done_ok])
+    s.set_root(root)
+    let r = Run.new(s)
+    assert r.step(10, act_script, check_nine) == .Running
+    let snap = r.snap()
+    let s2 = Script.new()
+    let d = s2.do(1)
+    let w = s2.wait(2)
+    let rt = s2.seq([w, d])
+    s2.set_root(rt)
+    let r2 = Run.new(s2)
+    assert !r2.restore([1u8, 2])
+    assert r2.restore(snap)
+    let turn2: u32 = 0
+    while r2.step(10, act_script, check_nine) == .Running && turn2 < 20 { }
+    assert r2.state == .Succeeded
+    // Race picks the first child to finish and cancels the rest.
+    let sc = Script.new()
+    let slow = sc.wait(10)
+    let fast = sc.do(1)
+    let race = sc.race([slow, fast])
+    let fin = sc.seq([race, sc.do(1)])
+    sc.set_root(fin)
+    let rr = Run.new(sc)
+    while rr.step(10, act_script, check_nine) == .Running { }
+    assert rr.state == .Succeeded
+    // Together fails when one child fails and until stops when its gate holds or runs out.
+    let sa = Script.new()
+    let both = sa.all([sa.do(3), sa.do(1)])
+    sa.set_root(both)
+    let ra = Run.new(sa)
+    assert ra.step(10, act_script, check_nine) == .Failed
+    let su = Script.new()
+    let inner = su.wait(2)
+    let until = su.until(inner, 9, 5)
+    su.set_root(until)
+    let ru = Run.new(su)
+    // Gate 9 is false in check, so it lasts five steps then fails.
+    let turn: u32 = 0
+    while ru.step(10, act_script, check_never) == .Running && turn < 20 { turn += 1 }
+    assert ru.state == .Failed && turn <= 6
+    // With a true gate it succeeds at once and cuts the wait.
+    let sv = Script.new()
+    let w2 = sv.wait(20)
+    let ut = sv.until(w2, 9, 20)
+    sv.set_root(ut)
+    let rv = Run.new(sv)
+    assert rv.step(10, act_script, check_nine) == .Succeeded
+}
+
+test "the same seeds give the same decisions" {
+    for seed in 0..20u64 { assert choice_for(seed) == choice_for(seed) }
+}
