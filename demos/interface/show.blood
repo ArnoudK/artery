@@ -68,9 +68,11 @@ pub struct Show {
     renderer: artery.render.Renderer,
     wpanel: artery.paint.Panel,
     wpainter: artery.paint.Painter,
-    things: Vec<artery.render.Thing>,
+    scene: artery.render.Scene,
     knot_at: u64,
-    light: artery.render.Light,
+    blur_canvas: Option<artery.render.CanvasId>,
+    blur_w: u32,
+    blur_h: u32,
     time: f32,
     state: State,
     pics: Pics,
@@ -130,7 +132,7 @@ fn add_material(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, base:
     })
 }
 
-fn build_scene(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> (Vec<artery.render.Thing>, u64, artery.render.Light) {
+fn build_scene(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> (artery.render.Scene, u64) {
     let ground = r.add_mesh(mut gpu, artery.render.Mesh.plane(120.0))
     let column = r.add_mesh(mut gpu, artery.render.Mesh.block(v3(0.52, 3.3, 0.52), 0.04))
     let beam_x = r.add_mesh(mut gpu, artery.render.Mesh.block(v3(4.6, 0.34, 0.5), 0.03))
@@ -176,7 +178,7 @@ fn build_scene(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> (Ve
         zenith: v3(0.09, 0.16, 0.31), horizon: v3(0.98, 0.62, 0.40), ground: v3(0.17, 0.12, 0.085),
         haze: 0.006, shadow_distance: 32.0, exposure: 0.64, contrast: 1.10, saturation: 1.08
     }
-    (move things, knot_at, light)
+    (artery.render.Scene { light: light, things: things }, knot_at)
 }
 
 impl artery.app.Program for Show {
@@ -191,7 +193,7 @@ impl artery.app.Program for Show {
         let r1 = out.ask.read("fonts/AlegreyaSans-Bold.ttf")
         let r2 = out.ask.read("fonts/Almendra-Bold.ttf")
         let r3 = out.ask.read("fonts/BarlowCondensed-SemiBold.ttf")
-        let renderer = artery.render.Renderer.new(mut out.gpu)
+        let renderer = artery.render.Renderer.new(mut out.gpu, artery.render.Quality.medium())
         let built = build_scene(mut renderer, mut out.gpu)
         let wpainter = artery.paint.Painter.new(mut out.gpu)
         let wpanel = wpainter.panel(mut renderer, mut out.gpu, 260.0, 84.0)
@@ -207,7 +209,7 @@ impl artery.app.Program for Show {
         let tuning = Tuning { exposure: 0.64, haze: 0.006, tint: artery.paint.Ink.hex(0xFA9E66), mood: 0, sun: v3(0.55, 0.46, 0.7) }
         let state = State {}
         Show {
-            ui: ui, renderer: renderer, wpanel: wpanel, wpainter: wpainter, things: built.0, knot_at: built.1, light: built.2,
+            ui: ui, renderer: renderer, wpanel: wpanel, wpainter: wpainter, scene: built.0, knot_at: built.1, blur_canvas: .None, blur_w: 0, blur_h: 0,
             time: 0.0, state: state, pics: pics, reqs: [r0, r1, r2, r3], got: [false, false, false, false],
             font_ids: [base_font, base_font, base_font, base_font], fonts_ready: false, theme_a: base_theme.clone(), theme_b: base_theme,
             applied_theme: -1, overlay: overlay, counters: counters, console: console, tuning: tuning, inspector_open: false, tour: true
@@ -244,6 +246,7 @@ impl artery.app.Program for Show {
         p.ui.begin(input)
 
         p.draw_scene(mut out.gpu, input)
+        let canvas_tex = p.renderer.canvas(p.blur_canvas ?? artery.render.CanvasId { at: 0 })
         if p.fonts_ready {
             match p.state.screen {
                 .Title => p.draw_title(),
@@ -254,8 +257,7 @@ impl artery.app.Program for Show {
             p.draw_tools(input.seconds)
         }
         if p.state.quit { out.ask.quit(); }
-        let picture = p.renderer.picture()
-        p.ui.finish(mut out, .Some(picture))
+        p.ui.finish(mut out, .Some(canvas_tex))
     }
 
     fn sound(mut p: Self, mut samples: [f32]) {
@@ -352,18 +354,20 @@ fn Show.draw_world(mut p: Show, mut gpu: artery.gpu.Stream, seconds: f32) -> art
 fn Show.draw_scene(mut p: Show, mut gpu: artery.gpu.Stream, input: artery.app.Input) {
     let motion: f32 = if p.state.reduce_motion { 0.0 } else { 1.0 }
     // The inspector's tuning visibly drives the scene light.
-    p.light.exposure = p.tuning.exposure
-    p.light.haze = p.tuning.haze
-    p.light.horizon = v3(p.tuning.tint.r * 1.08, p.tuning.tint.g, p.tuning.tint.b * 0.92)
-    p.light.to_sun = p.tuning.sun.normalize_or_zero()
-    if p.light.to_sun.length() < 0.1 { p.light.to_sun = v3(0.55, 0.46, 0.7).normalize_or_zero() }
+    let light = p.scene.light
+    light.exposure = p.tuning.exposure
+    light.haze = p.tuning.haze
+    light.horizon = v3(p.tuning.tint.r * 1.08, p.tuning.tint.g, p.tuning.tint.b * 0.92)
+    light.to_sun = p.tuning.sun.normalize_or_zero()
+    if light.to_sun.length() < 0.1 { light.to_sun = v3(0.55, 0.46, 0.7).normalize_or_zero() }
     match p.tuning.mood {
-        1 => { p.light.contrast = 1.12; p.light.saturation = 0.72 }
-        2 => { p.light.contrast = 1.18; p.light.saturation = 1.24 }
-        _ => { p.light.contrast = 1.08; p.light.saturation = 1.08 }
+        1 => { light.contrast = 1.12; light.saturation = 0.72 }
+        2 => { light.contrast = 1.18; light.saturation = 1.24 }
+        _ => { light.contrast = 1.08; light.saturation = 1.08 }
     }
+    p.scene.light = light
     let turn = p.time * 0.32 * motion
-    p.things[p.knot_at].place = math.Transform.from_rotation_translation(
+    p.scene.things[p.knot_at].place = math.Transform.from_rotation_translation(
         math.Quat.from_axis_angle(math.Vec3.Y, turn).mul(math.Quat.from_axis_angle(math.Vec3.X, 0.9)),
         v3(0.0, 2.18 + (p.time * 0.9 * motion).sin() * 0.04, 0.0))
     let sway = (p.time * 0.09 * motion).sin()
@@ -372,12 +376,24 @@ fn Show.draw_scene(mut p: Show, mut gpu: artery.gpu.Stream, input: artery.app.In
         target: v3(0.0, 1.98, 0.0), fov: 0.72, near: 0.05
     }
     let world = p.draw_world(mut gpu, input.seconds)
-    p.renderer.draw(mut gpu, input.width, input.height, input.seconds, camera, p.light, p.things, [world])
+    p.scene.draws.clear()
+    p.scene.draws.push(world)
+    if p.blur_canvas is .None || p.blur_w != input.width || p.blur_h != input.height {
+        p.blur_canvas = .Some(p.renderer.add_canvas(mut gpu, input.width, input.height, false))
+        p.blur_w = input.width
+        p.blur_h = input.height
+    }
+    let cid = p.blur_canvas ?? artery.render.CanvasId { at: 0 }
+    let pictures: [artery.render.Picture; 2] = [
+        artery.render.Picture { camera: camera, into: .Canvas { it: cid } },
+        artery.render.Picture { camera: camera }
+    ]
+    p.renderer.paint(mut gpu, input.width, input.height, input.seconds, p.scene, pictures)
 }
 
 fn Show.draw_tools(mut p: Show, seconds: f32) {
     p.overlay.sample(seconds)
-    p.counters.set("Things", p.things.len().to_f32())
+    p.counters.set("Things", p.scene.things.len().to_f32())
     p.counters.set("Seconds", p.time)
     p.counters.set("Health", p.state.health * 100.0)
     p.counters.set("Motes", 3.0)
