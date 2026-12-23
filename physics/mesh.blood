@@ -1,0 +1,192 @@
+/// Triangles that stand still: walls, floors and rocks, found through a tree of their own.
+namespace artery.physics
+
+/// One triangle as contacts are worked out with it.
+@derive(Copy) struct Facet {
+    a: math.Vec3
+    b: math.Vec3
+    c: math.Vec3
+    normal: math.Vec3
+    /// The sides `ab`, `bc` and `ca` that stick out, as bits. Others are seams in a surface, which
+    /// nothing may catch on.
+    hard: u32
+    /// There is no underside: what is below is pushed up.
+    solid: bool
+}
+
+/// The cosine of the bend under which a ridge counts as flat.
+const SEAM: f32 = 0.9986
+
+struct Mesh {
+    points: Vec<math.Vec3>
+    corners: Vec<u32>
+    normals: Vec<math.Vec3>
+    hard: Vec<u8>
+    /// Which triangle each was in the list it was made from.
+    source: Vec<u32>
+    branches: Vec<Branch>
+}
+
+/// A box round `count` triangles from `first` on, or with a count of 0 round the branch that comes
+/// next and the one at `first`.
+@derive(Copy) struct Branch { box: Bounds, first: u32, count: u32 }
+
+const LEAF: u64 = 4
+
+/// Makes a mesh, leaving out triangles without area. None when that leaves nothing.
+fn Mesh.of(points: [math.Vec3], corners: [u32]) -> Option<Mesh> {
+    assert corners.len % 3 == 0
+    // Files repeat a corner for each of its normals. Here a place is one corner.
+    let order: Vec<u32> = [i.to_u32() for i in 0..points.len]
+    order.sort_by { i, j => place_order(points[i.to_u64()], points[j.to_u64()]) }
+    let (one, last): (Vec<u32>, u32) = (Vec.filled(points.len, 0), NONE)
+    for i in order {
+        assert points[i.to_u64()].is_finite()
+        if last == NONE || points[last.to_u64()] != points[i.to_u64()] { last = i }
+        one[i.to_u64()] = last
+    }
+    let tris: Vec<(u32, u32, u32, u32)> = []
+    for t in 0..corners.len / 3 {
+        let (a, b, c) = (one[corners[t * 3].to_u64()], one[corners[t * 3 + 1].to_u64()], one[corners[t * 3 + 2].to_u64()])
+        if normal_of(points[a.to_u64()], points[b.to_u64()], points[c.to_u64()]).length_sq() > 0.5 { tris.push((a, b, c, t.to_u32())) }
+    }
+    if tris.len() == 0 { return .None }
+    let m = Mesh { points: points.to_vec(), corners: [], normals: [], hard: [], source: [], branches: [] }
+    let boxes: Vec<Bounds> = []
+    for t in tris { boxes.push(facet_box(points[t.0.to_u64()], points[t.1.to_u64()], points[t.2.to_u64()])) }
+    let list: Vec<u32> = [i.to_u32() for i in 0..tris.len()]
+    m.branch(boxes, mut list, 0, tris.len())
+    for i in list {
+        let t = tris[i.to_u64()]
+        for c in [t.0, t.1, t.2] { m.corners.push(c) }
+        m.normals.push(normal_of(points[t.0.to_u64()], points[t.1.to_u64()], points[t.2.to_u64()]))
+        m.hard.push(7)
+        m.source.push(t.3)
+    }
+    m.find_seams()
+    .Some(m)
+}
+
+fn place_order(a: math.Vec3, b: math.Vec3) -> Ordering {
+    for i in 0..3u64 {
+        if part(a, i) < part(b, i) { return .Less }
+        if part(a, i) > part(b, i) { return .Greater }
+    }
+    .Equal
+}
+
+fn normal_of(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Vec3 { unit(b.sub(a).cross(c.sub(a))) }
+@inline fn facet_box(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> Bounds { Bounds { low: least3(a, least3(b, c)), high: most3(a, most3(b, c)) } }
+
+/// Splits `list[from..to]` where half the triangles lie on either side.
+fn Mesh.branch(mut m: Mesh, boxes: [Bounds], mut list: Vec<u32>, from: u64, to: u64) {
+    let (box, middles) = (Bounds.NONE, Bounds.NONE)
+    for i in from..to {
+        let b = boxes[list[i].to_u64()]
+        let mid = b.low.add(b.high)
+        box = box.with(b)
+        middles = middles.with(Bounds { low: mid, high: mid })
+    }
+    let at = m.branches.len()
+    if to - from <= LEAF {
+        m.branches.push(Branch { box: box, first: from.to_u32(), count: (to - from).to_u32() })
+        return
+    }
+    m.branches.push(Branch { box: box, first: 0, count: 0 })
+    let size = middles.high.sub(middles.low)
+    let long = if size.x >= size.y && size.x >= size.z { 0u64 } else if size.y >= size.z { 1 } else { 2 }
+    let share = list.slice(from, to)
+    share.sort_by { i, j =>
+        let (x, y): (f32, f32) = (part(boxes[i.to_u64()].low.add(boxes[i.to_u64()].high), long), part(boxes[j.to_u64()].low.add(boxes[j.to_u64()].high), long))
+        if x < y { .Less } else if x > y { .Greater } else { i.cmp(j) }
+    }
+    for i in 0..share.len() { list[from + i] = share[i] }
+    let half = (from + to) / 2
+    m.branch(boxes, mut list, from, half)
+    m.branches[at].first = m.branches.len().to_u32()
+    m.branch(boxes, mut list, half, to)
+}
+
+/// Marks the sides that two triangles share without a ridge between them.
+fn Mesh.find_seams(mut m: Mesh) {
+    // Each side as its corners, low first, and where it is.
+    let sides: Vec<(u64, u32)> = Vec.with_capacity(m.corners.len())
+    for i in 0..m.corners.len() {
+        let (a, b) = (m.corners[i].to_u64(), m.corners[if i % 3 == 2 { i - 2 } else { i + 1 }].to_u64())
+        sides.push((if a < b { a << 32 | b } else { b << 32 | a }, i.to_u32()))
+    }
+    sides.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    let at: u64 = 0
+    while at < sides.len() {
+        let end = at + 1
+        while end < sides.len() && sides[end].0 == sides[at].0 { end += 1 }
+        if end - at == 2 {
+            let (i, j) = (sides[at].1.to_u64(), sides[at + 1].1.to_u64())
+            // Two that run the same way are the two sides of a sheet, or badly made.
+            if m.corners[i] != m.corners[j] {
+                let opposite = m.points[m.corners[j / 3 * 3 + (j + 2) % 3].to_u64()]
+                if is_seam(m.normals[i / 3], m.normals[j / 3], opposite.sub(m.points[m.corners[i].to_u64()])) {
+                    m.hard[i / 3] = m.hard[i / 3] & ~(1u8 << (i % 3).to_u8())
+                    m.hard[j / 3] = m.hard[j / 3] & ~(1u8 << (j % 3).to_u8())
+                }
+            }
+        }
+        at = end
+    }
+}
+
+/// Whether the side between two triangles lies flat or in a hollow, given where the second's far
+/// corner is from that side.
+fn is_seam(n: math.Vec3, other: math.Vec3, far: math.Vec3) -> bool { n.dot(other) > SEAM || n.dot(far) > 0.0 }
+
+fn Mesh.box(m: Mesh) -> Bounds { m.branches[0].box }
+
+@inline fn Mesh.facet(m: Mesh, i: u32) -> Facet {
+    let at = i.to_u64() * 3
+    Facet {
+        a: m.points[m.corners[at].to_u64()], b: m.points[m.corners[at + 1].to_u64()], c: m.points[m.corners[at + 2].to_u64()]
+        normal: m.normals[i.to_u64()], hard: m.hard[i.to_u64()].to_u32(), solid: false
+    }
+}
+
+/// Adds to `out` the triangles whose boxes meet a box.
+fn Mesh.find(m: Mesh, box: Bounds, mut out: Vec<u32>) {
+    let (stack, len) = ([0u32; 48], 1u64)
+    while len > 0 {
+        len -= 1
+        let at = stack[len]
+        let b = m.branches[at.to_u64()]
+        if !b.box.meets(box) { continue }
+        if b.count == 0 {
+            stack[len] = b.first
+            stack[len + 1] = at + 1
+            len += 2
+            continue
+        }
+        for i in b.first..b.first + b.count {
+            let f = m.facet(i)
+            if facet_box(f.a, f.b, f.c).meets(box) { out.push(i) }
+        }
+    }
+}
+
+/// Goes through the triangles that a line may strike, as `Tree.find_along` does.
+@inline fn Mesh.find_along(m: Mesh, from: math.Vec3, path: math.Vec3, size: math.Vec3, first: f32, visit: (u32, f32) -> f32) {
+    let (over, far) = (one_over(path), first)
+    let (stack, len) = ([0u32; 48], 1u64)
+    while len > 0 {
+        len -= 1
+        let at = stack[len]
+        let b = m.branches[at.to_u64()]
+        if !(Bounds { low: b.box.low.sub(size), high: b.box.high.add(size) }.struck(from, over, far)) { continue }
+        if b.count == 0 {
+            let (l, r) = (m.branches[at.to_u64() + 1].box, m.branches[b.first.to_u64()].box)
+            let nearer = l.low.add(l.high).sub(r.low).sub(r.high).dot(path) < 0.0
+            stack[len] = if nearer { b.first } else { at + 1 }
+            stack[len + 1] = if nearer { at + 1 } else { b.first }
+            len += 2
+            continue
+        }
+        for i in b.first..b.first + b.count { far = visit(i, far) }
+    }
+}

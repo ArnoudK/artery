@@ -1,0 +1,268 @@
+/// Convex hulls: the smallest solid without dents round a cloud of points.
+namespace artery.physics
+
+/// The most corners a hull keeps. Those that stick out the furthest come first, so a cloud of more
+/// gives the best solid of that many.
+pub const HULL_CORNERS: u64 = 64
+/// The most corners round one face.
+const FACE_CORNERS: u64 = 24
+
+@derive(Copy, Eq) struct HullFace { normal: math.Vec3, reach: f32, first: u32, count: u32 }
+
+/// Where two faces meet: its corners, and the faces on either side.
+@derive(Copy, Eq) struct HullEdge { a: u32, b: u32, left: u32, right: u32 }
+
+struct Hull {
+    points: Vec<math.Vec3>
+    faces: Vec<HullFace>
+    /// The corners of each face in turn, anticlockwise seen from outside.
+    rings: Vec<u32>
+    edges: Vec<HullEdge>
+    bounds: Bounds
+    /// Of a hull with a density of one.
+    mass: Mass
+}
+
+/// How heavy a thing is, where its middle lies, and how hard it is to turn about that.
+@derive(Copy, Eq) struct Mass { mass: f32 = 0.0, center: math.Vec3 = math.Vec3.ZERO, tensor: Tensor = Tensor {} }
+
+@derive(Copy) struct Tri { a: u32, b: u32, c: u32, normal: math.Vec3, reach: f32, alive: bool }
+
+fn Tri.of(points: [math.Vec3], a: u32, b: u32, c: u32) -> Tri {
+    let (p, q, r) = (points[a.to_u64()], points[b.to_u64()], points[c.to_u64()])
+    let n = unit(q.sub(p).cross(r.sub(p)))
+    Tri { a: a, b: b, c: c, normal: n, reach: n.dot(p), alive: true }
+}
+
+/// The hull of `cloud`, or none when its points lie in a plane or are not numbers.
+fn Hull.around(cloud: [math.Vec3]) -> Option<Hull> {
+    if cloud.len < 4 { return .None }
+    let bounds = Bounds.NONE
+    for p in cloud {
+        if !p.is_finite() { return .None }
+        bounds = bounds.with(Bounds { low: p, high: p })
+    }
+    let size = bounds.high.sub(bounds.low)
+    let slack: f32 = most(size.x, most(size.y, size.z)) * 0.0005
+    if slack <= 0.0 { return .None }
+    // Four corners to start from: the ends of the longest side, then the furthest from the line, then from the plane.
+    let long = if size.x >= size.y && size.x >= size.z { 0u64 } else if size.y >= size.z { 1 } else { 2 }
+    let (a, b) = (furthest(cloud, axis(long).neg()), furthest(cloud, axis(long)))
+    let (line, c, best) = (unit(cloud[b].sub(cloud[a])), 0u64, 0.0f32)
+    for i in 0..cloud.len {
+        let far: f32 = line.cross(cloud[i].sub(cloud[a])).length_sq()
+        if far > best {
+            best = far
+            c = i
+        }
+    }
+    if best.sqrt() < slack * 2.0 { return .None }
+    let plane = unit(cloud[b].sub(cloud[a]).cross(cloud[c].sub(cloud[a])))
+    let (up, down) = (furthest(cloud, plane), furthest(cloud, plane.neg()))
+    let (rise, drop): (f32, f32) = (plane.dot(cloud[up].sub(cloud[a])), -plane.dot(cloud[down].sub(cloud[a])))
+    if most(rise, drop) < slack * 2.0 { return .None }
+    let d = if rise > drop { up } else { down }
+    let points: Vec<math.Vec3> = [cloud[a], cloud[b], cloud[c], cloud[d]]
+    let tris: Vec<Tri> = []
+    for f in [(0u32, 1u32, 2u32, 3u64), (0, 2, 3, 1), (0, 3, 1, 2), (1, 3, 2, 0)] {
+        let t = Tri.of(points, f.0, f.1, f.2)
+        tris.push(if t.normal.dot(points[f.3]) > t.reach { Tri.of(points, f.0, f.2, f.1) } else { t })
+    }
+    let rim: Vec<(u32, u32)> = []
+    while points.len() < HULL_CORNERS {
+        // The point that sticks out the furthest of any face.
+        let (next, out, face) = (0u64, slack, 0u64)
+        for i in 0..cloud.len {
+            for t in 0..tris.len() {
+                let far: f32 = tris[t].normal.dot(cloud[i]) - tris[t].reach
+                if tris[t].alive && far > out {
+                    out = far
+                    next = i
+                    face = t
+                }
+            }
+        }
+        if out <= slack { break }
+        let p = cloud[next]
+        // Faces that see it go, starting from the one it is furthest from and spreading, so that what goes is one patch.
+        rim.clear()
+        tris[face].alive = false
+        for e in [(tris[face].a, tris[face].b), (tris[face].b, tris[face].c), (tris[face].c, tris[face].a)] { rim.push(e) }
+        let at: u64 = 0
+        while at < rim.len() {
+            let (e, spread) = (rim[at], false)
+            for t in 0..tris.len() {
+                let x = tris[t]
+                if !x.alive || !(x.a == e.1 && x.b == e.0 || x.b == e.1 && x.c == e.0 || x.c == e.1 && x.a == e.0) { continue }
+                if x.normal.dot(p) - x.reach <= slack * 0.02 { break }
+                tris[t].alive = false
+                for o in [(x.a, x.b), (x.b, x.c), (x.c, x.a)] { if o.0 != e.1 || o.1 != e.0 { rim.push(o) } }
+                spread = true
+                break
+            }
+            if spread { rim.swap(at, rim.len() - 1) }
+            if spread { rim.truncate(rim.len() - 1) } else { at += 1 }
+        }
+        // An edge both of whose sides went is no rim.
+        let new = points.len().to_u32()
+        points.push(p)
+        for i in 0..rim.len() {
+            let inner = false
+            for j in 0..rim.len() { if rim[i].0 == rim[j].1 && rim[i].1 == rim[j].0 { inner = true } }
+            if !inner { tris.push(Tri.of(points, rim[i].0, rim[i].1, new)) }
+        }
+        tris.retain { t => t.alive }
+    }
+    // Where slivers leave no clean faces, every triangle is one.
+    if Hull.joined(points, tris, true) is .Some(h) { return .Some(h) }
+    Hull.joined(points, tris, false)
+}
+
+fn furthest(points: [math.Vec3], way: math.Vec3) -> u64 {
+    let (best, far) = (0u64, -FAR)
+    for i in 0..points.len {
+        let d: f32 = points[i].dot(way)
+        if d > far {
+            far = d
+            best = i
+        }
+    }
+    best
+}
+
+/// Joins triangles that lie in one plane into faces.
+fn Hull.joined(points: [math.Vec3], tris: [Tri], join: bool) -> Option<Hull> {
+    let face_of: Vec<u32> = Vec.filled(tris.len, NONE)
+    let h = Hull { points: [], faces: [], rings: [], edges: [], bounds: Bounds.NONE, mass: Mass {} }
+    let size: f32 = 0.0
+    for p in points { size = most(size, p.distance(points[0])) }
+    let order: Vec<(f32, u32)> = []
+    for i in 0..tris.len {
+        let t = tris[i]
+        let area: f32 = points[t.b.to_u64()].sub(points[t.a.to_u64()]).cross(points[t.c.to_u64()].sub(points[t.a.to_u64()])).length()
+        order.push((area, i.to_u32()))
+    }
+    order.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { x.1.cmp(y.1) } }
+    let (rim, reached) = (Vec.new<(u32, u32)>(), Vec.new<u32>())
+    // The biggest triangles say which way a face looks, and thin ones join them.
+    for o in order {
+        let seed = o.1.to_u64()
+        if face_of[seed] != NONE { continue }
+        let (face, normal) = (h.faces.len().to_u32(), tris[seed].normal)
+        if normal.length_sq() < 0.5 { continue }
+        reached.clear()
+        reached.push(o.1)
+        face_of[seed] = face
+        let at: u64 = 0
+        while join && at < reached.len() {
+            let x = tris[reached[at].to_u64()]
+            at += 1
+            for j in 0..tris.len {
+                if face_of[j] != NONE || !shares_edge(x, tris[j]) { continue }
+                let t = tris[j]
+                let flat = normal.dot(t.normal) > 0.9998 || t.normal.length_sq() < 0.5
+                let near = true
+                for c in [t.a, t.b, t.c] { if (normal.dot(points[c.to_u64()]) - tris[seed].reach).abs() > size * 0.002 { near = false } }
+                if flat && near || near && normal.dot(t.normal) > 0.98 {
+                    face_of[j] = face
+                    reached.push(j.to_u32())
+                }
+            }
+        }
+        // Its rim is the edges that only one of its triangles has.
+        rim.clear()
+        for i in reached {
+            let t = tris[i.to_u64()]
+            for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+                let inner = false
+                for j in reached {
+                    let u = tris[j.to_u64()]
+                    if u.a == e.1 && u.b == e.0 || u.b == e.1 && u.c == e.0 || u.c == e.1 && u.a == e.0 { inner = true }
+                }
+                if !inner { rim.push(e) }
+            }
+        }
+        let (first, here, count) = (h.rings.len().to_u32(), rim[0].0, 0u64)
+        loop {
+            h.rings.push(here)
+            count += 1
+            let next = NONE
+            for e in rim { if e.0 == here { next = e.1 } }
+            if next == rim[0].0 { break }
+            if next == NONE || count > rim.len() { return .None }
+            here = next
+        }
+        if count != rim.len() || count > FACE_CORNERS { return .None }
+        // A sliver may look a little wrong, so its plane is moved out until every point is behind it.
+        let reach: f32 = normal.dot(points[furthest(points, normal)])
+        h.faces.push(HullFace { normal: normal, reach: reach, first: first, count: count.to_u32() })
+    }
+    // Corners inside a face or along an edge are left out.
+    let used: Vec<u32> = Vec.filled(points.len, 0)
+    for c in h.rings { used[c.to_u64()] += 1 }
+    let (rings, name) = (Vec.new<u32>(), Vec.filled(points.len, NONE))
+    for f in mut h.faces {
+        let first = rings.len()
+        for i in f.first..f.first + f.count {
+            let c = h.rings[i.to_u64()].to_u64()
+            if used[c] < 3 { continue }
+            if name[c] == NONE {
+                name[c] = h.points.len().to_u32()
+                h.points.push(points[c])
+            }
+            rings.push(name[c])
+        }
+        f.first = first.to_u32()
+        f.count = (rings.len() - first).to_u32()
+        if f.count < 3 { return .None }
+    }
+    h.rings = move rings
+    if h.faces.len() < 4 || h.points.len() < 4 { return .None }
+    for f in 0..h.faces.len() {
+        for i in 0..h.faces[f].count {
+            let (a, b) = h.side(f, i)
+            if a > b { continue }
+            let other = NONE
+            for g in 0..h.faces.len() { for j in 0..h.faces[g].count { if h.side(g, j) == (b, a) { other = g.to_u32() } } }
+            if other == NONE { return .None }
+            h.edges.push(HullEdge { a: a, b: b, left: f.to_u32(), right: other })
+        }
+    }
+    for p in h.points { h.bounds = h.bounds.with(Bounds { low: p, high: p }) }
+    h.mass = h.weighed()
+    if h.mass.mass <= 0.0 { return .None }
+    .Some(h)
+}
+
+fn shares_edge(x: Tri, y: Tri) -> bool {
+    for e in [(x.a, x.b), (x.b, x.c), (x.c, x.a)] { if y.a == e.1 && y.b == e.0 || y.b == e.1 && y.c == e.0 || y.c == e.1 && y.a == e.0 { return true } }
+    false
+}
+
+/// The corners at the ends of a face's side.
+fn Hull.side(h: Hull, face: u64, i: u32) -> (u32, u32) {
+    let f = h.faces[face]
+    (h.rings[(f.first + i).to_u64()], h.rings[(f.first + (i + 1) % f.count).to_u64()])
+}
+
+/// Adds up the pyramids that a point inside makes with the faces.
+fn Hull.weighed(h: Hull) -> Mass {
+    let base = h.bounds.low.add(h.bounds.high).scale(0.5)
+    let (volume, middle, t) = (0.0f32, math.Vec3.ZERO, Tensor {})
+    for f in 0..h.faces.len() {
+        let a = h.points[h.side(f, 0).0.to_u64()].sub(base)
+        for i in 1..h.faces[f].count - 1 {
+            let (j, k) = h.side(f, i)
+            let (b, c) = (h.points[j.to_u64()].sub(base), h.points[k.to_u64()].sub(base))
+            let v: f32 = a.dot(b.cross(c)) / 6.0
+            volume += v
+            middle = along(middle, a.add(b).add(c), v / 4.0)
+            // The mean of the products of places in a pyramid with a corner at the origin.
+            let s = a.add(b).add(c)
+            for p in [a, b, c, s] { t = t.add(Tensor.of_point(v / 20.0, p)) }
+        }
+    }
+    if volume <= 0.0 { return Mass {} }
+    let center = middle.scale(1.0 / volume)
+    Mass { mass: volume, center: base.add(center), tensor: t.add(Tensor.of_point(-volume, center)) }
+}

@@ -1,0 +1,403 @@
+/// One step of a space: what meets, what holds, where all goes, and what falls asleep.
+namespace artery.physics
+
+/// Room for a step's sums, kept from one to the next.
+struct Work {
+    found: Vec<u32>
+    facets: Vec<u32>
+    raw: Vec<Patch>
+    patches: Vec<Patch>
+    bench: Bench
+    going: Vec<Going>
+    /// The joints at work.
+    held: Vec<u32>
+    /// The presses at work, by colour, and then by block.
+    jobs: Vec<Job>
+    colours: Vec<u64>
+    sorted: Vec<Job>
+    lanes: Vec<Lanes>
+    numbers: Vec<f32>
+    /// What each awake body hangs together with.
+    roots: Vec<u32>
+    calm: Vec<f32>
+    tired: Vec<u32>
+    ended: Vec<Contact>
+    crossed: Vec<Crossing>
+}
+
+@derive(Copy) struct Job { press: u32, pair: u32, a: u32, b: u32, colour: u32 }
+
+fn Work.new() -> Work {
+    Work {
+        found: [], facets: [], raw: [], patches: [], bench: Bench.new(), going: [], held: [], jobs: [], colours: [], sorted: [], lanes: [], numbers: []
+        roots: [], calm: [], tired: [], ended: [], crossed: []
+    }
+}
+
+/// The fastest anything turns: an eighth of a turn in a substep, past which sums of small turns go wrong.
+const MOST_TURN: f32 = 0.7
+/// Slower than this, in metres a second, a body is calm, and asleep once all it touches has been for a while.
+const CALM_SPEED: f32 = 0.05
+const CALM_SECONDS: f32 = 0.5
+
+/// Moves everything on by some seconds, best always the same: a 60th is what the rules are set for.
+pub fn Space.step(mut s: Space, seconds: f32) requires seconds > 0.0 {
+    assert seconds <= 0.1 && s.rules.gravity.is_finite() && s.rules.substeps > 0
+    s.contacts.clear()
+    s.crossings.clear()
+    s.broken.clear()
+    s.find_pairs()
+    s.meet()
+    let h: f32 = seconds / s.rules.substeps.to_f32()
+    let over_h: f32 = 1.0 / h
+    s.set_out(h)
+    let joint_soft = Soft.of(least(60.0, 0.25 * over_h), 2.0, h)
+    for _ in 0..s.rules.substeps {
+        s.hurry(h)
+        for i in 0..s.work.held.len() { s.warm_joint(s.work.held[i].to_u64()) }
+        warm_all(s.work.numbers, s.work.lanes, mut s.work.going)
+        for i in 0..s.work.held.len() { s.solve_joint(s.work.held[i].to_u64(), h, joint_soft) }
+        solve_all(mut s.work.numbers, s.work.lanes, mut s.work.going, over_h, true)
+        s.advance(h)
+        for i in 0..s.work.held.len() { s.solve_joint(s.work.held[i].to_u64(), h, HARD) }
+        solve_all(mut s.work.numbers, s.work.lanes, mut s.work.going, over_h, false)
+    }
+    bounce_all(mut s.work.numbers, s.work.lanes, mut s.work.going)
+    s.keep_pushes()
+    s.arrive()
+    s.load_joints(h)
+    s.tell()
+    s.contacts.append_copy(s.work.ended)
+    s.crossings.append_copy(s.work.crossed)
+    s.work.ended.clear()
+    s.work.crossed.clear()
+    s.fall_asleep(seconds)
+    s.steps += 1
+}
+
+/// Steps taken since the space was made.
+pub fn Space.steps(s: Space) -> u64 { s.steps }
+
+/// Gathers what is awake into the solver's rows.
+fn Space.set_out(mut s: Space, h: f32) {
+    s.work.going.clear()
+    s.work.going.push(Going {})
+    for row in s.awake {
+        let b = s.bodies[row.to_u64()]
+        s.work.going.push(Going { v: b.velocity, w: b.spin, turn: b.turn })
+    }
+    s.work.held.clear()
+    for j in 0..s.joints.len() {
+        if !s.joints[j].used { continue }
+        let (a, b) = (s.bodies[s.joints[j].a.to_u64()].awake, s.bodies[s.joints[j].b.to_u64()].awake)
+        if a != NONE || b != NONE { s.work.held.push(j.to_u32()) }
+    }
+    s.colour()
+    let hertz: f32 = least(30.0, 0.25 / h)
+    let (soft, stiff) = (Soft.of(hertz, 10.0, h), Soft.of(2.0 * hertz, 10.0, h))
+    s.work.numbers.clear()
+    s.work.lanes.clear()
+    let at: u64 = 0
+    while at < s.work.sorted.len() {
+        // As many of one colour as fit. The last colour is of those that found none, and go one by one.
+        let first = s.work.sorted[at].colour
+        let end = at + 1
+        while end < s.work.sorted.len() && end - at < LANES && first != LONE && s.work.sorted[end].colour == first { end += 1 }
+        let base = s.work.numbers.len()
+        for _ in 0..BLOCK { s.work.numbers.push(0.0) }
+        let l = Lanes { a: [0u32; 8], b: [0u32; 8], spots: 0, rolls: false, bounces: false }
+        for lane in 0..end - at { s.load_press(s.work.sorted[at + lane], base, lane, soft, stiff, mut l) }
+        s.work.lanes.push(l)
+        at = end
+    }
+}
+
+const COLOURS: u32 = 32
+const LONE: u32 = 64
+
+/// Gives each press the first colour that neither of its bodies has yet. What presses on something
+/// that cannot move comes in colours after all others, so that the ground has the last word.
+fn Space.colour(mut s: Space) {
+    s.work.colours.clear()
+    for _ in 0..s.work.going.len() { s.work.colours.push(0) }
+    s.work.jobs.clear()
+    let counts = [0u32; 66]
+    for row in s.awake_pairs {
+        let p = s.pairs[row.to_u64()]
+        if p.first == NONE { continue }
+        let (a, b) = (s.bodies[p.body_a.to_u64()], s.bodies[p.body_b.to_u64()])
+        let (ga, gb) = (going_row(a), going_row(b))
+        let (free_a, free_b) = (ga != 0 && a.light > 0.0, gb != 0 && b.light > 0.0)
+        if !free_a && !free_b { continue }
+        let at = p.first
+        while at != NONE {
+            let taken = (if free_a { s.work.colours[ga] } else { 0u64 }) | (if free_b { s.work.colours[gb] } else { 0u64 })
+            let from = if free_a && free_b { 0u32 } else { COLOURS }
+            let own = (taken >> from.to_u64()) & 0xFFFFFFFF
+            let colour = LONE
+            if own != 0xFFFFFFFF {
+                colour = from + (~own).trailing_zeros().to_u32()
+                let bit = 1u64 << colour.to_u64()
+                if free_a { s.work.colours[ga] = s.work.colours[ga] | bit }
+                if free_b { s.work.colours[gb] = s.work.colours[gb] | bit }
+            }
+            s.work.jobs.push(Job { press: at, pair: row, a: ga.to_u32(), b: gb.to_u32(), colour: colour })
+            counts[(colour + 1).to_u64()] += 1
+            at = s.presses[at.to_u64()].next
+        }
+    }
+    // Those without a colour come first: what is solved last is most exact, and they are few.
+    let start = counts[65]
+    counts[64] = 0
+    counts[0] = start
+    for i in 1..64u64 { counts[i] += counts[i - 1] }
+    counts[64] = 0
+    s.work.sorted.clear()
+    for j in s.work.jobs { s.work.sorted.push(j) }
+    for j in s.work.jobs {
+        let c = j.colour.to_u64()
+        s.work.sorted[counts[c].to_u64()] = j
+        counts[c] += 1
+    }
+}
+
+/// Writes a press into a lane of a block.
+fn Space.load_press(mut s: Space, j: Job, base: u64, lane: u64, soft: Soft, stiff: Soft, mut l: Lanes) {
+    let p = s.pairs[j.pair.to_u64()]
+    let (a, b, x, y) = (s.bodies[p.body_a.to_u64()], s.bodies[p.body_b.to_u64()], s.shapes[p.a.to_u64()], s.shapes[p.b.to_u64()])
+    let (ma, mb, ia, ib) = (if j.a == 0 { 0.0f32 } else { a.light }, if j.b == 0 { 0.0f32 } else { b.light }, if j.a == 0 { Tensor {} } else { a.loose_now }, if j.b == 0 { Tensor {} } else { b.loose_now })
+    let (friction, bounce, rolling): (f32, f32, f32) = ((x.friction * y.friction).sqrt(), most(x.bounce, y.bounce), most(x.rolling, y.rolling))
+    let o = s.presses[j.press.to_u64()]
+    let (n, t) = (o.normal, square_to(o.normal))
+    let u = n.cross(t)
+    l.a[lane] = j.a
+    l.b[lane] = j.b
+    if o.count > l.spots { l.spots = o.count }
+    if rolling > 0.0 { l.rolls = true }
+    if bounce > 0.0 { l.bounces = true }
+    let k = if ma == 0.0 || mb == 0.0 { stiff } else { soft }
+    let (qa, qb, va, wa, vb, wb) = (a.turn, b.turn, a.velocity, a.spin, b.velocity, b.spin)
+    let (fa, fb, weight) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32)
+    let arms = [(math.Vec3.ZERO, math.Vec3.ZERO); 4]
+    for i in 0..o.count.to_u64() {
+        let spot = o.spots[i]
+        arms[i] = (turn(qa, spot.on_a), turn(qb, spot.on_b))
+        // Friction acts in the middle of where the weight is.
+        let share: f32 = most(1.0e-4, 0.02 - spot.gap)
+        fa = along(fa, arms[i].0, share)
+        fb = along(fb, arms[i].1, share)
+        weight += share
+    }
+    fa = fa.scale(1.0 / weight)
+    fb = fb.scale(1.0 / weight)
+    let lever: f32 = 0.0
+    for i in 0..o.count.to_u64() { lever += arms[i].0.distance(fa) / o.count.to_f32() }
+    let m: f32 = ma + mb
+    let (ta, tb, ua, ub) = (fa.cross(t), fb.cross(t), fa.cross(u), fb.cross(u))
+    let kxx: f32 = m + ia.mul(ta).dot(ta) + ib.mul(tb).dot(tb)
+    let kyy: f32 = m + ia.mul(ua).dot(ua) + ib.mul(ub).dot(ub)
+    let kxy: f32 = ia.mul(ta).dot(ua) + ib.mul(tb).dot(ub)
+    let det: f32 = 1.0 / (kxx * kyy - kxy * kxy)
+    let both = ia.add(ib)
+    let twist: f32 = both.mul(n).dot(n)
+    let c = mut_block(mut s.work.numbers, base)
+    set3(mut c, C_N, lane, n)
+    set3(mut c, C_T, lane, t)
+    set3(mut c, C_FA, lane, fa)
+    set3(mut c, C_FB, lane, fb)
+    set3(mut c, C_ROLL, lane, o.roll)
+    set6(mut c, C_IA, lane, ia)
+    set6(mut c, C_IB, lane, ib)
+    for f in [(C_MA, ma), (C_MB, mb), (C_FRICTION, friction), (C_LEVER, lever), (C_KXX, kyy * det), (C_KXY, -kxy * det), (C_KYY, kxx * det)
+        (C_TWIST_MASS, if twist > 0.0 { 1.0 / twist } else { 0.0 }), (C_RATE, k.rate), (C_SOFT_MASS, k.mass), (C_SOFT_PUSH, k.push)
+        (C_SLIDE_X, o.slide.dot(t)), (C_SLIDE_Y, o.slide.dot(u)), (C_TWIST, o.twist), (C_ROLLING, rolling)
+        (C_ROLL_MASS, 1.5 / most(both.xx + both.yy + both.zz, 1.0e-30)), (C_BOUNCE, bounce)] { c[f.0 * LANES + lane] = f.1 }
+    for i in 0..o.count.to_u64() {
+        let (ra, rb, at) = (arms[i].0, arms[i].1, C_SPOTS + i * P_SIZE)
+        let (na, nb) = (ra.cross(n), rb.cross(n))
+        let mass: f32 = 1.0 / (m + ia.mul(na).dot(na) + ib.mul(nb).dot(nb))
+        let speed: f32 = vb.sub(va).dot(n) + wb.dot(nb) - wa.dot(na)
+        set3(mut c, at + P_RA, lane, ra)
+        set3(mut c, at + P_RB, lane, rb)
+        for f in [(P_GAP, o.spots[i].gap), (P_MASS, mass), (P_PUSH, o.spots[i].push), (P_MOST, 0.0), (P_SPEED, speed)] { c[(at + f.0) * LANES + lane] = f.1 }
+    }
+}
+
+@inline fn mut_block(mut v: Vec<f32>, base: u64) -> [f32] { v.items.slice_mut(base, base + BLOCK) }
+@inline fn set3(mut c: [f32], field: u64, lane: u64, v: math.Vec3) {
+    c[field * LANES + lane] = v.x
+    c[(field + 1) * LANES + lane] = v.y
+    c[(field + 2) * LANES + lane] = v.z
+}
+@inline fn set6(mut c: [f32], field: u64, lane: u64, t: Tensor) {
+    set3(mut c, field, lane, v3(t.xx, t.yy, t.zz))
+    set3(mut c, field + 3, lane, v3(t.xy, t.xz, t.yz))
+}
+
+/// Lets forces act for `h` seconds.
+fn Space.hurry(mut s: Space, h: f32) {
+    for i in 0..s.awake.len() {
+        let b = s.bodies[s.awake[i].to_u64()]
+        if b.light == 0.0 { continue }
+        let g = s.work.going[i + 1]
+        let v = along(g.v, along(s.rules.gravity.scale(b.gravity), b.force, b.light), h).scale(1.0 / (1.0 + h * b.damping))
+        let w = along(gyrate(b, g, h), b.loose_now.mul(b.torque), h).scale(1.0 / (1.0 + h * b.spin_damping))
+        let speed: f32 = w.length()
+        if speed * h > MOST_TURN { w = w.scale(MOST_TURN / (speed * h)) }
+        s.work.going[i + 1].v = unlocked(v, b.locks)
+        s.work.going[i + 1].w = w
+    }
+}
+
+fn unlocked(v: math.Vec3, locks: u32) -> math.Vec3 {
+    if locks & 7 == 0 { return v }
+    v3(if locks & LOCK_X != 0 { 0.0 } else { v.x }, if locks & LOCK_Y != 0 { 0.0 } else { v.y }, if locks & LOCK_Z != 0 { 0.0 } else { v.z })
+}
+
+/// How a lopsided body's spin wanders by itself. Solved for where it ends, so that it never gains.
+fn gyrate(b: Body, g: Going, h: f32) -> math.Vec3 {
+    if g.w.length_sq() < 1.0 || b.locks & LOCK_TURNS != 0 { return g.w }
+    // On the body, where the tensor holds still.
+    let (w, t) = (unturn(g.turn, g.w), b.loose.inverse())
+    let l = t.mul(w)
+    let f = w.cross(l).scale(h)
+    // The slope of the sum: T + h ([w] T - [T w]), by columns.
+    let (tx, ty, tz) = (v3(t.xx, t.xy, t.xz), v3(t.xy, t.yy, t.yz), v3(t.xz, t.yz, t.zz))
+    let cx = tx.add(w.cross(tx).sub(l.cross(math.Vec3.X)).scale(h))
+    let cy = ty.add(w.cross(ty).sub(l.cross(math.Vec3.Y)).scale(h))
+    let cz = tz.add(w.cross(tz).sub(l.cross(math.Vec3.Z)).scale(h))
+    let det: f32 = cx.dot(cy.cross(cz))
+    if det.abs() < 1.0e-30 { return g.w }
+    let d = v3(f.dot(cy.cross(cz)), cx.dot(f.cross(cz)), cx.dot(cy.cross(f))).scale(1.0 / det)
+    turn(g.turn, w.sub(d))
+}
+
+/// Moves everything by its speed for `h` seconds.
+fn Space.advance(mut s: Space, h: f32) {
+    for i in 0..s.awake.len() {
+        let locks = s.bodies[s.awake[i].to_u64()].locks
+        let g = s.work.going[i + 1]
+        let v = unlocked(g.v, locks)
+        s.work.going[i + 1] = Going { v: v, w: g.w, shift: along(g.shift, v, h), turned: along(g.turned, g.w, h), turn: if g.w.length_sq() > 0.0 { spun(g.turn, g.w.scale(h)) } else { g.turn } }
+    }
+}
+
+/// Writes down how hard each point pressed, for the next step to start from.
+fn Space.keep_pushes(mut s: Space) {
+    let (block, lane) = (0u64, 0u64)
+    for i in 0..s.work.sorted.len() {
+        let j = s.work.sorted[i]
+        let c = s.work.numbers[block * BLOCK..(block + 1) * BLOCK]
+        let at = j.press.to_u64()
+        let (n, t) = (s.presses[at].normal, wide_lane(c, C_T, lane))
+        s.presses[at].slide = t.scale(c[C_SLIDE_X * LANES + lane]).add(n.cross(t).scale(c[C_SLIDE_Y * LANES + lane]))
+        s.presses[at].twist = c[C_TWIST * LANES + lane]
+        s.presses[at].roll = wide_lane(c, C_ROLL, lane)
+        for k in 0..s.presses[at].count.to_u64() {
+            let p = (C_SPOTS + k * P_SIZE) * LANES + lane
+            s.presses[at].spots[k].push = c[p + P_PUSH * LANES]
+            s.presses[at].spots[k].most = c[p + P_MOST * LANES]
+            s.presses[at].spots[k].speed = c[p + P_SPEED * LANES]
+        }
+        lane += 1
+        if i + 1 < s.work.sorted.len() && (lane == LANES || j.colour == LONE || s.work.sorted[i + 1].colour != j.colour) {
+            lane = 0
+            block += 1
+        }
+    }
+}
+
+@inline fn wide_lane(c: [f32], field: u64, lane: u64) -> math.Vec3 { v3(c[field * LANES + lane], c[(field + 1) * LANES + lane], c[(field + 2) * LANES + lane]) }
+
+/// Puts bodies where the solver took them, and stops those that went too fast at what they would pass through.
+fn Space.arrive(mut s: Space) {
+    for i in 0..s.awake.len() {
+        let row = s.awake[i]
+        let (r, g) = (row.to_u64(), s.work.going[i + 1])
+        assert g.v.is_finite() && g.w.is_finite()
+        s.bodies[r].center_before = s.bodies[r].center
+        s.bodies[r].turn_before = s.bodies[r].turn
+        s.bodies[r].center = s.bodies[r].center.add(g.shift)
+        s.bodies[r].turn = g.turn
+        s.bodies[r].velocity = g.v
+        s.bodies[r].spin = g.w
+        s.bodies[r].force = math.Vec3.ZERO
+        s.bodies[r].torque = math.Vec3.ZERO
+        if s.bodies[r].light > 0.0 {
+            // Sweeping starts well before a body could get its middle past a sheet.
+            if g.shift.length() + g.turned.length() * s.bodies[r].reach > 0.5 * s.bodies[r].core { s.sweep(row) }
+            s.turn_tensor(row)
+        }
+        s.place_shapes(row, false)
+    }
+}
+
+/// Lets calm islands fall asleep.
+fn Space.fall_asleep(mut s: Space, seconds: f32) {
+    if !s.rules.sleeps { return }
+    s.work.roots.clear()
+    s.work.calm.clear()
+    for i in 0..s.awake.len() {
+        let r = s.awake[i].to_u64()
+        let b = s.bodies[r]
+        let calm = b.sleeps && if b.motion == Motion.Dynamic {
+            b.velocity.length_sq() < CALM_SPEED * CALM_SPEED && b.spin.length_sq() * most(b.reach * b.reach, 0.01) < CALM_SPEED * CALM_SPEED
+        } else { !b.moves() }
+        s.bodies[r].still_for = if calm { s.bodies[r].still_for + seconds } else { 0.0 }
+        s.work.roots.push(i.to_u32())
+        s.work.calm.push(s.bodies[r].still_for)
+    }
+    for row in s.awake_pairs {
+        let p = s.pairs[row.to_u64()]
+        if p.touching && !p.sensor { hang(s.bodies[p.body_a.to_u64()], s.bodies[p.body_b.to_u64()], mut s.work.roots, mut s.work.calm) }
+    }
+    for j in s.work.held {
+        let q = s.joints[j.to_u64()]
+        if q.used { hang(s.bodies[q.a.to_u64()], s.bodies[q.b.to_u64()], mut s.work.roots, mut s.work.calm) }
+    }
+    for i in 0..s.work.roots.len() {
+        let root = root_of(mut s.work.roots, i.to_u32()).to_u64()
+        s.work.calm[root] = least(s.work.calm[root], s.work.calm[i])
+    }
+    s.work.tired.clear()
+    for i in 0..s.work.roots.len() {
+        let root = root_of(mut s.work.roots, i.to_u32()).to_u64()
+        if s.work.calm[root] < CALM_SECONDS { continue }
+        let row = s.awake[i]
+        s.work.tired.push(row)
+        // Into the ring of its island.
+        let first = s.awake[root]
+        if first != row {
+            s.bodies[row.to_u64()].ring = s.bodies[first.to_u64()].ring
+            s.bodies[first.to_u64()].ring = row
+        }
+    }
+    let tired = std.mem.take(mut s.work.tired)
+    for row in tired {
+        s.sleep_row(row)
+        s.bodies[row.to_u64()].velocity = math.Vec3.ZERO
+        s.bodies[row.to_u64()].spin = math.Vec3.ZERO
+    }
+    s.work.tired = move tired
+}
+
+/// Joins the islands of two bodies. What touches something that is carried about stays awake.
+fn hang(a: Body, b: Body, mut roots: Vec<u32>, mut calm: Vec<f32>) {
+    if a.awake == NONE || b.awake == NONE { return }
+    if a.motion == Motion.Dynamic && b.motion == Motion.Dynamic {
+        let (x, y) = (root_of(mut roots, a.awake), root_of(mut roots, b.awake))
+        if x < y { roots[y.to_u64()] = x } else { roots[x.to_u64()] = y }
+        return
+    }
+    if a.motion == Motion.Kinematic && a.moves() { calm[b.awake.to_u64()] = 0.0 }
+    if b.motion == Motion.Kinematic && b.moves() { calm[a.awake.to_u64()] = 0.0 }
+}
+
+fn root_of(mut roots: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while roots[at.to_u64()] != at {
+        roots[at.to_u64()] = roots[roots[at.to_u64()].to_u64()]
+        at = roots[at.to_u64()]
+    }
+    at
+}

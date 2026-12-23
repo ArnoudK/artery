@@ -1,0 +1,476 @@
+/// Pairs of shapes that are near each other, and what they do to each other: finding them, working
+/// out where they touch, and telling of it.
+namespace artery.physics
+
+/// How near two surfaces must be to be looked at together, so that contacts are there before things meet.
+const FEEL: f32 = 0.02
+
+struct Pair {
+    a: u32
+    /// None when the row is free.
+    b: u32
+    body_a: u32
+    body_b: u32
+    /// The pairs before and after it in the lists of `body_a` and of `body_b`: twice the row, and 1 for the second there.
+    links: [u32; 4]
+    /// Its row among the awake pairs, or none.
+    awake: u32
+    /// Its first press, or none.
+    first: u32
+    touching: bool
+    /// Whether its beginning has been told of.
+    told: bool
+    sensor: bool
+    /// Going through a shape that only holds from one side.
+    passing: bool
+    /// Where the second was in the space of the first when their presses were worked out in full.
+    seen: Frame
+    fresh: bool
+}
+
+@inline fn Pair.next(p: Pair, side: u32) -> u32 { p.links[(side * 2 + 1).to_u64()] }
+
+/// One flat meeting of two shapes, with up to four points.
+struct Press {
+    /// From the first to the second.
+    normal: math.Vec3
+    count: u32
+    /// The next press of the pair, or the next free row.
+    next: u32
+    spots: [Spot; 4]
+    /// What friction has pushed the second with, along the surface and about the normal, and against rolling.
+    slide: math.Vec3
+    twist: f32
+    roll: math.Vec3
+}
+
+@derive(Copy) struct Spot {
+    /// The same place on either body, about its middle.
+    on_a: math.Vec3
+    on_b: math.Vec3
+    gap: f32
+    /// The gap when the places were chosen.
+    base: f32
+    /// The impulse along the normal at the end of the last step, and the most there was in it.
+    push: f32
+    most: f32
+    /// How fast it was closing before the step.
+    speed: f32
+    id: u32
+}
+
+const Spot.NONE: Spot = Spot { on_a: math.Vec3.ZERO, on_b: math.Vec3.ZERO, gap: 0.0, base: 0.0, push: 0.0, most: 0.0, speed: 0.0, id: 0 }
+
+@derive(Copy, Eq) pub enum Stage { Began, Stays, Ended }
+
+/// Two shapes that touch, of which one was made to be `told` of.
+@derive(Copy) pub struct Contact {
+    pub stage: Stage
+    pub a: ShapeId
+    pub b: ShapeId
+    pub body_a: BodyId
+    pub body_b: BodyId
+    /// The middle of where they touch, and which way the second is pushed. Both zero when it ended.
+    pub at: math.Vec3
+    pub normal: math.Vec3
+    /// How hard they pressed in the step, in newton seconds.
+    pub push: f32
+    /// How fast they were coming together, in metres a second. Good for the sound of a strike.
+    pub speed: f32
+}
+
+/// A shape that went into a sensor or out of it.
+@derive(Copy) pub struct Crossing { pub sensor: ShapeId, pub visitor: ShapeId, pub body: BodyId, pub entered: bool }
+
+/// What touched in the last step, among shapes that are told of. Asleep things say nothing.
+pub fn Space.contacts(s: Space) -> [Contact] { s.contacts }
+/// What went into sensors and out of them in the last step.
+pub fn Space.crossings(s: Space) -> [Crossing] { s.crossings }
+
+/// Finds the pairs of shapes whose boxes have come to meet.
+fn Space.find_pairs(mut s: Space) {
+    let (moved, found) = (std.mem.take(mut s.moved), std.mem.take(mut s.work.found))
+    for shape in moved {
+        let x = s.shapes[shape.to_u64()]
+        let (box, body) = (x.box, x.body)
+        let still = s.bodies[body.to_u64()].motion == Motion.Static
+        found.clear()
+        s.loose.find(box, mut found)
+        if !still { s.still.find(box, mut found) }
+        for other in found {
+            // Two that both moved find each other twice.
+            if s.shapes[other.to_u64()].moved && other >= shape { continue }
+            if s.may_meet(shape, other) { s.add_pair(shape, other) }
+        }
+    }
+    for shape in moved { s.shapes[shape.to_u64()].moved = false }
+    moved.clear()
+    s.moved = move moved
+    s.work.found = move found
+}
+
+fn Space.may_meet(s: Space, i: u32, j: u32) -> bool {
+    let (x, y) = (s.shapes[i.to_u64()], s.shapes[j.to_u64()])
+    if x.body == y.body || x.layers & y.touches == 0 || y.layers & x.touches == 0 || x.sensor && y.sensor { return false }
+    let (a, b) = (s.bodies[x.body.to_u64()], s.bodies[y.body.to_u64()])
+    if x.sensor || y.sensor { if a.motion == Motion.Static && !x.sensor || b.motion == Motion.Static && !y.sensor { return false } } else if a.motion != Motion.Dynamic && b.motion != Motion.Dynamic { return false }
+    if (x.sensor || y.sensor) && (x.solid.kind == FACET || y.solid.kind == FACET) { return false }
+    // The shorter list knows it as well as the longer.
+    let (key, other) = if a.pair_count <= b.pair_count { (a.pairs, j) } else { (b.pairs, i) }
+    let mine = if other == j { i } else { j }
+    while key != NONE {
+        let p = s.pairs[(key / 2).to_u64()]
+        if p.a == mine && p.b == other || p.a == other && p.b == mine { return false }
+        key = p.next(key % 2)
+    }
+    key = a.joints
+    while key != NONE {
+        let q = s.joints[(key / 2).to_u64()]
+        if !q.collide && (q.a == y.body || q.b == y.body) { return false }
+        key = q.links[(key % 2 * 2 + 1).to_u64()]
+    }
+    true
+}
+
+fn Space.add_pair(mut s: Space, i: u32, j: u32) {
+    // What is made of triangles comes first, and otherwise the lower row.
+    let (fi, fj) = (s.shapes[i.to_u64()].solid.kind == FACET, s.shapes[j.to_u64()].solid.kind == FACET)
+    let (a, b) = if fi { (i, j) } else if fj { (j, i) } else if i < j { (i, j) } else { (j, i) }
+    let (body_a, body_b) = (s.shapes[a.to_u64()].body, s.shapes[b.to_u64()].body)
+    let row = s.free_pairs.try_pop() ?? s.pairs.len().to_u32()
+    let new = Pair {
+        a: a, b: b, body_a: body_a, body_b: body_b, links: [NONE, s.bodies[body_a.to_u64()].pairs, NONE, s.bodies[body_b.to_u64()].pairs]
+        awake: NONE, first: NONE, touching: false, told: false, sensor: s.shapes[a.to_u64()].sensor || s.shapes[b.to_u64()].sensor, passing: false, seen: Frame.HOME, fresh: true
+    }
+    if row.to_u64() < s.pairs.len() { s.pairs[row.to_u64()] = new } else { s.pairs.push(new) }
+    for side in 0..2u32 {
+        let body = (if side == 0 { body_a } else { body_b }).to_u64()
+        let next = s.bodies[body].pairs
+        if next != NONE { s.pairs[(next / 2).to_u64()].links[(next % 2 * 2).to_u64()] = row * 2 + side }
+        s.bodies[body].pairs = row * 2 + side
+        s.bodies[body].pair_count += 1
+    }
+    if s.bodies[body_a.to_u64()].awake != NONE || s.bodies[body_b.to_u64()].awake != NONE { s.wake_pair(row) }
+}
+
+/// Takes a pair out, and tells of the end of what it was.
+fn Space.drop_pair(mut s: Space, row: u32) {
+    let i = row.to_u64()
+    if s.pairs[i].touching { s.tell_end(row) }
+    s.clear_presses(row)
+    s.rest_pair(row)
+    for side in 0..2u32 {
+        let body = (if side == 0 { s.pairs[i].body_a } else { s.pairs[i].body_b }).to_u64()
+        let (before, next) = (s.pairs[i].links[(side * 2).to_u64()], s.pairs[i].links[(side * 2 + 1).to_u64()])
+        if before != NONE { s.pairs[(before / 2).to_u64()].links[(before % 2 * 2 + 1).to_u64()] = next } else { s.bodies[body].pairs = next }
+        if next != NONE { s.pairs[(next / 2).to_u64()].links[(next % 2 * 2).to_u64()] = before }
+        s.bodies[body].pair_count -= 1
+    }
+    s.pairs[i].b = NONE
+    s.free_pairs.push(row)
+}
+
+fn Space.wake_pair(mut s: Space, row: u32) {
+    if s.pairs[row.to_u64()].awake != NONE { return }
+    s.pairs[row.to_u64()].awake = s.awake_pairs.len().to_u32()
+    s.awake_pairs.push(row)
+}
+
+fn Space.rest_pair(mut s: Space, row: u32) {
+    let at = s.pairs[row.to_u64()].awake
+    if at == NONE { return }
+    let last = s.awake_pairs[s.awake_pairs.len() - 1]
+    s.awake_pairs[at.to_u64()] = last
+    s.pairs[last.to_u64()].awake = at
+    s.awake_pairs.truncate(s.awake_pairs.len() - 1)
+    s.pairs[row.to_u64()].awake = NONE
+}
+
+fn Space.clear_presses(mut s: Space, row: u32) {
+    let at = s.pairs[row.to_u64()].first
+    while at != NONE {
+        let next = s.presses[at.to_u64()].next
+        s.free_presses.push(at)
+        at = next
+    }
+    s.pairs[row.to_u64()].first = NONE
+}
+
+fn Space.tell_end(mut s: Space, row: u32) {
+    let p = s.pairs[row.to_u64()]
+    let (a, b) = (s.shape_id(p.a), s.shape_id(p.b))
+    if p.sensor {
+        let of_a = s.shapes[p.a.to_u64()].sensor
+        s.work.crossed.push(Crossing { sensor: if of_a { a } else { b }, visitor: if of_a { b } else { a }, body: s.id(if of_a { p.body_b } else { p.body_a }), entered: false })
+        return
+    }
+    if !p.told { return }
+    s.work.ended.push(Contact {
+        stage: .Ended, a: a, b: b, body_a: s.id(p.body_a), body_b: s.id(p.body_b), at: math.Vec3.ZERO, normal: math.Vec3.ZERO, push: 0.0, speed: 0.0
+    })
+}
+
+/// Works out where every awake pair touches.
+fn Space.meet(mut s: Space) {
+    let at: u64 = 0
+    while at < s.awake_pairs.len() {
+        let row = s.awake_pairs[at]
+        let p = s.pairs[row.to_u64()]
+        let (a, b) = (p.a.to_u64(), p.b.to_u64())
+        // Another pair takes the place of one that goes.
+        if !s.shapes[a].box.meets(s.shapes[b].box) {
+            let (x, y, touched) = (p.body_a, p.body_b, p.touching && !p.sensor)
+            s.drop_pair(row)
+            if touched {
+                s.wake_row(x)
+                s.wake_row(y)
+            }
+            continue
+        }
+        if p.sensor { s.feel(row) } else { s.meet_pair(row) }
+        at += 1
+    }
+}
+
+fn Space.feel(mut s: Space, row: u32) {
+    let p = s.pairs[row.to_u64()]
+    let (a, b) = (s.shapes[p.a.to_u64()], s.shapes[p.b.to_u64()])
+    let near = Pose2 { a: a.solid, b: b.solid, f: a.place.of(b.place) }.near(s.hulls, a.solid.round + b.solid.round)
+    let inside = near.gap - a.solid.round - b.solid.round < 0.0
+    let was = p.touching
+    if inside == was { return }
+    if was { s.tell_end(row) } else {
+        let (of_a, x, y, body_a, body_b) = (a.sensor, p.a, p.b, p.body_a, p.body_b)
+        let (i, j) = (s.shape_id(x), s.shape_id(y))
+        s.work.crossed.push(Crossing { sensor: if of_a { i } else { j }, visitor: if of_a { j } else { i }, body: s.id(if of_a { body_b } else { body_a }), entered: true })
+    }
+    s.pairs[row.to_u64()].touching = inside
+}
+
+/// How little two bodies must have moved against each other for their presses to be moved along
+/// with them, and not worked out anew: metres, and half the sine of the angle.
+const SAME: f32 = 0.002
+const SAME_TURN: f32 = 0.0015
+
+fn Space.meet_pair(mut s: Space, row: u32) {
+    let i = row.to_u64()
+    let (a, b, body_a, body_b) = (s.pairs[i].a.to_u64(), s.pairs[i].b.to_u64(), s.pairs[i].body_a.to_u64(), s.pairs[i].body_b.to_u64())
+    let f = s.shapes[a].place.of(s.shapes[b].place)
+    let (was, seen) = (s.pairs[i].touching, s.pairs[i].seen)
+    let d = seen.turn.conjugate().mul(f.turn)
+    let still = !s.pairs[i].fresh && f.at.distance_sq(seen.at) < SAME * SAME && d.x * d.x + d.y * d.y + d.z * d.z < SAME_TURN * SAME_TURN
+    if still { s.move_presses(row) } else {
+        s.pairs[i].seen = f
+        s.pairs[i].fresh = false
+        let patches = std.mem.take(mut s.work.patches)
+        patches.clear()
+        let far: f32 = FEEL
+        if s.shapes[a].solid.kind == FACET { s.meet_facets(a, b, f, far, mut patches) } else {
+            let t = Pose2 { a: s.shapes[a].solid, b: s.shapes[b].solid, f: f }.touch(s.hulls, far, mut s.work.bench)
+            if t.count > 0 { patches.push(t) }
+        }
+        if s.shapes[a].one_way != math.Vec3.ZERO || s.shapes[b].one_way != math.Vec3.ZERO { s.let_through(row, mut patches) }
+        s.take_patches(row, patches)
+        s.work.patches = move patches
+    }
+    let touching = false
+    let at = s.pairs[i].first
+    while at != NONE {
+        for k in 0..s.presses[at.to_u64()].count { if s.presses[at.to_u64()].spots[k.to_u64()].gap < 0.005 { touching = true } }
+        at = s.presses[at.to_u64()].next
+    }
+    // Contacts flicker at the very edge of touching, so what has touched does so until it has clearly left.
+    if was && s.pairs[i].first != NONE { touching = true }
+    s.pairs[i].touching = touching
+    if touching == was { return }
+    if was {
+        s.tell_end(row)
+        s.pairs[i].told = false
+    }
+    // What is touched, or let go of, wakes.
+    s.wake_row(body_a.to_u32())
+    s.wake_row(body_b.to_u32())
+}
+
+/// Moves the presses of a pair along with its bodies.
+fn Space.move_presses(mut s: Space, row: u32) {
+    let p = s.pairs[row.to_u64()]
+    let (a, b) = (s.bodies[p.body_a.to_u64()], s.bodies[p.body_b.to_u64()])
+    let (ca, cb, qa, qb, at) = (a.center, b.center, a.turn, b.turn, p.first)
+    while at != NONE {
+        let i = at.to_u64()
+        let n = s.presses[i].normal
+        for k in 0..s.presses[i].count.to_u64() {
+            let x = s.presses[i].spots[k]
+            s.presses[i].spots[k].gap = x.base + cb.add(turn(qb, x.on_b)).sub(ca.add(turn(qa, x.on_a))).dot(n)
+        }
+        at = s.presses[i].next
+    }
+}
+
+/// Drops what a one-way shape lets through.
+fn Space.let_through(mut s: Space, row: u32, mut patches: Vec<Patch>) {
+    let p = s.pairs[row.to_u64()]
+    let (a, b) = (s.shapes[p.a.to_u64()], s.shapes[p.b.to_u64()])
+    let of_a = a.one_way != math.Vec3.ZERO
+    let hold = if of_a { turn(s.bodies[p.body_a.to_u64()].turn, a.one_way) } else { turn(s.bodies[p.body_b.to_u64()].turn, b.one_way) }
+    let speed = s.bodies[p.body_b.to_u64()].velocity.sub(s.bodies[p.body_a.to_u64()].velocity)
+    let against: f32 = if of_a { speed.dot(hold) } else { -speed.dot(hold) }
+    if patches.len() == 0 { s.pairs[row.to_u64()].passing = false } else if !s.pairs[row.to_u64()].passing && s.pairs[row.to_u64()].first == NONE {
+        // Decided when they first come near, and held until they are apart.
+        let (faces, deep) = (false, 0.0f32)
+        for t in patches {
+            let n = turn(a.place.turn, t.normal)
+            if (if of_a { n.dot(hold) } else { -n.dot(hold) }) > 0.7 { faces = true }
+            for k in 0..t.count { deep = least(deep, t.gap[k]) }
+        }
+        s.pairs[row.to_u64()].passing = !faces || against > 0.01 || deep < -0.05
+    }
+    if s.pairs[row.to_u64()].passing { patches.clear() }
+}
+
+/// Works out where a solid touches the triangles of a mesh or field, with one patch for each way it is pushed.
+fn Space.meet_facets(mut s: Space, a: u64, b: u64, f: Frame, far: f32, mut patches: Vec<Patch>) {
+    let (solid, body) = (s.shapes[b].solid, s.shapes[b].body.to_u64())
+    let box = solid.bounds(s.hulls, f).grown(far)
+    let middle = s.shapes[a].place.into(s.bodies[body].center)
+    s.work.facets.clear()
+    match s.shapes[a].form {
+        .Mesh { it } => { s.meshes[it.at.to_u64()].find(box, mut s.work.facets) }
+        .Field { it } => { s.fields[it.at.to_u64()].find(box, mut s.work.facets) }
+        _ => { assert false }
+    }
+    s.work.raw.clear()
+    for i in 0..s.work.facets.len() {
+        let name = s.work.facets[i]
+        let facet = s.facet_of(s.shapes[a].form, name)
+        let p = Pose2 { a: Solid { kind: FACET, facet: facet }, b: solid, f: f }
+        let t = p.touch_facet(s.hulls, far, middle, mut s.work.bench)
+        if t.count == 0 { continue }
+        for k in 0..t.count { t.id[k] = cut_id(t.id[k], name, 77) }
+        s.work.raw.push(t)
+    }
+    join_patches(mut s.work.raw, mut s.work.bench.cut, mut patches)
+}
+
+fn Space.facet_of(s: Space, form: Form, i: u32) -> Facet {
+    if form is .Mesh { it } { return s.meshes[it.at.to_u64()].facet(i) }
+    let .Field { it } = form else { return Solid { kind: FACET }.facet }
+    s.fields[it.at.to_u64()].facet(i)
+}
+
+/// Makes one patch of those that push the same way.
+fn join_patches(mut raw: Vec<Patch>, mut cut: Poly, mut out: Vec<Patch>) {
+    for i in 0..raw.len() {
+        if raw[i].count == 0 { continue }
+        let (n, gaps) = (raw[i].normal, [0.0f32; 32])
+        cut.len = 0
+        let more = false
+        for j in i..raw.len() {
+            if raw[j].count == 0 || raw[j].normal.dot(n) < 0.9995 { continue }
+            if j > i { more = true }
+            for k in 0..raw[j].count {
+                if cut.len == 32 { break }
+                // Neighbours share the points on the side between them.
+                let known = false
+                for m in 0..cut.len { if cut.at[m].distance_sq(raw[j].at[k]) < 0.00001 { known = true } }
+                if known { continue }
+                gaps[cut.len] = raw[j].gap[k]
+                cut.push(raw[j].at[k], raw[j].id[k])
+            }
+            if j > i { raw[j].count = 0 }
+        }
+        if !more {
+            out.push(raw[i])
+            continue
+        }
+        let t = Patch.NONE
+        t.normal = n
+        t.count = if cut.len < 4 { cut.len } else { 4 }
+        let picks = if cut.len <= 4 { [0u64, 1, 2, 3] } else { widest(cut, gaps, n, FAR) }
+        for k in 0..t.count {
+            t.at[k] = cut.at[picks[k]]
+            t.gap[k] = gaps[picks[k]]
+            t.id[k] = cut.id[picks[k]]
+        }
+        out.push(t)
+    }
+}
+
+/// Puts new patches in place of a pair's presses, keeping how hard the same points pressed.
+fn Space.take_patches(mut s: Space, row: u32, patches: [Patch]) {
+    let p = s.pairs[row.to_u64()]
+    let (a, body_a, body_b, old) = (s.shapes[p.a.to_u64()].place, p.body_a.to_u64(), p.body_b.to_u64(), p.first)
+    let facets = s.shapes[p.a.to_u64()].solid.kind == FACET
+    let (ca, cb, qa, qb) = (s.bodies[body_a].center, s.bodies[body_b].center, s.bodies[body_a].turn, s.bodies[body_b].turn)
+    let last = NONE
+    s.pairs[row.to_u64()].first = NONE
+    for t in patches {
+        let n = turn(a.turn, t.normal)
+        let new = Press { normal: n, count: t.count.to_u32(), next: NONE, spots: [Spot.NONE; 4], slide: math.Vec3.ZERO, twist: 0.0, roll: math.Vec3.ZERO }
+        for k in 0..t.count {
+            let at = a.out(t.at[k])
+            new.spots[k] = Spot { on_a: unturn(qa, at.sub(ca)), on_b: unturn(qb, at.sub(cb)), gap: t.gap[k], base: t.gap[k], push: 0.0, most: 0.0, speed: 0.0, id: t.id[k] }
+        }
+        let from = old
+        while from != NONE {
+            let o = s.presses[from.to_u64()]
+            if o.normal.dot(n) > 0.9 {
+                let any = false
+                for k in 0..t.count {
+                    for m in 0..o.count.to_u64() {
+                        // On triangles names change as a thing slides from one to the next, and the place on the thing does not.
+                        let same = if facets { o.spots[m].on_b.distance_sq(new.spots[k].on_b) < 0.0004 } else { o.spots[m].id == new.spots[k].id }
+                        if !same || new.spots[k].push > 0.0 { continue }
+                        new.spots[k].push = o.spots[m].push
+                        any = true
+                        break
+                    }
+                }
+                if any {
+                    new.slide = o.slide
+                    new.twist = o.twist
+                    new.roll = o.roll
+                }
+            }
+            from = o.next
+        }
+        let at = s.free_presses.try_pop() ?? s.presses.len().to_u32()
+        if at.to_u64() < s.presses.len() { s.presses[at.to_u64()] = new } else { s.presses.push(new) }
+        if last == NONE { s.pairs[row.to_u64()].first = at } else { s.presses[last.to_u64()].next = at }
+        last = at
+    }
+    while old != NONE {
+        let next = s.presses[old.to_u64()].next
+        s.free_presses.push(old)
+        old = next
+    }
+}
+
+/// Writes down what touched, once a step has been solved.
+fn Space.tell(mut s: Space) {
+    for row in s.awake_pairs {
+        let p = s.pairs[row.to_u64()]
+        if p.sensor || !p.touching || !s.shapes[p.a.to_u64()].told && !s.shapes[p.b.to_u64()].told { continue }
+        let (at, normal, push, speed, count, from) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32, 0.0f32, 0.0f32, p.first)
+        let center = s.bodies[p.body_a.to_u64()].center
+        let turned = s.bodies[p.body_a.to_u64()].turn
+        while from != NONE {
+            let o = s.presses[from.to_u64()]
+            normal = normal.add(o.normal)
+            for k in 0..o.count.to_u64() {
+                at = at.add(center.add(turn(turned, o.spots[k].on_a)))
+                push += o.spots[k].most
+                speed = most(speed, -o.spots[k].speed)
+                count += 1.0
+            }
+            from = o.next
+        }
+        if count == 0.0 { continue }
+        s.contacts.push(Contact {
+            stage: if p.told { .Stays } else { .Began }, a: s.shape_id(p.a), b: s.shape_id(p.b), body_a: s.id(p.body_a), body_b: s.id(p.body_b)
+            at: at.scale(1.0 / count), normal: unit(normal), push: push, speed: speed
+        })
+        s.pairs[row.to_u64()].told = true
+    }
+}

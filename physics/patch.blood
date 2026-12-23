@@ -1,0 +1,294 @@
+/// What touches: the points where two solids press on each other, and which way.
+namespace artery.physics
+
+/// Up to four points with one normal, in the space of the first solid.
+@derive(Copy) struct Patch {
+    /// From the first to the second.
+    normal: math.Vec3
+    count: u64
+    /// Halfway between the surfaces.
+    at: [math.Vec3; 4]
+    /// Between the surfaces, below 0 when they overlap.
+    gap: [f32; 4]
+    /// The same from step to step for as long as the same corners and edges meet.
+    id: [u32; 4]
+}
+
+const Patch.NONE: Patch = Patch { normal: math.Vec3.ZERO, count: 0, at: [math.Vec3.ZERO; 4], gap: [0.0f32; 4], id: [0u32; 4] }
+
+/// Room to work in, kept so that nothing is made anew for each pair.
+struct Bench { a: Poly, b: Poly, cut: Poly, spare: Poly }
+
+fn Bench.new() -> Bench { Bench { a: Poly.new(), b: Poly.new(), cut: Poly.new(), spare: Poly.new() } }
+
+/// Where two solids touch or come within `far` of it.
+fn Pose2.touch(p: Pose2, hulls: [Hull], far: f32, mut w: Bench) -> Patch {
+    if p.a.kind <= LINE && p.b.kind <= LINE {
+        let n = p.lines_near()
+        if n.gap > far { return Patch.NONE }
+        return p.press(hulls, n.normal, .Some(n), far, mut w)
+    }
+    if p.a.kind == BOX && p.b.kind == BOX {
+        let .Some(way) = boxes_way(p.a.size, p.b.size, p.f, far) else { return Patch.NONE }
+        return p.press(hulls, way, .None, far, mut w)
+    }
+    if (p.a.kind == HULL || p.a.kind == BOX) && (p.b.kind == HULL || p.b.kind == BOX) {
+        let .Some(way) = hulls_way(p, hulls, far) else { return Patch.NONE }
+        return p.press(hulls, way, .None, far, mut w)
+    }
+    let soft = Pose2 { a: p.a.softened(), b: p.b.softened(), f: p.f }
+    let grown: f32 = soft.a.round + soft.b.round
+    let n = soft.near(hulls, far + grown)
+    if n.gap - grown > far { return Patch.NONE }
+    p.press(hulls, n.normal, .Some(n.outside(soft)), far, mut w)
+}
+
+/// The same, with the points moved out through the roundness.
+fn Near.outside(n: Near, p: Pose2) -> Near {
+    Near { a: along(n.a, n.normal, p.a.round), b: along(n.b, n.normal, -p.b.round), normal: n.normal, gap: n.gap - p.a.round - p.b.round }
+}
+
+/// The closest points of balls and capsules, which are points and lines with roundness.
+fn Pose2.lines_near(p: Pose2) -> Near {
+    let (ha, hb) = (v3(0.0, p.a.size.y, 0.0), turn(p.f.turn, v3(0.0, p.b.size.y, 0.0)))
+    let (la, lb): (f32, f32) = (p.a.size.y * p.a.size.y, p.b.size.y * p.b.size.y)
+    // Shares of the half lengths, from -1 to 1.
+    let (s, t) = (0.0f32, 0.0f32)
+    let (across, da, db): (f32, f32, f32) = (ha.dot(hb), ha.dot(p.f.at), hb.dot(p.f.at))
+    if la > 0.0 && lb > 0.0 {
+        let det: f32 = la * lb - across * across
+        s = if det > 1.0e-5 * la * lb { held((da * lb - db * across) / det, -1.0, 1.0) } else { held(da / la, -1.0, 1.0) }
+        t = held((s * across - db) / lb, -1.0, 1.0)
+        s = held((t * across + da) / la, -1.0, 1.0)
+    } else if la > 0.0 { s = held(da / la, -1.0, 1.0) } else if lb > 0.0 { t = held(-db / lb, -1.0, 1.0) }
+    let (a, b) = (ha.scale(s), along(p.f.at, hb, t))
+    let d = b.sub(a)
+    let gap: f32 = d.length()
+    // Lines that cross part square to both.
+    let n = if gap > TOUCH { d.scale(1.0 / gap) } else {
+        let square = unit(ha.cross(hb))
+        if square.length_sq() > 0.5 { square } else if la > 0.0 { math.Vec3.X } else { math.Vec3.Y }
+    }
+    Near { a: along(a, n, p.a.round), b: along(b, n, -p.b.round), normal: n, gap: gap - p.a.round - p.b.round }
+}
+
+/// The points where the faces that look at each other along `way` press, or the closest ones given
+/// in `near` when the faces miss each other.
+fn Pose2.press(p: Pose2, hulls: [Hull], way: math.Vec3, near: Option<Near>, far: f32, mut w: Bench) -> Patch {
+    p.a.face(hulls, way, mut w.a)
+    p.b.face(hulls, unturn(p.f.turn, way).neg(), mut w.b)
+    w.b.place(p.f)
+    let n = way
+    // One that looks almost along a face is that face's, which keeps resting things still.
+    let flat: f32 = 0.99999
+    if near is .Some(_) {
+        if w.a.len > 2 && w.a.normal.dot(n) > flat { n = w.a.normal } else if w.b.len > 2 && w.b.normal.dot(n) < -flat { n = w.b.normal.neg() }
+    }
+    let look_a: f32 = if w.a.len > 2 { w.a.normal.dot(n) } else { -1.0 }
+    let look_b: f32 = if w.b.len > 2 { -w.b.normal.dot(n) } else { -1.0 }
+    w.cut.len = 0
+    // Both ways round, `cut` holds points of one and `spare` how they lie to the other, with the gap in X.
+    if w.a.len > 2 && w.b.len > 1 && look_a * 1.01 >= look_b {
+        cut_by(w.b, w.a, n, mut w.cut, mut w.spare)
+        gather(w.cut, w.a, n, 1.0, p.a.round, p.b.round, near, far)
+    } else if w.b.len > 2 && w.a.len > 1 {
+        cut_by(w.a, w.b, n.neg(), mut w.cut, mut w.spare)
+        gather(w.cut, w.b, n, -1.0, p.a.round, p.b.round, near, far)
+    } else if w.a.len == 2 && w.b.len == 2 {
+        two_lines(w.a, w.b, n, p.a.round, p.b.round, near, far)
+    } else { only(near) }
+}
+
+fn only(near: Option<Near>) -> Patch {
+    let .Some(x) = near else { return Patch.NONE }
+    let out = Patch.NONE
+    out.normal = x.normal
+    out.count = 1
+    out.at[0] = x.a.add(x.b).scale(0.5)
+    out.gap[0] = x.gap
+    out.id[0] = 0xFFFF
+    out
+}
+
+/// Cuts a face or line to what lies over `by` along `n`, `by`'s way out.
+fn cut_by(face: Poly, by: Poly, n: math.Vec3, mut out: Poly, mut spare: Poly) {
+    out.len = 0
+    for i in 0..face.len { out.push(face.at[i], face.id[i]) }
+    for i in 0..by.len {
+        let (a, b) = (by.at[i], by.at[if i + 1 == by.len { 0 } else { i + 1 }])
+        let side = b.sub(a).cross(n)
+        let reach: f32 = side.dot(a)
+        // Nothing to cut is what happens most.
+        let past = false
+        for j in 0..out.len { if side.dot(out.at[j]) > reach { past = true } }
+        if !past { continue }
+        spare.len = 0
+        let line = out.len == 2
+        for j in 0..out.len {
+            let k = if j + 1 == out.len { 0 } else { j + 1 }
+            let (p, q) = (out.at[j], out.at[k])
+            let (dp, dq): (f32, f32) = (side.dot(p) - reach, side.dot(q) - reach)
+            if dp <= 0.0 { spare.push(p, out.id[j]) }
+            if line && j == 1 { continue }
+            if dp < 0.0 && dq > 0.0 || dp > 0.0 && dq < 0.0 {
+                spare.push(along(p, q.sub(p), dp / (dp - dq)), cut_id(out.id[j], out.id[k], i))
+            }
+        }
+        out.len = 0
+        for j in 0..spare.len { out.push(spare.at[j], spare.id[j]) }
+        if out.len == 0 { return }
+    }
+}
+
+@overflow(wrap)
+fn cut_id(a: u32, b: u32, side: u64) -> u32 { ((a + b) * 0x9E3779B1 ^ (a ^ b) * 0x85EBCA6B) + (side.to_u32() + 1) * 0xC2B2AE35 }
+
+/// Turns the points of `cut` into a patch, given the face they lie over.
+/// `sense` is 1 when that face is the first solid's.
+fn gather(cut: Poly, face: Poly, n: math.Vec3, sense: f32, round_a: f32, round_b: f32, near: Option<Near>, far: f32) -> Patch {
+    let slope: f32 = face.normal.dot(n) * sense
+    if cut.len == 0 || slope < 0.05 { return only(near) }
+    let reach: f32 = face.normal.dot(face.at[0])
+    let (gaps, deepest, kept) = ([0.0f32; 32], FAR, 0u64)
+    for i in 0..cut.len {
+        gaps[i] = (face.normal.dot(cut.at[i]) - reach) / slope - round_a - round_b
+        if gaps[i] < deepest { deepest = gaps[i] }
+        if gaps[i] <= far { kept += 1 }
+    }
+    // Where the nearest points are clearly nearer than any found here, the faces are not what touches.
+    if near is .Some(x) { if deepest > x.gap + 0.005 { return only(near) } }
+    if kept == 0 { return Patch.NONE }
+    let out = Patch.NONE
+    out.normal = n
+    let flip: u32 = if sense > 0.0 { 0 } else { 0x40000000 }
+    let picks: [u64; 4] = if kept <= 4 {
+        let (all, at) = ([0u64; 4], 0u64)
+        for i in 0..cut.len {
+            if gaps[i] > far { continue }
+            all[at] = i
+            at += 1
+        }
+        out.count = at
+        all
+    } else {
+        out.count = 4
+        widest(cut, gaps, n, far)
+    }
+    for i in 0..out.count {
+        let k = picks[i]
+        // From the surface of the one the point is on, half of the gap back.
+        let out_by: f32 = if sense > 0.0 { -round_b } else { round_a }
+        out.at[i] = along(cut.at[k], n, out_by - 0.5 * sense * gaps[k])
+        out.gap[i] = gaps[k]
+        out.id[i] = cut.id[k] ^ flip
+    }
+    out
+}
+
+/// Four points that hold as much as all: the deepest, the furthest from it, and the furthest to
+/// either side of the line between them.
+fn widest(cut: Poly, gaps: [f32], n: math.Vec3, far: f32) -> [u64; 4] {
+    let (a, best) = (0u64, FAR)
+    // A lower corner wins only by a clear step, so that the choice holds still.
+    for i in 0..cut.len {
+        if gaps[i] < best - 0.0005 {
+            best = gaps[i]
+            a = i
+        }
+    }
+    let (b, long) = (a, -1.0f32)
+    for i in 0..cut.len {
+        let d: f32 = cut.at[i].distance_sq(cut.at[a])
+        if gaps[i] <= far && i != a && d > long {
+            long = d
+            b = i
+        }
+    }
+    let line = cut.at[b].sub(cut.at[a])
+    let side = line.cross(n)
+    let (c, d, most_c, most_d) = (a, a, -FAR, -FAR)
+    for i in 0..cut.len {
+        if gaps[i] > far || i == a || i == b { continue }
+        let s: f32 = side.dot(cut.at[i].sub(cut.at[a]))
+        if s > most_c {
+            most_c = s
+            c = i
+        }
+        if -s > most_d {
+            most_d = -s
+            d = i
+        }
+    }
+    // All on one side: any other point will do.
+    if c == d { for i in 0..cut.len { if gaps[i] <= far && i != a && i != b && i != c { d = i } } }
+    [a, c, b, d]
+}
+
+/// Two lines side by side touch along the stretch they share, and others at a point.
+fn two_lines(a: Poly, b: Poly, n: math.Vec3, round_a: f32, round_b: f32, near: Option<Near>, far: f32) -> Patch {
+    let (da, db) = (a.at[1].sub(a.at[0]), b.at[1].sub(b.at[0]))
+    let long: f32 = da.length_sq()
+    if unit(da).cross(unit(db)).length_sq() > 0.01 { return only(near) }
+    let (s0, s1): (f32, f32) = (da.dot(b.at[0].sub(a.at[0])) / long, da.dot(b.at[1].sub(a.at[0])) / long)
+    let (low, high): (f32, f32) = (held(least(s0, s1), 0.0, 1.0), held(most(s0, s1), 0.0, 1.0))
+    if (high - low) * long.sqrt() < 0.001 { return only(near) }
+    let out = Patch.NONE
+    out.normal = n
+    for s in [low, high] {
+        let pa = along(a.at[0], da, s)
+        let pb = along(b.at[0], db, held((s - s0) / (s1 - s0), 0.0, 1.0))
+        let gap: f32 = pb.sub(pa).dot(n) - round_a - round_b
+        if gap > far { continue }
+        out.at[out.count] = along(pa, n, round_a).add(along(pb, n, -round_b)).scale(0.5)
+        out.gap[out.count] = gap
+        out.id[out.count] = if s == low { 1 } else { 2 }
+        out.count += 1
+    }
+    if out.count == 0 { only(near) } else { out }
+}
+
+/// Where a solid touches a facet, given with the facet first. Sides that are seams push only the
+/// way the facet looks.
+fn Pose2.touch_facet(p: Pose2, hulls: [Hull], far: f32, middle: math.Vec3, mut w: Bench) -> Patch {
+    let t = p.a.facet
+    let under: f32 = t.normal.dot(middle.sub(t.a))
+    if !t.solid && under < 0.0 { return Patch.NONE }
+    let round: f32 = p.b.round
+    if p.across(hulls, t.normal).gap - round > far { return Patch.NONE }
+    // What has sunk under solid ground goes straight up.
+    if under < 0.0 { return p.press(hulls, t.normal, .None, far, mut w) }
+    let (way, near) = (math.Vec3.ZERO, Option<Near>.None)
+    if p.b.kind == HULL || p.b.kind == BOX {
+        let .Some(found) = hulls_way(p, hulls, far) else { return Patch.NONE }
+        way = found
+    } else {
+        let soft = Pose2 { a: p.a, b: p.b.softened(), f: p.f }
+        let s = Simplex { c: [Corner { w: math.Vec3.ZERO, a: math.Vec3.ZERO, b: math.Vec3.ZERO }; 4], share: [0.0f32; 4], len: 0 }
+        let n = soft.walk(hulls, far + soft.b.round, mut s)
+        if n.gap - soft.b.round > far { return Patch.NONE }
+        // Cores that cross part along the facet's own direction.
+        let known = if n.normal.length_sq() > 0.5 { n } else { soft.across(hulls, t.normal) }
+        way = known.normal
+        near = .Some(known.outside(soft))
+    }
+    if way.dot(t.normal) > 0.9999 { return p.press(hulls, t.normal, near, far, mut w) }
+    let out = p.press(hulls, way, near, far, mut w)
+    if out.count == 0 || !on_seam(t, out) { return out }
+    // Pushed by a seam: the surface goes on there, so its own direction holds.
+    p.press(hulls, t.normal, .None, far, mut w)
+}
+
+/// Whether the deepest point of a patch lies on the inside of a facet or on a side that is a seam.
+fn on_seam(t: Facet, p: Patch) -> bool {
+    let k: u64 = 0
+    for i in 1..p.count { if p.gap[i] < p.gap[k] { k = i } }
+    // Onto the facet's own surface.
+    let at = along(p.at[k], p.normal, -0.5 * p.gap[k])
+    let i: u32 = 0
+    for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+        let out = unit(e.1.sub(e.0).cross(t.normal))
+        if out.dot(at.sub(e.0)) > -0.002 && t.hard >> i & 1 != 0 { return false }
+        i += 1
+    }
+    true
+}

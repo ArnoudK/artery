@@ -1,0 +1,322 @@
+/// Holding joints together, one after another, in each part of a step.
+namespace artery.physics
+
+/// What the solver changes about a body. The first row stands for everything that cannot be moved.
+@derive(Copy) struct Going {
+    v: math.Vec3 = math.Vec3.ZERO
+    w: math.Vec3 = math.Vec3.ZERO
+    /// How far it went and turned since the step began.
+    shift: math.Vec3 = math.Vec3.ZERO
+    turned: math.Vec3 = math.Vec3.ZERO
+    turn: math.Quat = math.Quat.IDENTITY
+}
+
+/// How a spring is solved for within a step: how fast an error goes, and the shares of the mass and
+/// of the impulse so far that count.
+@derive(Copy) struct Soft { rate: f32, mass: f32, push: f32 }
+
+const HARD: Soft = Soft { rate: 0.0, mass: 1.0, push: 0.0 }
+
+fn Soft.of(hertz: f32, damping: f32, h: f32) -> Soft {
+    if hertz <= 0.0 { return HARD }
+    let omega: f32 = std.f32.TAU * hertz
+    let a1: f32 = 2.0 * damping + h * omega
+    let a2: f32 = h * omega * a1
+    let a3: f32 = 1.0 / (1.0 + a2)
+    Soft { rate: omega / a1, mass: a2 * a3, push: a3 }
+}
+
+/// Two bodies with a joint between them.
+@derive(Copy) struct Duo { a: Going, b: Going, ma: f32, mb: f32, ia: Tensor, ib: Tensor }
+
+@inline fn Duo.push(mut d: Duo, p: math.Vec3, ra: math.Vec3, rb: math.Vec3) {
+    d.a.v = along(d.a.v, p, -d.ma)
+    d.a.w = d.a.w.sub(d.ia.mul(ra.cross(p)))
+    d.b.v = along(d.b.v, p, d.mb)
+    d.b.w = d.b.w.add(d.ib.mul(rb.cross(p)))
+}
+
+@inline fn Duo.twist(mut d: Duo, l: math.Vec3) {
+    d.a.w = d.a.w.sub(d.ia.mul(l))
+    d.b.w = d.b.w.add(d.ib.mul(l))
+}
+
+/// How fast the second leaves the first where they are joined.
+@inline fn Duo.parting(d: Duo, ra: math.Vec3, rb: math.Vec3) -> math.Vec3 { d.b.v.add(d.b.w.cross(rb)).sub(d.a.v).sub(d.a.w.cross(ra)) }
+
+/// The impulse a free axis needs, which has `mass`, goes at `speed` and is `past` where it should be.
+@inline fn Soft.solve(x: Soft, mass: f32, speed: f32, past: f32, held_so_far: f32) -> f32 { -mass * x.mass * (speed + x.rate * past) - x.push * held_so_far }
+
+struct JointFrame { ra: math.Vec3, rb: math.Vec3, fa: math.Quat, fb: math.Quat, d: math.Vec3 }
+
+fn Space.joint_duo(s: Space, j: u64) -> Duo {
+    let (a, b) = (s.bodies[s.joints[j].a.to_u64()], s.bodies[s.joints[j].b.to_u64()])
+    Duo { a: s.work.going[going_row(a)], b: s.work.going[going_row(b)], ma: a.light, mb: b.light, ia: a.loose_now, ib: b.loose_now }
+}
+
+/// A body's row in the solver: static and sleeping ones share the first.
+@inline fn going_row(b: Body) -> u64 { if b.awake == NONE { 0 } else { b.awake.to_u64() + 1 } }
+
+fn Space.joint_frame(s: Space, j: u64, d: Duo) -> JointFrame {
+    let q = s.joints[j]
+    let (a, b) = (s.bodies[q.a.to_u64()], s.bodies[q.b.to_u64()])
+    let (qa, qb) = (if a.awake == NONE { a.turn } else { d.a.turn }, if b.awake == NONE { b.turn } else { d.b.turn })
+    let (ra, rb) = (turn(qa, q.on_a.at.sub(a.middle)), turn(qb, q.on_b.at.sub(b.middle)))
+    let fa = qa.mul(q.on_a.turn)
+    if q.steer != 0.0 {
+        let (sin, cos) = std.f32.sin_cos(q.steer * 0.5)
+        fa = fa.mul(math.Quat { x: 0.0, y: sin, z: 0.0, w: cos })
+    }
+    JointFrame { ra: ra, rb: rb, fa: fa, fb: qb.mul(q.on_b.turn), d: b.center.sub(a.center).add(d.b.shift).sub(d.a.shift).add(rb).sub(ra) }
+}
+
+/// The axis along which a joint may slide, or none.
+fn Joint.slide(q: Joint, f: JointFrame) -> math.Vec3 {
+    match q.kind {
+        .Slider => turn(f.fa, math.Vec3.X)
+        .Wheel => turn(f.fa, math.Vec3.Y)
+        .Distance { .. } => {
+            let u = unit(f.d)
+            if u.length_sq() > 0.5 { u } else { math.Vec3.Y }
+        }
+        _ => math.Vec3.ZERO
+    }
+}
+
+/// The axis a joint may turn about when that has limits or a drive.
+fn Joint.hinge(q: Joint, f: JointFrame) -> math.Vec3 {
+    if q.kind == JointKind.Ball {
+        // Halfway between the two, so that twist does not become swing.
+        let mid = unit(turn(f.fa, math.Vec3.X).add(turn(f.fb, math.Vec3.X)))
+        return if mid.length_sq() > 0.5 { mid } else { turn(f.fa, math.Vec3.X) }
+    }
+    turn(f.fa, math.Vec3.X)
+}
+
+/// Gives the bodies what the joint gave them the last time.
+fn Space.warm_joint(mut s: Space, j: u64) {
+    let d = s.joint_duo(j)
+    let f = s.joint_frame(j, d)
+    let q = s.joints[j]
+    let (slide, arm) = (q.slide(f), f.ra.add(f.d))
+    if slide.length_sq() > 0.5 {
+        let p = q.pull.add(slide.scale(q.low - q.high + q.sprung + if q.kind == JointKind.Slider { q.driven } else { 0.0 }))
+        d.push(p, arm, f.rb)
+        d.twist(q.twist)
+        if q.kind == JointKind.Wheel { d.twist(turn(f.fa, math.Vec3.X).scale(q.driven)) }
+    } else {
+        d.push(q.pull, f.ra, f.rb)
+        d.twist(q.twist.add(q.bend).add(q.hinge(f).scale(q.low - q.high + q.driven)))
+        if q.coned != 0.0 { d.twist(unit(turn(f.fa, math.Vec3.X).cross(turn(f.fb, math.Vec3.X))).scale(-q.coned)) }
+    }
+    s.put_duo(j, d)
+}
+
+fn Space.put_duo(mut s: Space, j: u64, d: Duo) {
+    let (a, b) = (going_row(s.bodies[s.joints[j].a.to_u64()]), going_row(s.bodies[s.joints[j].b.to_u64()]))
+    if a != 0 {
+        s.work.going[a].v = d.a.v
+        s.work.going[a].w = d.a.w
+    }
+    if b != 0 {
+        s.work.going[b].v = d.b.v
+        s.work.going[b].w = d.b.w
+    }
+}
+
+/// Solves one joint for `h` seconds. `soft` says how errors of place are taken away, and is `HARD`
+/// when only speeds are to be put right.
+fn Space.solve_joint(mut s: Space, j: u64, h: f32, soft: Soft) {
+    let d = s.joint_duo(j)
+    let f = s.joint_frame(j, d)
+    let slide = s.joints[j].slide(f)
+    if slide.length_sq() > 0.5 { s.joints[j].solve_slide(mut d, f, slide, h, soft) }
+    s.joints[j].solve_turn(mut d, f, h, soft)
+    s.joints[j].solve_locks(mut d, f, slide, soft, h)
+    s.put_duo(j, d)
+}
+
+/// The free axis of sliders, wheels and distances.
+fn Joint.solve_slide(mut q: Joint, mut d: Duo, f: JointFrame, u: math.Vec3, h: f32, soft: Soft) {
+    let arm = f.ra.add(f.d)
+    let (sa, sb) = (arm.cross(u), f.rb.cross(u))
+    let k: f32 = d.ma + d.mb + d.ia.mul(sa).dot(sa) + d.ib.mul(sb).dot(sb)
+    if k <= 0.0 { return }
+    let (mass, at): (f32, f32) = (1.0 / k, f.d.dot(u))
+    let (limits, rest) = (q.limits, 0.0f32)
+    if q.kind is .Distance { rest: r } {
+        rest = r
+        if q.limits is .None && q.spring is .None { limits = .Some(Limits { low: r, high: r }) }
+    }
+    if q.spring is .Some(x) {
+        let more = Soft.of(x.hertz, x.damping, h).solve(mass, u.dot(d.parting(arm, f.rb)), at - rest, q.sprung)
+        q.sprung += more
+        d.push(u.scale(more), arm, f.rb)
+    }
+    if q.kind == JointKind.Slider { q.run_drive(mut d, u, true, arm, f.rb, mass, at, h) }
+    if limits is .Some(l) {
+        for side in [1.0f32, -1.0] {
+            let speed: f32 = u.dot(d.parting(arm, f.rb)) * side
+            let room: f32 = if side > 0.0 { at - l.low } else { l.high - at }
+            let more = q.limit(side > 0.0, room, speed, mass, h, soft)
+            d.push(u.scale(more * side), arm, f.rb)
+        }
+    }
+}
+
+/// One side of a limit with `room` left, which only ever pushes.
+fn Joint.limit(mut q: Joint, low: bool, room: f32, speed: f32, mass: f32, h: f32, soft: Soft) -> f32 {
+    let was: f32 = if low { q.low } else { q.high }
+    let p: f32 = if room > 0.0 { -mass * (speed + room / h) } else { soft.solve(mass, speed, room, was) }
+    let new: f32 = most(was + p, 0.0)
+    if low { q.low = new } else { q.high = new }
+    new - was
+}
+
+fn Joint.run_drive(mut q: Joint, mut d: Duo, u: math.Vec3, slides: bool, ra: math.Vec3, rb: math.Vec3, mass: f32, at: f32, h: f32) {
+    let speed: f32 = if slides { u.dot(d.parting(ra, rb)) } else { u.dot(d.b.w.sub(d.a.w)) }
+    let (p, limit): (f32, f32) = match q.drive {
+        .None => return
+        .Speed { target, most } => (-mass * (speed - target), most * h)
+        .Place { target, hertz, damping, most } => (Soft.of(hertz, damping, h).solve(mass, speed, if slides { at - target } else { short_way(at - target) }, q.driven), most * h)
+    }
+    let new: f32 = held(q.driven + p, -limit, limit)
+    let more: f32 = new - q.driven
+    q.driven = new
+    if slides { d.push(u.scale(more), ra, rb) } else { d.twist(u.scale(more)) }
+}
+
+/// An angle within half a turn either way.
+fn short_way(a: f32) -> f32 { a - std.f32.TAU * std.f32.floor(a / std.f32.TAU + 0.5) }
+
+/// The free turning of balls, hinges and wheels.
+fn Joint.solve_turn(mut q: Joint, mut d: Duo, f: JointFrame, h: f32, soft: Soft) {
+    let turns = q.kind == JointKind.Ball || q.kind == JointKind.Hinge || q.kind == JointKind.Wheel
+    if !turns { return }
+    if q.pose is .Some(p) {
+        let k = d.ia.add(d.ib).eased()
+        // From where it should be to where it is, in the frame of the first.
+        let off = f.fa.conjugate().mul(f.fb).mul(p.target.conjugate())
+        let past = if p.hertz > 0.0 { turn(f.fa, turn_vector(off)) } else { math.Vec3.ZERO }
+        let x = Soft.of(p.hertz, p.damping, h)
+        let more = k.mul(d.b.w.sub(d.a.w).add(past.scale(x.rate))).scale(-x.mass).sub(q.bend.scale(x.push))
+        let new = q.bend.add(more)
+        let size: f32 = new.length()
+        if size > p.most * h { new = new.scale(p.most * h / size) }
+        d.twist(new.sub(q.bend))
+        q.bend = new
+    }
+    if q.drive != Drive.None || q.limits is .Some(_) && q.kind != JointKind.Wheel {
+        let u = q.hinge(f)
+        let k: f32 = d.ia.mul(u).dot(u) + d.ib.mul(u).dot(u)
+        if k > 0.0 {
+            let at = twist_of(f.fa.conjugate().mul(f.fb))
+            q.run_drive(mut d, u, false, f.ra, f.rb, 1.0 / k, at, h)
+            if q.kind != JointKind.Wheel {
+                if q.limits is .Some(l) {
+                    for side in [1.0f32, -1.0] {
+                        let speed: f32 = u.dot(d.b.w.sub(d.a.w)) * side
+                        let more = q.limit(side > 0.0, if side > 0.0 { at - l.low } else { l.high - at }, speed, 1.0 / k, h, soft)
+                        d.twist(u.scale(more * side))
+                    }
+                }
+            }
+        }
+    }
+    let .Some(cone) = q.cone else { return }
+    if q.kind != JointKind.Ball { return }
+    let (xa, xb) = (turn(f.fa, math.Vec3.X), turn(f.fb, math.Vec3.X))
+    let cross = xa.cross(xb)
+    let size: f32 = cross.length()
+    if size < 1.0e-6 {
+        q.coned = 0.0
+        return
+    }
+    let u = cross.scale(1.0 / size)
+    let k: f32 = d.ia.mul(u).dot(u) + d.ib.mul(u).dot(u)
+    if k <= 0.0 { return }
+    let (room, speed): (f32, f32) = (cone - std.f32.atan2(size, xa.dot(xb)), -u.dot(d.b.w.sub(d.a.w)))
+    let p: f32 = if room > 0.0 { -(speed + room / h) / k } else { soft.solve(1.0 / k, speed, room, q.coned) }
+    let new: f32 = most(q.coned + p, 0.0)
+    d.twist(u.scale(q.coned - new))
+    q.coned = new
+}
+
+/// What may not move at all: turning first, then place, which shows the most.
+fn Joint.solve_locks(mut q: Joint, mut d: Duo, f: JointFrame, slide: math.Vec3, soft: Soft, h: f32) {
+    let i = d.ia.add(d.ib)
+    if q.kind is .Fixed | .Slider {
+        let off = f.fa.conjugate().mul(f.fb)
+        let sign: f32 = if off.w < 0.0 { -2.0 } else { 2.0 }
+        let past = turn(f.fa, v3(off.x * sign, off.y * sign, off.z * sign))
+        let more = i.eased().mul(d.b.w.sub(d.a.w).add(past.scale(soft.rate))).scale(-soft.mass).sub(q.twist.scale(soft.push))
+        q.twist = q.twist.add(more)
+        d.twist(more)
+    }
+    if q.kind is .Hinge | .Wheel {
+        let (xa, y, z) = (turn(f.fa, math.Vec3.X), turn(f.fa, math.Vec3.Y), turn(f.fa, math.Vec3.Z))
+        let past = xa.cross(turn(f.fb, math.Vec3.X))
+        let w = d.b.w.sub(d.a.w)
+        let (iy, iz) = (i.mul(y), i.mul(z))
+        let (py, pz) = solve2(iy.dot(y), iy.dot(z), iz.dot(z), w.dot(y) + soft.rate * past.dot(y), w.dot(z) + soft.rate * past.dot(z))
+        let (hy, hz): (f32, f32) = (q.twist.dot(y), q.twist.dot(z))
+        let (my, mz): (f32, f32) = (-soft.mass * py - soft.push * hy, -soft.mass * pz - soft.push * hz)
+        d.twist(y.scale(my).add(z.scale(mz)))
+        q.twist = y.scale(hy + my).add(z.scale(hz + mz))
+    }
+    if q.kind is .Distance { .. } { return }
+    if slide.length_sq() > 0.5 {
+        let (y, arm) = (square_to(slide), f.ra.add(f.d))
+        let z = slide.cross(y)
+        let (ya, yb, za, zb) = (arm.cross(y), f.rb.cross(y), arm.cross(z), f.rb.cross(z))
+        let (iya, iyb) = (d.ia.mul(ya), d.ib.mul(yb))
+        let m: f32 = d.ma + d.mb
+        let v = d.parting(arm, f.rb)
+        let (py, pz) = solve2(m + iya.dot(ya) + iyb.dot(yb), iya.dot(za) + iyb.dot(zb), m + d.ia.mul(za).dot(za) + d.ib.mul(zb).dot(zb)
+            v.dot(y) + soft.rate * f.d.dot(y), v.dot(z) + soft.rate * f.d.dot(z))
+        let (hy, hz): (f32, f32) = (q.pull.dot(y), q.pull.dot(z))
+        let (my, mz): (f32, f32) = (-soft.mass * py - soft.push * hy, -soft.mass * pz - soft.push * hz)
+        d.push(y.scale(my).add(z.scale(mz)), arm, f.rb)
+        q.pull = y.scale(hy + my).add(z.scale(hz + mz))
+        return
+    }
+    let m: f32 = d.ma + d.mb
+    let k = d.ia.felt_at(f.ra).add(d.ib.felt_at(f.rb)).add(Tensor { xx: m, yy: m, zz: m })
+    let (x, limit) = (soft, FAR)
+    if q.kind is .Grab { hertz, damping, most } {
+        x = Soft.of(hertz, damping, h)
+        limit = most * h
+    }
+    let more = k.eased().mul(d.parting(f.ra, f.rb).add(f.d.scale(x.rate))).scale(-x.mass).sub(q.pull.scale(x.push))
+    let new = q.pull.add(more)
+    let size: f32 = new.length()
+    if size > limit { new = new.scale(limit / size) }
+    d.push(new.sub(q.pull), f.ra, f.rb)
+    q.pull = new
+}
+
+/// Solves two equations with a symmetric matrix.
+fn solve2(xx: f32, xy: f32, yy: f32, a: f32, b: f32) -> (f32, f32) {
+    let det: f32 = xx * yy - xy * xy
+    if det.abs() < 1.0e-30 { return (0.0, 0.0) }
+    ((yy * a - xy * b) / det, (xx * b - xy * a) / det)
+}
+
+/// Writes down what each joint held, and breaks those that held too much.
+fn Space.load_joints(mut s: Space, h: f32) {
+    for i in 0..s.work.held.len() {
+        let j = s.work.held[i]
+        let q = s.joints[j.to_u64()]
+        let along_axis: f32 = q.low - q.high + q.sprung
+        let slides = q.kind is .Slider | .Distance { .. } | .Wheel
+        let force: f32 = (q.pull.length_sq() + if slides { along_axis * along_axis } else { 0.0 }).sqrt() / h
+        let torque: f32 = (q.twist.length_sq() + if slides { 0.0 } else { along_axis * along_axis + q.coned * q.coned }).sqrt() / h
+        let breaks = force > q.most_force || torque > q.most_torque
+        s.joints[j.to_u64()].force = force
+        s.joints[j.to_u64()].torque = torque
+        if breaks {
+            s.broken.push(JointId { slot: j, age: s.joints[j.to_u64()].age })
+            s.drop_joint(j)
+        }
+    }
+}

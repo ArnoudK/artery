@@ -1,0 +1,323 @@
+/// Asking bodies where they are, moving and pushing them, and their sleep.
+namespace artery.physics
+
+/// Where a body is: its own origin, not its middle.
+pub fn Space.place(s: Space, b: BodyId) -> Frame {
+    let row = s.row(b)
+    Frame { at: s.origin(b.slot), turn: s.bodies[row].turn }
+}
+
+/// The middle of a body's mass, about which it turns.
+pub fn Space.middle(s: Space, b: BodyId) -> math.Vec3 { s.bodies[s.row(b)].center }
+pub fn Space.velocity(s: Space, b: BodyId) -> math.Vec3 { s.bodies[s.row(b)].velocity }
+pub fn Space.spin(s: Space, b: BodyId) -> math.Vec3 { s.bodies[s.row(b)].spin }
+pub fn Space.mass(s: Space, b: BodyId) -> f32 { s.bodies[s.row(b)].mass }
+pub fn Space.motion(s: Space, b: BodyId) -> Motion { s.bodies[s.row(b)].motion }
+pub fn Space.user(s: Space, b: BodyId) -> u64 { s.bodies[s.row(b)].user }
+pub fn Space.is_awake(s: Space, b: BodyId) -> bool { s.bodies[s.row(b)].awake != NONE }
+pub fn Space.body_of(s: Space, x: ShapeId) -> BodyId {
+    assert s.has_shape(x)
+    s.id(s.shapes[x.slot.to_u64()].body)
+}
+pub fn Space.shape_user(s: Space, x: ShapeId) -> u64 {
+    assert s.has_shape(x)
+    s.shapes[x.slot.to_u64()].user
+}
+
+/// The bodies that are awake. Only these have moved in the last step, besides those that fell
+/// asleep in it, so they are what to copy places of.
+pub fn Space.count_awake(s: Space) -> u64 { s.awake.len() }
+pub fn Space.awake_body(s: Space, i: u64) -> BodyId { s.id(s.awake[i]) }
+
+/// The speed of the point of a body that is at `p` in the world.
+pub fn Space.velocity_at(s: Space, b: BodyId, p: math.Vec3) -> math.Vec3 {
+    let x = s.bodies[s.row(b)]
+    x.velocity.add(x.spin.cross(p.sub(x.center)))
+}
+
+/// Puts a body somewhere at once, as if it had always been there.
+pub fn Space.jump_to(mut s: Space, b: BodyId, place: Frame) {
+    assert place.at.is_finite() && place.turn.is_finite()
+    let row = s.row(b)
+    s.wake_round(b.slot)
+    s.bodies[row].turn = place.turn.normalize_or_identity()
+    s.bodies[row].center = place.at.add(turn(s.bodies[row].turn, s.bodies[row].middle))
+    s.bodies[row].center_before = s.bodies[row].center
+    s.bodies[row].turn_before = s.bodies[row].turn
+    s.turn_tensor(b.slot)
+    s.place_shapes(b.slot, true)
+}
+
+/// Gives a kinematic body the speed that takes it to a place in one step of `seconds`.
+pub fn Space.carry_to(mut s: Space, b: BodyId, place: Frame, seconds: f32) requires seconds > 0.0 {
+    let row = s.row(b)
+    assert place.at.is_finite() && place.turn.is_finite() && s.bodies[row].motion == Motion.Kinematic
+    let to = place.turn.normalize_or_identity()
+    let center = place.at.add(turn(to, s.bodies[row].middle))
+    s.push_speed(b, center.sub(s.bodies[row].center).scale(1.0 / seconds), turn_vector(to.mul(s.bodies[row].turn.conjugate())).scale(1.0 / seconds))
+}
+
+/// The axis of a turn times its angle, the short way round.
+fn turn_vector(q: math.Quat) -> math.Vec3 {
+    let sign: f32 = if q.w < 0.0 { -1.0 } else { 1.0 }
+    let v = v3(q.x * sign, q.y * sign, q.z * sign)
+    let len: f32 = v.length()
+    if len < 1.0e-6 { return v.scale(2.0) }
+    v.scale(2.0 * std.f32.atan2(len, q.w * sign) / len)
+}
+
+pub fn Space.set_velocity(mut s: Space, b: BodyId, velocity: math.Vec3) { s.push_speed(b, velocity, s.bodies[s.row(b)].spin) }
+pub fn Space.set_spin(mut s: Space, b: BodyId, spin: math.Vec3) { s.push_speed(b, s.bodies[s.row(b)].velocity, spin) }
+
+fn Space.push_speed(mut s: Space, b: BodyId, velocity: math.Vec3, spin: math.Vec3) {
+    let row = s.row(b)
+    assert velocity.is_finite() && spin.is_finite() && s.bodies[row].motion != Motion.Static
+    // What stood still and starts to move wakes what rests on it.
+    let starts = s.bodies[row].motion == Motion.Kinematic && !s.bodies[row].moves() && (velocity.length_sq() > 0.0 || spin.length_sq() > 0.0)
+    if starts { s.wake_round(b.slot) } else if velocity.length_sq() > 0.0 || spin.length_sq() > 0.0 { s.wake_row(b.slot) }
+    s.bodies[row].velocity = velocity
+    s.bodies[row].spin = spin
+}
+
+fn Body.moves(b: Body) -> bool { b.velocity.length_sq() > 0.0 || b.spin.length_sq() > 0.0 }
+
+/// Pushes with a force, in newtons, for the next step, at a point of the world. A push off the
+/// middle turns the body.
+pub fn Space.push_at(mut s: Space, b: BodyId, force: math.Vec3, at: math.Vec3) {
+    s.push(b, force)
+    s.twist(b, at.sub(s.bodies[b.slot.to_u64()].center).cross(force))
+}
+
+/// Pushes a body at its middle for the next step.
+pub fn Space.push(mut s: Space, b: BodyId, force: math.Vec3) {
+    let row = s.row(b)
+    assert force.is_finite()
+    if s.bodies[row].motion != Motion.Dynamic { return }
+    s.wake_row(b.slot)
+    s.bodies[row].force = s.bodies[row].force.add(force)
+}
+
+/// Turns a body with a torque, in newton metres, for the next step.
+pub fn Space.twist(mut s: Space, b: BodyId, torque: math.Vec3) {
+    let row = s.row(b)
+    assert torque.is_finite()
+    if s.bodies[row].motion != Motion.Dynamic { return }
+    s.wake_row(b.slot)
+    s.bodies[row].torque = s.bodies[row].torque.add(torque)
+}
+
+/// Strikes a body at once, in newton seconds, at a point of the world.
+pub fn Space.hit_at(mut s: Space, b: BodyId, impulse: math.Vec3, at: math.Vec3) {
+    s.hit(b, impulse)
+    s.spin_by(b, at.sub(s.bodies[b.slot.to_u64()].center).cross(impulse))
+}
+
+/// Strikes a body at its middle.
+pub fn Space.hit(mut s: Space, b: BodyId, impulse: math.Vec3) {
+    let row = s.row(b)
+    assert impulse.is_finite()
+    if s.bodies[row].motion != Motion.Dynamic { return }
+    s.wake_row(b.slot)
+    s.bodies[row].velocity = along(s.bodies[row].velocity, impulse, s.bodies[row].light)
+}
+
+/// Strikes a body so that it only turns, in newton metre seconds.
+pub fn Space.spin_by(mut s: Space, b: BodyId, impulse: math.Vec3) {
+    let row = s.row(b)
+    assert impulse.is_finite()
+    if s.bodies[row].motion != Motion.Dynamic { return }
+    s.wake_row(b.slot)
+    s.bodies[row].spin = s.bodies[row].spin.add(s.bodies[row].loose_now.mul(impulse))
+}
+
+/// How much speed along `way` a strike of one newton second along it gives the point of a body at `at`.
+pub fn Space.give(s: Space, b: BodyId, at: math.Vec3, way: math.Vec3) -> f32 {
+    let x = s.bodies[s.row(b)]
+    let r = at.sub(x.center).cross(way)
+    x.light * way.length_sq() + x.loose_now.mul(r).dot(r)
+}
+
+pub fn Space.set_gravity(mut s: Space, b: BodyId, times: f32) {
+    let row = s.row(b)
+    assert std.f32.is_finite(times)
+    s.wake_row(b.slot)
+    s.bodies[row].gravity = times
+}
+
+pub fn Space.set_damping(mut s: Space, b: BodyId, damping: f32, spin_damping: f32) requires damping >= 0.0 && spin_damping >= 0.0 {
+    let row = s.row(b)
+    s.bodies[row].damping = damping
+    s.bodies[row].spin_damping = spin_damping
+}
+
+/// Changes what a body is moved by. Not for one with a mesh or field, which can only be static or kinematic.
+pub fn Space.set_motion(mut s: Space, b: BodyId, motion: Motion) {
+    let row = s.row(b)
+    if s.bodies[row].motion == motion { return }
+    s.wake_round(b.slot)
+    let (was_still, still) = (s.bodies[row].motion == Motion.Static, motion == Motion.Static)
+    // Pairs and boxes are of a kind with the motion, so they start afresh.
+    while s.bodies[row].pairs != NONE { s.drop_pair(s.bodies[row].pairs / 2) }
+    let shape = s.bodies[row].shapes
+    while shape != NONE {
+        let i = shape.to_u64()
+        assert motion != Motion.Dynamic || s.shapes[i].solid.kind != FACET
+        if was_still != still && s.shapes[i].leaf != NONE {
+            if was_still { s.still.remove(s.shapes[i].leaf) } else { s.loose.remove(s.shapes[i].leaf) }
+            s.shapes[i].leaf = NONE
+        }
+        shape = s.shapes[i].next
+    }
+    if still {
+        s.sleep_row(b.slot)
+        s.bodies[row].velocity = math.Vec3.ZERO
+        s.bodies[row].spin = math.Vec3.ZERO
+    }
+    s.leave_ring(b.slot)
+    s.bodies[row].motion = motion
+    s.weigh(b.slot)
+    s.wake_row(b.slot)
+}
+
+/// What a shape is and touches from now on.
+pub fn Space.set_layers(mut s: Space, x: ShapeId, layers: u32, touches: u32) {
+    assert s.has_shape(x)
+    let i = x.slot.to_u64()
+    s.shapes[i].layers = layers
+    s.shapes[i].touches = touches
+    let body = s.shapes[i].body
+    s.wake_round(body)
+    let key = s.bodies[body.to_u64()].pairs
+    while key != NONE {
+        let pair = key / 2
+        key = s.pairs[pair.to_u64()].next(key % 2)
+        if s.pairs[pair.to_u64()].a == x.slot || s.pairs[pair.to_u64()].b == x.slot { s.drop_pair(pair) }
+    }
+    s.place_shape(x.slot, true)
+}
+
+/// Wakes a body and all that sleeps with it.
+pub fn Space.wake(mut s: Space, b: BodyId) {
+    let _ = s.row(b)
+    s.wake_row(b.slot)
+}
+
+/// Adds to `out` the bodies that touch one.
+pub fn Space.touching(s: Space, b: BodyId, mut out: Vec<BodyId>) {
+    let key = s.bodies[s.row(b)].pairs
+    while key != NONE {
+        let p = s.pairs[(key / 2).to_u64()]
+        if p.touching && !p.sensor { out.push(s.id(if key % 2 == 0 { p.body_b } else { p.body_a })) }
+        key = p.next(key % 2)
+    }
+}
+
+fn Space.wake_row(mut s: Space, body: u32) {
+    if s.bodies[body.to_u64()].motion == Motion.Static { return }
+    s.bodies[body.to_u64()].still_for = 0.0
+    if s.bodies[body.to_u64()].awake != NONE { return }
+    let at = body
+    loop {
+        let i = at.to_u64()
+        s.bodies[i].awake = s.awake.len().to_u32()
+        s.bodies[i].still_for = 0.0
+        s.awake.push(at)
+        let key = s.bodies[i].pairs
+        while key != NONE {
+            let pair = key / 2
+            key = s.pairs[pair.to_u64()].next(key % 2)
+            s.wake_pair(pair)
+        }
+        let next = s.bodies[i].ring
+        s.bodies[i].ring = at
+        at = next
+        if at == body { break }
+    }
+}
+
+/// Wakes a body and all that touches it, which may lose what it rests on.
+fn Space.wake_round(mut s: Space, body: u32) {
+    s.wake_row(body)
+    let key = s.bodies[body.to_u64()].pairs
+    while key != NONE {
+        let p = s.pairs[(key / 2).to_u64()]
+        let (other, next) = (if key % 2 == 0 { p.body_b } else { p.body_a }, p.next(key % 2))
+        if s.pairs[(key / 2).to_u64()].touching { s.wake_row(other) }
+        key = next
+    }
+    key = s.bodies[body.to_u64()].joints
+    while key != NONE {
+        let j = s.joints[(key / 2).to_u64()]
+        let (other, next) = (if key % 2 == 0 { j.b } else { j.a }, j.links[(key % 2 * 2 + 1).to_u64()])
+        s.wake_row(other)
+        key = next
+    }
+}
+
+/// Takes one body from the awake ones, and its pairs that nobody awake is left in.
+fn Space.sleep_row(mut s: Space, body: u32) {
+    let i = body.to_u64()
+    let at = s.bodies[i].awake
+    if at == NONE { return }
+    let last = s.awake[s.awake.len() - 1]
+    s.awake[at.to_u64()] = last
+    s.bodies[last.to_u64()].awake = at
+    s.awake.truncate(s.awake.len() - 1)
+    s.bodies[i].awake = NONE
+    let key = s.bodies[i].pairs
+    while key != NONE {
+        let pair = key / 2
+        let p = s.pairs[pair.to_u64()]
+        let (other, next) = (if key % 2 == 0 { p.body_b } else { p.body_a }, p.next(key % 2))
+        if s.bodies[other.to_u64()].awake == NONE { s.rest_pair(pair) }
+        key = next
+    }
+}
+
+fn Space.leave_ring(mut s: Space, body: u32) {
+    let at = body.to_u64()
+    while s.bodies[at].ring != body { at = s.bodies[at].ring.to_u64() }
+    s.bodies[at].ring = s.bodies[body.to_u64()].ring
+    s.bodies[body.to_u64()].ring = body
+}
+
+/// Brings shapes to where their body is.
+fn Space.place_shapes(mut s: Space, body: u32, jumped: bool) {
+    let shape = s.bodies[body.to_u64()].shapes
+    while shape != NONE {
+        s.place_shape(shape, jumped)
+        shape = s.shapes[shape.to_u64()].next
+    }
+}
+
+/// How much larger than a shape its box in the tree is, so that small moves cost nothing.
+const SLACK: f32 = 0.1
+
+fn Space.place_shape(mut s: Space, shape: u32, jumped: bool) {
+    let i = shape.to_u64()
+    let body = s.shapes[i].body.to_u64()
+    let place = Frame { at: s.bodies[body].center, turn: s.bodies[body].turn }.then(s.shapes[i].own)
+    s.shapes[i].place = place
+    let box = match s.shapes[i].form {
+        .Mesh { it } => s.meshes[it.at.to_u64()].box().placed(place)
+        .Field { it } => s.fields[it.at.to_u64()].box().placed(place)
+        _ => s.shapes[i].solid.bounds(s.hulls, place)
+    }
+    if s.shapes[i].leaf != NONE && !jumped && s.shapes[i].box.holds(box.grown(FEEL)) { return }
+    let still = s.bodies[body].motion == Motion.Static
+    let grown = if still { box } else {
+        // Further ahead of where it goes than behind.
+        let ahead = s.bodies[body].velocity.scale(1.0 / 30.0)
+        let size = box.high.sub(box.low)
+        let b = box.grown(FEEL + least(SLACK, 0.2 * most(size.x, most(size.y, size.z))))
+        Bounds { low: b.low.add(least3(ahead, math.Vec3.ZERO)), high: b.high.add(most3(ahead, math.Vec3.ZERO)) }
+    }
+    s.shapes[i].box = grown
+    if s.shapes[i].leaf == NONE { s.shapes[i].leaf = if still { s.still.add(shape, grown) } else { s.loose.add(shape, grown) } } else if still {
+        s.still.move_to(s.shapes[i].leaf, grown)
+    } else { s.loose.move_to(s.shapes[i].leaf, grown) }
+    if !s.shapes[i].moved {
+        s.shapes[i].moved = true
+        s.moved.push(shape)
+    }
+}

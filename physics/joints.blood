@@ -1,0 +1,251 @@
+/// Joints: what holds two bodies together, and in which ways they may still move.
+///
+/// A joint is a frame on each body, and holds the two frames together. The X axis is the one that
+/// hinges turn about, sliders slide along and limbs twist about.
+namespace artery.physics
+
+@derive(Copy, Eq) pub enum JointKind {
+    /// Nothing moves.
+    Fixed
+    /// Turns every way, within a `cone` about X and `limits` of twist.
+    Ball
+    /// Turns about X, within `limits`.
+    Hinge
+    /// Slides along X, within `limits`.
+    Slider
+    /// Keeps two points `rest` apart, or within `limits`, or drawn to `rest` by a `spring`.
+    Distance { rest: f32 }
+    /// Moves along Y of the first on a `spring` within `limits`, and turns about X. The X of the
+    /// first is turned about Y by `Space.steer`.
+    Wheel
+    /// Draws the origin of the second frame to that of the first with at most a force. For holding a
+    /// thing by the pointer, with a static body for the first.
+    Grab { hertz: f32, damping: f32, most: f32 }
+}
+
+/// What moves a joint by itself: turning for hinges and wheels, sliding for sliders.
+@derive(Copy, Eq) pub enum Drive {
+    None
+    /// Holds a speed with at most a force or torque. A speed of zero is friction.
+    Speed { target: f32, most: f32 }
+    /// Draws to an angle or place, swinging `hertz` times a second, and not at all with a `damping` of 1.
+    Place { target: f32, hertz: f32, damping: f32, most: f32 }
+}
+
+@derive(Copy, Eq) pub struct Spring { pub hertz: f32, pub damping: f32 = 1.0 }
+@derive(Copy, Eq) pub struct Limits { pub low: f32, pub high: f32 }
+
+/// Draws a ball joint to where the second frame is turned by `target` in the first, with at most a
+/// torque. With a `hertz` of zero it is friction and draws nowhere.
+@derive(Copy, Eq) pub struct Pose { pub target: math.Quat = math.Quat.IDENTITY, pub hertz: f32 = 0.0, pub damping: f32 = 1.0, pub most: f32 }
+
+pub struct JointSpec {
+    pub kind: JointKind
+    pub a: BodyId
+    pub b: BodyId
+    /// The frames, each in the space of its body.
+    pub on_a: Frame = Frame.HOME
+    pub on_b: Frame = Frame.HOME
+    pub limits: Option<Limits> = .None
+    pub cone: Option<f32> = .None
+    pub drive: Drive = .None
+    pub spring: Option<Spring> = .None
+    pub pose: Option<Pose> = .None
+    /// Whether the two bodies touch each other.
+    pub collide: bool = false
+    /// It breaks when it must hold more than this, in newtons and newton metres.
+    pub most_force: f32 = 1.0e30
+    pub most_torque: f32 = 1.0e30
+    pub user: u64 = 0
+}
+
+struct Joint {
+    age: u32
+    used: bool
+    kind: JointKind
+    a: u32
+    b: u32
+    /// As the links of a `Pair`.
+    links: [u32; 4]
+    on_a: Frame
+    on_b: Frame
+    limits: Option<Limits>
+    cone: Option<f32>
+    drive: Drive
+    spring: Option<Spring>
+    pose: Option<Pose>
+    collide: bool
+    most_force: f32
+    most_torque: f32
+    user: u64
+    steer: f32
+    /// Impulses held from substep to substep: of what is locked, in the world, and along or about the free axis.
+    pull: math.Vec3
+    twist: math.Vec3
+    bend: math.Vec3
+    low: f32
+    high: f32
+    driven: f32
+    sprung: f32
+    coned: f32
+    /// What it held in the last step, in newtons and newton metres.
+    force: f32
+    torque: f32
+}
+
+pub fn Space.has_joint(s: Space, j: JointId) -> bool { j.slot.to_u64() < s.joints.len() && s.joints[j.slot.to_u64()].used && s.joints[j.slot.to_u64()].age == j.age }
+
+fn Space.joint_row(s: Space, j: JointId) -> u64 {
+    assert s.has_joint(j)
+    j.slot.to_u64()
+}
+
+pub fn Space.add_joint(mut s: Space, spec: JointSpec) -> JointId {
+    let (a, b) = (s.row(spec.a).to_u32(), s.row(spec.b).to_u32())
+    assert a != b && (s.bodies[a.to_u64()].motion == Motion.Dynamic || s.bodies[b.to_u64()].motion == Motion.Dynamic)
+    if spec.limits is .Some(l) { assert l.low <= l.high }
+    let slot = s.free_joints.try_pop() ?? s.joints.len().to_u32()
+    let age = if slot.to_u64() < s.joints.len() { s.joints[slot.to_u64()].age } else { 0 }
+    let zero = math.Vec3.ZERO
+    let new = Joint {
+        age: age, used: true, kind: spec.kind, a: a, b: b, links: [NONE, s.bodies[a.to_u64()].joints, NONE, s.bodies[b.to_u64()].joints]
+        on_a: Frame { at: spec.on_a.at, turn: spec.on_a.turn.normalize_or_identity() }, on_b: Frame { at: spec.on_b.at, turn: spec.on_b.turn.normalize_or_identity() }
+        limits: spec.limits, cone: spec.cone, drive: spec.drive, spring: spec.spring, pose: spec.pose, collide: spec.collide
+        most_force: spec.most_force, most_torque: spec.most_torque, user: spec.user, steer: 0.0, pull: zero, twist: zero, bend: zero
+        low: 0.0, high: 0.0, driven: 0.0, sprung: 0.0, coned: 0.0, force: 0.0, torque: 0.0
+    }
+    if slot.to_u64() < s.joints.len() { s.joints[slot.to_u64()] = new } else { s.joints.push(new) }
+    for side in 0..2u32 {
+        let body = (if side == 0 { a } else { b }).to_u64()
+        let next = s.bodies[body].joints
+        if next != NONE { s.joints[(next / 2).to_u64()].links[(next % 2 * 2).to_u64()] = slot * 2 + side }
+        s.bodies[body].joints = slot * 2 + side
+    }
+    if !spec.collide { s.part_pairs(a, b) }
+    s.wake_row(a)
+    s.wake_row(b)
+    JointId { slot: slot, age: age }
+}
+
+/// A joint of a kind that holds two bodies as they are now, at `at` in the world with X along `axis`.
+pub fn Space.join_at(s: Space, kind: JointKind, a: BodyId, b: BodyId, at: math.Vec3, axis: math.Vec3) -> JointSpec {
+    let x = unit(axis)
+    assert x.length_sq() > 0.5
+    let f = Frame { at: at, turn: math.Quat.from_rotation_arc(math.Vec3.X, x) }
+    JointSpec { kind: kind, a: a, b: b, on_a: s.place(a).of(f), on_b: s.place(b).of(f) }
+}
+
+/// Drops the pairs of two bodies that no longer touch each other.
+fn Space.part_pairs(mut s: Space, a: u32, b: u32) {
+    let key = s.bodies[a.to_u64()].pairs
+    while key != NONE {
+        let pair = key / 2
+        let p = s.pairs[pair.to_u64()]
+        let mine = p.body_a == b || p.body_b == b
+        key = p.next(key % 2)
+        if mine { s.drop_pair(pair) }
+    }
+}
+
+pub fn Space.remove_joint(mut s: Space, j: JointId) {
+    let row = s.joint_row(j)
+    let (a, b) = (s.joints[row].a, s.joints[row].b)
+    s.wake_row(a)
+    s.wake_row(b)
+    s.drop_joint(j.slot)
+}
+
+fn Space.drop_joint(mut s: Space, row: u32) {
+    let i = row.to_u64()
+    for side in 0..2u32 {
+        let body = if side == 0 { s.joints[i].a } else { s.joints[i].b }
+        let (before, next) = (s.joints[i].links[(side * 2).to_u64()], s.joints[i].links[(side * 2 + 1).to_u64()])
+        if before != NONE { s.joints[(before / 2).to_u64()].links[(before % 2 * 2 + 1).to_u64()] = next } else { s.bodies[body.to_u64()].joints = next }
+        if next != NONE { s.joints[(next / 2).to_u64()].links[(next % 2 * 2).to_u64()] = before }
+        // Their shapes may touch from now on, so they are looked at again.
+        if !s.joints[i].collide { s.place_shapes(body, true) }
+    }
+    s.joints[i].used = false
+    s.joints[i].age = next_age(s.joints[i].age)
+    s.free_joints.push(row)
+}
+
+fn Space.wake_joint(mut s: Space, row: u64) {
+    let (a, b) = (s.joints[row].a, s.joints[row].b)
+    s.wake_row(a)
+    s.wake_row(b)
+}
+
+pub fn Space.set_drive(mut s: Space, j: JointId, drive: Drive) {
+    let row = s.joint_row(j)
+    if s.joints[row].drive == drive { return }
+    s.joints[row].drive = drive
+    s.wake_joint(row)
+}
+
+pub fn Space.set_limits(mut s: Space, j: JointId, limits: Option<Limits>) {
+    let row = s.joint_row(j)
+    if limits is .Some(l) { assert l.low <= l.high }
+    s.joints[row].limits = limits
+    s.wake_joint(row)
+}
+
+pub fn Space.set_pose(mut s: Space, j: JointId, pose: Option<Pose>) {
+    let row = s.joint_row(j)
+    s.joints[row].pose = pose
+    s.wake_joint(row)
+}
+
+/// Turns the axle of a wheel joint about its Y, in radians.
+pub fn Space.steer(mut s: Space, j: JointId, angle: f32) {
+    let row = s.joint_row(j)
+    if s.joints[row].steer == angle { return }
+    s.joints[row].steer = angle
+    s.wake_joint(row)
+}
+
+/// Moves the joint's frame on the first body, as when the pointer drags what a `Grab` holds.
+pub fn Space.move_joint(mut s: Space, j: JointId, on_a: Frame) {
+    let row = s.joint_row(j)
+    s.joints[row].on_a = Frame { at: on_a.at, turn: on_a.turn.normalize_or_identity() }
+    s.wake_joint(row)
+}
+
+pub fn Space.joint_user(s: Space, j: JointId) -> u64 { s.joints[s.joint_row(j)].user }
+pub fn Space.joint_bodies(s: Space, j: JointId) -> (BodyId, BodyId) {
+    let q = s.joints[s.joint_row(j)]
+    (s.id(q.a), s.id(q.b))
+}
+
+/// How hard the joint held in the last step, in newtons and newton metres.
+pub fn Space.joint_load(s: Space, j: JointId) -> (f32, f32) {
+    let q = s.joints[s.joint_row(j)]
+    (q.force, q.torque)
+}
+
+/// The joints that broke in the last step. They are gone.
+pub fn Space.broken(s: Space) -> [JointId] { s.broken }
+
+/// Where a joint's frames are in the world.
+pub fn Space.joint_frames(s: Space, j: JointId) -> (Frame, Frame) {
+    let q = s.joints[s.joint_row(j)]
+    (s.place(s.id(q.a)).then(q.on_a), s.place(s.id(q.b)).then(q.on_b))
+}
+
+/// How far along its free axis a joint is: the angle of a hinge or wheel and the twist of a ball,
+/// within half a turn, the way of a slider, and the length of a distance.
+pub fn Space.joint_value(s: Space, j: JointId) -> f32 {
+    let (a, b) = s.joint_frames(j)
+    let d = b.at.sub(a.at)
+    match s.joints[s.joint_row(j)].kind {
+        .Slider => d.dot(turn(a.turn, math.Vec3.X))
+        .Distance { .. } | .Grab { .. } => d.length()
+        _ => twist_of(a.turn.conjugate().mul(b.turn))
+    }
+}
+
+/// The part of a turn that is about X, within half a turn either way.
+fn twist_of(q: math.Quat) -> f32 {
+    let t: f32 = 2.0 * std.f32.atan2(q.x, q.w)
+    if t > std.f32.PI { t - std.f32.TAU } else if t < -std.f32.PI { t + std.f32.TAU } else { t }
+}

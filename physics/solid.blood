@@ -1,0 +1,192 @@
+/// Convex solids as the tests between them see them: a core of flat pieces, and a roundness round it.
+namespace artery.physics
+
+const POINT: u32 = 0
+/// Half of `size.y` up and down from the middle.
+const LINE: u32 = 1
+/// Corner `i` has the signs of its bits, X first.
+const BOX: u32 = 2
+/// Upright, with a radius of `size.x` and half of `size.y` up and down.
+const DRUM: u32 = 3
+const HULL: u32 = 4
+const FACET: u32 = 5
+
+@derive(Copy) struct Solid {
+    kind: u32
+    size: math.Vec3 = math.Vec3.ZERO
+    round: f32 = 0.0
+    /// Its row in the list of hulls. The first of those is a cube with corners at 1 and -1, which
+    /// boxes are with `size` for a scale.
+    hull: u32 = 0
+    facet: Facet = Facet { a: math.Vec3.ZERO, b: math.Vec3.ZERO, c: math.Vec3.ZERO, normal: math.Vec3.ZERO, hard: 0, solid: false }
+}
+
+/// The corner of the core that lies the furthest along `d`.
+@inline fn Solid.support(s: Solid, hulls: [Hull], d: math.Vec3) -> math.Vec3 {
+    if s.kind == BOX { return v3(if d.x < 0.0 { -s.size.x } else { s.size.x }, if d.y < 0.0 { -s.size.y } else { s.size.y }, if d.z < 0.0 { -s.size.z } else { s.size.z }) }
+    if s.kind == POINT { return math.Vec3.ZERO }
+    if s.kind == LINE { return v3(0.0, if d.y < 0.0 { -s.size.y } else { s.size.y }, 0.0) }
+    s.support_far(hulls, d)
+}
+
+fn Solid.support_far(s: Solid, hulls: [Hull], d: math.Vec3) -> math.Vec3 {
+    if s.kind == DRUM {
+        let y: f32 = if d.y < 0.0 { -s.size.y } else { s.size.y }
+        let wide: f32 = (d.x * d.x + d.z * d.z).sqrt()
+        if wide < 1.0e-9 { return v3(0.0, y, 0.0) }
+        return v3(d.x / wide * s.size.x, y, d.z / wide * s.size.x)
+    }
+    if s.kind == FACET {
+        let (a, b, c): (f32, f32, f32) = (s.facet.a.dot(d), s.facet.b.dot(d), s.facet.c.dot(d))
+        return if a >= b && a >= c { s.facet.a } else if b >= c { s.facet.b } else { s.facet.c }
+    }
+    let h = hulls[s.hull.to_u64()]
+    h.points[furthest(h.points, d)]
+}
+
+/// The solid with some of its size turned into roundness, so that when it rests on something the
+/// cores stay apart and the way between them is exact.
+fn Solid.softened(s: Solid) -> Solid {
+    if s.kind != DRUM { return s }
+    let by: f32 = least(0.02, 0.1 * least(s.size.x, s.size.y))
+    Solid { size: v3(s.size.x - by, s.size.y - by, 0.0), round: by, ..s }
+}
+
+fn Solid.bounds(s: Solid, hulls: [Hull], f: Frame) -> Bounds {
+    if s.kind == POINT { return Bounds { low: f.at, high: f.at }.grown(s.round) }
+    if s.kind == LINE {
+        let up = turn(f.turn, v3(0.0, s.size.y, 0.0)).abs()
+        return Bounds { low: f.at.sub(up), high: f.at.add(up) }.grown(s.round)
+    }
+    if s.kind == BOX { return Bounds { low: s.size.neg(), high: s.size }.placed(f) }
+    if s.kind == DRUM {
+        let up = turn(f.turn, math.Vec3.Y)
+        let r = v3(most(1.0 - up.x * up.x, 0.0).sqrt(), most(1.0 - up.y * up.y, 0.0).sqrt(), most(1.0 - up.z * up.z, 0.0).sqrt()).scale(s.size.x)
+        let reach = r.add(up.abs().scale(s.size.y))
+        return Bounds { low: f.at.sub(reach), high: f.at.add(reach) }
+    }
+    let box = Bounds.NONE
+    if s.kind == FACET {
+        for p in [s.facet.a, s.facet.b, s.facet.c] {
+            let q = f.out(p)
+            box = box.with(Bounds { low: q, high: q })
+        }
+        return box
+    }
+    for p in hulls[s.hull.to_u64()].points {
+        let q = f.out(p)
+        box = box.with(Bounds { low: q, high: q })
+    }
+    box
+}
+
+/// How far the solid reaches from its origin, and the size of the ball round its middle that fits in it.
+fn Solid.reaches(s: Solid, hulls: [Hull]) -> (f32, f32) {
+    if s.kind == POINT { return (s.round, s.round) }
+    if s.kind == LINE { return (s.size.y + s.round, s.round) }
+    if s.kind == BOX { return (s.size.length(), least(s.size.x, least(s.size.y, s.size.z))) }
+    if s.kind == DRUM { return ((s.size.x * s.size.x + s.size.y * s.size.y).sqrt(), least(s.size.x, s.size.y)) }
+    let (far, inside) = (0.0f32, FAR)
+    let h = hulls[s.hull.to_u64()]
+    for p in h.points { far = most(far, p.length()) }
+    for f in h.faces { inside = least(inside, f.reach - f.normal.dot(h.mass.center)) }
+    (far, inside)
+}
+
+/// Some points in a plane, or a line's ends, or one point.
+struct Poly { at: [math.Vec3; 32], id: [u32; 32], len: u64, normal: math.Vec3 }
+
+fn Poly.new() -> Poly { Poly { at: [math.Vec3.ZERO; 32], id: [0u32; 32], len: 0, normal: math.Vec3.ZERO } }
+
+@inline fn Poly.push(mut p: Poly, at: math.Vec3, id: u32) {
+    if p.len == 32 { return }
+    p.at[p.len] = at
+    p.id[p.len] = id
+    p.len += 1
+}
+
+/// Corners round a drum's flat ends.
+const DRUM_SIDES: u64 = 8
+
+/// The part of the core that looks along `d` the most: a face, a line or a corner.
+fn Solid.face(s: Solid, hulls: [Hull], d: math.Vec3, mut out: Poly) {
+    out.len = 0
+    if s.kind == POINT {
+        out.push(math.Vec3.ZERO, 0)
+        return
+    }
+    if s.kind == LINE {
+        if d.y.abs() > 0.94 { out.push(v3(0.0, if d.y < 0.0 { -s.size.y } else { s.size.y }, 0.0), if d.y < 0.0 { 1 } else { 0 }) } else {
+            out.push(v3(0.0, s.size.y, 0.0), 0)
+            out.push(v3(0.0, -s.size.y, 0.0), 1)
+        }
+        return
+    }
+    if s.kind == FACET {
+        out.push(s.facet.a, 0)
+        out.push(s.facet.b, 1)
+        out.push(s.facet.c, 2)
+        out.normal = s.facet.normal
+        return
+    }
+    if s.kind == DRUM {
+        let wide: f32 = (d.x * d.x + d.z * d.z).sqrt()
+        // Towards the point of the rim that comes first, so that a drum that tips touches there.
+        let to = if wide > 0.001 { v3(d.x / wide, 0.0, d.z / wide) } else { math.Vec3.X }
+        if d.y.abs() < 0.5 {
+            out.push(v3(to.x * s.size.x, s.size.y, to.z * s.size.x), 0)
+            out.push(v3(to.x * s.size.x, -s.size.y, to.z * s.size.x), 1)
+            return
+        }
+        let up: f32 = if d.y < 0.0 { -1.0 } else { 1.0 }
+        out.normal = v3(0.0, up, 0.0)
+        // An eighth of a turn at a time, the way that is anticlockwise from outside.
+        let (c, k): (f32, f32) = (0.70710678, 0.70710678 * up)
+        let p = to.scale(s.size.x)
+        for i in 0..DRUM_SIDES {
+            out.push(v3(p.x, up * s.size.y, p.z), i.to_u32() + if up < 0.0 { 8 } else { 0 })
+            p = v3(p.x * c + p.z * k, 0.0, p.z * c - p.x * k)
+        }
+        return
+    }
+    let h = hulls[s.hull.to_u64()]
+    let (best, far) = (0u64, -FAR)
+    for i in 0..h.faces.len() {
+        let look: f32 = h.faces[i].normal.dot(d)
+        if look > far {
+            far = look
+            best = i
+        }
+    }
+    let f = h.faces[best]
+    out.normal = f.normal
+    for i in f.first..f.first + f.count {
+        let c = h.rings[i.to_u64()]
+        let p = h.points[c.to_u64()]
+        out.push(if s.kind == BOX { p.mul(s.size) } else { p }, c)
+    }
+}
+
+fn Poly.place(mut p: Poly, f: Frame) {
+    for i in 0..p.len { p.at[i] = f.out(p.at[i]) }
+    p.normal = turn(f.turn, p.normal)
+}
+
+/// The cube that boxes are made from.
+fn Hull.cube() -> Hull {
+    let h = Hull { points: [], faces: [], rings: [], edges: [], bounds: Bounds { low: math.Vec3.ONE.neg(), high: math.Vec3.ONE }, mass: Mass { mass: 8.0 } }
+    for i in 0..8u32 { h.points.push(v3(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 })) }
+    for f in [(math.Vec3.NEG_X, [0u32, 4, 6, 2]), (math.Vec3.X, [1u32, 3, 7, 5]), (math.Vec3.NEG_Y, [0u32, 1, 5, 4]), (math.Vec3.Y, [2u32, 6, 7, 3]),
+        (math.Vec3.NEG_Z, [0u32, 2, 3, 1]), (math.Vec3.Z, [4u32, 5, 7, 6])] {
+        h.faces.push(HullFace { normal: f.0, reach: 1.0, first: h.rings.len().to_u32(), count: 4 })
+        for c in f.1 { h.rings.push(c) }
+    }
+    for f in 0..6u64 {
+        for i in 0..4u32 {
+            let (a, b) = h.side(f, i)
+            if a > b { continue }
+            for g in 0..6u64 { for j in 0..4u32 { if h.side(g, j) == (b, a) { h.edges.push(HullEdge { a: a, b: b, left: f.to_u32(), right: g.to_u32() }) } } }
+        }
+    }
+    h
+}

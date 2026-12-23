@@ -1,0 +1,100 @@
+/// Moving one solid towards another until they touch.
+namespace artery.physics
+
+/// How close a solid that is swept stops.
+const STOP: f32 = 0.004
+
+/// The share of the way from one place to another at which a solid comes to touch one that stands
+/// still at home, or none. `reach` is how far the moving one stretches from its origin. One that
+/// touches from the start answers 0.
+fn strike(hulls: [Hull], at: Solid, moving: Solid, from: Frame, to: Frame, reach: f32) -> Option<(f32, Near)> {
+    let (go, angle, t) = (to.at.sub(from.at), turn_vector(to.turn.mul(from.turn.conjugate())).length(), 0.0f32)
+    let p = Pose2 { a: at.softened(), b: moving.softened(), f: from }
+    let round: f32 = p.a.round + p.b.round
+    for _ in 0..40u32 {
+        p.f = Frame { at: along(from.at, go, t), turn: if angle > 0.0 { from.turn.nlerp(to.turn, t) } else { from.turn } }
+        let s = Simplex { c: [Corner { w: math.Vec3.ZERO, a: math.Vec3.ZERO, b: math.Vec3.ZERO }; 4], share: [0.0f32; 4], len: 0 }
+        let n = p.walk(hulls, FAR, mut s)
+        let gap: f32 = n.gap - round
+        if n.normal.length_sq() < 0.5 { return .Some((t, Near { a: p.f.at, b: p.f.at, normal: math.Vec3.ZERO, gap: 0.0 })) }
+        if gap < STOP * 1.5 { return .Some((t, n.outside(p))) }
+        // Nothing on the moving one comes nearer than this for the whole way.
+        let closing: f32 = -go.dot(n.normal) + angle * reach
+        if closing <= 0.0 { return .None }
+        t += (gap - STOP) / closing
+        if t >= 1.0 { return .None }
+    }
+    .None
+}
+
+/// Stops a body where it first meets something that it would have gone through in this step.
+fn Space.sweep(mut s: Space, body: u32) {
+    let r = body.to_u64()
+    let (from, to) = (Frame { at: s.bodies[r].center_before, turn: s.bodies[r].turn_before }, Frame { at: s.bodies[r].center, turn: s.bodies[r].turn })
+    let (first, core, reach, bullet) = (1.0f32, s.bodies[r].core, s.bodies[r].reach, s.bodies[r].bullet)
+    let (found, facets) = (std.mem.take(mut s.work.found), std.mem.take(mut s.work.facets))
+    let shape = s.bodies[r].shapes
+    while shape != NONE {
+        let i = shape.to_u64()
+        let (solid, own) = (s.shapes[i].solid, s.shapes[i].own)
+        shape = s.shapes[i].next
+        if s.shapes[i].sensor || solid.kind == FACET { continue }
+        let (start, end) = (from.then(own), to.then(own))
+        let path = solid.bounds(s.hulls, start).with(solid.bounds(s.hulls, end)).grown(FEEL)
+        found.clear()
+        s.still.find(path, mut found)
+        s.loose.find(path, mut found)
+        for other in found {
+            let o = s.shapes[other.to_u64()]
+            let owner = s.bodies[o.body.to_u64()]
+            if owner.motion == Motion.Dynamic && !bullet && !owner.bullet || o.sensor || o.one_way != math.Vec3.ZERO { continue }
+            if !s.may_strike(i, other.to_u64()) { continue }
+            let (a, b) = (o.place.of(start), o.place.of(end))
+            if o.solid.kind != FACET {
+                first = s.strike_or_core(o.solid, solid, a, b, reach, core, o.place.of(from), o.place.of(to), first)
+                continue
+            }
+            facets.clear()
+            let box = solid.bounds(s.hulls, a).with(solid.bounds(s.hulls, b)).grown(FEEL)
+            match o.form {
+                .Mesh { it } => { s.meshes[it.at.to_u64()].find(box, mut facets) }
+                .Field { it } => { s.fields[it.at.to_u64()].find(box, mut facets) }
+                _ => { assert false }
+            }
+            let (ca, cb) = (o.place.into(from.at), o.place.into(to.at))
+            for f in facets {
+                let facet = s.facet_of(o.form, f)
+                // Only from the front, and only on the way in.
+                if facet.normal.dot(ca.sub(facet.a)) < 0.0 || facet.normal.dot(cb.sub(ca)) >= 0.0 { continue }
+                first = s.strike_or_core(Solid { kind: FACET, facet: facet }, solid, a, b, reach, core, Frame.at(ca), Frame.at(cb), first)
+            }
+        }
+    }
+    s.work.found = move found
+    s.work.facets = move facets
+    if first >= 1.0 { return }
+    s.bodies[r].center = from.at.lerp(to.at, first)
+    s.bodies[r].turn = from.turn.nlerp(to.turn, first)
+}
+
+/// The earlier of `first` and when a solid strikes. One that already touches is watched by a ball
+/// in its middle, so that what lies on the ground is not held there.
+fn Space.strike_or_core(s: Space, at: Solid, solid: Solid, a: Frame, b: Frame, reach: f32, core: f32, from: Frame, to: Frame, first: f32) -> f32 {
+    let .Some(hit) = strike(s.hulls, at, solid, a, b, reach) else { return first }
+    if hit.0 > 0.0 { return least(first, hit.0) }
+    let .Some(inner) = strike(s.hulls, at, Solid { kind: POINT, round: 0.5 * core }, from, to, 0.0) else { return first }
+    if inner.0 > 0.0 { least(first, inner.0) } else { first }
+}
+
+/// Whether two shapes would press on each other if they met.
+fn Space.may_strike(s: Space, i: u64, j: u64) -> bool {
+    let (x, y) = (s.shapes[i], s.shapes[j])
+    if x.body == y.body || x.layers & y.touches == 0 || y.layers & x.touches == 0 { return false }
+    let key = s.bodies[x.body.to_u64()].joints
+    while key != NONE {
+        let q = s.joints[(key / 2).to_u64()]
+        if !q.collide && (q.a == y.body || q.b == y.body) { return false }
+        key = q.links[(key % 2 * 2 + 1).to_u64()]
+    }
+    true
+}

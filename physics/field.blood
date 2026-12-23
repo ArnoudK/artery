@@ -1,0 +1,170 @@
+/// Ground as rows of heights.
+namespace artery.physics
+
+/// Heights on a grid. The first is at the origin of the shape, columns run along X and rows along Z,
+/// `spacing` metres apart. Each cell is cut into two triangles from its corner at the next column to
+/// its corner at the next row, as `artery.render`'s grids are.
+pub struct FieldSpec {
+    pub columns: u32
+    pub rows: u32
+    pub spacing: f32
+    /// Row by row, `columns * rows` of them.
+    pub heights: Vec<f32>
+    /// The cells there is no ground in, by column and row.
+    pub holes: Vec<(u32, u32)>
+}
+
+struct Field {
+    columns: u64
+    rows: u64
+    spacing: f32
+    heights: Vec<f32>
+    /// For each cell the hard sides of its two triangles, 3 bits each, and `HOLE`.
+    cells: Vec<u8>
+    low: f32
+    high: f32
+}
+
+const HOLE: u8 = 0x80
+
+/// How far below the ground things are still pushed out of it.
+const FIELD_DEPTH: f32 = 4.0
+
+fn Field.of(spec: FieldSpec) -> Field {
+    let (columns, rows) = (spec.columns.to_u64(), spec.rows.to_u64())
+    assert columns >= 2 && rows >= 2 && spec.spacing > 0.0 && spec.heights.len() == columns * rows
+    // A triangle is named by a 32-bit number.
+    assert columns * rows < 0x7FFFFFFF
+    let f = Field { columns: columns, rows: rows, spacing: spec.spacing, heights: spec.heights.clone(), cells: Vec.filled((columns - 1) * (rows - 1), 0), low: FAR, high: -FAR }
+    for h in f.heights { assert std.f32.is_finite(h) }
+    for h in spec.holes {
+        assert h.0.to_u64() + 1 < columns && h.1.to_u64() + 1 < rows
+        f.cells[h.1.to_u64() * (columns - 1) + h.0.to_u64()] = HOLE
+    }
+    f.measure()
+    f.find_seams(0, 0, columns - 1, rows - 1)
+    f
+}
+
+fn Field.measure(mut f: Field) {
+    f.low = FAR
+    f.high = -FAR
+    for h in f.heights {
+        f.low = least(f.low, h)
+        f.high = most(f.high, h)
+    }
+}
+
+/// Puts new heights in place of `columns` by `rows` of them.
+fn Field.change(mut f: Field, column: u64, row: u64, columns: u64, heights: [f32]) {
+    assert columns > 0 && heights.len % columns == 0
+    let rows = heights.len / columns
+    assert column + columns <= f.columns && row + rows <= f.rows
+    for i in 0..heights.len {
+        assert std.f32.is_finite(heights[i])
+        f.heights[(row + i / columns) * f.columns + column + i % columns] = heights[i]
+    }
+    f.measure()
+    f.find_seams(if column > 1 { column - 2 } else { 0 }, if row > 1 { row - 2 } else { 0 }, column + columns + 1, row + rows + 1)
+}
+
+@inline fn Field.point(f: Field, x: u64, z: u64) -> math.Vec3 { v3(x.to_f32() * f.spacing, f.heights[z * f.columns + x], z.to_f32() * f.spacing) }
+
+/// The corners of a triangle: 0 is the half of a cell towards the origin, 1 the other.
+@inline fn Field.corners(f: Field, x: u64, z: u64, half: u64) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let (next_row, next_column) = (f.point(x, z + 1), f.point(x + 1, z))
+    if half == 0 { (f.point(x, z), next_row, next_column) } else { (next_column, next_row, f.point(x + 1, z + 1)) }
+}
+
+@inline fn Field.facet(f: Field, i: u32) -> Facet {
+    let cell = i.to_u64() / 2
+    let half = i.to_u64() % 2
+    let (a, b, c) = f.corners(cell % (f.columns - 1), cell / (f.columns - 1), half)
+    Facet { a: a, b: b, c: c, normal: normal_of(a, b, c), hard: f.cells[cell].to_u32() >> (half.to_u32() * 3) & 7, solid: true }
+}
+
+/// Works out the hard sides of the cells from `(x0, z0)` up to `(x1, z1)`.
+fn Field.find_seams(mut f: Field, x0: u64, z0: u64, x1: u64, z1: u64) {
+    let (across, down) = (f.columns - 1, f.rows - 1)
+    for z in z0..if z1 < down { z1 } else { down } {
+        for x in x0..if x1 < across { x1 } else { across } {
+            let bits = f.cells[z * across + x] & HOLE
+            // For each side, the cell and half beyond it, and that one's corner away from it.
+            for s in [(0u64, 0u32, -1i64, 0i64), (0, 1, 0, 0), (0, 2, 0, -1), (1, 0, 0, 0), (1, 1, 0, 1), (1, 2, 1, 0)] {
+                let (ox, oz) = (x.to_i64() + s.2, z.to_i64() + s.3)
+                let bit = 1u8 << (s.0.to_u8() * 3 + s.1.to_u8())
+                if ox < 0 || oz < 0 || ox >= across.to_i64() || oz >= down.to_i64() || f.cells[oz.to_u64() * across + ox.to_u64()] & HOLE != 0 {
+                    bits = bits | bit
+                    continue
+                }
+                let (a, b, c) = f.corners(x, z, s.0)
+                let (d, e, g) = f.corners(ox.to_u64(), oz.to_u64(), 1 - s.0)
+                // Across the cut the corners off it are the first and the last, and across a row or column the middle or an end.
+                let from = if s.1 == 0 { a } else if s.1 == 1 { b } else { c }
+                let to = if s.1 == 0 { b } else if s.1 == 1 { c } else { a }
+                let far = if d != from && d != to { d } else if e != from && e != to { e } else { g }
+                if !is_seam(normal_of(a, b, c), normal_of(d, e, g), far.sub(from)) { bits = bits | bit }
+            }
+            f.cells[z * across + x] = bits
+        }
+    }
+}
+
+fn Field.box(f: Field) -> Bounds {
+    Bounds { low: v3(0.0, f.low - FIELD_DEPTH, 0.0), high: v3((f.columns - 1).to_f32() * f.spacing, f.high, (f.rows - 1).to_f32() * f.spacing) }
+}
+
+/// The cells a stretch covers, as the first and the one after the last.
+@inline fn Field.span(f: Field, low: f32, high: f32, cells: u64) -> (u64, u64) {
+    let (a, b): (f32, f32) = ((low / f.spacing).floor(), (high / f.spacing).floor() + 1.0)
+    (held(a, 0.0, cells.to_f32()).to_u64(), held(b, 0.0, cells.to_f32()).to_u64())
+}
+
+/// Adds to `out` the triangles whose ground may meet a box.
+fn Field.find(f: Field, box: Bounds, mut out: Vec<u32>) {
+    if box.low.y > f.high || box.high.y < f.low - FIELD_DEPTH { return }
+    let (x0, x1) = f.span(box.low.x, box.high.x, f.columns - 1)
+    let (z0, z1) = f.span(box.low.z, box.high.z, f.rows - 1)
+    for z in z0..z1 { for x in x0..x1 { f.cell(x, z, box.low.y, box.high.y + FIELD_DEPTH, mut out) } }
+}
+
+/// Adds a cell's triangles when it reaches between two heights.
+@inline fn Field.cell(f: Field, x: u64, z: u64, low: f32, high: f32, mut out: Vec<u32>) {
+    let at = z * (f.columns - 1) + x
+    if f.cells[at] & HOLE != 0 { return }
+    let row = z * f.columns + x
+    let (a, b, c, d) = (f.heights[row], f.heights[row + 1], f.heights[row + f.columns], f.heights[row + f.columns + 1])
+    let (cut_low, cut_high): (f32, f32) = (least(b, c), most(b, c))
+    if most(a, cut_high) >= low && least(a, cut_low) <= high { out.push((at * 2).to_u32()) }
+    if most(d, cut_high) >= low && least(d, cut_low) <= high { out.push((at * 2 + 1).to_u32()) }
+}
+
+/// Goes through the triangles that a box of half `size` moved from `from` along `path` may strike,
+/// in order as far as that is cheap. `visit` works as in `Tree.find_along`.
+@inline fn Field.find_along(f: Field, from: math.Vec3, path: math.Vec3, size: math.Vec3, first: f32, mut found: Vec<u32>, visit: (u32, f32) -> f32) {
+    let far = first
+    // Strips of cells across the way it mostly goes, each only as wide as the path is there.
+    let by_x = path.x.abs() >= path.z.abs()
+    let (cells, others) = if by_x { (f.columns - 1, f.rows - 1) } else { (f.rows - 1, f.columns - 1) }
+    let (start, go, reach): (f32, f32, f32) = if by_x { (from.x, path.x, size.x) } else { (from.z, path.z, size.z) }
+    let (start2, go2, reach2): (f32, f32, f32) = if by_x { (from.z, path.z, size.z) } else { (from.x, path.x, size.x) }
+    let (s0, s1) = f.span(least(start, start + go * far) - reach, most(start, start + go * far) + reach, cells)
+    for i in s0..s1 {
+        let strip = if go >= 0.0 { i } else { s1 - 1 - (i - s0) }
+        // When the box is over this strip, as shares of the path.
+        let (t0, t1) = (0.0f32, far)
+        if go.abs() > 1.0e-9 {
+            let (e, l): (f32, f32) = ((strip.to_f32() * f.spacing - start) / go, ((strip + 1).to_f32() * f.spacing - start) / go)
+            let slack: f32 = reach / go.abs()
+            t0 = most(least(e, l) - slack, 0.0)
+            t1 = least(most(e, l) + slack, far)
+        }
+        if t0 > t1 { continue }
+        let (a, b): (f32, f32) = (start2 + go2 * t0, start2 + go2 * t1)
+        let (ya, yb): (f32, f32) = (from.y + path.y * t0, from.y + path.y * t1)
+        let (o0, o1) = f.span(least(a, b) - reach2, most(a, b) + reach2, others)
+        found.clear()
+        for o in o0..o1 { f.cell(if by_x { strip } else { o }, if by_x { o } else { strip }, least(ya, yb) - size.y, most(ya, yb) + size.y, mut found) }
+        for t in found { far = visit(t, far) }
+    }
+}

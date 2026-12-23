@@ -1,0 +1,262 @@
+// Kernel: solve_block solves eight presses at once, which share no body that can move.
+// Reference: physics/solver_tests.blood#slow_block
+// Test: physics/solver_tests.blood#eight at once are eight one by one
+
+/// Keeping things from going through each other: eight presses at a time, in colours of presses that
+/// share no body.
+namespace artery.physics
+
+const LANES: u64 = 8
+
+// What a block holds, eight numbers of each. Vectors take three.
+const C_N: u64 = 0
+const C_T: u64 = 3
+const C_MA: u64 = 6
+const C_MB: u64 = 7
+const C_IA: u64 = 8
+const C_IB: u64 = 14
+const C_FRICTION: u64 = 20
+const C_LEVER: u64 = 21
+const C_FA: u64 = 22
+const C_FB: u64 = 25
+const C_KXX: u64 = 28
+const C_KXY: u64 = 29
+const C_KYY: u64 = 30
+const C_TWIST_MASS: u64 = 31
+const C_RATE: u64 = 32
+const C_SOFT_MASS: u64 = 33
+const C_SOFT_PUSH: u64 = 34
+const C_SLIDE_X: u64 = 35
+const C_SLIDE_Y: u64 = 36
+const C_TWIST: u64 = 37
+const C_ROLLING: u64 = 38
+const C_ROLL_MASS: u64 = 39
+const C_ROLL: u64 = 40
+const C_BOUNCE: u64 = 43
+const C_SPOTS: u64 = 44
+/// And for each of four points.
+const P_RA: u64 = 0
+const P_RB: u64 = 3
+const P_GAP: u64 = 6
+const P_MASS: u64 = 7
+const P_PUSH: u64 = 8
+const P_MOST: u64 = 9
+const P_SPEED: u64 = 10
+const P_SIZE: u64 = 11
+const C_SIZE: u64 = C_SPOTS + 4 * P_SIZE
+const BLOCK: u64 = C_SIZE * LANES
+
+/// The rows of the bodies of a block, and whether any of it rolls.
+@derive(Copy) struct Lanes { a: [u32; 8], b: [u32; 8], spots: u32, rolls: bool, bounces: bool }
+
+@derive(Copy) struct Wide { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+
+@inline(always) fn eight(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn Wide.dot(a: Wide, b: Wide) -> simd<f32, 8> { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always) fn Wide.cross(a: Wide, b: Wide) -> Wide { Wide { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline(always) fn Wide.add(a: Wide, b: Wide) -> Wide { Wide { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always) fn Wide.sub(a: Wide, b: Wide) -> Wide { Wide { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always) fn Wide.scale(a: Wide, s: simd<f32, 8>) -> Wide { Wide { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@derive(Copy) struct WideTensor { xx: simd<f32, 8>, yy: simd<f32, 8>, zz: simd<f32, 8>, xy: simd<f32, 8>, xz: simd<f32, 8>, yz: simd<f32, 8> }
+
+@inline(always) fn WideTensor.mul(t: WideTensor, v: Wide) -> Wide {
+    Wide { x: t.xx * v.x + t.xy * v.y + t.xz * v.z, y: t.xy * v.x + t.yy * v.y + t.yz * v.z, z: t.xz * v.x + t.yz * v.y + t.zz * v.z }
+}
+
+@inline(always) fn eight_at(c: [f32], field: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(c, field * 8) }
+@inline(always) fn wide_at(c: [f32], field: u64) -> Wide { Wide { x: eight_at(c, field), y: eight_at(c, field + 1), z: eight_at(c, field + 2) } }
+@inline(always) fn tensor_at(c: [f32], field: u64) -> WideTensor {
+    WideTensor { xx: eight_at(c, field), yy: eight_at(c, field + 1), zz: eight_at(c, field + 2), xy: eight_at(c, field + 3), xz: eight_at(c, field + 4), yz: eight_at(c, field + 5) }
+}
+@inline(always) fn put(mut c: [f32], field: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut c, field * 8) }
+
+/// How eight bodies move, and how far they have.
+@derive(Copy) struct Crowd { v: Wide, w: Wide, shift: Wide, turned: Wide }
+
+@inline(always)
+fn crowd(g: [Going], r: [u32; 8]) -> Crowd {
+    let (a, b, c, d) = (g[r[0].to_u64()], g[r[1].to_u64()], g[r[2].to_u64()], g[r[3].to_u64()])
+    let (e, f, h, i) = (g[r[4].to_u64()], g[r[5].to_u64()], g[r[6].to_u64()], g[r[7].to_u64()])
+    Crowd {
+        v: Wide {
+            x: std.simd.f32x8.from_array([a.v.x, b.v.x, c.v.x, d.v.x, e.v.x, f.v.x, h.v.x, i.v.x])
+            y: std.simd.f32x8.from_array([a.v.y, b.v.y, c.v.y, d.v.y, e.v.y, f.v.y, h.v.y, i.v.y])
+            z: std.simd.f32x8.from_array([a.v.z, b.v.z, c.v.z, d.v.z, e.v.z, f.v.z, h.v.z, i.v.z])
+        }
+        w: Wide {
+            x: std.simd.f32x8.from_array([a.w.x, b.w.x, c.w.x, d.w.x, e.w.x, f.w.x, h.w.x, i.w.x])
+            y: std.simd.f32x8.from_array([a.w.y, b.w.y, c.w.y, d.w.y, e.w.y, f.w.y, h.w.y, i.w.y])
+            z: std.simd.f32x8.from_array([a.w.z, b.w.z, c.w.z, d.w.z, e.w.z, f.w.z, h.w.z, i.w.z])
+        }
+        shift: Wide {
+            x: std.simd.f32x8.from_array([a.shift.x, b.shift.x, c.shift.x, d.shift.x, e.shift.x, f.shift.x, h.shift.x, i.shift.x])
+            y: std.simd.f32x8.from_array([a.shift.y, b.shift.y, c.shift.y, d.shift.y, e.shift.y, f.shift.y, h.shift.y, i.shift.y])
+            z: std.simd.f32x8.from_array([a.shift.z, b.shift.z, c.shift.z, d.shift.z, e.shift.z, f.shift.z, h.shift.z, i.shift.z])
+        }
+        turned: Wide {
+            x: std.simd.f32x8.from_array([a.turned.x, b.turned.x, c.turned.x, d.turned.x, e.turned.x, f.turned.x, h.turned.x, i.turned.x])
+            y: std.simd.f32x8.from_array([a.turned.y, b.turned.y, c.turned.y, d.turned.y, e.turned.y, f.turned.y, h.turned.y, i.turned.y])
+            z: std.simd.f32x8.from_array([a.turned.z, b.turned.z, c.turned.z, d.turned.z, e.turned.z, f.turned.z, h.turned.z, i.turned.z])
+        }
+    }
+}
+
+/// Writes speeds back. The first row stands for what cannot move and takes the zeros it has.
+@inline(always)
+fn uncrowd(mut g: [Going], r: [u32; 8], c: Crowd) {
+    let (vx, vy, vz) = (std.simd.f32x8.to_array(c.v.x), std.simd.f32x8.to_array(c.v.y), std.simd.f32x8.to_array(c.v.z))
+    let (wx, wy, wz) = (std.simd.f32x8.to_array(c.w.x), std.simd.f32x8.to_array(c.w.y), std.simd.f32x8.to_array(c.w.z))
+    for i in 0..LANES {
+        let at = r[i].to_u64()
+        g[at].v = v3(vx[i], vy[i], vz[i])
+        g[at].w = v3(wx[i], wy[i], wz[i])
+    }
+}
+
+@inline(always)
+fn Crowd.push(mut a: Crowd, mut b: Crowd, p: Wide, ra: Wide, rb: Wide, ma: simd<f32, 8>, mb: simd<f32, 8>, ia: WideTensor, ib: WideTensor) {
+    a.v = a.v.sub(p.scale(ma))
+    a.w = a.w.sub(ia.mul(ra.cross(p)))
+    b.v = b.v.add(p.scale(mb))
+    b.w = b.w.add(ib.mul(rb.cross(p)))
+}
+
+/// Gives the bodies the pushes of the last substep.
+fn warm_block(c: [f32], l: Lanes, mut g: [Going]) requires c.len == BLOCK {
+    let (a, b, n, t) = (crowd(g, l.a), crowd(g, l.b), wide_at(c, C_N), wide_at(c, C_T))
+    let (ma, mb, ia, ib) = (eight_at(c, C_MA), eight_at(c, C_MB), tensor_at(c, C_IA), tensor_at(c, C_IB))
+    for k in 0..l.spots.to_u64() {
+        let at = C_SPOTS + k * P_SIZE
+        Crowd.push(mut a, mut b, n.scale(eight_at(c, at + P_PUSH)), wide_at(c, at + P_RA), wide_at(c, at + P_RB), ma, mb, ia, ib)
+    }
+    let slide = t.scale(eight_at(c, C_SLIDE_X)).add(n.cross(t).scale(eight_at(c, C_SLIDE_Y)))
+    Crowd.push(mut a, mut b, slide, wide_at(c, C_FA), wide_at(c, C_FB), ma, mb, ia, ib)
+    let l2 = n.scale(eight_at(c, C_TWIST)).add(wide_at(c, C_ROLL))
+    a.w = a.w.sub(ia.mul(l2))
+    b.w = b.w.add(ib.mul(l2))
+    uncrowd(mut g, l.a, a)
+    uncrowd(mut g, l.b, b)
+}
+
+/// How fast things that are in each other come apart at the most.
+const PART_SPEED: f32 = 3.0
+
+/// Puts the speeds of eight presses right. `over_h` is one over the substep's seconds. With `eager`
+/// what overlaps is parted as well.
+fn solve_block(mut c: [f32], l: Lanes, mut g: [Going], over_h: f32, eager: bool) requires c.len == BLOCK {
+    let (a, b, n, t) = (crowd(g, l.a), crowd(g, l.b), wide_at(c, C_N), wide_at(c, C_T))
+    let (ma, mb, ia, ib) = (eight_at(c, C_MA), eight_at(c, C_MB), tensor_at(c, C_IA), tensor_at(c, C_IB))
+    let (zero, one) = (eight(0.0), eight(1.0))
+    let total = zero
+    for k in 0..l.spots.to_u64() { total = total + eight_at(c, C_SPOTS + k * P_SIZE + P_PUSH) }
+    // Friction first, since what keeps things apart matters more and so goes last.
+    if l.rolls {
+        let (had, limit) = (wide_at(c, C_ROLL), eight_at(c, C_ROLLING) * total)
+        let new = had.sub(b.w.sub(a.w).scale(eight_at(c, C_ROLL_MASS)))
+        let size = std.simd.f32x8.sqrt(new.dot(new))
+        new = new.scale(std.simd.f32x8.select(size > limit, limit / std.simd.f32x8.max(size, eight(1.0e-20)), one))
+        let more = new.sub(had)
+        a.w = a.w.sub(ia.mul(more))
+        b.w = b.w.add(ib.mul(more))
+        put(mut c, C_ROLL, new.x)
+        put(mut c, C_ROLL + 1, new.y)
+        put(mut c, C_ROLL + 2, new.z)
+    }
+    let limit = eight_at(c, C_FRICTION) * total
+    {
+        let (had, most_twist) = (eight_at(c, C_TWIST), limit * eight_at(c, C_LEVER))
+        let new = had - eight_at(c, C_TWIST_MASS) * n.dot(b.w.sub(a.w))
+        new = std.simd.f32x8.max(std.simd.f32x8.min(new, most_twist), -most_twist)
+        let more = n.scale(new - had)
+        a.w = a.w.sub(ia.mul(more))
+        b.w = b.w.add(ib.mul(more))
+        put(mut c, C_TWIST, new)
+    }
+    {
+        let (u, ra, rb) = (n.cross(t), wide_at(c, C_FA), wide_at(c, C_FB))
+        let v = b.v.add(b.w.cross(rb)).sub(a.v).sub(a.w.cross(ra))
+        let (vx, vy, kxy) = (v.dot(t), v.dot(u), eight_at(c, C_KXY))
+        let (had_x, had_y) = (eight_at(c, C_SLIDE_X), eight_at(c, C_SLIDE_Y))
+        let new_x = had_x - (eight_at(c, C_KXX) * vx + kxy * vy)
+        let new_y = had_y - (kxy * vx + eight_at(c, C_KYY) * vy)
+        let size = std.simd.f32x8.sqrt(new_x * new_x + new_y * new_y)
+        let share = std.simd.f32x8.select(size > limit, limit / std.simd.f32x8.max(size, eight(1.0e-20)), one)
+        new_x = new_x * share
+        new_y = new_y * share
+        Crowd.push(mut a, mut b, t.scale(new_x - had_x).add(u.scale(new_y - had_y)), ra, rb, ma, mb, ia, ib)
+        put(mut c, C_SLIDE_X, new_x)
+        put(mut c, C_SLIDE_Y, new_y)
+    }
+    let (rate, soft_mass, soft_push) = if eager { (eight_at(c, C_RATE), eight_at(c, C_SOFT_MASS), eight_at(c, C_SOFT_PUSH)) } else { (zero, one, zero) }
+    let moved = b.shift.sub(a.shift)
+    for k in 0..l.spots.to_u64() {
+        let at = C_SPOTS + k * P_SIZE
+        let (ra, rb) = (wide_at(c, at + P_RA), wide_at(c, at + P_RB))
+        let (na, nb) = (ra.cross(n), rb.cross(n))
+        let gap = eight_at(c, at + P_GAP) + moved.dot(n) + b.turned.dot(nb) - a.turned.dot(na)
+        // A gap may be closed within the substep. An overlap is given time.
+        let open = gap > zero
+        let bias = std.simd.f32x8.select(open, gap * eight(over_h), std.simd.f32x8.max(gap * rate, eight(-PART_SPEED)))
+        let speed = b.v.sub(a.v).dot(n) + b.w.dot(nb) - a.w.dot(na)
+        let (mass, had) = (eight_at(c, at + P_MASS), eight_at(c, at + P_PUSH))
+        let p = -mass * std.simd.f32x8.select(open, one, soft_mass) * (speed + bias) - std.simd.f32x8.select(open, zero, soft_push) * had
+        let new = std.simd.f32x8.max(had + p, zero)
+        let more = new - had
+        a.v = a.v.sub(n.scale(more * ma))
+        a.w = a.w.sub(ia.mul(na).scale(more))
+        b.v = b.v.add(n.scale(more * mb))
+        b.w = b.w.add(ib.mul(nb).scale(more))
+        put(mut c, at + P_PUSH, new)
+        put(mut c, at + P_MOST, std.simd.f32x8.max(eight_at(c, at + P_MOST), new))
+    }
+    uncrowd(mut g, l.a, a)
+    uncrowd(mut g, l.b, b)
+}
+
+/// The slowest that anything still bounces, in metres a second.
+const BOUNCE_SPEED: f32 = 1.0
+
+/// Sends back what struck fast enough, once overlaps are dealt with.
+fn bounce_block(mut c: [f32], l: Lanes, mut g: [Going]) requires c.len == BLOCK {
+    let (a, b, n) = (crowd(g, l.a), crowd(g, l.b), wide_at(c, C_N))
+    let (ma, mb, ia, ib) = (eight_at(c, C_MA), eight_at(c, C_MB), tensor_at(c, C_IA), tensor_at(c, C_IB))
+    for k in 0..l.spots.to_u64() {
+        let at = C_SPOTS + k * P_SIZE
+        let (ra, rb) = (wide_at(c, at + P_RA), wide_at(c, at + P_RB))
+        let (na, nb) = (ra.cross(n), rb.cross(n))
+        let (came, had) = (eight_at(c, at + P_SPEED), eight_at(c, at + P_PUSH))
+        let struck = (eight_at(c, at + P_MOST) > eight(0.0)) & (came < eight(-BOUNCE_SPEED))
+        let speed = b.v.sub(a.v).dot(n) + b.w.dot(nb) - a.w.dot(na)
+        let p = -eight_at(c, at + P_MASS) * (speed + eight_at(c, C_BOUNCE) * came)
+        let new = std.simd.f32x8.select(struck, std.simd.f32x8.max(had + p, eight(0.0)), had)
+        let more = new - had
+        a.v = a.v.sub(n.scale(more * ma))
+        a.w = a.w.sub(ia.mul(na).scale(more))
+        b.v = b.v.add(n.scale(more * mb))
+        b.w = b.w.add(ib.mul(nb).scale(more))
+        put(mut c, at + P_PUSH, new)
+        put(mut c, at + P_MOST, std.simd.f32x8.max(eight_at(c, at + P_MOST), new))
+    }
+    uncrowd(mut g, l.a, a)
+    uncrowd(mut g, l.b, b)
+}
+
+fn warm_all(numbers: Vec<f32>, lanes: [Lanes], mut g: [Going]) {
+    for i in 0..lanes.len { warm_block(numbers[i * BLOCK..(i + 1) * BLOCK], lanes[i], mut g) }
+}
+
+fn solve_all(mut numbers: Vec<f32>, lanes: [Lanes], mut g: [Going], over_h: f32, eager: bool) {
+    for i in 0..lanes.len {
+        let c = mut_block(mut numbers, i * BLOCK)
+        solve_block(mut c, lanes[i], mut g, over_h, eager)
+    }
+}
+
+fn bounce_all(mut numbers: Vec<f32>, lanes: [Lanes], mut g: [Going]) {
+    for i in 0..lanes.len {
+        if !lanes[i].bounces { continue }
+        let c = mut_block(mut numbers, i * BLOCK)
+        bounce_block(mut c, lanes[i], mut g)
+    }
+}

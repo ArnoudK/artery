@@ -1,0 +1,485 @@
+/// A space of bodies: what is in it, and putting things in and taking them out.
+///
+/// ```blood
+/// let s = Space.new()
+/// let ground = s.add_body(BodySpec { motion: .Static })
+/// s.add_shape(ground, ShapeSpec { form: .Box { half: math.Vec3.new(20.0, 0.5, 20.0) } })
+/// let ball = s.add_body(BodySpec { at: math.Vec3.new(0.0, 5.0, 0.0) })
+/// s.add_shape(ball, ShapeSpec { form: .Ball { radius: 0.5 } })
+/// s.step(1.0 / 60.0)
+/// let place = s.place(ball)
+/// ```
+///
+/// The same calls and steps give the same bits on every machine. A step makes nothing anew once the
+/// space has seen its busiest moment. Names of things that are gone are refused: `has` tells first.
+namespace artery.physics
+
+@derive(Copy, Eq) pub struct BodyId { pub slot: u32, pub age: u32 }
+@derive(Copy, Eq) pub struct ShapeId { pub slot: u32, pub age: u32 }
+@derive(Copy, Eq) pub struct JointId { pub slot: u32, pub age: u32 }
+pub const BodyId.NONE: BodyId = BodyId { slot: 0xFFFFFFFF, age: 0 }
+
+/// Forms made ahead and shared by any number of shapes. They stay for as long as the space does.
+@derive(Copy, Eq) pub struct HullId { at: u32 }
+@derive(Copy, Eq) pub struct MeshId { at: u32 }
+@derive(Copy, Eq) pub struct FieldId { at: u32 }
+
+@derive(Copy, Eq) pub enum Motion {
+    /// Never moves by itself, and nothing moves it.
+    Static
+    /// Moves by the velocity it is given, and nothing stops it.
+    Kinematic
+    /// Falls, is pushed and pushes.
+    Dynamic
+}
+
+pub const LOCK_X: u32 = 1
+pub const LOCK_Y: u32 = 2
+pub const LOCK_Z: u32 = 4
+pub const LOCK_TURN_X: u32 = 8
+pub const LOCK_TURN_Y: u32 = 16
+pub const LOCK_TURN_Z: u32 = 32
+pub const LOCK_TURNS: u32 = 56
+
+pub struct BodySpec {
+    pub motion: Motion = .Dynamic
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// Radians a second about each axis of the world.
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    /// In place of what the shapes weigh together.
+    pub mass: Option<f32> = .None
+    pub gravity: f32 = 1.0
+    /// The share of its speed it loses in a second, about.
+    pub damping: f32 = 0.0
+    pub spin_damping: f32 = 0.05
+    /// The axes of the world it may not move along or turn about, as `LOCK_` bits.
+    pub locks: u32 = 0
+    /// Fast and small: never passes through other moving things. None passes through what is static.
+    pub bullet: bool = false
+    pub sleeps: bool = true
+    pub user: u64 = 0
+}
+
+/// What a shape looks like, about its own origin.
+@derive(Copy, Eq) pub enum Form {
+    Ball { radius: f32 }
+    /// Upright: `half` is from the middle to where either round end begins.
+    Capsule { half: f32, radius: f32 }
+    Box { half: math.Vec3 }
+    /// Upright: `half` is from the middle to either flat end.
+    Cylinder { half: f32, radius: f32 }
+    Hull { it: HullId }
+    /// Only for bodies that are not dynamic. Has an outside alone: what is behind passes out through it.
+    Mesh { it: MeshId }
+    /// Only for bodies that are not dynamic. All below it is solid.
+    Field { it: FieldId }
+}
+
+pub const ALL_LAYERS: u32 = 0xFFFFFFFF
+
+pub struct ShapeSpec {
+    pub form: Form
+    /// Where the shape is on its body.
+    pub place: Frame = Frame.HOME
+    /// Kilograms in a cubic metre.
+    pub density: f32 = 1000.0
+    /// Between two shapes, the square root of the product counts.
+    pub friction: f32 = 0.6
+    /// The share of its speed it leaves with. The livelier of two counts.
+    pub bounce: f32 = 0.0
+    /// How hard it is to roll, as the metres that the push from below is off the middle. The larger of two counts.
+    pub rolling: f32 = 0.0
+    /// What it is, as bits, and what it touches. Two touch when each is in what the other touches.
+    pub layers: u32 = 1
+    pub touches: u32 = ALL_LAYERS
+    /// Feels what enters and leaves it and touches nothing. Sensors do not feel each other or static shapes.
+    pub sensor: bool = false
+    /// Unless zero, only what comes against this direction of the body is held. The rest passes.
+    pub one_way: math.Vec3 = math.Vec3.ZERO
+    /// Whether its contacts are written to `Space.contacts`.
+    pub told: bool = false
+    pub user: u64 = 0
+}
+
+/// What holds everywhere in a space.
+@derive(Copy) pub struct Rules {
+    pub gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Parts that a step is solved in. More make stacks and joints stiffer.
+    pub substeps: u32 = 4
+    pub sleeps: bool = true
+}
+
+struct Body {
+    age: u32
+    used: bool
+    motion: Motion
+    /// Its middle, about which it turns, in the world and on the body.
+    center: math.Vec3
+    turn: math.Quat
+    middle: math.Vec3
+    velocity: math.Vec3
+    spin: math.Vec3
+    force: math.Vec3
+    torque: math.Vec3
+    given_mass: Option<f32>
+    mass: f32
+    /// One over the mass, and the inverse of the tensor on the body and in the world.
+    light: f32
+    loose: Tensor
+    loose_now: Tensor
+    gravity: f32
+    damping: f32
+    spin_damping: f32
+    locks: u32
+    bullet: bool
+    sleeps: bool
+    user: u64
+    /// Where it was before the step, for what moved too fast.
+    center_before: math.Vec3
+    turn_before: math.Quat
+    /// How far its shapes reach from the middle, and the ball about the middle they hold.
+    reach: f32
+    core: f32
+    /// Its row among the awake ones, or none.
+    awake: u32
+    still_for: f32
+    /// The next body that sleeps with it, in a ring.
+    ring: u32
+    shapes: u32
+    /// The first of its pairs and joints: twice the row, and 1 when it is the second there.
+    pairs: u32
+    pair_count: u32
+    joints: u32
+}
+
+struct Shape {
+    age: u32
+    /// None when the row is free.
+    body: u32
+    /// The next shape on the body.
+    next: u32
+    form: Form
+    solid: Solid
+    /// On the body, and about the body's middle.
+    given: Frame
+    own: Frame
+    /// In the world.
+    place: Frame
+    box: Bounds
+    leaf: u32
+    moved: bool
+    density: f32
+    friction: f32
+    bounce: f32
+    rolling: f32
+    layers: u32
+    touches: u32
+    sensor: bool
+    one_way: math.Vec3
+    told: bool
+    user: u64
+}
+
+pub struct Space {
+    pub rules: Rules
+    hulls: Vec<Hull>
+    meshes: Vec<Mesh>
+    fields: Vec<Field>
+    bodies: Vec<Body>
+    free_bodies: Vec<u32>
+    shapes: Vec<Shape>
+    free_shapes: Vec<u32>
+    joints: Vec<Joint>
+    free_joints: Vec<u32>
+    /// The boxes of static shapes, and of all others.
+    still: Tree
+    loose: Tree
+    /// Shapes whose boxes changed since pairs were last looked for.
+    moved: Vec<u32>
+    awake: Vec<u32>
+    pairs: Vec<Pair>
+    free_pairs: Vec<u32>
+    /// Pairs with a body that is awake.
+    awake_pairs: Vec<u32>
+    presses: Vec<Press>
+    free_presses: Vec<u32>
+    steps: u64
+    contacts: Vec<Contact>
+    crossings: Vec<Crossing>
+    broken: Vec<JointId>
+    work: Work
+}
+
+pub fn Space.new() -> Space {
+    Space {
+        rules: Rules {}, hulls: [Hull.cube()], meshes: [], fields: [], bodies: [], free_bodies: [], shapes: [], free_shapes: [], joints: [], free_joints: []
+        still: Tree.new(), loose: Tree.new(), moved: [], awake: [], pairs: [], free_pairs: [], awake_pairs: [], presses: [], free_presses: []
+        steps: 0, contacts: [], crossings: [], broken: [], work: Work.new()
+    }
+}
+
+/// The solid with these points for corners, at most `HULL_CORNERS` of them, or none when they lie in a plane.
+pub fn Space.add_hull(mut s: Space, points: [math.Vec3]) -> Option<HullId> {
+    let .Some(h) = Hull.around(points) else { return .None }
+    s.hulls.push(h)
+    .Some(HullId { at: (s.hulls.len() - 1).to_u32() })
+}
+
+/// A surface of triangles, three `corners` each, which run anticlockwise seen from outside. None when
+/// no triangle has any area.
+pub fn Space.add_mesh(mut s: Space, points: [math.Vec3], corners: [u32]) -> Option<MeshId> {
+    let .Some(m) = Mesh.of(points, corners) else { return .None }
+    s.meshes.push(m)
+    .Some(MeshId { at: (s.meshes.len() - 1).to_u32() })
+}
+
+pub fn Space.add_field(mut s: Space, spec: FieldSpec) -> FieldId {
+    s.fields.push(Field.of(spec))
+    FieldId { at: (s.fields.len() - 1).to_u32() }
+}
+
+/// Puts new heights in a field, `columns` to a row, from a column and row on, and wakes what is on it.
+pub fn Space.change_field(mut s: Space, it: FieldId, column: u32, row: u32, columns: u32, heights: [f32]) {
+    s.fields[it.at.to_u64()].change(column.to_u64(), row.to_u64(), columns.to_u64(), heights)
+    for i in 0..s.shapes.len() {
+        if s.shapes[i].body == NONE || s.shapes[i].form != Form.Field(it) { continue }
+        s.place_shape(i.to_u32(), true)
+        s.wake_round(s.shapes[i].body)
+    }
+}
+
+pub fn Space.has(s: Space, b: BodyId) -> bool { b.slot.to_u64() < s.bodies.len() && s.bodies[b.slot.to_u64()].used && s.bodies[b.slot.to_u64()].age == b.age }
+pub fn Space.has_shape(s: Space, x: ShapeId) -> bool { x.slot.to_u64() < s.shapes.len() && s.shapes[x.slot.to_u64()].body != NONE && s.shapes[x.slot.to_u64()].age == x.age }
+
+/// The row of a body that must be there.
+@inline fn Space.row(s: Space, b: BodyId) -> u64 {
+    assert s.has(b)
+    b.slot.to_u64()
+}
+
+fn Space.id(s: Space, body: u32) -> BodyId { BodyId { slot: body, age: s.bodies[body.to_u64()].age } }
+fn Space.shape_id(s: Space, shape: u32) -> ShapeId { ShapeId { slot: shape, age: s.shapes[shape.to_u64()].age } }
+
+pub fn Space.add_body(mut s: Space, spec: BodySpec) -> BodyId {
+    assert spec.at.is_finite() && spec.turn.is_finite() && spec.velocity.is_finite() && spec.spin.is_finite()
+    assert spec.damping >= 0.0 && spec.spin_damping >= 0.0 && std.f32.is_finite(spec.gravity)
+    if spec.mass is .Some(m) { assert m > 0.0 && std.f32.is_finite(m) }
+    let slot = s.free_bodies.try_pop() ?? s.bodies.len().to_u32()
+    let age = if slot.to_u64() < s.bodies.len() { s.bodies[slot.to_u64()].age } else { 0 }
+    let turn = spec.turn.normalize_or_identity()
+    let still = spec.motion == Motion.Static
+    let new = Body {
+        age: age, used: true, motion: spec.motion, center: spec.at, turn: turn, middle: math.Vec3.ZERO
+        velocity: if still { math.Vec3.ZERO } else { spec.velocity }, spin: if still { math.Vec3.ZERO } else { spec.spin }
+        force: math.Vec3.ZERO, torque: math.Vec3.ZERO, given_mass: spec.mass, mass: 0.0, light: 0.0, loose: Tensor {}, loose_now: Tensor {}
+        gravity: spec.gravity, damping: spec.damping, spin_damping: spec.spin_damping, locks: spec.locks, bullet: spec.bullet, sleeps: spec.sleeps, user: spec.user
+        center_before: spec.at, turn_before: turn, reach: 0.0, core: 0.0, awake: NONE, still_for: 0.0, ring: slot, shapes: NONE, pairs: NONE, pair_count: 0, joints: NONE
+    }
+    if slot.to_u64() < s.bodies.len() { s.bodies[slot.to_u64()] = new } else { s.bodies.push(new) }
+    s.weigh(slot)
+    s.wake_row(slot)
+    BodyId { slot: slot, age: age }
+}
+
+/// Takes a body out, with its shapes and joints.
+pub fn Space.remove_body(mut s: Space, b: BodyId) {
+    let row = s.row(b)
+    s.wake_round(b.slot)
+    while s.bodies[row].joints != NONE { s.drop_joint(s.bodies[row].joints / 2) }
+    while s.bodies[row].shapes != NONE { s.drop_shape(s.bodies[row].shapes) }
+    s.sleep_row(b.slot)
+    s.leave_ring(b.slot)
+    s.bodies[row].used = false
+    s.bodies[row].age = next_age(b.age)
+    s.free_bodies.push(b.slot)
+}
+
+@overflow(wrap) fn next_age(age: u32) -> u32 { age + 1 }
+
+pub fn Space.add_shape(mut s: Space, b: BodyId, spec: ShapeSpec) -> ShapeId {
+    let row = s.row(b)
+    assert spec.density >= 0.0 && spec.friction >= 0.0 && spec.bounce >= 0.0 && spec.rolling >= 0.0
+    assert spec.place.at.is_finite() && spec.place.turn.is_finite() && spec.one_way.is_finite()
+    let solid = s.solid_of(spec.form)
+    // Surfaces have no inside to weigh or to feel with.
+    assert solid.kind != FACET || s.bodies[row].motion != Motion.Dynamic && !spec.sensor
+    let slot = s.free_shapes.try_pop() ?? s.shapes.len().to_u32()
+    let age = if slot.to_u64() < s.shapes.len() { s.shapes[slot.to_u64()].age } else { 0 }
+    let place = Frame { at: spec.place.at, turn: spec.place.turn.normalize_or_identity() }
+    let new = Shape {
+        age: age, body: b.slot, next: s.bodies[row].shapes, form: spec.form, solid: solid, given: place, own: place, place: place, box: Bounds.NONE, leaf: NONE, moved: false
+        density: spec.density, friction: spec.friction, bounce: spec.bounce, rolling: spec.rolling, layers: spec.layers, touches: spec.touches
+        sensor: spec.sensor, one_way: unit(spec.one_way), told: spec.told, user: spec.user
+    }
+    if slot.to_u64() < s.shapes.len() { s.shapes[slot.to_u64()] = new } else { s.shapes.push(new) }
+    s.bodies[row].shapes = slot
+    s.weigh(b.slot)
+    s.wake_row(b.slot)
+    ShapeId { slot: slot, age: age }
+}
+
+pub fn Space.remove_shape(mut s: Space, x: ShapeId) {
+    assert s.has_shape(x)
+    let body = s.shapes[x.slot.to_u64()].body
+    s.wake_round(body)
+    s.drop_shape(x.slot)
+    s.weigh(body)
+}
+
+fn Space.drop_shape(mut s: Space, shape: u32) {
+    let i = shape.to_u64()
+    let body = s.shapes[i].body
+    let key = s.bodies[body.to_u64()].pairs
+    while key != NONE {
+        let pair = key / 2
+        key = s.pairs[pair.to_u64()].next(key % 2)
+        if s.pairs[pair.to_u64()].a == shape || s.pairs[pair.to_u64()].b == shape { s.drop_pair(pair) }
+    }
+    if s.shapes[i].leaf != NONE { if s.bodies[body.to_u64()].motion == Motion.Static { s.still.remove(s.shapes[i].leaf) } else { s.loose.remove(s.shapes[i].leaf) } }
+    // Out of the list of its body.
+    if s.bodies[body.to_u64()].shapes == shape { s.bodies[body.to_u64()].shapes = s.shapes[i].next } else {
+        let at = s.bodies[body.to_u64()].shapes.to_u64()
+        while s.shapes[at].next != shape { at = s.shapes[at].next.to_u64() }
+        s.shapes[at].next = s.shapes[i].next
+    }
+    if s.shapes[i].moved { s.moved.retain { x => x != shape } }
+    s.shapes[i].body = NONE
+    s.shapes[i].age = next_age(s.shapes[i].age)
+    s.free_shapes.push(shape)
+}
+
+/// The solid of a form, or a facet with nothing in it for one made of triangles.
+fn Space.solid_of(s: Space, form: Form) -> Solid {
+    let out = match form {
+        .Ball { radius } => Solid { kind: POINT, round: radius }
+        .Capsule { half, radius } => Solid { kind: LINE, size: v3(0.0, half, 0.0), round: radius }
+        .Box { half } => Solid { kind: BOX, size: half }
+        .Cylinder { half, radius } => Solid { kind: DRUM, size: v3(radius, half, 0.0) }
+        .Hull { it } => Solid { kind: HULL, size: math.Vec3.ONE, hull: it.at }
+        .Mesh { .. } | .Field { .. } => Solid { kind: FACET }
+    }
+    let least_size: f32 = match form {
+        .Ball { radius } => radius
+        .Capsule { half, radius } => least(half, radius)
+        .Box { half } => least(half.x, least(half.y, half.z))
+        .Cylinder { half, radius } => least(half, radius)
+        _ => 1.0
+    }
+    assert least_size > 0.0 && out.size.is_finite() && std.f32.is_finite(out.round)
+    out
+}
+
+/// What a solid with a density of one weighs, about its own origin.
+fn Space.mass_of(s: Space, x: Solid) -> Mass {
+    let pi: f32 = std.f32.PI
+    let (r, h): (f32, f32) = (x.round, x.size.y)
+    if x.kind == POINT {
+        let m: f32 = 4.0 / 3.0 * pi * r * r * r
+        let i: f32 = 0.4 * m * r * r
+        return Mass { mass: m, tensor: Tensor { xx: i, yy: i, zz: i } }
+    }
+    if x.kind == LINE {
+        // A cylinder and the two halves of a ball.
+        let (c, b): (f32, f32) = (2.0 * pi * r * r * h, 4.0 / 3.0 * pi * r * r * r)
+        let side: f32 = c * (r * r / 4.0 + h * h / 3.0) + b * (0.4 * r * r + h * h + 0.75 * h * r)
+        return Mass { mass: c + b, tensor: Tensor { xx: side, yy: c * r * r * 0.5 + b * 0.4 * r * r, zz: side } }
+    }
+    if x.kind == BOX {
+        let (m, q): (f32, math.Vec3) = (8.0 * x.size.x * x.size.y * x.size.z, x.size.mul(x.size))
+        return Mass { mass: m, tensor: Tensor { xx: m * (q.y + q.z) / 3.0, yy: m * (q.x + q.z) / 3.0, zz: m * (q.x + q.y) / 3.0 } }
+    }
+    if x.kind == DRUM {
+        let (w, m): (f32, f32) = (x.size.x, 2.0 * pi * x.size.x * x.size.x * h)
+        let side: f32 = m * (w * w / 4.0 + h * h / 3.0)
+        return Mass { mass: m, tensor: Tensor { xx: side, yy: m * w * w * 0.5, zz: side } }
+    }
+    s.hulls[x.hull.to_u64()].mass
+}
+
+/// Works out what a body weighs from its shapes, and where its middle is, keeping it in place.
+fn Space.weigh(mut s: Space, body: u32) {
+    let row = body.to_u64()
+    let origin = s.origin(body)
+    let (mass, middle, tensor) = (0.0f32, math.Vec3.ZERO, Tensor {})
+    let shape = s.bodies[row].shapes
+    if s.bodies[row].motion == Motion.Dynamic {
+        while shape != NONE {
+            let x = s.shapes[shape.to_u64()]
+            shape = x.next
+            if x.sensor || x.density == 0.0 { continue }
+            let m = s.mass_of(x.solid)
+            let c = x.given.out(m.center)
+            mass += m.mass * x.density
+            middle = along(middle, c, m.mass * x.density)
+            tensor = tensor.add(m.tensor.turned(x.given.turn).scale(x.density)).add(Tensor.of_point(m.mass * x.density, c))
+        }
+        if mass > 0.0 {
+            middle = middle.scale(1.0 / mass)
+            tensor = tensor.add(Tensor.of_point(-mass, middle))
+        } else {
+            // Nothing to weigh is a ball of a kilogram, so that it moves at all.
+            mass = 1.0
+            tensor = Tensor { xx: 0.1, yy: 0.1, zz: 0.1 }
+        }
+        if s.bodies[row].given_mass is .Some(m) {
+            tensor = tensor.scale(m / mass)
+            mass = m
+        }
+    }
+    s.bodies[row].weighs(mass, middle, tensor, origin)
+    s.turn_tensor(body)
+    let (reach, core) = (0.0f32, FAR)
+    shape = s.bodies[row].shapes
+    while shape != NONE {
+        let i = shape.to_u64()
+        s.shapes[i].own = Frame { at: s.shapes[i].given.at.sub(middle), turn: s.shapes[i].given.turn }
+        if s.shapes[i].solid.kind != FACET {
+            let (far, inside) = s.shapes[i].solid.reaches(s.hulls)
+            reach = most(reach, s.shapes[i].own.at.length() + far)
+            core = least(core, inside)
+        }
+        s.place_shape(shape, true)
+        shape = s.shapes[i].next
+    }
+    s.bodies[row].reach = reach
+    s.bodies[row].core = if core < FAR { core } else { 0.0 }
+}
+
+fn Body.weighs(mut b: Body, mass: f32, middle: math.Vec3, tensor: Tensor, origin: math.Vec3) {
+    b.mass = mass
+    b.light = if mass > 0.0 { 1.0 / mass } else { 0.0 }
+    b.loose = if mass > 0.0 { tensor.inverse() } else { Tensor {} }
+    // Speed is that of the middle, which has moved on the body.
+    b.velocity = b.velocity.add(b.spin.cross(turn(b.turn, middle.sub(b.middle))))
+    b.middle = middle
+    b.center = origin.add(turn(b.turn, middle))
+    b.center_before = b.center
+}
+
+/// Where the body's own origin is.
+@inline fn Space.origin(s: Space, body: u32) -> math.Vec3 {
+    let b = s.bodies[body.to_u64()]
+    b.center.sub(turn(b.turn, b.middle))
+}
+
+/// Brings the inverse tensor to how the body is turned, with nothing left about locked axes.
+fn Space.turn_tensor(mut s: Space, body: u32) {
+    let b = s.bodies[body.to_u64()]
+    let t = b.loose.turned(b.turn)
+    if b.locks & LOCK_TURNS != 0 { t = locked(t, b.locks) }
+    s.bodies[body.to_u64()].loose_now = t
+}
+
+/// Takes axes out of an inverse tensor. What is left must be the inverse of what is left of the
+/// tensor, not a part of the inverse.
+fn locked(t: Tensor, locks: u32) -> Tensor {
+    let (x, y, z) = (locks & LOCK_TURN_X != 0, locks & LOCK_TURN_Y != 0, locks & LOCK_TURN_Z != 0)
+    let i = t.inverse()
+    if x { i = Tensor { xx: 1.0, xy: 0.0, xz: 0.0, ..i } }
+    if y { i = Tensor { yy: 1.0, xy: 0.0, yz: 0.0, ..i } }
+    if z { i = Tensor { zz: 1.0, xz: 0.0, yz: 0.0, ..i } }
+    let o = i.inverse()
+    Tensor { xx: if x { 0.0 } else { o.xx }, yy: if y { 0.0 } else { o.yy }, zz: if z { 0.0 } else { o.zz }, ..o }
+}
