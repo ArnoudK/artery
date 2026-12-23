@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, and First Light, a scene that shows them working. Entities, assets, animation, physics, sound and an editor are still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, a scene that shows them working, and animation of figures. Assets, physics, sound and an editor are still to come.
 
 ## Building
 
@@ -35,10 +35,12 @@ Then serve `web/` with any static file server that sends `.wasm` as `application
 | `gpu` | The streams of numbers that all GPU work is written as, and a checker that reads them without a GPU |
 | `texture` | Mip chains |
 | `render` | Meshes, materials, surfaces with shaders of one's own, cascaded sun shadows, physically based shading, sky and tone mapping |
+| `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
 | `app` | What a program is to its host: the input it gets, and what it can ask for |
 | `desktop` | Plays streams with wgpu, in a window or to a picture |
 | `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js` |
 | `first_light` | The scene, and its two thin programs |
+| `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 

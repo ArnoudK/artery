@@ -32,6 +32,17 @@ Everything goes through the streams of `artery.gpu`. Writes count for the whole 
 
 What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. A see-through surface can read the depth and colours of the solid scene behind it, and a surface can sink below its shape or say itself what light does to it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups, 8 storage buffers a stage, and the other limits that every WebGPU browser has.
 
+## Animation
+
+A `Rig` is built once from clips and a `RigSpec`, and shared. Each figure owns a `Motion`, the whole state of its animation, and is moved in two halves:
+
+- **In a step**: set the parameters, then call `Motion.step`. It decides which states change, passes time, and leaves `events` and `stride`: what happened, once each, and how far the clips carry the figure. Only these may touch the world. Physics may cut a `stride` short, and what it allows is what moves the figure.
+- **For a picture**: `Poser.pose` with `Clock.between` reads the `Motion` and changes nothing, so that a figure can be drawn at any rate, or not at all. What works on the finished pose follows, in this order: `Look.aim`, `Talk.say`, `Feet.plant`, `Skeleton.reach` for hands, `Springs.swing`, `Skeleton.to_model`. Looks, feet, talk and springs remember the last picture and are given the seconds since it. They are for the eye alone: a rule of the game never reads them.
+
+A step that needs a joint, as for a hit or a footprint, calls `Poser.pose` with `between` 1.
+
+Poses are one `artery.world.Pose` for each node of the model, relative to its parent. To aim a weapon up, down and aside, put a 2D space of additive clips in an adding layer, or give `Skeleton.gaze` the hand as its eye.
+
 ## Programs
 
 A program that shows a package working lives in `demos/<name>`: the program itself, with `desktop` and `web` packages of a few lines beside it, as in `first_light`. Its files go in `demos/<name>/assets`.
