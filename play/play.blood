@@ -57,6 +57,7 @@ struct Record {
     figure: Option<FigureState>
     model_fit: math.Transform
     had_sun: bool
+    follow_now: f32
     low: math.Vec3
     high: math.Vec3
     bounded: bool
@@ -81,6 +82,10 @@ pub struct Set {
     figure_keys: Map<str, u64>
     pending_figures: Vec<u64>
     pending: Vec<u64>
+    env: Option<EnvState>
+    sun: Option<SunPart>
+    sun_item: Option<u64>
+    views: Vec<u64>
     marker_mesh: Option<artery.render.MeshId>
     marker_mat: Option<artery.render.MaterialId>
 }
@@ -90,7 +95,7 @@ pub fn Set.new() -> Set {
         records: [], by_item: Map.new(), by_entity: Map.new(), children: Map.new(), faults: []
         meshes: Map.new(), mesh_ids: [], materials: Map.new(), material_ids: []
         models: Map.new(), model_assets: [], texts: Map.new(), text_assets: [], figure_specs: [], figure_keys: []
-        pending_figures: [], pending: [], marker_mesh: .None, marker_mat: .None
+        pending_figures: [], pending: [], env: .None, sun: .None, sun_item: .None, views: [], marker_mesh: .None, marker_mat: .None
     }
 }
 
@@ -251,7 +256,10 @@ fn remove_record(mut s: Set, id: u64, mut stage: artery.engine.Stage) {
     let had_sun = s.records[row].had_sun
     let parent = s.records[row].item.parent
     let entity = s.records[row].entity
-    if had_sun { stage.scene.light = artery.render.Light.at(10.0, 172.0, 0.87) }
+    if s.sun_item is .Some(sid) && sid == id { s.sun = .None; s.sun_item = .None }
+    if s.env is .Some(e) && e.item == id { s.env = .None }
+    remove_view(mut s, id)
+    apply_environment(s, mut stage)
     despawn_lods(mut s, row, mut stage)
     despawn_figure(mut s, row, mut stage)
     despawn_body(mut s, row, mut stage)
@@ -301,7 +309,7 @@ fn update_record(mut s: Set, l: artery.level.Level, id: u64, mut stage: artery.e
             shape_mesh: .None, paint_mat: .None, has_shape: false, shape_low: math.Vec3.ZERO, shape_high: math.Vec3.ZERO
             model_lods: [], model_low: math.Vec3.ZERO, model_high: math.Vec3.ZERO, has_model_box: false, model_draw_distance: 0.0
             body: .None, shape: .None, has_collider: false, collider_low: math.Vec3.ZERO, collider_high: math.Vec3.ZERO
-            marker: false, figure: .None, model_fit: math.Transform.IDENTITY, had_sun: false, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
+            marker: false, figure: .None, model_fit: math.Transform.IDENTITY, had_sun: false, follow_now: 0.0, low: math.Vec3.ZERO, high: math.Vec3.ZERO, bounded: false
         })
         let _ = s.by_item.insert(id, r)
         let _ = s.by_entity.insert(entity_key(e), r)
@@ -432,13 +440,29 @@ fn sync_parts(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.It
     if sun_changed {
         let sun: Option<SunPart> = read_part(new, "sun")
         if sun is .Some(sp) {
-            if apply_sun(mut stage.scene.light, sp) {
-                s.records[row].had_sun = true
-            } else { s.add_fault(id, "sun", "needs a direction") }
-        } else {
-            if s.records[row].had_sun { stage.scene.light = artery.render.Light.at(10.0, 172.0, 0.87) }
-            s.records[row].had_sun = false
+            let dir = v3(sp.to_sun[0], sp.to_sun[1], sp.to_sun[2])
+            if dir.length_sq() < 0.000001 { s.add_fault(id, "sun", "needs a direction") }
+            else { s.sun = .Some(sp); s.sun_item = .Some(id) }
+        } else if s.sun_item is .Some(sid) && sid == id {
+            s.sun = .None; s.sun_item = .None
         }
+        apply_environment(s, mut stage)
+    }
+    let env_changed = part_changed(old, new, "surroundings")
+    if env_changed {
+        let env: Option<SurroundingsPart> = read_part(new, "surroundings")
+        if env is .Some(ep) {
+            let hour = ep.hour; let day = ep.day
+            s.env = .Some(EnvState { item: id, part: ep, hour: hour, day: day })
+        } else if s.env is .Some(e) && e.item == id { s.env = .None }
+        apply_environment(s, mut stage)
+    }
+    let cam_changed = part_changed(old, new, "camera") || part_changed(old, new, "follow")
+    if cam_changed {
+        let has_view = new.find("camera") is .Some(_) || new.find("follow") is .Some(_)
+        if has_view {
+            if !s.views.contains(id) { s.views.push(id) }
+        } else { remove_view(mut s, id) }
     }
     sync_physics(mut s, row, old, new, mut stage, mut out)
 }
@@ -577,6 +601,8 @@ fn resolve_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.ap
 
 /// Once for each picture: what the stage does not draw by itself.
 pub fn Set.draw(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render.Camera, seconds: f32, mut out: artery.app.Output) {
+    advance_environment(mut s, mut stage, seconds)
+    apply_views(mut s, mut stage, seconds)
     resolve_models(mut s, mut stage, mut out)
     resolve_figures(mut s, mut stage, mut out)
     draw_figures(mut s, mut stage, mut out, seconds)

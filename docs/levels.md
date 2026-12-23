@@ -6,6 +6,56 @@ All lengths are metres, times are seconds, masses are kilograms, angles are radi
 
 The kinds below are `kinds()` in `artery.play`. A game adds its own to the same `artery.level.Kinds`.
 
+## surroundings
+
+Sky, time of day, fog, exposure and film of the scene. One surroundings part sets the scene's light; with `sky` = `air` the sky follows the air and time, with `fade` it fades between `zenith`, `horizon` and `ground`.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `sky` | `fade` or `air` | | faded colours or real atmosphere |
+| `hour` | 0 to 24 | h | hour of the day at the start |
+| `day` | 0 to 365 | d | day of the year |
+| `latitude` | -90 to 90 | deg | latitude on earth |
+| `day_length` | number | s | real seconds for a whole day; 0 keeps the time still |
+| `zenith`, `horizon`, `ground` | colours | linear | sky overhead, at the horizon, and light from the ground, for `fade` |
+| `dust` | number | | dust and mist; 1 clear, 5 hazy |
+| `clouds`, `cloud_depth` | 0 to 1 | | share of the sky under clouds and their thickness |
+| `cloud_height` | number | km | height of the clouds |
+| `wind` | number | m/s | speed clouds drift |
+| `stars` | number | | brightness of stars |
+| `haze` | number | | light a metre of fog takes away |
+| `fog_fall`, `fog_base` | number | | how fog thins with height and where it is thickest |
+| `fog_glow` | 0 to 0.95 | | how strongly the sun lights the fog |
+| `shafts` | number | | strength of sun shafts in fog |
+| `exposure`, `contrast`, `saturation` | number | | film exposure, contrast and colour strength |
+| `film` | `agx`, `aces`, `neutral` or `none` | | tone mapping |
+| `auto_exposure` | true/false | | let the lens find its own exposure |
+| `glow` | number | | share of light spread around bright things |
+
+## camera
+
+A camera looking along the item's -Z, at the item's origin. The first camera or follow of a level fills picture 0.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `fov` | number | rad | field of view from top to bottom |
+| `near` | number | m | nearest distance it sees |
+
+## follow
+
+A camera that follows another item and stays out of walls. The camera sits `distance` metres behind at `pitch` above the target's pivot and looks at it.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `target` | item id or `null` | | the item it follows; `null` follows its own item |
+| `distance` | number | m | metres behind the target |
+| `min_distance`, `max_distance` | number | m | closest and farthest it goes |
+| `pivot` | number | m | height above the target's origin that it looks at |
+| `turn` | number | rad | angle round the target; 0 looks from +Z |
+| `pitch` | number | rad | angle above the ground |
+| `fov` | number | rad | field of view from top to bottom |
+| `smoothing` | number | s | how quickly it returns after a wall; 0 at once |
+
 ## shape
 
 Simple geometry, in the item's own space.
