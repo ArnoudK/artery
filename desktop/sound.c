@@ -18,6 +18,8 @@ static atomic_uint_fast64_t filled, played;
 static atomic_uint enough = RATE / 20, dry_spells, state;
 // Set when a device begins, so that it begins softly.
 static atomic_bool begins;
+// Set while the program rests and is not late.
+static atomic_bool resting;
 enum { SILENT, OPENING, PLAYING, BROKEN };
 
 // What the ring's end sounds like is made here. When it runs dry the last sample dies away and
@@ -36,7 +38,7 @@ static void pull(float *out, size_t frames) {
         if (!dry && at == end) {
             dry = true;
             rise = 0;
-            atomic_fetch_add_explicit(&dry_spells, 1, memory_order_relaxed);
+            if (!atomic_load(&resting)) atomic_fetch_add_explicit(&dry_spells, 1, memory_order_relaxed);
         }
         if (!dry) {
             now[0] = ring[at % RING * 2];
@@ -272,8 +274,10 @@ void artery_sound_state(uint32_t out[4]) {
 }
 
 // Puts samples, left and right in turn, in the ring. `most` is how many frames it should hold before
-// it plays again after running dry.
+// it plays again after running dry. No samples mean that none come for a while.
 void artery_sound_fill(const float *samples, size_t n, uint32_t most) {
+    atomic_store(&resting, n == 0);
+    if (n == 0) return;
     uint64_t at = atomic_load_explicit(&filled, memory_order_relaxed), room = RING - (at - atomic_load_explicit(&played, memory_order_acquire));
     size_t frames = n / 2 < room ? n / 2 : room;
     for (size_t i = 0; i < frames; i++, at++) memcpy(&ring[at % RING * 2], samples + i * 2, FRAME);
