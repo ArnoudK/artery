@@ -52,7 +52,10 @@ struct ModelAsset {
     /// 0 waiting, 1 ready, 2 failed.
     state: u32
     why: str
+    version: u64
     figure: Option<artery.figure.FigureId>
+    skeleton: Option<artery.animate.Skeleton>
+    clips: Vec<artery.model.Clip>
     trio: TriMesh
     low: math.Vec3
     high: math.Vec3
@@ -61,10 +64,10 @@ struct ModelAsset {
 fn refresh_model_state(mut s: Set, stage: artery.engine.Stage) {
     for i in 0..s.model_assets.len() {
         let a = s.model_assets[i]
-        if a.state != 0 { continue }
+        if a.state == 1 { continue }
         match stage.assets.model_state(a.asset) {
             .Waiting => {}
-            .Ready => { s.model_assets[i].state = 1 }
+            .Ready => { s.model_assets[i].state = 1; s.model_assets[i].why = "" }
             .Failed { why } => {
                 s.model_assets[i].state = 2
                 s.model_assets[i].why = why.clone()
@@ -84,8 +87,8 @@ fn ensure_model(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.
     let id = stage.assets.model(mut out.ask, path)
     let at = s.model_assets.len()
     s.model_assets.push(ModelAsset {
-        path: path.clone(), asset: id, state: 0, why: "", figure: .None
-        trio: TriMesh { positions: [], indices: [] }, low: math.Vec3.ZERO, high: math.Vec3.ZERO
+        path: path.clone(), asset: id, state: 0, why: "", version: 0, figure: .None
+        skeleton: .None, clips: [], trio: TriMesh { positions: [], indices: [] }, low: math.Vec3.ZERO, high: math.Vec3.ZERO
     })
     let _ = s.models.insert(path.clone(), at)
     at
@@ -95,9 +98,14 @@ fn load_model_figure(mut s: Set, mut stage: artery.engine.Stage, mut out: artery
     if s.model_assets[at].state != 1 { return s.model_assets[at].state == 2 }
     if s.model_assets[at].figure is .Some(_) { return true }
     let id = s.model_assets[at].asset
-    let .Some(m) = stage.assets.take_model(id) else { return false }
+    let version = stage.assets.model_version(id)
+    if !(stage.assets.model_state(id) is .Ready) { return false }
+    let m = stage.assets.look_model(id).to_owned()
     let trio = model_tri_mesh(m)
     let (low, high) = model_mesh_box(trio)
+    let skeleton: Option<artery.animate.Skeleton> = try { .Some(artery.animate.Skeleton.of(m)?) } catch { artery.animate.Broken { .. } => .None }
+    let clips: Vec<artery.model.Clip> = []
+    for c in m.clips { clips.push(c.clone()) }
     let figure = try {
         stage.figures.add(move m)?
     } catch { artery.figure.Unfit { what } => {
@@ -108,8 +116,64 @@ fn load_model_figure(mut s: Set, mut stage: artery.engine.Stage, mut out: artery
     s.model_assets[at].trio = move trio
     s.model_assets[at].low = low
     s.model_assets[at].high = high
+    s.model_assets[at].skeleton = move skeleton
+    s.model_assets[at].clips = move clips
+    s.model_assets[at].version = version
     s.model_assets[at].figure = .Some(figure)
     true
+}
+
+fn reload_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    for i in 0..s.model_assets.len() {
+        let a = s.model_assets[i]
+        if a.state != 1 { continue }
+        let fresh = stage.assets.model_version(a.asset)
+        if fresh == a.version { continue }
+        let .Some(fig) = a.figure else { continue }
+        let id = a.asset
+        let m = stage.assets.look_model(id).to_owned()
+        let trio = model_tri_mesh(m)
+        let (low, high) = model_mesh_box(trio)
+        let skeleton: Option<artery.animate.Skeleton> = try { .Some(artery.animate.Skeleton.of(m)?) } catch { artery.animate.Broken { .. } => .None }
+        let clips: Vec<artery.model.Clip> = []
+        for c in m.clips { clips.push(c.clone()) }
+        let ok = try {
+            stage.figures.reload(mut out.gpu, fig, move m)?
+            true
+        } catch { artery.figure.Unfit { what } => {
+            s.model_assets[i].why = what.clone()
+            false
+        } }
+        if ok {
+            s.model_assets[i].version = fresh
+            s.model_assets[i].trio = move trio
+            s.model_assets[i].low = low
+            s.model_assets[i].high = high
+            s.model_assets[i].skeleton = move skeleton
+            s.model_assets[i].clips = move clips
+            s.model_assets[i].why = ""
+            let path = s.model_assets[i].path.clone()
+            refresh_model_bounds(mut s, path)
+        }
+    }
+}
+
+fn refresh_model_bounds(mut s: Set, path: str) {
+    let .Some(mi) = s.models.lookup_str(path) else { return }
+    let (lo, hi) = (s.model_assets[mi].low, s.model_assets[mi].high)
+    for row in 0..s.records.len() {
+        let item = s.records[row].item.clone()
+        if item.find("model") is .Some(_) {
+            if read_part<ModelPart>(item, "model") is .Some(mp) {
+                if mp.file == path {
+                    s.records[row].model_low = lo
+                    s.records[row].model_high = hi
+                    s.records[row].has_model_box = hi.x >= lo.x
+                    refresh_bounds(mut s, row)
+                }
+            }
+        }
+    }
 }
 
 fn model_problem(mut s: Set, item: u64, path: str) {

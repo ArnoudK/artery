@@ -1,0 +1,518 @@
+/// Figures: models posed by clips and a state machine, with morphs and clothing on the same skeleton.
+namespace artery.play
+
+struct FigureSpec {
+    key: str
+    skeleton: artery.animate.Skeleton
+    rig: Option<artery.animate.Rig>
+    poser: Option<artery.animate.Poser>
+    fit: math.Transform
+    main_figure: artery.figure.FigureId
+    piece_figures: Vec<artery.figure.FigureId>
+    piece_joints: Vec<Vec<i32>>
+    piece_morphs: Vec<Vec<i32>>
+    piece_skeletons: Vec<artery.animate.Skeleton>
+    low: math.Vec3
+    high: math.Vec3
+    poses: Vec<artery.world.Pose>
+    weights: Vec<f32>
+    piece_poses: Vec<artery.world.Pose>
+}
+
+struct FigureState {
+    spec: u64,
+    instances: Vec<artery.figure.InstanceId>
+    motion: Option<artery.animate.Motion>
+    speed: f32
+    morphs: Vec<MorphWeight>
+}
+
+fn fig_bad(why: str) -> artery.animate.Broken { artery.animate.Broken { reason: why.clone() } }
+
+fn fig_str(v: std.json.Value, key: str, what: str) -> str fails { artery.animate.Broken } {
+    let .Some(x) = v.get_view(key) else { fail fig_bad("$what has no \"$key\"") }
+    let .Some(s) = x.as_str() else { fail fig_bad("$what: \"$key\" must be text") }
+    s
+}
+
+fn fig_opt_str(v: std.json.Value, key: str, what: str) -> Option<str> fails { artery.animate.Broken } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    let .Some(s) = x.as_str() else { fail fig_bad("$what: \"$key\" must be text or null") }
+    .Some(s)
+}
+
+fn fig_num(v: std.json.Value, key: str, what: str, fallback: f32) -> f32 fails { artery.animate.Broken } {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    if x.is_null() { return fallback }
+    let .Some(n) = x.as_f64() else { fail fig_bad("$what: \"$key\" must be a number") }
+    n.to_f32()
+}
+
+fn fig_opt_num(v: std.json.Value, key: str, what: str) -> Option<f32> fails { artery.animate.Broken } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    let .Some(n) = x.as_f64() else { fail fig_bad("$what: \"$key\" must be a number or null") }
+    .Some(n.to_f32())
+}
+
+fn fig_flag(v: std.json.Value, key: str, what: str, fallback: bool) -> bool fails { artery.animate.Broken } {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    let .Some(b) = x.as_bool() else { fail fig_bad("$what: \"$key\" must be true or false") }
+    b
+}
+
+fn fig_list_items(v: std.json.Value, key: str, what: str) -> Vec<std.json.Value> fails { artery.animate.Broken } {
+    let out: Vec<std.json.Value> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    if x.is_null() { return out }
+    if !x.is_array() { fail fig_bad("$what: \"$key\" must be a list") }
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(e) { out.push(e.to_owned()) }
+    }
+    out
+}
+
+fn parse_is(s: str, what: str) -> artery.animate.Is fails { artery.animate.Broken } {
+    match s {
+        "above" => .Above
+        "below" => .Below
+        "on" => .On
+        "off" => .Off
+        "fired" => .Fired
+        _ => fail fig_bad("$what must be above, below, on, off or fired")
+    }
+}
+
+fn parse_together(s: str, what: str) -> artery.animate.Together fails { artery.animate.Broken } {
+    match s {
+        "beats" => .Beats
+        "share" => .Share
+        _ => fail fig_bad("$what must be beats or share")
+    }
+}
+
+fn parse_how(v: std.json.Value, what: str) -> artery.animate.How fails { artery.animate.Broken } {
+    if v.is_null() || v.as_str() is .Some("smooth") { return .Smooth { seconds: 0.3 } }
+    let .Some(s) = v.as_str() else {
+        if v.get_view("smooth") is .Some(x) {
+            if x.as_f64() is .Some(n) { return .Smooth { seconds: n.to_f32() } }
+        }
+        if v.get_view("fade") is .Some(x) {
+            if x.as_f64() is .Some(n) { return .Fade { seconds: n.to_f32() } }
+        }
+        fail fig_bad("$what must be a string or an object with smooth or fade")
+    }
+    match s {
+        "smooth" => .Smooth { seconds: 0.3 }
+        "fade" => .Fade { seconds: 0.3 }
+        _ => fail fig_bad("$what must be smooth or fade")
+    }
+}
+
+fn parse_start(v: std.json.Value, what: str) -> artery.animate.Start fails { artery.animate.Broken } {
+    if v.is_null() { return .Beginning }
+    if v.as_str() is .Some(s) {
+        return match s {
+            "beginning" => .Beginning
+            "in_step" => .InStep
+            _ => fail fig_bad("$what must be beginning, in_step or an object with at")
+        }
+    }
+    if v.get_view("at") is .Some(x) {
+        if x.as_f64() is .Some(n) { return .At { share: n.to_f32() } }
+    }
+    fail fig_bad("$what must be beginning, in_step or an object with at")
+}
+
+fn parse_interrupt(s: str, what: str) -> artery.animate.Interrupt fails { artery.animate.Broken } {
+    match s {
+        "always" => .Always
+        "by_higher" => .ByHigher
+        "never" => .Never
+        _ => fail fig_bad("$what must be always, by_higher or never")
+    }
+}
+
+fn parse_space(v: std.json.Value, what: str) -> artery.animate.SpaceSpec fails { artery.animate.Broken } {
+    let points: Vec<artery.animate.SpacePoint> = []
+    for p in fig_list_items(v, "points", what)? {
+        let ps = "point of $what"
+        points.push(artery.animate.SpacePoint {
+            clip: fig_str(p, "clip", ps)?, x: fig_num(p, "x", ps, 0.0)?, y: fig_num(p, "y", ps, 0.0)?
+        })
+    }
+    let y = fig_opt_str(v, "y", what)?
+    let together: artery.animate.Together = if fig_opt_str(v, "together", what)? is .Some(t) { parse_together(t, what)? } else { .Beats }
+    artery.animate.SpaceSpec { points: move points, x: fig_str(v, "x", what)?, y: y, together: together }
+}
+
+fn parse_machine(v: std.json.Value, what: str) -> artery.animate.MachineSpec fails { artery.animate.Broken } {
+    let states: Vec<artery.animate.StateSpec> = []
+    for st in fig_list_items(v, "states", what)? {
+        let ss = "$what state"
+        let name = fig_str(st, "name", ss)?
+        let plays_v = st.get_view("plays")
+        let plays: artery.animate.Plays = if plays_v is .None || (plays_v ?? std.json.Value.Null).is_null() { .Nothing } else {
+            let pv = plays_v ?? std.json.Value.Null
+            parse_plays(pv, "$what state $name")?
+        }
+        states.push(artery.animate.StateSpec {
+            name: name, plays: move plays, speed: fig_num(st, "speed", ss, 1.0)?, speed_by: fig_opt_str(st, "speed_by", ss)?
+        })
+    }
+    let changes: Vec<artery.animate.ChangeSpec> = []
+    for ch in fig_list_items(v, "changes", what)? {
+        let cs = "$what change"
+        let when: Vec<artery.animate.Condition> = []
+        for c in fig_list_items(ch, "when", cs)? {
+            let cw = "condition of $cs"
+            when.push(artery.animate.Condition {
+                parameter: fig_str(c, "parameter", cw)?, is: parse_is(fig_str(c, "is", cw)?, cw)?, value: fig_num(c, "value", cw, 0.0)?
+            })
+        }
+        let how_v = ch.get_view("how") ?? std.json.Value.Null
+        let start_v = ch.get_view("start") ?? std.json.Value.Null
+        let interrupt = parse_interrupt(fig_opt_str(ch, "interrupt", cs)? ?? "always", cs)?
+        let priority: i32 = fig_num(ch, "priority", cs, 0.0)?.to_i32()
+        changes.push(artery.animate.ChangeSpec {
+            from: fig_opt_str(ch, "from", cs)?, to: fig_str(ch, "to", cs)?, when: move when, after: fig_num(ch, "after", cs, 0.0)?
+            at: fig_opt_num(ch, "at", cs)?, how: parse_how(how_v, cs)?, start: parse_start(start_v, cs)?, priority: priority
+            interrupt: interrupt, again: fig_flag(ch, "again", cs, false)?
+        })
+    }
+    artery.animate.MachineSpec { first: fig_str(v, "first", what)?, states: move states, changes: move changes }
+}
+
+fn parse_plays(v: std.json.Value, what: str) -> artery.animate.Plays fails { artery.animate.Broken } {
+    if v.is_null() { return .Nothing }
+    if v.as_str() is .Some(name) { return .Clip { name: name } }
+    if v.get_view("clip") is .Some(c) {
+        if c.as_str() is .Some(name) { return .Clip { name: name } }
+        if c.get_view("name") is .Some(n) {
+            if n.as_str() is .Some(name) { return .Clip { name: name } }
+        }
+        fail fig_bad("$what clip must be a clip name")
+    }
+    if v.get_view("machine") is .Some(m) { return .Machine { it: parse_machine(m, "$what machine")? } }
+    if v.get_view("space") is .Some(s) { return .Space { it: parse_space(s, "$what space")? } }
+    fail fig_bad("$what plays must be null, a clip name, or clip, space or machine")
+}
+
+fn parse_clip_spec(v: std.json.Value, what: str, model_clips: [artery.model.Clip]) -> (str, artery.animate.ClipSpec) fails { artery.animate.Broken } {
+    let name = fig_str(v, "name", what)?
+    let marks: Vec<artery.animate.Mark> = []
+    for m in fig_list_items(v, "marks", what)? {
+        let mw = "mark of $what"
+        marks.push(artery.animate.Mark { name: fig_str(m, "name", mw)?, at: fig_num(m, "at", mw, 0.0)?, beat: fig_flag(m, "beat", mw, false)? })
+    }
+    let root: Option<artery.animate.Root> = if v.get_view("root") is .Some(r) && !r.is_null() {
+        .Some(artery.animate.Root { joint: fig_str(r, "joint", what)?, even: fig_flag(r, "even", what, true)?, turns: fig_flag(r, "turns", what, true)? })
+    } else { .None }
+    (name, artery.animate.ClipSpec {
+        loops: fig_flag(v, "loops", what, false)?, tolerance: fig_num(v, "tolerance", what, 0.002)?, marks: move marks, root: root
+    })
+}
+
+fn find_model_clip(clips: [artery.model.Clip], name: str) -> Option<u64> {
+    for i in 0..clips.len() { if clips[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn build_figure_rig(skeleton: artery.animate.Skeleton, model_clips: [artery.model.Clip], text: str, clip_name: str, what: str) -> artery.animate.Rig fails { artery.animate.Broken } {
+    let params: Vec<artery.animate.Parameter> = []
+    let clips_prepared: Vec<artery.animate.Clip> = []
+    let layers_spec: Vec<artery.animate.LayerSpec> = []
+    if text == "" {
+        if clip_name == "" { fail fig_bad("$what has no rig and no clip") }
+        let .Some(ci) = find_model_clip(model_clips, clip_name) else { fail fig_bad("$what: the model has no clip $clip_name") }
+        try { clips_prepared.push(artery.animate.Clip.new(model_clips[ci], skeleton, artery.animate.ClipSpec { loops: true })?) } catch { artery.animate.Broken { reason } => fail fig_bad("$what: $reason") }
+        layers_spec.push(artery.animate.LayerSpec { name: "all", states: artery.animate.MachineSpec {
+            first: "go", states: [artery.animate.StateSpec { name: "go", plays: .Clip { name: clip_name.clone() } }]
+        } })
+    } else {
+        let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail fig_bad("$what: the rig is not JSON") }
+        for p in fig_list_items(root, "parameters", what)? {
+            params.push(artery.animate.Parameter { name: fig_str(p, "name", "$what parameter")?, start: fig_num(p, "start", "$what parameter", 0.0)?, ease: fig_num(p, "ease", "$what parameter", 0.0)? })
+        }
+        for c in fig_list_items(root, "clips", what)? {
+            let (name, cs) = parse_clip_spec(c, "$what clip", model_clips)?
+            let .Some(ci) = find_model_clip(model_clips, name) else { fail fig_bad("$what: the model has no clip $name") }
+            try { clips_prepared.push(artery.animate.Clip.new(model_clips[ci], skeleton, cs)?) } catch { artery.animate.Broken { reason } => fail fig_bad("$what: $reason") }
+        }
+        for l in fig_list_items(root, "layers", what)? {
+            let lw = "$what layer"
+            let machine = if l.get_view("states") is .Some(m) { parse_machine(m, "$what layer states")? } else {
+                fail fig_bad("$what layer has no states")
+            }
+            let mask: Vec<artery.animate.MaskPart> = []
+            for m in fig_list_items(l, "mask", lw)? {
+                mask.push(artery.animate.MaskPart { joint: fig_str(m, "joint", "$what mask")?, weight: fig_num(m, "weight", "$what mask", 1.0)?, soft: fig_num(m, "soft", "$what mask", 0.0)?.to_u32() })
+            }
+            layers_spec.push(artery.animate.LayerSpec {
+                name: fig_str(l, "name", lw)?, states: move machine, mask: move mask, adds: fig_flag(l, "adds", lw, false)?, weight: fig_opt_str(l, "weight", lw)?
+            })
+        }
+        if layers_spec.len() == 0 { fail fig_bad("$what has no layers") }
+    }
+    artery.animate.Rig.new(artery.animate.RigSpec { skeleton: skeleton.clone(), clips: move clips_prepared, parameters: move params, layers: move layers_spec })?
+}
+
+fn figure_part_key(p: FigurePart) -> str {
+    let out = "figure:${p.file}:${p.height.to_bits()}:${p.clip}:${p.speed.to_bits()}:${p.start.to_bits()}"
+    if p.rig is .Some(r) { out = "$out:rig=$r" } else { out = "$out:rig=" }
+    for piece in p.pieces { out = "$out:$piece" }
+    out
+}
+
+fn piece_joint_map(main: artery.animate.Skeleton, piece: artery.animate.Skeleton) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for j in 0..piece.len() {
+        let found: i32 = -1
+        for k in 0..main.len() { if main.names[k] == piece.names[j] { found = k.to_i32() } }
+        out.push(found)
+    }
+    out
+}
+
+fn piece_morph_map(main: artery.animate.Skeleton, piece: artery.animate.Skeleton) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for m in piece.morph_names {
+        let found: i32 = -1
+        for k in 0..main.morph_names.len() { if main.morph_names[k] == m { found = k.to_i32() } }
+        out.push(found)
+    }
+    out
+}
+
+fn figure_assets(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, fp: FigurePart) {
+    let _ = ensure_model(mut s, mut stage, mut out, fp.file.clone())
+    for piece in fp.pieces { let _ = ensure_model(mut s, mut stage, mut out, piece.clone()) }
+    if fp.rig is .Some(r) { let _ = ensure_text(mut s, mut stage, mut out, r) }
+}
+
+fn despawn_figure(mut s: Set, row: u64, mut stage: artery.engine.Stage) {
+    if std.mem.replace(mut s.records[row].figure, .None) is .Some(fig) {
+        for inst in fig.instances {
+            if stage.figures.has(inst) { stage.figures.despawn(inst) }
+        }
+    }
+    s.records[row].model_fit = math.Transform.IDENTITY
+}
+
+fn make_figure_spec(s: Set, fp: FigurePart, key: str) -> FigureSpec fails { artery.animate.Broken } {
+    let .Some(mi) = s.models.lookup_str(fp.file) else { fail fig_bad("figure model ${fp.file} is not there") }
+    let mk = s.model_assets[mi]
+    let .Some(main_skeleton) = mk.skeleton else { fail fig_bad("the model ${fp.file} has no skeleton") }
+    let .Some(main_figure) = mk.figure else { fail fig_bad("the model ${fp.file} is not on the GPU") }
+    let skeleton: artery.animate.Skeleton = main_skeleton.clone()
+    let (low, high) = (mk.low, mk.high)
+    let fit = if fp.height > 0.0 {
+        if !(high.y > low.y) { fail fig_bad("a model without height cannot be made ${fp.height} metres high") }
+        let scale: f32 = fp.height / (high.y - low.y)
+        math.Transform.from_scale(v3(scale, scale, scale)).mul(math.Transform.from_translation(v3((low.x + high.x) * -0.5, -low.y, (low.z + high.z) * -0.5)))
+    } else { math.Transform.IDENTITY }
+    let rig: Option<artery.animate.Rig> = .None
+    let has_rig = match fp.rig { .Some(_) => true, .None => false }
+    if has_rig || fp.clip != "" {
+        let text = if fp.rig is .Some(r) {
+            let .Some(ti) = s.texts.lookup_str(r) else { fail fig_bad("the rig $r is not there") }
+            if s.text_assets[ti].state != 1 { fail fig_bad("the rig $r has not come") }
+            s.text_assets[ti].content.clone()
+        } else { "" }
+        let clips: Vec<artery.model.Clip> = mk.clips.clone()
+        let built = try { build_figure_rig(skeleton.clone(), clips, text, fp.clip.clone(), "figure $key")? } catch { artery.animate.Broken { reason } => fail fig_bad(reason) }
+        rig = .Some(move built)
+    }
+    let poser: Option<artery.animate.Poser> = .None
+    if rig is .Some(r) { poser = .Some(artery.animate.Poser.new(r)) }
+    let piece_figures: Vec<artery.figure.FigureId> = []
+    let piece_skeletons: Vec<artery.animate.Skeleton> = []
+    let piece_joints: Vec<Vec<i32>> = []
+    let piece_morphs: Vec<Vec<i32>> = []
+    for piece in fp.pieces {
+        let .Some(pi) = s.models.lookup_str(piece) else { fail fig_bad("clothing model $piece is not there") }
+        let pa = s.model_assets[pi]
+        let .Some(pf) = pa.figure else { fail fig_bad("clothing model $piece is not on the GPU") }
+        let .Some(ps) = pa.skeleton else { fail fig_bad("clothing model $piece has no skeleton") }
+        piece_figures.push(pf)
+        piece_skeletons.push(ps.clone())
+        piece_joints.push(piece_joint_map(skeleton, ps))
+        piece_morphs.push(piece_morph_map(skeleton, ps))
+    }
+    let (box_lo, box_hi) = (fit.transform_point3(low), fit.transform_point3(high))
+    FigureSpec {
+        key: key.clone(), skeleton: skeleton, rig: move rig, poser: move poser, fit: fit, main_figure: main_figure
+        piece_figures: move piece_figures, piece_joints: move piece_joints, piece_morphs: move piece_morphs, piece_skeletons: move piece_skeletons
+        low: box_lo.min(box_hi), high: box_lo.max(box_hi), poses: [], weights: [], piece_poses: []
+    }
+}
+
+fn fail_figure(mut s: Set, row: u64, item_id: u64, why: str, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    despawn_figure(mut s, row, mut stage)
+    s.records[row].marker = true
+    s.records[row].has_model_box = false
+    s.add_fault(item_id, "figure", why)
+    refresh_bounds(mut s, row)
+    refresh_prop(mut s, mut stage, mut out, row)
+}
+
+fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    refresh_model_state(mut s, stage)
+    refresh_text_state(mut s, stage)
+    let ids = std.mem.take(mut s.pending_figures)
+    let waiting: Vec<u64> = []
+    for id in ids {
+        let .Some(at) = s.by_item.lookup(id) else { continue }
+        let row = at
+        let item = s.records[row].item.clone()
+        let fp_opt: Option<FigurePart> = read_part(item, "figure")
+        let .Some(fp) = fp_opt else { continue }
+        if fp.file == "" { continue }
+        figure_assets(mut s, mut stage, mut out, fp.clone())
+        refresh_model_state(mut s, stage)
+        refresh_text_state(mut s, stage)
+        let paths: Vec<str> = [fp.file.clone()].to_vec()
+        for p in fp.pieces { paths.push(p.clone()) }
+        let is_waiting = false
+        let failed = false
+        let why = ""
+        for path in paths {
+            let .Some(mi) = s.models.lookup_str(path) else { is_waiting = true; continue }
+            match s.model_assets[mi].state {
+                0 => is_waiting = true
+                2 => { failed = true; why = s.model_assets[mi].why.clone() }
+                _ => {}
+            }
+            if s.model_assets[mi].state == 1 && s.model_assets[mi].figure is .None {
+                if !load_model_figure(mut s, mut stage, mut out, mi) { failed = true; why = s.model_assets[mi].why.clone() }
+            }
+        }
+        if fp.rig is .Some(r) {
+            if s.texts.lookup_str(r) is .Some(ti) {
+                if s.text_assets[ti].state == 0 { is_waiting = true }
+                if s.text_assets[ti].state == 2 { failed = true; why = s.text_assets[ti].why.clone() }
+            } else { is_waiting = true }
+        }
+        if is_waiting { waiting.push(id); continue }
+        if failed { fail_figure(mut s, row, id, why.clone(), mut stage, mut out); continue }
+        let key = figure_part_key(fp.clone())
+        let spec_at: Option<u64> = s.figure_keys.lookup_str(key)
+        if spec_at is .None {
+            let built: Option<FigureSpec> = try { Option.Some(make_figure_spec(s, fp.clone(), key.clone())?) } catch { artery.animate.Broken { reason } => { why = reason.clone(); Option.None } }
+            if built is .None { fail_figure(mut s, row, id, why.clone(), mut stage, mut out); continue }
+            let at = s.figure_specs.len()
+            s.figure_specs.push(built)
+            let _ = s.figure_keys.insert(key, at)
+            spec_at = .Some(at)
+        }
+        let si = spec_at ?? 0
+        let .Some(spec) = std.mem.replace(mut s.figure_specs[si], .None) else { continue }
+        let e = s.records[row].entity
+        let world = stage.places.world(e) ?? s.records[row].world
+        let place = world.mul(spec.fit)
+        let instances: Vec<artery.figure.InstanceId> = []
+        instances.push(stage.figures.spawn(spec.main_figure, place))
+        for pi in spec.piece_figures { instances.push(stage.figures.spawn(pi, place)) }
+        let motion: Option<artery.animate.Motion> = .None
+        if spec.rig is .Some(r) {
+            motion = .Some(artery.animate.Motion.new(r))
+            if fp.start > 0.0 {
+                if spec.poser is .Some(_) {
+                    let p0 = std.mem.replace(mut spec.poser, .None)
+                    if p0 is .Some(p1) {
+                        let poser = p1
+                        if motion is .Some(_) {
+                            let m0 = std.mem.replace(mut motion, .None)
+                            if m0 is .Some(m1) {
+                                let m = m1
+                                m.step(r, mut poser, fp.start.max(0.000001))
+                                motion = .Some(move m)
+                            }
+                        }
+                        spec.poser = .Some(move poser)
+                    }
+                }
+            }
+        }
+        s.records[row].figure = .Some(FigureState { spec: si, instances: move instances, motion: move motion, speed: fp.speed, morphs: fp.morphs })
+        s.records[row].model_fit = spec.fit
+        s.records[row].model_low = spec.low
+        s.records[row].model_high = spec.high
+        s.records[row].has_model_box = true
+        s.records[row].marker = false
+        s.records[row].model_draw_distance = 0.0
+        s.figure_specs[si] = .Some(move spec)
+        refresh_bounds(mut s, row)
+        refresh_prop(mut s, mut stage, mut out, row)
+    }
+    s.pending_figures = move waiting
+}
+
+fn draw_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, seconds: f32) {
+    let specs = std.mem.take(mut s.figure_specs)
+    for row in 0..s.records.len() {
+        let .Some(fig0) = std.mem.replace(mut s.records[row].figure, .None) else { continue }
+        let fig = fig0
+        let si = fig.spec
+        let .Some(spec0) = std.mem.replace(mut specs[si], .None) else { continue }
+        let spec = spec0
+        let e = s.records[row].entity
+        let world = stage.places.world(e) ?? s.records[row].world
+        let place = world.mul(spec.fit)
+        for i in 0..fig.instances.len() {
+            let inst = fig.instances[i]
+            if stage.figures.has(inst) { stage.figures.move_to(inst, place) }
+        }
+        if spec.rig is .Some(rig) {
+            if fig.motion is .Some(_) {
+                let motion0 = std.mem.replace(mut fig.motion, .None)
+                if motion0 is .Some(m0) {
+                    let motion = m0
+                    let poser0 = std.mem.replace(mut spec.poser, .None)
+                    if poser0 is .Some(p0) {
+                        let poser = p0
+                        if seconds > 0.0 && fig.speed > 0.0 { motion.step(rig, mut poser, seconds * fig.speed) }
+                        poser.pose(rig, motion, 1.0, mut spec.poses, mut spec.weights)
+                        for m in fig.morphs {
+                            for k in 0..spec.skeleton.morph_names.len() {
+                                if spec.skeleton.morph_names[k] == m.name { spec.weights[k] = m.weight }
+                            }
+                        }
+                        let main_inst = fig.instances[0]
+                        if stage.figures.has(main_inst) {
+                            stage.figures.pose(main_inst, spec.poses)
+                            stage.figures.morph(main_inst, spec.weights)
+                        }
+                        for pi in 0..spec.piece_figures.len() {
+                            if 1 + pi >= fig.instances.len() { continue }
+                            let inst = fig.instances[1 + pi]
+                            if !stage.figures.has(inst) { continue }
+                            let skel = spec.piece_skeletons[pi]
+                            let map = spec.piece_joints[pi]
+                            let poses: Vec<artery.world.Pose> = Vec.with_capacity(skel.len())
+                            for j in 0..skel.len() {
+                                let mi = map[j]
+                                if mi >= 0 { poses.push(spec.poses[mi.to_u64()]) } else { poses.push(skel.rest[j]) }
+                            }
+                            stage.figures.pose(inst, poses)
+                            let weights: Vec<f32> = Vec.with_capacity(skel.morph_rest.len())
+                            let pmap = spec.piece_morphs[pi]
+                            for k in 0..skel.morph_rest.len() {
+                                let mi = pmap[k]
+                                if mi >= 0 && mi.to_u64() < spec.weights.len() { weights.push(spec.weights[mi.to_u64()]) }
+                                else { weights.push(skel.morph_rest[k]) }
+                            }
+                            stage.figures.morph(inst, weights)
+                        }
+                        spec.poser = .Some(move poser)
+                        fig.motion = .Some(move motion)
+                    } else { fig.motion = .Some(move motion) }
+                }
+            }
+        }
+        specs[si] = .Some(move spec)
+        s.records[row].figure = .Some(move fig)
+    }
+    s.figure_specs = move specs
+}

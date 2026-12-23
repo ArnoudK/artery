@@ -1,6 +1,6 @@
 # Levels
 
-A level is a `.level.json` file that `artery.level` reads and writes: `{"version": 1, "items": [...]}`. An item has an `id` of 16 hex digits that never changes, a `name`, a `parent` or `null`, `at` (metres), `turn` (a unit quaternion `x y z w`), `scale` and `parts`, an object with one member for each kind of part it has. Every part stands on a line of its own, so changes read well in git. Files are named by their path within the project. A missing, unknown or out-of-range field is refused.
+A level is a `.level.json` file that `artery.level` reads and writes: `{"version": 1, "items": [...]}`. An item has an `id` of 16 hex digits that never changes, a `name`, a `parent` or `null`, `at` (metres), `turn` (a unit quaternion `x y z w`), `scale` and `parts`, an object with one member for each kind of part it has. Every part stands on a line of its own, so changes read well in git. Files are named by their path within the project. A missing, unknown or out-of-range field is refused. A file field may be empty, meaning none is chosen yet; then `Set.problems` says `no model chosen` and the item shows a marker.
 
 All lengths are metres, times are seconds, masses are kilograms, angles are radians, and colours are linear light unless a field says otherwise. Axes are right-handed, Y is up, a camera looks along -Z and a figure looks along +Z. The engine only uses real units: lamps in lumens, the sun in lux (stored in kilolux in pictures), light given off in kilonits.
 
@@ -37,6 +37,27 @@ A glTF model (`.glb` or `.gltf`), with coarser models for distance. The model sh
 | `file` | path ending `.glb` or `.gltf` | | the model |
 | `details` | list of groups | | coarser models: `file` and the `distance` (m) from the eye at which each takes over, in increasing distance |
 | `draw_distance` | number | m | beyond this it is not drawn; 0 draws at any distance |
+
+## figure
+
+A model posed by clips and a state machine, with morph weights and clothing models that ride on the same skeleton. The skeleton is the model's nodes. Morph weights are given by the morph names in the model. A garment is a `.glb` or `.gltf` model whose joint names match the figure's; its nodes take the figure's pose by name. (The `artery.character` package will join here for fitted garments and helper bones.)
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `file` | path ending `.glb` or `.gltf` | | the figure's model; empty means none chosen |
+| `height` | number | m | metres from feet to top; 0 keeps the model's own size |
+| `rig` | path ending `.rig.json`, or `null` | | the clips and state machine; null plays `clip` or rests |
+| `clip` | text | | a clip of the model to loop when there is no `rig`; empty rests |
+| `speed` | number | | playback speed, 1 as made, 0 holds still |
+| `start` | number | s | seconds into the motion at which it begins |
+| `morphs` | list of groups | | `name` of the morph and its `weight` |
+| `pieces` | list of file paths | | clothing models that ride the same skeleton |
+
+A rig file is JSON with `parameters`, `clips` and `layers`:
+
+- `parameters` are `{"name": "speed", "start": 0, "ease": 0.15}`. A game sets them with `Stage.set` after finding them on the rig.
+- `clips` are `{"name": "Walk", "loops": true, "tolerance": 0.002, "marks": [{"name": "left", "at": 0.3, "beat": true}], "root": {"joint": "hips", "even": true, "turns": true}}`; `root` is `null` for a clip that stays in place.
+- `layers` are `{"name": "all", "states": { ... }, "mask": [{"joint": "spine", "weight": 1, "soft": 0}], "adds": false, "weight": null}`. A state machine has `first`, `states` and `changes`. Each state has `name`, `speed`, `speed_by` and `plays`: `null`, a clip name, `{"clip": "Walk"}`, `{"space": {"x": "speed", "y": null, "together": "beats"|"share", "points": [{"clip": "Survey", "x": 0}, {"clip": "Walk", "x": 1.4}]}}`, or `{"machine": {...}}`. Each change has `from`, `to`, `when` (`{"parameter": "speed", "is": "above"|"below"|"on"|"off"|"fired", "value": 0.5}`), `after`, `at`, `how` (`{"smooth": 0.3}` or `{"fade": 0.3}`), `start` (`"beginning"`, `"in_step"` or `{"at": 0.5}`), `priority`, `interrupt` (`always`, `by_higher`, `never`) and `again`.
 
 ## lamp
 
