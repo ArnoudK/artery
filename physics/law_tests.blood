@@ -1,0 +1,122 @@
+/// Bodies against the laws they follow.
+namespace artery.physics
+
+fn add_ball(mut s: Space, at: math.Vec3, radius: f32, bounce: f32) -> BodyId {
+    let b = s.add_body(BodySpec { at: at, spin_damping: 0.0 })
+    s.add_shape(b, ShapeSpec { form: .Ball { radius: radius }, bounce: bounce })
+    b
+}
+
+fn run(mut s: Space, steps: u64) { for _ in 0..steps { s.step(TICK) } }
+
+fn energy(s: Space, b: BodyId) -> f32 {
+    let x = s.bodies[b.slot.to_u64()]
+    let w = unturn(x.turn, x.spin)
+    0.5 * x.mass * x.velocity.length_sq() + 0.5 * x.loose.inverse().mul(w).dot(w)
+}
+
+test "boxes slide on a slope past the angle of friction and hold short of it" {
+    for angle in [0.2f32, 0.35, 0.5, 0.7] {
+        for mu in [0.0f32, 0.3, 0.5, 0.9] {
+            let s = Space.new()
+            let tilt = math.Quat.from_axis_angle(math.Vec3.Z, -angle)
+            let floor = s.add_body(BodySpec { motion: .Static, turn: tilt })
+            s.add_shape(floor, ShapeSpec { form: .Box { half: v3(200.0, 0.5, 5.0) }, friction: mu })
+            let b = s.add_body(BodySpec { at: turn(tilt, v3(-50.0, 0.75, 0.0)), turn: tilt })
+            s.add_shape(b, ShapeSpec { form: .Box { half: v3(0.5, 0.25, 0.5) }, friction: mu })
+            let from = s.middle(b)
+            run(mut s, 60)
+            let way: f32 = s.middle(b).distance(from)
+            let pull: f32 = 9.81 * (std.f32.sin(angle) - mu * std.f32.cos(angle))
+            if pull > 0.0 { assert (way - 0.5 * pull).abs() < 0.03 + 0.02 * pull } else { assert way < 0.004 }
+        }
+    }
+}
+
+test "a ball rolls down a slope as slowly as its spin makes it" {
+    let (s, angle) = (Space.new(), 0.3f32)
+    let tilt = math.Quat.from_axis_angle(math.Vec3.Z, -angle)
+    let floor = s.add_body(BodySpec { motion: .Static, turn: tilt })
+    s.add_shape(floor, ShapeSpec { form: .Box { half: v3(200.0, 0.5, 5.0) }, friction: 0.9 })
+    let b = add_ball(mut s, turn(tilt, v3(-50.0, 1.0, 0.0)), 0.5, 0.0)
+    run(mut s, 120)
+    // Five sevenths of what it would slide with.
+    let speed: f32 = 9.81 * std.f32.sin(angle) * 2.0 * 5.0 / 7.0
+    assert (s.velocity(b).length() - speed).abs() < 0.02 * speed
+    assert (s.spin(b).length() * 0.5 - speed).abs() < 0.02 * speed
+}
+
+test "balls bounce to the square of their bounce" {
+    for e in [0.0f32, 0.3, 0.6, 0.9, 1.0] {
+        let s = with_floor(0.5)
+        let b = add_ball(mut s, v3(0.0, 4.5, 0.0), 0.5, e)
+        let (top, struck) = (0.0f32, false)
+        for _ in 0..160 {
+            s.step(TICK)
+            if s.velocity(b).y > 0.0 { struck = true }
+            if struck { top = most(top, s.middle(b).y - 0.5) }
+        }
+        assert (top - 4.0 * e * e).abs() < 0.12 + 0.05 * e
+    }
+}
+
+test "free things keep their energy and how they turn" {
+    let s = Space.new()
+    s.rules.gravity = math.Vec3.ZERO
+    let b = s.add_body(BodySpec { velocity: v3(1.0, 2.0, 3.0), spin: v3(0.1, 6.0, 0.05), spin_damping: 0.0 })
+    // About its middle axis, where a spin tumbles over.
+    s.add_shape(b, ShapeSpec { form: .Box { half: v3(0.1, 0.4, 0.8) } })
+    s.set_spin(b, v3(6.0, 0.02, 0.02))
+    s.set_spin(b, v3(0.02, 6.0, 0.02))
+    let (was, x) = (energy(s, b), s.bodies[b.slot.to_u64()])
+    let round = turn(x.turn, x.loose.inverse().mul(unturn(x.turn, x.spin)))
+    run(mut s, 600)
+    let y = s.bodies[b.slot.to_u64()]
+    let now = turn(y.turn, y.loose.inverse().mul(unturn(y.turn, y.spin)))
+    assert energy(s, b) < was * 1.001 && energy(s, b) > was * 0.7
+    assert now.distance(round) < 0.2 * round.length()
+    assert s.velocity(b) == v3(1.0, 2.0, 3.0)
+}
+
+test "what strikes in empty space keeps its momentum"(seed: u64) {
+    let (s, d) = (Space.new(), artery.world.Dice { state: seed })
+    s.rules.gravity = math.Vec3.ZERO
+    let all: Vec<BodyId> = []
+    for i in 0..12 {
+        let at = some_vec(mut d, 4.0)
+        let b = s.add_body(BodySpec { at: at, turn: some_turn(mut d), velocity: at.scale(-d.between(0.2, 1.5)), spin: some_vec(mut d, 3.0), spin_damping: 0.0 })
+        s.add_shape(b, some_spec(mut d))
+        all.push(b)
+    }
+    let (sum, round) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    for b in all {
+        sum = along(sum, s.velocity(b), s.mass(b))
+        round = round.add(momentum_round(s, b))
+    }
+    run(mut s, 120)
+    let (sum2, round2, mass, energy2) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32, 0.0f32)
+    for b in all {
+        sum2 = along(sum2, s.velocity(b), s.mass(b))
+        round2 = round2.add(momentum_round(s, b))
+        mass += s.mass(b)
+        energy2 += energy(s, b)
+    }
+    assert sum.distance(sum2) < 0.002 * mass
+    assert round.distance(round2) < 0.05 * mass
+}
+
+fn momentum_round(s: Space, b: BodyId) -> math.Vec3 {
+    let x = s.bodies[b.slot.to_u64()]
+    x.center.cross(x.velocity.scale(x.mass)).add(turn(x.turn, x.loose.inverse().mul(unturn(x.turn, x.spin))))
+}
+
+fn some_spec(mut d: artery.world.Dice) -> ShapeSpec {
+    let (r, h): (f32, f32) = (d.between(0.15, 0.5), d.between(0.15, 0.6))
+    let form: Form = match d.below(4) {
+        0 => .Ball { radius: r }
+        1 => .Capsule { half: h, radius: r }
+        2 => .Cylinder { half: h, radius: r }
+        _ => .Box { half: v3(r, h, d.between(0.15, 0.6)) }
+    }
+    ShapeSpec { form: form, bounce: if d.below(3) == 0 { d.between(0.0, 0.8) } else { 0.0 } }
+}
