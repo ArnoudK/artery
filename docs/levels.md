@@ -90,7 +90,7 @@ A glTF model (`.glb` or `.gltf`), with coarser models for distance. The model sh
 
 ## figure
 
-A model posed by clips and a state machine, with morph weights and clothing models that ride on the same skeleton. The skeleton is the model's nodes. Morph weights are given by the morph names in the model. A garment is a `.glb` or `.gltf` model whose joint names match the figure's; its nodes take the figure's pose by name. (The `artery.character` package will join here for fitted garments and helper bones.)
+A model posed by clips and a state machine, with morph weights and clothing models that ride on the same skeleton. The skeleton is the model's nodes. Morph weights are given by the morph names in the model. A garment is a `.glb` or `.gltf` model whose joint names match the figure's; its nodes take the figure's pose by name.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
