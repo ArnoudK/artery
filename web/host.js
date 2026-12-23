@@ -189,7 +189,7 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
 
     const played = again && Recording.read(again);
     if (again && !played) throw new Trouble(`${replay} is no recording of this version.`);
-    const features = played ? played.words[2] : (packed ? 1 : 0) | (matchMedia("(pointer: coarse)").matches ? 2 : 0);
+    const features = played ? played.words[2] : (packed ? 1 : 0) | (matchMedia("(pointer: coarse)").matches ? 2 : 0) | (shot !== null ? 4 : 0);
     const kept = record ? Recording.begin(features) : null;
     run.recording = () => new Blob([new Uint32Array(kept.words)]);
 
