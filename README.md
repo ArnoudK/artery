@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, First Light, a scene that shows them working, glTF models and the loading and drawing of them, and animation of figures. Sound and an editor are still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, and an interface demo. Sound and an editor are still to come.
 
 ## Building
 
@@ -52,6 +52,10 @@ In the browser the files are in `assets`, beside the page.
 | `texture` | Mip chains, and packing into the `Bc` formats |
 | `render` | Scenes in any number of pictures: materials and surfaces with shaders of one's own, sun, sky, lamps and their shadows, light that bounces, fog, decals, smoothing, lens and film |
 | `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
+| `text` | Reads OpenType fonts, shapes Latin, Greek and Cyrillic text, breaks lines and lays out paragraphs |
+| `paint` | Flat drawing in one batch: boxes, shadows, gradients, paths, pictures, tiles, tile maps, text and panels in the world |
+| `ui` | Immediate interfaces: layout, themes, widgets, focus for several players, text fields, localisation and accessibility |
+| `tools` | Developer overlay of frame times, a console of commands and an inspector for structures |
 | `app` | What a program is to its host: keys, input events, requests, saves, sound and recordings |
 | `controls` | Named actions and axes players bind to keys, buttons and sticks, with contexts, buffering and rebinding |
 | `desktop` | Plays streams with wgpu, and owns its Wayland or X11 window, input, gamepads, sound and files |
@@ -62,6 +66,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
 | `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw a ball, press B to throw a bean at the pointer, Space to hit the wall or R to swing the ropes |
 | `demos/devices` | Every key, stick, finger, typed text, clipboard, file, save and tone the hosts report, with actions bound to them |
+| `demos/interface` | Embergate: a game's title, settings, HUD, dialog and inventory over a 3D scene, in two art directions |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 

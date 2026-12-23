@@ -65,6 +65,16 @@ A step that needs a joint, as for a hit or a footprint, calls `Poser.pose` with 
 
 Poses are one `artery.world.Pose` for each node of the model, relative to its parent. To aim a weapon up, down and aside, put a 2D space of additive clips in an adding layer, or give `Skeleton.gaze` the hand as its eye.
 
+`Renderer.picture` is the finished screen-colour picture after `draw`, kept until the next `draw`; 2D drawing reads it for blur behind panels.
+
+## Flat drawing and interfaces
+
+`artery.paint` draws sRGB colours, rounded boxes, borders, gradients, shadows, patterns, rings, lines, filled and stroked paths, pictures in an atlas, nine-slices, sprite sheets, tile maps and text glyphs as one storage buffer and one draw call over `SCREEN`. `Painter.begin` opens a frame in units where one unit is `scale` pixels; `Painter.finish(gpu, scene)` keeps `SCREEN`, blurring `scene` when a panel asks. Glyph outlines are exact quadratic curves evaluated on the GPU and cached by font and glyph within a frame's budget. `Style.ink` is packed RGBA8 sRGB. A `Panel` made by `Painter.panel` puts the same painter on a quad in the world through the renderer's `Draw` list, so it is sorted, occluded and tone-mapped with the scene.
+
+`artery.ui.Ui` owns a painter and its fonts. A frame calls `begin(input)`, draws widgets in order, then `finish(out, scene)`, which sends clipboard, typing and cursor requests and draws any popped-up list over everything. Coordinates are units from `Input.density`, the theme's scale and `Ui.access`; `Input` pointer positions are pixels and get divided by that scale. `Ui.theme` is plain data and may change any frame; `Ui.access` sets interface scale, contrast, reduced motion and colour vision. Every widget records a hit box for the next frame; keyboard and up to four pads keep separate focuses and move them spatially. Text layouts and keyed state are reused, so a frame that repeats the last makes no new allocation.
+
+`artery.tools` builds on `Ui`: `Overlay` samples frame times and named counters, `Console` keeps a command line with history, built-ins and a log, and `Inspector` edits any `Inspected` structure by field number, calling back to read and write numbers, colours, choices and vectors.
+
 ## Programs
 
 A program that shows a package working lives in `demos/<name>`: the program itself, with `desktop` and `web` packages of a few lines beside it, as in `first_light`. Its files go in `demos/<name>/assets`.

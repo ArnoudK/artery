@@ -1,0 +1,409 @@
+/// An interface demo for Embergate: title, live settings, in-game HUD and inventory over a small
+/// 3D scene, in two art directions that differ only in the theme.
+namespace artery.interface
+
+@derive(Copy, Eq) enum Screen { Title, Settings, Game, Inventory }
+
+struct State {
+    screen: Screen = .Title,
+    settings_back: Screen = .Title,
+    theme_idx: u32 = 0,
+    lang: u32 = 0,
+    volume: f32 = 72.0,
+    music: f32 = 55.0,
+    effects: f32 = 80.0,
+    muted: bool = false,
+    ui_scale: f32 = 1.0,
+    contrast: f32 = 1.0,
+    reduce_motion: bool = false,
+    vision: u32 = 0,
+    bind_interact: u32 = artery.app.KEY_E,
+    bind_journal: u32 = artery.app.KEY_TAB,
+    dialog_open: bool = false,
+    inv_tab: u32 = 0,
+    inv_sel: i64 = 0,
+    stat_sel: i64 = -1,
+    quest_sel: u64 = 0,
+    radial_sel: i64 = 0,
+    health: f32 = 0.78,
+    focus: f32 = 0.62,
+    quest_step: u32 = 2,
+    quit: bool = false
+}
+
+@derive(Copy) struct Tuning { exposure: f32, haze: f32, tint: artery.paint.Ink, mood: u32, sun: math.Vec3 }
+
+impl artery.tools.Inspected for Tuning {
+    fn fields(x: Tuning) -> u64 { let _ = x; 5 }
+    fn field_name(x: Tuning, at: u64) -> str {
+        let _ = x
+        match at { 0 => "Exposure", 1 => "Haze", 2 => "Sky Tint", 3 => "Mood", _ => "Sun" }
+    }
+    fn field_value(x: Tuning, at: u64) -> artery.tools.Value {
+        match at {
+            0 => artery.tools.Value.Number { value: x.exposure, low: 0.3, high: 1.4 },
+            1 => artery.tools.Value.Number { value: x.haze, low: 0.0, high: 0.03 },
+            2 => artery.tools.Value.Colour { ink: x.tint },
+            3 => artery.tools.Value.Choice { index: x.mood, count: 3 },
+            _ => artery.tools.Value.Vector { x: x.sun.x, y: x.sun.y, z: x.sun.z, low: -1.0, high: 1.0 }
+        }
+    }
+    fn field_set(mut x: Tuning, at: u64, v: artery.tools.Value) {
+        match v {
+            .Number { value: n } => if at == 0 { x.exposure = n } else if at == 1 { x.haze = n },
+            .Colour { ink } => if at == 2 { x.tint = ink },
+            .Choice { index, .. } => if at == 3 { x.mood = index },
+            .Vector { x: sx, y: sy, z: sz, .. } => if at >= 4 { x.sun = math.Vec3.new(sx, sy, sz) }
+        }
+    }
+    fn field_option(x: Tuning, at: u64, index: u32) -> str {
+        let _ = x
+        let _ = at
+        match index { 0 => "Warm", 1 => "Faded", _ => "Cold" }
+    }
+}
+
+pub struct Show {
+    ui: artery.ui.Ui,
+    renderer: artery.render.Renderer,
+    wpanel: artery.paint.Panel,
+    wpainter: artery.paint.Painter,
+    things: Vec<artery.render.Thing>,
+    knot_at: u64,
+    light: artery.render.Light,
+    time: f32,
+    state: State,
+    pics: Pics,
+    reqs: [u32; 4],
+    got: [bool; 4],
+    font_ids: [artery.text.FontId; 4],
+    fonts_ready: bool,
+    theme_a: artery.ui.Theme,
+    theme_b: artery.ui.Theme,
+    applied_theme: i32,
+    overlay: artery.tools.Overlay,
+    counters: artery.tools.Counters,
+    console: artery.tools.Console,
+    tuning: Tuning,
+    inspector_open: bool,
+    tour: bool,
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+@overflow(wrap)
+fn hash_px(x: i32, y: i32, seed: i32) -> f32 {
+    let n = (x * 73856093) ^ (y * 19349663) ^ (seed * 83492791)
+    let v = n * 1274126177
+    ((v ^ (v >> 15)) & 0xFFFF).to_f32() / 65535.0
+}
+
+fn byte_of(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0).to_u8() }
+
+fn add_material(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, base: artery.paint.Ink, rough: f32, metal: f32, seed: i32) -> artery.render.MaterialId {
+    let n: u64 = 32
+    let color: Vec<u8> = Vec.with_capacity(n * n * 4)
+    let normal: Vec<u8> = Vec.with_capacity(n * n * 4)
+    let surface: Vec<u8> = Vec.with_capacity(n * n * 4)
+    for y in 0..n {
+        for x in 0..n {
+            let cell = if (x / 8 + y / 8) % 2 == 0 { 1.0 } else { 0.93 }
+            let grain = 0.86 + 0.26 * hash_px(x.to_i32(), y.to_i32(), seed)
+            let seam = if y % 8 == 0 { 0.82 } else { 1.0 }
+            let k = cell * grain * seam
+            color.push(byte_of(base.r * k))
+            color.push(byte_of(base.g * k))
+            color.push(byte_of(base.b * k))
+            color.push(255)
+            normal.push(128)
+            normal.push(128)
+            normal.push(255)
+            normal.push(255)
+            surface.push(255)
+            surface.push(byte_of(rough + (grain - 1.0) * 0.15))
+            surface.push(byte_of(metal))
+            surface.push(255)
+        }
+    }
+    r.add_material(mut gpu, artery.render.Material {
+        width: 32, height: 32, color: color, normal: normal, surface: surface, size: math.Vec2.new(2.0, 2.0)
+    })
+}
+
+fn build_scene(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> (Vec<artery.render.Thing>, u64, artery.render.Light) {
+    let ground = r.add_mesh(mut gpu, artery.render.Mesh.plane(120.0))
+    let column = r.add_mesh(mut gpu, artery.render.Mesh.block(v3(0.52, 3.3, 0.52), 0.04))
+    let beam_x = r.add_mesh(mut gpu, artery.render.Mesh.block(v3(4.6, 0.34, 0.5), 0.03))
+    let plinth = r.add_mesh(mut gpu, artery.render.Mesh.block(v3(0.86, 0.62, 0.86), 0.03))
+    let base = r.add_mesh(mut gpu, artery.render.Mesh.block(v3(4.4, 0.34, 4.4), 0.05))
+    let ball = r.add_mesh(mut gpu, artery.render.Mesh.sphere(0.32, 32))
+    let knot = r.add_mesh(mut gpu, artery.render.Mesh.knot(0.72, 0.15, 2, 3))
+
+    let stone = add_material(mut r, mut gpu, artery.paint.Ink.hex(0x3A3530), 0.86, 0.0, 3)
+    let marble = add_material(mut r, mut gpu, artery.paint.Ink.hex(0x8E8578), 0.55, 0.0, 7)
+    let brass = add_material(mut r, mut gpu, artery.paint.Ink.hex(0x9C6B31), 0.32, 0.9, 11)
+    let crimson = add_material(mut r, mut gpu, artery.paint.Ink.hex(0x7C2E22), 0.45, 0.05, 17)
+    let slate = add_material(mut r, mut gpu, artery.paint.Ink.hex(0x3B4856), 0.5, 0.15, 23)
+
+    let things: Vec<artery.render.Thing> = []
+    things.push(artery.render.Thing { mesh: ground, material: stone, place: math.Transform.IDENTITY })
+    things.push(artery.render.Thing { mesh: base, material: marble, place: math.Transform.from_translation(v3(0.0, 0.17, 0.0)) })
+    things.push(artery.render.Thing { mesh: plinth, material: marble, place: math.Transform.from_translation(v3(0.0, 0.65, 0.0)) })
+    // A colonnade either side of the dais.
+    for z in [-2.4f32, 0.6] {
+        things.push(artery.render.Thing { mesh: column, material: marble, place: math.Transform.from_translation(v3(-3.9, 1.65, z)) })
+        things.push(artery.render.Thing { mesh: column, material: marble, place: math.Transform.from_translation(v3(3.9, 1.65, z)) })
+    }
+    things.push(artery.render.Thing { mesh: beam_x, material: marble, place: math.Transform.from_rotation_translation(math.Quat.from_axis_angle(math.Vec3.Y, std.f32.PI * 0.5), v3(-3.9, 3.42, -0.9)) })
+    things.push(artery.render.Thing { mesh: beam_x, material: marble, place: math.Transform.from_rotation_translation(math.Quat.from_axis_angle(math.Vec3.Y, std.f32.PI * 0.5), v3(3.9, 3.42, -0.9)) })
+    // Four offerings on plinths around the centre.
+    let mats = [brass, crimson, slate, marble]
+    for i in 0..4u64 {
+        let a = i.to_f32() * std.f32.PI * 0.5 + 0.78
+        let p = v3(a.cos() * 1.72, 0.0, a.sin() * 1.72)
+        things.push(artery.render.Thing { mesh: plinth, material: marble, place: math.Transform.from_translation(p.add(v3(0.0, 0.65, 0.0))) })
+        things.push(artery.render.Thing { mesh: ball, material: mats[i], place: math.Transform.from_translation(p.add(v3(0.0, 1.34, 0.0))) })
+    }
+    // Side braziers on plinths.
+    for x in [-2.3f32, 2.3] {
+        things.push(artery.render.Thing { mesh: plinth, material: stone, place: math.Transform.from_translation(v3(x, 0.6, -1.2)) })
+        things.push(artery.render.Thing { mesh: ball, material: crimson, place: math.Transform.from_translation(v3(x, 1.28, -1.2)) })
+    }
+    let knot_at = things.len()
+    things.push(artery.render.Thing { mesh: knot, material: brass, place: math.Transform.from_translation(v3(0.0, 2.2, 0.0)) })
+    let light = artery.render.Light {
+        to_sun: v3(0.55, 0.46, 0.7).normalize_or_zero(), sun: v3(9.5, 7.2, 5.4),
+        zenith: v3(0.09, 0.16, 0.31), horizon: v3(0.98, 0.62, 0.40), ground: v3(0.17, 0.12, 0.085),
+        haze: 0.006, shadow_distance: 32.0, exposure: 0.64, contrast: 1.10, saturation: 1.08
+    }
+    (move things, knot_at, light)
+}
+
+impl artery.app.Program for Show {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
+        let _ = host
+        let ui = artery.ui.Ui.new(mut out.gpu)
+        let pics = make_pics(mut ui)
+        let loc = artery.ui.Loc.new(3)
+        fill_loc(mut loc)
+        ui.loc = loc
+        let r0 = out.ask.read("fonts/AlegreyaSans-Regular.ttf")
+        let r1 = out.ask.read("fonts/AlegreyaSans-Bold.ttf")
+        let r2 = out.ask.read("fonts/Almendra-Bold.ttf")
+        let r3 = out.ask.read("fonts/BarlowCondensed-SemiBold.ttf")
+        let renderer = artery.render.Renderer.new(mut out.gpu)
+        let built = build_scene(mut renderer, mut out.gpu)
+        let wpainter = artery.paint.Painter.new(mut out.gpu)
+        let wpanel = wpainter.panel(mut renderer, mut out.gpu, 260.0, 84.0)
+        let base_font = artery.text.FontId { at: 0 }
+        let base_theme = artery.ui.Theme.dark(base_font, base_font, base_font)
+        let overlay = artery.tools.Overlay.new()
+        let counters = artery.tools.Counters.new()
+        let console = artery.tools.Console.new()
+        console.add("give", "give an item by name")
+        console.add("spawn", "spawn an NPC by name")
+        console.add("time", "set the hour from 0 to 24")
+        console.println("Embergate console ready. Type help.")
+        let tuning = Tuning { exposure: 0.64, haze: 0.006, tint: artery.paint.Ink.hex(0xFA9E66), mood: 0, sun: v3(0.55, 0.46, 0.7) }
+        let state = State {}
+        Show {
+            ui: ui, renderer: renderer, wpanel: wpanel, wpainter: wpainter, things: built.0, knot_at: built.1, light: built.2,
+            time: 0.0, state: state, pics: pics, reqs: [r0, r1, r2, r3], got: [false, false, false, false],
+            font_ids: [base_font, base_font, base_font, base_font], fonts_ready: false, theme_a: base_theme.clone(), theme_b: base_theme,
+            applied_theme: -1, overlay: overlay, counters: counters, console: console, tuning: tuning, inspector_open: false, tour: true
+        }
+    }
+
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
+        p.time += input.seconds
+        p.collect_fonts(input)
+        if !p.fonts_ready && p.got[0] && p.got[1] && p.got[2] && p.got[3] { p.install_fonts() }
+        if p.tour {
+            let seg = (p.time / 4.0).floor().to_u64() % 10
+            apply_segment(mut p, seg)
+            if any_input(input) { p.tour = false }
+        }
+        if input.key_down(58u32) { p.overlay.visible = !p.overlay.visible; p.tour = false }
+        if input.key_down(59u32) { p.inspector_open = !p.inspector_open; p.tour = false }
+        if input.key_down(53u32) {
+            p.console.open = !p.console.open
+            p.tour = false
+        }
+        // Settings take effect every frame, before anything is drawn.
+        p.ui.loc.lang = p.state.lang
+        let d = input.density.max(0.1)
+        let fit = (input.width.to_f32() / (1280.0 * d)).min(input.height.to_f32() / (720.0 * d)).max(0.2)
+        p.ui.access.scale = fit * p.state.ui_scale
+        p.ui.access.contrast = p.state.contrast
+        p.ui.access.reduced_motion = p.state.reduce_motion
+        p.ui.access.vision = match p.state.vision { 1 => artery.ui.VISION_PROTAN, 2 => artery.ui.VISION_DEUTAN, 3 => artery.ui.VISION_TRITAN, _ => artery.ui.VISION_NONE }
+        if p.applied_theme != p.state.theme_idx.to_i32() {
+            if p.state.theme_idx == 0 { p.ui.set_theme(p.theme_a.clone()) } else { p.ui.set_theme(p.theme_b.clone()) }
+            p.applied_theme = p.state.theme_idx.to_i32()
+        }
+        p.ui.begin(input)
+
+        p.draw_scene(mut out.gpu, input)
+        if p.fonts_ready {
+            match p.state.screen {
+                .Title => p.draw_title(),
+                .Settings => p.draw_settings(),
+                .Game => p.draw_game(),
+                .Inventory => p.draw_inventory()
+            }
+            p.draw_tools(input.seconds)
+        }
+        if p.state.quit { out.ask.quit(); }
+        let picture = p.renderer.picture()
+        p.ui.finish(mut out, .Some(picture))
+    }
+
+    fn sound(mut p: Self, mut samples: [f32]) {
+        for s in mut samples { s = 0.0 }
+    }
+}
+
+fn any_input(input: artery.app.Input) -> bool {
+    if input.moved.length_sq() > 0.01 || input.wheel.x != 0.0 || input.wheel.y != 0.0 || input.text.len() > 0 || input.pasted is .Some(_) { return true }
+    if input.button_down(.Left) || input.button_down(.Right) { return true }
+    for f in input.fingers { if f.fresh { return true } }
+    for u in 0..256u32 { if input.key_down(u) { return true } }
+    for pad in input.pads {
+        if pad.left.length_sq() > 0.04 || pad.right.length_sq() > 0.04 || pad.triggers.x > 0.1 || pad.triggers.y > 0.1 { return true }
+        for b in [artery.app.PadButton.South, .East, .West, .North, .L1, .R1, .L2, .R2, .Start, .Select] {
+            if pad.button_down(b) { return true }
+        }
+    }
+    false
+}
+
+fn apply_segment(mut p: Show, seg: u64) {
+    p.state.dialog_open = false
+    p.overlay.visible = false
+    p.inspector_open = false
+    p.console.open = false
+    p.state.settings_back = .Title
+    match seg {
+        0 => { p.state.screen = .Title; p.state.theme_idx = 0; p.state.lang = 0 }
+        1 => { p.state.screen = .Settings; p.state.theme_idx = 1; p.state.lang = 1 }
+        2 => { p.state.screen = .Game; p.state.theme_idx = 0; p.state.lang = 0; p.state.quest_step = 2 }
+        3 => { p.state.screen = .Inventory; p.state.theme_idx = 1; p.state.lang = 2; p.state.inv_tab = 0; p.state.inv_sel = 0 }
+        4 => { p.state.screen = .Game; p.state.theme_idx = 1; p.state.lang = 1; p.state.dialog_open = true; p.state.quest_step = 2 }
+        5 => { p.state.screen = .Settings; p.state.theme_idx = 0; p.state.lang = 2 }
+        6 => { p.state.screen = .Inventory; p.state.theme_idx = 0; p.state.lang = 0; p.state.inv_tab = 1; p.state.inv_sel = 2 }
+        7 => { p.state.screen = .Title; p.state.theme_idx = 1; p.state.lang = 1 }
+        8 => { p.state.screen = .Game; p.state.theme_idx = 0; p.state.lang = 0; p.state.quest_step = 2; p.overlay.visible = true; p.inspector_open = true }
+        _ => { p.state.screen = .Game; p.state.theme_idx = 1; p.state.lang = 2; p.state.quest_step = 3; p.console.open = true }
+    }
+}
+
+fn Show.collect_fonts(mut p: Show, input: artery.app.Input) {
+    for f in input.files {
+        for i in 0..4u64 {
+            if f.request == p.reqs[i] && !p.got[i] {
+                if f.bytes is .Some(bytes) {
+                    let id = try { p.ui.fonts.add(bytes.clone())? } catch { artery.text.BadFont => artery.text.FontId { at: 0 } }
+                    p.font_ids[i] = id
+                    p.got[i] = true
+                }
+            }
+        }
+    }
+}
+
+fn Show.install_fonts(mut p: Show) {
+    let (a, b, d, c) = (p.font_ids[0], p.font_ids[1], p.font_ids[2], p.font_ids[3])
+    p.ui.fonts.fall_back(b, a)
+    p.ui.fonts.fall_back(d, a)
+    p.ui.fonts.fall_back(c, a)
+    p.theme_a = ember_theme(a, b, d)
+    p.theme_b = abyss_theme(c, c, c)
+    p.fonts_ready = true
+    p.applied_theme = -1
+}
+
+fn Show.draw_world(mut p: Show, mut gpu: artery.gpu.Stream, seconds: f32) -> artery.render.Draw {
+    let t = p.ui.theme.clone()
+    p.wpainter.begin(260, 84, 1.0, seconds)
+    let box = artery.paint.Rect.new(0.0, 0.0, 260.0, 84.0)
+    p.wpainter.round(box, t.panel_radius, t.panel_high)
+    p.wpainter.border(box, [t.panel_radius, t.panel_radius, t.panel_radius, t.panel_radius], artery.paint.CLEAR, t.line, 2.0)
+    p.wpainter.round(artery.paint.Rect.new(14.0, 16.0, 4.0, 52.0), 2.0, t.accent)
+    if p.fonts_ready {
+        let title_style = artery.text.Style { font: t.display, size: 29.0, ink: artery.paint.Ink.packed(t.text), tracking: 0.03 }
+        let t1 = artery.text.Text.of("EMBERGATE", title_style)
+        let para1 = p.ui.fonts.lay_out(t1, artery.text.Layout { width: 216.0, wrap: false, lines: 1 })
+        p.wpainter.paragraph(p.ui.fonts, para1, math.Vec2.new(28.0, 10.0))
+        let place = p.ui.loc.text("place").to_owned()
+        let sub_style = artery.text.Style { font: t.bold, size: 12.0, ink: artery.paint.Ink.packed(t.accent), tracking: 0.16 }
+        let t2 = artery.text.Text.of(place, sub_style)
+        let para2 = p.ui.fonts.lay_out(t2, artery.text.Layout { width: 216.0, wrap: false, lines: 1 })
+        p.wpainter.paragraph(p.ui.fonts, para2, math.Vec2.new(28.0, 50.0))
+    }
+    let origin = math.Vec3.new(-1.1, 4.1, -1.2)
+    let across = math.Vec3.new(2.2, 0.0, 0.0)
+    let down = math.Vec3.new(0.0, -0.72, 0.0)
+    let mut_panel = p.wpanel
+    let d = mut_panel.show(mut gpu, mut p.wpainter, origin, across, down)
+    p.wpanel = mut_panel
+    d
+}
+
+fn Show.draw_scene(mut p: Show, mut gpu: artery.gpu.Stream, input: artery.app.Input) {
+    let motion: f32 = if p.state.reduce_motion { 0.0 } else { 1.0 }
+    // The inspector's tuning visibly drives the scene light.
+    p.light.exposure = p.tuning.exposure
+    p.light.haze = p.tuning.haze
+    p.light.horizon = v3(p.tuning.tint.r * 1.08, p.tuning.tint.g, p.tuning.tint.b * 0.92)
+    p.light.to_sun = p.tuning.sun.normalize_or_zero()
+    if p.light.to_sun.length() < 0.1 { p.light.to_sun = v3(0.55, 0.46, 0.7).normalize_or_zero() }
+    match p.tuning.mood {
+        1 => { p.light.contrast = 1.12; p.light.saturation = 0.72 }
+        2 => { p.light.contrast = 1.18; p.light.saturation = 1.24 }
+        _ => { p.light.contrast = 1.08; p.light.saturation = 1.08 }
+    }
+    let turn = p.time * 0.32 * motion
+    p.things[p.knot_at].place = math.Transform.from_rotation_translation(
+        math.Quat.from_axis_angle(math.Vec3.Y, turn).mul(math.Quat.from_axis_angle(math.Vec3.X, 0.9)),
+        v3(0.0, 2.18 + (p.time * 0.9 * motion).sin() * 0.04, 0.0))
+    let sway = (p.time * 0.09 * motion).sin()
+    let camera = artery.render.Camera {
+        eye: v3(sway * 0.5, 1.74 + (p.time * 0.21 * motion).sin() * 0.05, 7.1),
+        target: v3(0.0, 1.98, 0.0), fov: 0.72, near: 0.05
+    }
+    let world = p.draw_world(mut gpu, input.seconds)
+    p.renderer.draw(mut gpu, input.width, input.height, input.seconds, camera, p.light, p.things, [world])
+}
+
+fn Show.draw_tools(mut p: Show, seconds: f32) {
+    p.overlay.sample(seconds)
+    p.counters.set("Things", p.things.len().to_f32())
+    p.counters.set("Seconds", p.time)
+    p.counters.set("Health", p.state.health * 100.0)
+    p.counters.set("Motes", 3.0)
+    if p.overlay.visible {
+        let w = p.ui.width.min(920.0)
+        let r = artery.paint.Rect.new((p.ui.width - w.min(540.0)) * 0.5, 16.0, w.min(540.0), 152.0)
+        p.overlay.draw(mut p.ui, r, p.counters)
+    }
+    if p.inspector_open {
+        let r = artery.paint.Rect.new(16.0, 16.0, 318.0, (p.ui.height - 32.0).min(520.0))
+        let title = "Scene Tuning"
+        let changed = artery.tools.Inspector.draw(mut p.ui, 0x9001, r, title, mut p.tuning)
+        let _ = changed
+    }
+    if p.console.open {
+        let r = artery.paint.Rect.new(p.ui.width * 0.10, p.ui.height * 0.44, p.ui.width * 0.80, p.ui.height * 0.50)
+        p.console.draw(mut p.ui, r)
+        let cmd = p.console.take()
+        if cmd is .Some(pair) {
+            let (name, args) = cmd ?? ("", "")
+            match name {
+                "give" => p.console.note(artery.tools.LOG_GOOD, "You take $args."),
+                "spawn" => p.console.note(artery.tools.LOG_TEXT, "A $args shuffles out of the dark."),
+                "time" => p.console.note(artery.tools.LOG_WARN, "The hour is set to $args."),
+                _ => p.console.note(artery.tools.LOG_ERROR, "Unknown command: $name. Type help.")
+            }
+        }
+    }
+}
