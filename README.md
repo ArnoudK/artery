@@ -57,7 +57,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
 | `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
-| `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw at the pointer or press space to hit the wall |
+| `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw a ball, press B to throw a bean at the pointer, Space to hit the wall or R to swing the ropes |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 
