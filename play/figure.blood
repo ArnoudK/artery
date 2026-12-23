@@ -585,3 +585,210 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
     if waiting.len() == 0 && s.dressed.len() > 0 { s.figures_dirty = true }
     s.pending_figures = move waiting
 }
+
+
+/// What an editor needs of a figure's model file: clips, morph names and bones.
+pub struct FigureProfile {
+    pub version: u64,
+    pub file: str,
+    pub rigged: bool,
+    pub clips: Vec<(str, f32)>,
+    pub morphs: Vec<str>,
+    pub rest: Vec<f32>,
+    pub bones: Vec<(str, i32)>,
+}
+
+fn figure_model_asset(s: Set, item: u64) -> Option<(u64, FigurePart)> {
+    let .Some(row) = s.by_item.lookup(item) else { return .None }
+    let it = s.records[row].item
+    let .Some(pi) = it.find("figure") else { return .None }
+    let fp: Option<FigurePart> = try { .Some(it.parts[pi].read<FigurePart>()?) } catch { artery.level.Bad { .. } => .None }
+    let .Some(fp) = fp else { return .None }
+    if fp.file == "" { return .None }
+    let .Some(mi) = s.models.lookup_str(fp.file) else { return .None }
+    if s.model_assets[mi].state != 1 { return .None }
+    .Some((mi, fp))
+}
+
+fn figure_row_dressed(s: Set, row: u64) -> Option<u64> {
+    if s.records[row].figure is .Some(fig) {
+        if s.figure_specs[fig.spec] is .Some(spec) { return spec.dressed }
+    }
+    .None
+}
+
+/// A number that changes when any file the figure uses changes.
+@overflow(wrap)
+pub fn Set.figure_version(s: Set, item: u64) -> u64 {
+    let .Some((mi, fp)) = figure_model_asset(s, item) else { return 0 }
+    let v = s.model_assets[mi].version
+    if fp.rig is .Some(r) {
+        if s.texts.lookup_str(r) is .Some(ti) { v = v ^ (s.text_assets[ti].version * 0x9E3779B97F4A7C15) }
+    }
+    for piece in fp.pieces {
+        if s.models.lookup_str(piece) is .Some(pi) { v = v ^ (s.model_assets[pi].version * 0xBF58476D1CE4E5B9) }
+    }
+    if s.by_item.lookup(item) is .Some(row) {
+        if figure_row_dressed(s, row) is .Some(di) {
+            let key = s.dressed[di].key.clone()
+            let h: u64 = 0xcbf29ce484222325
+            for i in 0..key.len { h = (h ^ key.byte(i).to_u64()) * 0x100000001b3 }
+            v = v ^ (h * 0x94D049BB133111EB)
+        }
+    }
+    if v == 0 { 1 } else { v }
+}
+
+pub fn Set.figure_profile(s: Set, item: u64) -> Option<FigureProfile> {
+    let .Some((mi, fp)) = figure_model_asset(s, item) else { return .None }
+    let a = s.model_assets[mi]
+    let dressed: Option<u64> = if s.by_item.lookup(item) is .Some(row) { figure_row_dressed(s, row) } else { .None }
+    let sk_opt: Option<artery.animate.Skeleton> = .None
+    let model_clips: Vec<artery.model.Clip> = []
+    if dressed is .Some(di) {
+        sk_opt = .Some(s.dressed[di].character.skeleton())
+        model_clips = s.dressed[di].character.model.clips.clone()
+    } else {
+        sk_opt = a.skeleton.clone()
+        model_clips = a.clips.clone()
+    }
+    let .Some(sk) = sk_opt else { return .None }
+    let clips: Vec<(str, f32)> = []
+    for c in model_clips { clips.push((c.name.clone(), c.seconds)) }
+    let bones: Vec<(str, i32)> = []
+    for i in 0..sk.names.len() {
+        let up = sk.parents[i]
+        bones.push((sk.names[i].clone(), if up == artery.animate.NO_JOINT { -1 } else { up.to_i32() }))
+    }
+    .Some(FigureProfile {
+        version: s.figure_version(item), file: fp.file.clone(), rigged: a.rigged || dressed is .Some(_),
+        clips: clips, morphs: sk.morph_names.clone(), rest: sk.morph_rest.clone(), bones: bones
+    })
+}
+
+/// Rebuilds the figure of `item` after its model file changed, keeping the same level item.
+pub fn Set.refresh_figure(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, item: u64) {
+    let .Some(row) = s.by_item.lookup(item) else { return }
+    let old_item = s.records[row].item.clone()
+    let fp_opt: Option<FigurePart> = read_part(old_item, "figure")
+    let old_key: Option<str> = .None
+    if s.records[row].figure is .Some(fig) {
+        if s.figure_specs[fig.spec] is .Some(spec) { old_key = .Some(spec.key.clone()) }
+    }
+    despawn_figure(mut s, row, mut stage)
+    if old_key is .Some(k) { let _ = s.figure_keys.remove(k) }
+    let .Some(fp) = fp_opt else { return }
+    let key = figure_part_key(fp.clone())
+    let _ = s.figure_keys.remove(key)
+    s.pending_figures.push(item)
+    s.records[row].has_model_box = false
+    s.records[row].model_low = math.Vec3.ZERO
+    s.records[row].model_high = math.Vec3.ZERO
+    refresh_bounds(mut s, row)
+    refresh_prop(mut s, mut stage, mut out, row)
+    resolve_figures(mut s, mut stage, mut out)
+    s.figures_dirty = true
+}
+
+/// Poses a figure for editing a clip at a time without changing its level item, and gives
+/// the world lines of its bones.
+pub fn Set.preview_figure(mut s: Set, mut stage: artery.engine.Stage, item: u64, clip_name: str, seconds: f32) -> Vec<(math.Vec3, math.Vec3)> {
+    let lines: Vec<(math.Vec3, math.Vec3)> = []
+    let .Some(row) = s.by_item.lookup(item) else { return lines }
+    let .Some(fig0) = std.mem.replace(mut s.records[row].figure, .None) else { return lines }
+    let fig = fig0
+    let si = fig.spec
+    let .Some(spec0) = std.mem.replace(mut s.figure_specs[si], .None) else {
+        s.records[row].figure = .Some(fig)
+        return lines
+    }
+    let spec = spec0
+    let poses: Vec<artery.world.Pose> = []
+    let weights: Vec<f32> = []
+    if clip_name != "" {
+        if spec.dressed is .Some(di) {
+            let clips = s.dressed[di].character.model.clips
+            for ci in 0..clips.len() {
+                if clips[ci].name == clip_name {
+                    let still: Option<artery.animate.Still> = try { .Some(artery.animate.Still.of(clips[ci].clone(), spec.skeleton, seconds.max(0.0))?) } catch { artery.animate.Broken { .. } => .None }
+                    if still is .Some(st) {
+                        poses = st.poses
+                        weights = st.weights
+                    }
+                    break
+                }
+            }
+        } else if figure_model_asset(s, item) is .Some(mi_fp) {
+            let a = s.model_assets[mi_fp.0]
+            for c in a.clips {
+                if c.name == clip_name {
+                    let still: Option<artery.animate.Still> = try { .Some(artery.animate.Still.of(c, spec.skeleton, seconds.max(0.0))?) } catch { artery.animate.Broken { .. } => .None }
+                    if still is .Some(st) {
+                        poses = st.poses
+                        weights = st.weights
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if poses.len() != spec.skeleton.len() || weights.len() != spec.skeleton.morph_rest.len() {
+        let rest = artery.animate.Still.rest(spec.skeleton)
+        poses = rest.poses
+        weights = rest.weights
+    }
+    if spec.dressed is .Some(di) {
+        s.dressed[di].character.pose(mut poses, mut weights)
+    }
+    let fp_opt: Option<FigurePart> = read_part(s.records[row].item, "figure")
+    if fp_opt is .Some(fp) {
+        for m in fp.morphs {
+            for k in 0..spec.skeleton.morph_names.len() {
+                if spec.skeleton.morph_names[k] == m.name { weights[k] = m.weight }
+            }
+        }
+    }
+    if fig.instances.len() > 0 {
+        let main_inst = fig.instances[0]
+        if stage.figures.has(main_inst) {
+            stage.figures.pose(main_inst, poses)
+            stage.figures.morph(main_inst, weights)
+        }
+    }
+    for pi in 0..spec.piece_figures.len() {
+        if 1 + pi >= fig.instances.len() { continue }
+        let inst = fig.instances[1 + pi]
+        if !stage.figures.has(inst) { continue }
+        let skel = spec.piece_skeletons[pi]
+        let map = spec.piece_joints[pi]
+        let piece_poses: Vec<artery.world.Pose> = Vec.with_capacity(skel.len())
+        for j in 0..skel.len() {
+            let mi = map[j]
+            if mi >= 0 { piece_poses.push(poses[mi.to_u64()]) } else { piece_poses.push(skel.rest[j]) }
+        }
+        stage.figures.pose(inst, piece_poses)
+        let piece_weights: Vec<f32> = Vec.with_capacity(skel.morph_rest.len())
+        let pmap = spec.piece_morphs[pi]
+        for k in 0..skel.morph_rest.len() {
+            let mi = pmap[k]
+            if mi >= 0 && mi.to_u64() < weights.len() { piece_weights.push(weights[mi.to_u64()]) }
+            else { piece_weights.push(skel.morph_rest[k]) }
+        }
+        stage.figures.morph(inst, piece_weights)
+    }
+    let e = s.records[row].entity
+    let world = stage.places.world(e) ?? s.records[row].world
+    let place = world.mul(spec.fit)
+    let model_poses: Vec<artery.world.Pose> = []
+    spec.skeleton.to_model(poses, mut model_poses)
+    for j in 0..spec.skeleton.len() {
+        let up = spec.skeleton.parents[j]
+        if up == artery.animate.NO_JOINT { continue }
+        let from = place.transform_point3(model_poses[up.to_u64()].at)
+        let to = place.transform_point3(model_poses[j].at)
+        lines.push((from, to))
+    }
+    s.figure_specs[si] = .Some(spec)
+    s.records[row].figure = .Some(fig)
+    lines
+}

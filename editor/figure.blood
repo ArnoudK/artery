@@ -1,0 +1,355 @@
+/// Editing a rigged figure: clip preview, morph sliders, bones and model reloads.
+namespace artery.editor
+
+struct FigureView {
+    item: u64 = 0,
+    file: str = "",
+    version: u64 = 0,
+    profile: Option<artery.play.FigureProfile> = .None,
+    clip: str = "",
+    time: f32 = 0.0,
+    playing: bool = false,
+    chosen: bool = false,
+    bones: bool = false,
+    morph_query: str = "",
+    lines: Vec<(math.Vec3, math.Vec3)> = [],
+}
+
+fn figure_selected_item(s: Studio) -> Option<(u64, str)> {
+    if s.core.selected.is_empty() { return .None }
+    let id = s.core.selected[s.core.selected.len() - 1]
+    let .Some(item) = s.core.item(id) else { return .None }
+    let .Some(pi) = item.find("figure") else { return .None }
+    let file = if item.parts[pi].value.get_view("file") is .Some(f) && f.as_str() is .Some(t) { t.clone() } else { "" }
+    .Some((id, file))
+}
+
+fn figure_part_clip(s: Studio, id: u64) -> str {
+    let .Some(item) = s.core.item(id) else { return "" }
+    let .Some(pi) = item.find("figure") else { return "" }
+    if item.parts[pi].value.get_view("clip") is .Some(c) && c.as_str() is .Some(t) { t.clone() } else { "" }
+}
+
+fn profile_has_clip(p: artery.play.FigureProfile, name: str) -> bool {
+    for c in p.clips { if c.0 == name { return true } }
+    false
+}
+
+fn profile_clip_seconds(p: artery.play.FigureProfile, name: str) -> f32 {
+    for c in p.clips { if c.0 == name { return c.1.max(0.0) } }
+    0.0
+}
+
+fn Studio.figure_sync(mut s: Studio) {
+    let sel = figure_selected_item(s)
+    if sel is .None {
+        s.figure.item = 0
+        s.figure.file.clear()
+        s.figure.version = 0
+        s.figure.profile = .None
+        s.figure.clip.clear()
+        s.figure.time = 0.0
+        s.figure.playing = false
+        s.figure.chosen = false
+        s.figure.lines.clear()
+        return
+    }
+    let (id, file) = sel ?? (0u64, "")
+    if s.figure.item != id || s.figure.file != file {
+        s.figure.item = id
+        s.figure.file = file.clone()
+        s.figure.version = 0
+        s.figure.profile = .None
+        s.figure.clip.clear()
+        s.figure.time = 0.0
+        s.figure.playing = false
+        s.figure.chosen = false
+        s.figure.morph_query.clear()
+        s.figure.lines.clear()
+    }
+    let v = artery.play.Set.figure_version(s.view_set, id)
+    if v != s.figure.version {
+        s.figure.version = v
+        if v == 0 {
+            s.figure.profile = .None
+        } else {
+            s.figure.profile = artery.play.Set.figure_profile(s.view_set, id)
+        }
+        if s.figure.profile is .Some(prof) {
+            if !s.figure.chosen {
+                let level_clip = figure_part_clip(s, id)
+                let target = if level_clip.len > 0 && profile_has_clip(prof, level_clip) { level_clip }
+                else if prof.clips.len() > 0 { prof.clips[0].0.clone() }
+                else { "" }
+                if s.figure.clip != target {
+                    s.figure.clip = target
+                    s.figure.time = 0.0
+                }
+            } else if s.figure.clip.len > 0 && !profile_has_clip(prof, s.figure.clip) {
+                s.figure.clip.clear()
+                s.figure.time = 0.0
+                s.figure.playing = false
+            }
+            let dur = profile_clip_seconds(prof, s.figure.clip)
+            if s.figure.time > dur { s.figure.time = dur }
+            if dur <= 0.0 { s.figure.playing = false; s.figure.time = 0.0 }
+        } else {
+            s.figure.clip.clear()
+            s.figure.time = 0.0
+            s.figure.playing = false
+        }
+    }
+}
+
+fn Studio.figure_after_draw(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    let (old_item, old_file, old_v) = (s.figure.item, s.figure.file.clone(), s.figure.version)
+    figure_sync(mut s)
+    if s.figure.item != 0 && s.figure.item == old_item && s.figure.file == old_file && old_v != 0 && s.figure.version != old_v && s.figure.version != 0 {
+        artery.play.Set.refresh_figure(mut s.view_set, mut s.stage, mut out, s.figure.item)
+        // Refresh the profile after the figure has been rebuilt from the new file.
+        s.figure.version = 0
+        figure_sync(mut s)
+    }
+    if s.playing >= 2 { s.figure.lines.clear(); return }
+    if s.figure.item == 0 || s.figure.profile is .None { s.figure.lines.clear(); return }
+    let dur = figure_clip_seconds(s)
+    if s.figure.playing && s.figure.clip.len > 0 && dur > 0.0 {
+        s.figure.time += input.seconds.max(0.0)
+        if s.figure.time >= dur { s.figure.time = s.figure.time % dur }
+    }
+    if s.figure.time > dur { s.figure.time = dur }
+    if s.figure.time < 0.0 || !s.figure.time.is_finite() { s.figure.time = 0.0 }
+    let lines = artery.play.Set.preview_figure(mut s.view_set, mut s.stage, s.figure.item, s.figure.clip.clone(), s.figure.time)
+    if s.figure.bones { s.figure.lines = move lines } else { s.figure.lines.clear() }
+}
+
+fn figure_clip_seconds(s: Studio) -> f32 {
+    if s.figure.profile is .Some(prof) { return profile_clip_seconds(prof, s.figure.clip) }
+    0.0
+}
+
+/// Draws figure bones over the view, when asked.
+fn Studio.draw_figure_bones(mut s: Studio, rects: Rects) {
+    if s.playing >= 2 || !s.figure.bones || s.figure.lines.len() == 0 { return }
+    let scale = s.ui.scale.max(0.1)
+    let vw = (rects.view.w * scale).max(1.0)
+    let vh = (rects.view.h * scale).max(1.0)
+    let col = artery.paint.Ink.hex(0xFFD166)
+    s.ui.painter.clip(rects.view, 0.0)
+    for ln in s.figure.lines {
+        let .Some(a) = project_to_ui(s.core.camera, rects.view, vw, vh, ln.0, scale) else { continue }
+        let .Some(b) = project_to_ui(s.core.camera, rects.view, vw, vh, ln.1, scale) else { continue }
+        s.ui.painter.line(a, b, 1.5, col, true)
+        s.ui.painter.disc(a, 1.6, col)
+    }
+    s.ui.painter.unclip()
+}
+
+/// The floating clip preview controls in the view.
+fn Studio.draw_figure_overlay(mut s: Studio, rects: Rects) {
+    if s.playing >= 2 { return }
+    if s.figure.item == 0 { return }
+    if s.figure.profile is .None {
+        let t = s.theme.clone()
+        let r = artery.paint.Rect.new(rects.view.x + 12.0, rects.view.y + 12.0, 190.0, 30.0)
+        s.ui.painter.round(r, 6.0, t.panel)
+        s.ui.painter.border(r, [6.0, 6.0, 6.0, 6.0], artery.paint.CLEAR, t.line, 1.0)
+        let _ = s.ui.label(0xEDF2F0, r, "Figure: loading model…", artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+        return
+    }
+    let t = s.theme.clone()
+    let w = (rects.view.w - 24.0).min(500.0)
+    let r = artery.paint.Rect.new(rects.view.x + 12.0, rects.view.y + 12.0, w, 94.0)
+    s.ui.painter.round(r, 6.0, t.panel)
+    s.ui.painter.border(r, [6.0, 6.0, 6.0, 6.0], artery.paint.CLEAR, t.line, 1.0)
+    // Clip list read from the file.
+    let prof = s.figure.profile ?? artery.play.FigureProfile { version: 0, file: "", rigged: false, clips: [], morphs: [], rest: [], bones: [] }
+    let labels: Vec<str> = ["None (rest)"]
+    let values: Vec<str> = [""]
+    for c in prof.clips {
+        labels.push(c.0.clone())
+        values.push(c.0.clone())
+    }
+    if s.figure.clip.len > 0 && !values.contains(s.figure.clip) {
+        labels.push("${s.figure.clip} (missing)")
+        values.push(s.figure.clip.clone())
+    }
+    let sel: u32 = 0
+    for i in 0..values.len() { if values[i] == s.figure.clip { sel = i.to_u32() } }
+    let _ = s.ui.label(0xEDF2F1, artery.paint.Rect.new(r.x + 12.0, r.y + 8.0, 52.0, 24.0), "Figure", artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+    let clip_r = artery.paint.Rect.new(r.x + 60.0, r.y + 6.0, (w - 300.0).max(90.0), 28.0)
+    if s.ui.dropdown(0xEDF2F2, clip_r, labels, mut sel).changed && sel.to_u64() < values.len() {
+        s.figure.clip = values[sel.to_u64()].clone()
+        s.figure.chosen = true
+        s.figure.time = 0.0
+        if s.figure.clip.len == 0 { s.figure.playing = false }
+    }
+    let play_label = if s.figure.playing { "Pause" } else { "Play" }
+    let play_r = artery.paint.Rect.new(r.x + w - 232.0, r.y + 6.0, 60.0, 28.0)
+    if s.ui.button_at(0xEDF2F3, play_r, play_label, .Ghost).changed {
+        if s.figure.clip.len > 0 && figure_clip_seconds(s) > 0.0 { s.figure.playing = !s.figure.playing }
+    }
+    let bones_r = artery.paint.Rect.new(r.x + w - 162.0, r.y + 6.0, 66.0, 28.0)
+    if s.figure.bones { s.ui.painter.round(bones_r, t.button_radius, artery.paint.Ink.mix(t.panel, t.accent, 0.30)) }
+    if s.ui.button_at(0xEDF2F4, bones_r, "Bones", .Ghost).changed {
+        s.figure.bones = !s.figure.bones
+        if !s.figure.bones { s.figure.lines.clear() }
+    }
+    let dur = figure_clip_seconds(s)
+    let stamp = "${fmt_num(s.figure.time)} / ${fmt_num(dur)} s"
+    let _ = s.ui.label(0xEDF2F5, artery.paint.Rect.new(r.x + w - 90.0, r.y + 8.0, 78.0, 24.0), stamp, artery.ui.Theme.small(t, t.dim), .End, 1, false, 1)
+    // Time slider.
+    let tm = s.figure.time
+    let sl_r = artery.paint.Rect.new(r.x + 12.0, r.y + 38.0, w - 24.0, 30.0)
+    let resp = s.ui.slider(0xEDF2F6, sl_r, "", mut tm, 0.0, dur.max(0.001))
+    if resp.changed {
+        s.figure.time = tm.max(0.0).min(dur)
+        if resp.held || resp.focused { s.figure.playing = false }
+    }
+    if s.figure.clip.len == 0 || dur <= 0.0 {
+        let _ = s.ui.label(0xEDF2F7, artery.paint.Rect.new(r.x + 12.0, r.y + 70.0, w - 24.0, 18.0), "Choose a clip from the file to preview it", artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+    }
+}
+
+fn figure_fault(kind: str, path: [PathStep], faults: [artery.level.Fault]) -> Option<str> {
+    let prefix = path_text(path)
+    for f in faults {
+        if f.part == kind && f.why.starts_with(prefix) { return .Some(f.why.clone()) }
+    }
+    .None
+}
+
+/// Draws the clip field of a figure from the file's list instead of typing a name.
+fn draw_figure_clip(mut s: Studio, field: artery.level.Field, value: std.json.Value, path: Vec<PathStep>, mut edits: Vec<Edit>, rect: artery.paint.Rect, faults: [artery.level.Fault]) {
+    let t = s.theme.clone()
+    let id = id_of(0xED5300, path.clone(), 0x61)
+    let label = field.name.clone()
+    let _ = s.ui.label(id, artery.paint.Rect.new(rect.x, rect.y, rect.w, 16.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+    let cur = shown_text(value)
+    let labels: Vec<str> = ["None"]
+    let values: Vec<str> = [""]
+    if s.figure.profile is .Some(prof) {
+        for c in prof.clips {
+            labels.push(c.0.clone())
+            values.push(c.0.clone())
+        }
+    }
+    let sel0 = 0u32
+    let found = false
+    for i in 0..values.len() { if values[i] == cur { sel0 = i.to_u32(); found = true } }
+    if !found && cur.len > 0 {
+        labels.push("${cur} (missing)")
+        values.push(cur.clone())
+        sel0 = (values.len() - 1).to_u32()
+    }
+    let sel = sel0
+    let rr = artery.paint.Rect.new(rect.x, rect.y + 16.0, rect.w, 30.0)
+    let resp = s.ui.dropdown(id + 1, rr, labels, mut sel)
+    if resp.changed && sel.to_u64() < values.len() {
+        edits.push(Edit { path: path.clone(), value: .Some(artery.store.text(values[sel.to_u64()].clone())), join: 0 })
+    }
+    let y = rect.y + 46.0
+    if field.help.len > 0 {
+        let _ = s.ui.label(id + 2, artery.paint.Rect.new(rect.x, y, rect.w, 15.0), field.help, artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+        y += 15.0
+    }
+    if figure_fault("figure", path.clone(), faults) is .Some(why) {
+        let _ = s.ui.label(id + 3, artery.paint.Rect.new(rect.x, y, rect.w, 15.0), why, artery.ui.Theme.small(t, t.danger), .Start, 1, false, 1)
+    }
+}
+
+fn morph_row_weight(value: std.json.Value, name: str, rest: f32) -> f32 {
+    if value.is_array() {
+        for i in 0..value.len() {
+            let .Some(e) = value.at_view(i) else { continue }
+            let en = if e.get_view("name") is .Some(n) && n.as_str() is .Some(s) { s.clone() } else { "" }
+            if en != name { continue }
+            if e.get_view("weight") is .Some(w) && w.as_f64() is .Some(x) { return x.to_f32() }
+        }
+    }
+    rest
+}
+
+fn morph_limits(field: artery.level.Field) -> (f32, f32) {
+    match field.form {
+        .List { of } => match of[0] {
+            .Group { fields } => {
+                for sub in fields {
+                    if sub.name != "weight" { continue }
+                    match sub.form {
+                        .Number { low, high, .. } => return (low.to_f32(), high.to_f32())
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    (-1.0, 1.0)
+}
+
+fn morph_rows(prof: artery.play.FigureProfile, query: str) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    let q = query.trim()
+    for i in 0..prof.morphs.len() {
+        let name = prof.morphs[i]
+        if q.len > 0 && !contains_fold(name, q) { continue }
+        let rest = if i < prof.rest.len() { prof.rest[i] } else { 0.0 }
+        out.push((name.clone(), rest))
+    }
+    out
+}
+
+/// Morph weights as sliders by name, with search and a scrolling list for hundreds of morphs.
+fn draw_figure_morphs(mut s: Studio, field: artery.level.Field, value: std.json.Value, path: Vec<PathStep>, rect: artery.paint.Rect, faults: [artery.level.Fault]) {
+    let t = s.theme.clone()
+    let id = id_of(0xED5300, path.clone(), 0x70)
+    let prof = s.figure.profile ?? artery.play.FigureProfile { version: 0, file: "", rigged: false, clips: [], morphs: [], rest: [], bones: [] }
+    let rows = morph_rows(prof, s.figure.morph_query.clone())
+    let _ = s.ui.label(id, artery.paint.Rect.new(rect.x, rect.y, rect.w - 110.0, 18.0), field.name.clone(), artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+    let _ = s.ui.label(id + 1, artery.paint.Rect.new(rect.x + rect.w - 110.0, rect.y, 110.0, 18.0), "${rows.len()} of ${prof.morphs.len()}", artery.ui.Theme.small(t, t.faint), .End, 1, false, 1)
+    let q = s.figure.morph_query.clone()
+    let sr = artery.paint.Rect.new(rect.x, rect.y + 20.0, rect.w, 26.0)
+    let qr = s.ui.text_field(id + 2, sr, mut q, "Find a morph by name")
+    if qr.changed {
+        s.figure.morph_query = q
+        s.ui.scroll_to(id + 3, 0.0)
+    }
+    let list_r = artery.paint.Rect.new(rect.x, rect.y + 50.0, rect.w, 150.0)
+    let sc = s.ui.virtual_list(id + 3, list_r, rows.len(), 26.0)
+    let (lo, hi) = morph_limits(field.clone())
+    for i in sc.from..sc.to {
+        let row = rows[i]
+        let y = list_r.y - sc.offset + i.to_f32() * 26.0
+        let rr = artery.paint.Rect.new(list_r.x, y, list_r.w, 26.0)
+        let name_w = (rr.w - 156.0).max(60.0)
+        let style = artery.ui.Theme.small(t, t.text)
+        let fitted = s.ui.fit(row.0.clone(), style, name_w - 4.0)
+        let _ = s.ui.label(mix_id(id + 4, fnv_str(row.0.clone())), artery.paint.Rect.new(rr.x, rr.y, name_w, rr.h), fitted, style, .Start, 1, false, 1)
+        let w = morph_row_weight(value.clone(), row.0.clone(), row.1)
+        let sid = mix_id(id + 5, fnv_str(row.0.clone()))
+        let sl_r = artery.paint.Rect.new(rr.x + name_w + 4.0, rr.y + 2.0, (rr.w - name_w - 70.0).max(40.0), 22.0)
+        let resp = s.ui.slider(sid, sl_r, "", mut w, lo, hi)
+        if resp.changed {
+            let nv = w.max(lo).min(hi)
+            let join = if resp.held || resp.focused { sid | 1 } else { 0 }
+            let _ = s.core.set_figure_morph(row.0.clone(), nv, join)
+        }
+        let _ = s.ui.label(mix_id(id + 6, fnv_str(row.0.clone())), artery.paint.Rect.new(rr.x + rr.w - 58.0, rr.y, 50.0, rr.h), fmt_num(w.max(lo).min(hi)), artery.ui.Theme.small(t, t.faint), .End, 1, false, 1)
+    }
+    s.ui.end_virtual()
+    if figure_fault("figure", path.clone(), faults) is .Some(why) {
+        let _ = s.ui.label(id + 7, artery.paint.Rect.new(rect.x, rect.y + 202.0, rect.w, 15.0), why, artery.ui.Theme.small(t, t.danger), .Start, 1, false, 1)
+    } else if field.help.len > 0 {
+        let _ = s.ui.label(id + 8, artery.paint.Rect.new(rect.x, rect.y + 202.0, rect.w, 15.0), field.help, artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+    }
+}
+
+fn figure_field_height(s: Studio, kind: str, field: artery.level.Field, value: std.json.Value) -> f32 {
+    if kind == "figure" && s.figure.profile is .Some(_) {
+        if field.name == "morphs" { return 232.0 }
+        if field.name == "clip" { return 46.0 + help_h(field) + gap_h() }
+    }
+    field_height(field, value)
+}
