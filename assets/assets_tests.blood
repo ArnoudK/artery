@@ -34,7 +34,7 @@ fn asked(mut r: artery.app.Requests) -> Vec<(u32, str)> {
         let length = r.words[at + 3].to_u64()
         let bytes: Vec<u8> = []
         for i in 0..length { bytes.push(((r.words[at + 4 + i / 4] >> (i % 4 * 8).to_u32()) & 255).to_u8()) }
-        out.push((r.words[at + 2], str.from_utf8(bytes) catch { _ => "" }))
+        out.push((r.words[at + 2], std.text.from_utf8_lossy(bytes.view_of())))
         at += 2 + r.words[at + 1].to_u64()
     }
     r.words.clear()
@@ -68,7 +68,7 @@ fn taken(mut r: artery.app.Requests) -> Asked {
         let length = r.words[at + 3].to_u64()
         let bytes: Vec<u8> = []
         for i in 0..length { bytes.push(((r.words[at + 4 + i / 4] >> (i % 4 * 8).to_u32()) & 255).to_u8()) }
-        let path = str.from_utf8(bytes) catch { _ => "" }
+        let path = std.text.from_utf8_lossy(bytes.view_of())
         if kind == artery.app.ASK_READ { reads.push((r.words[at + 2], path)) } else { watches.push((r.words[at + 2], path)) }
         at += 2 + r.words[at + 1].to_u64()
     }
@@ -155,7 +155,8 @@ test "a model taken too soon still comes" {
     assert a.take_model(id) is .Some(_)
 }
 
-test "watching asks for each read and ignores changes while off" {
+test "watching asks for each read and ignores changes while off" (seed: u64) {
+    let _ = seed
     let (a, ask) = (Assets.new(), artery.app.Requests.new())
     let word = a.text(mut ask, "word.txt")
     let none = taken(mut ask)
@@ -178,7 +179,8 @@ test "watching asks for each read and ignores changes while off" {
     assert a.picture_state(pic) is .Ready && a.look_picture(pic).width == 16
 }
 
-test "a changed text loads anew under the same id while the old one stands" {
+test "a changed text loads anew under the same id while the old one stands" (seed: u64) {
+    let _ = seed
     let (a, ask) = (Assets.new(), artery.app.Requests.new())
     a.watch(mut ask, true)
     let id = a.text(mut ask, "word.txt")
@@ -206,7 +208,8 @@ test "a changed text loads anew under the same id while the old one stands" {
     assert a.text(mut ask, "word.txt") == id && taken(mut ask).reads.len() == 0
 }
 
-test "a changed model and its files load anew and a broken one leaves the old model" {
+test "a changed model and its files load anew and a broken one leaves the old model" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
     let (a, ask) = (Assets.new(), artery.app.Requests.new())
     a.watch(mut ask, true)
     let id = a.model(mut ask, "models/one.gltf")
@@ -217,7 +220,7 @@ test "a changed model and its files load anew and a broken one leaves the old mo
     assert more.reads.len() == 1 && more.watches.len() == 1 && more.reads[0].1 == "bins/one.bin"
     let bin_request = more.reads[0].0
     a.step([arrival(bin_request, file("bins/one.bin"))], mut ask, 100)
-    for _ in 0..100 { a.step([], mut ask, 100) }
+    for _ in 0..20 { a.step([], mut ask, 1 + d.below(1000).to_u64()) }
     assert a.model_state(id) is .Ready && a.model_version(id) == 1 && a.look_model(id).meshes[0].parts[0].positions[0].x == 0.0
     // The extra file changing loads the model again.
     a.changes([bin_request], mut ask)
@@ -233,11 +236,12 @@ test "a changed model and its files load anew and a broken one leaves the old mo
     a.step([arrival(third.reads[0].0, file("models/one.gltf"))], mut ask, 100)
     let fourth = taken(mut ask)
     a.step([arrival(fourth.reads[0].0, file("bins/one.bin"))], mut ask, 100)
-    for _ in 0..100 { a.step([], mut ask, 100) }
+    for _ in 0..20 { a.step([], mut ask, 1 + d.below(1000).to_u64()) }
     assert a.model_state(id) is .Ready && a.model_version(id) == 2 && a.problems().len() == 0
 }
 
-test "a changed picture and file follow their ids" {
+test "a changed picture and file follow their ids" (seed: u64) {
+    let _ = seed
     let (a, ask) = (Assets.new(), artery.app.Requests.new())
     a.watch(mut ask, true)
     let pic = a.picture(mut ask, "one.png")
@@ -274,7 +278,7 @@ test "changes while a load is under way wait for it to be whole, then load once 
     assert a.text_state(id) is .Ready && a.look_text(id) == "first" && a.failures().len() == 0
     // Several changes before the read comes start one load and one that waits.
     let cur = repaired.reads[0].0
-    for _ in 0..1 + d.below(4) { a.changes([cur], mut ask) }
+    for _ in 0..1 + d.below(4).to_u64() { a.changes([cur], mut ask) }
     let next = taken(mut ask)
     assert next.reads.len() == 1
     a.changes([next.reads[0].0], mut ask)
@@ -287,4 +291,89 @@ test "changes while a load is under way wait for it to be whole, then load once 
     assert a.text_state(id) is .Ready && a.look_text(id) == "second" && a.text_version(id) == 2
     a.step([arrival(after.reads[0].0, text_file("third"))], mut ask, 100)
     assert a.look_text(id) == "third" && a.text_version(id) == 3
+}
+
+test "a file that changes at any moment leaves a whole value or the last whole one" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let (a, ask) = (Assets.new(), artery.app.Requests.new())
+    a.watch(mut ask, true)
+    let id = a.text(mut ask, "live.txt")
+    let first = taken(mut ask)
+    let watched: Vec<u32> = [first.watches[0].0]
+    // What the host is about to bring, each read with a small delay.
+    let pending: Vec<(u32, Option<Vec<u8>>, u64)> = [(first.reads[0].0, text_file("seed"), 1 + d.below(4).to_u64())]
+    let disk: Option<Vec<u8>> = text_file("seed")
+    let expect_version: u64 = 0
+    let last = ""
+    let looks: u64 = 0
+    for frame in 0..240u64 {
+        // A file changes now and then, to whole text, half written bytes or nothing at all.
+        if d.below(3) == 0 {
+            let pick = d.below(4).to_u64()
+            if pick == 0 { disk = .None }
+            else if pick == 1 { disk = .Some([0xFF, 0xFE]) }
+            else if pick == 2 { disk = .Some([0xE2, 0x82]) }
+            else { disk = text_file("text $frame") }
+            a.changes(watched, mut ask)
+            let asked = taken(mut ask)
+            for (req, _) in asked.reads { pending.push((req, disk.clone(), 1 + d.below(5).to_u64())) }
+            for (req, _) in asked.watches { if !watched.contains(req) { watched.push(req) } }
+        }
+        // Bring what is due, sometimes with the file as it is at the moment it is read.
+        let due: Vec<artery.app.Arrival> = []
+        let left: Vec<(u32, Option<Vec<u8>>, u64)> = []
+        let all = std.mem.take(mut pending)
+        for (req, bytes, when) in move all {
+            if when <= 1 {
+                let brought = if d.below(5).to_u64() == 0 { disk.clone() } else { bytes.clone() }
+                due.push(arrival(req, brought))
+            } else { left.push((req, bytes.clone(), when - 1)) }
+        }
+        pending = move left
+        a.step(due, mut ask, 1 + d.below(200).to_u64())
+        // The id never changes, and a ready text is always one whole value that was made.
+        assert a.text(mut ask, "live.txt") == id
+        let state = a.text_state(id)
+        if state is .Ready {
+            let text = a.look_text(id)
+            assert text.len() > 0
+            let v = a.text_version(id)
+            assert v >= expect_version
+            if v > expect_version {
+                assert v == expect_version + 1
+                expect_version = v
+                looks += 1
+                if text != last { last = text.to_owned() }
+            } else {
+                assert text == last
+            }
+            if a.failures().len() > 0 { assert false }
+        }
+        let asked = taken(mut ask)
+        for (req, _) in asked.reads { pending.push((req, disk.clone(), 1 + d.below(4).to_u64())) }
+        for (req, _) in asked.watches { if !watched.contains(req) { watched.push(req) } }
+    }
+    // Settle on a last whole value: every waiting read and late arrival is taken.
+    disk = text_file("last")
+    a.changes(watched, mut ask)
+    let asked = taken(mut ask)
+    for (req, _) in asked.reads { pending.push((req, disk.clone(), 1)) }
+    let guard: u64 = 0
+    while a.waiting() > 0 || pending.len() > 0 {
+        guard += 1
+        assert guard < 500
+        let due: Vec<artery.app.Arrival> = []
+        let left: Vec<(u32, Option<Vec<u8>>, u64)> = []
+        let all = std.mem.take(mut pending)
+        for (req, bytes, when) in move all {
+            if when <= 1 { due.push(arrival(req, bytes.clone())) } else { left.push((req, bytes.clone(), when - 1)) }
+        }
+        pending = move left
+        a.step(due, mut ask, 1000)
+        let more = taken(mut ask)
+        for (req, _) in more.reads { pending.push((req, disk.clone(), 1)) }
+        for (req, _) in more.watches { if !watched.contains(req) { watched.push(req) } }
+    }
+    assert a.text_state(id) is .Ready && a.look_text(id) == "last" && a.text_version(id) > expect_version
+    assert a.problems().len() == 0 && a.failures().len() == 0 && looks > 0
 }
