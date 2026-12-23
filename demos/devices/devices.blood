@@ -1,0 +1,237 @@
+/// Every key, button, stick and finger as it is now, text as it is typed, the clipboard, files,
+/// saves, connections, sound and where the time goes.
+namespace artery.devices
+
+const GROUND: u32 = 0x14161A
+const PANEL: u32 = 0x1D2026
+const LINE: u32 = 0x343A45
+const INK: u32 = 0xE8E6E1
+const DIM: u32 = 0x8B919C
+const WARM: u32 = 0xF2B134
+const COOL: u32 = 0x4FB3BF
+
+/// The board is laid out in units, 1280 by 720.
+const WIDE: f32 = 1280.0
+const HIGH: f32 = 720.0
+
+const SWITCHES: [str; 12] = ["Hold pointer", "Fill screen", "Vsync", "30 a second", "Tone", "Shake pads", "Copy text", "Cursor", "960 by 540", "Forget saves"
+    "Break", "Quit"]
+const CURSORS: [artery.app.Cursor; 10] = [.Arrow, .Hidden, .Hand, .Text, .Cross, .Move, .SizeAcross, .SizeDown, .Wait, .Forbidden]
+const CURSOR_NAMES: [str; 10] = ["arrow", "hidden", "hand", "text", "cross", "move", "size across", "size down", "wait", "forbidden"]
+
+const FIELD: Area = Area { x: 896.0, y: 366.0, w: 354.0, h: 40.0 }
+const TIMES_KEPT: u64 = 176
+
+pub struct Devices {
+    board: Board
+    host: artery.app.Host
+    controls: artery.controls.Controls
+    player: artery.controls.Player
+    jump: artery.controls.Action
+    jumped: f32
+    /// How lately each key was down, from 1 to 0, and the mouse's buttons after them.
+    lit: Vec<f32>
+    wheel: math.Vec2
+    moved: math.Vec2
+    typing: bool
+    text: str
+    log: Vec<(str, u32)>
+    file: u32
+    missing: u32
+    saves: u32
+    choices: u32
+    /// Whether the player is choosing a control.
+    choosing: bool
+    connection: Option<u32>
+    vsync: bool
+    slow: bool
+    cursor: u64
+    times: Vec<artery.app.Times>
+    tone: Tone
+}
+
+/// A sine that follows the pointer.
+@derive(Copy) struct Tone {
+    on: bool = false
+    pitch: f32 = 220.0
+    loud: f32 = 0.0
+    /// What is heard now, on its way to the above.
+    now: f32 = 220.0
+    level: f32 = 0.0
+    turn: f32 = 0.0
+}
+
+impl artery.app.Program for Devices {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
+        let c = artery.controls.Controls.new()
+        let all = c.context("all")
+        let jump = c.action("jump", all, [.Key { usage: artery.app.KEY_SPACE }, .Pad { it: .South }])
+        Devices {
+            board: Board.new(mut out.gpu), host: host, player: c.player(artery.controls.Devices {}), jump: jump, controls: move c, jumped: 9.0
+            lit: Vec.filled(261, 0.0), wheel: math.Vec2.ZERO, moved: math.Vec2.ZERO, typing: false, text: "", log: []
+            file: out.ask.read("texts/hello.txt"), missing: out.ask.read("texts/nowhere.txt"), saves: out.ask.recall("runs"), choices: out.ask.recall("controls")
+            choosing: false, connection: .None, vsync: true, slow: false, cursor: 0, times: [], tone: Tone {}
+        }
+    }
+
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
+        p.controls.step(input)
+        p.hear(input, mut out.ask)
+        p.keep_choice(mut out.ask)
+        p.note(input)
+        p.board.scale = (input.width.to_f32() / WIDE).min(input.height.to_f32() / HIGH)
+        p.board.from = math.Vec2.new((input.width.to_f32() - WIDE * p.board.scale) * 0.5, (input.height.to_f32() - HIGH * p.board.scale) * 0.5)
+        let at = input.pointer.sub(p.board.from).scale(1.0 / p.board.scale)
+        if input.button_down(.Left) || input.fingers.any({ f => f.fresh }) { p.press(if input.fingers.is_empty() { at } else { p.unit(input.fingers[0].at) }, input, mut out.ask) }
+        p.set_tone(at, input)
+        p.draw(input, at)
+        p.board.show(mut out.gpu, input.width, input.height, paint(GROUND))
+    }
+
+    fn sound(mut p: Self, mut samples: [f32]) {
+        let (t, rate) = (p.tone, p.host.sound_rate)
+        for i in 0..samples.len / 2 {
+            t.now += (t.pitch - t.now) * 0.0008
+            t.level += (t.loud - t.level) * 0.0008
+            t.turn += t.now / rate
+            if t.turn >= 1.0 { t.turn -= 1.0 }
+            let s = (t.turn * std.f32.TAU).sin() * t.level
+            samples[i * 2] = s
+            samples[i * 2 + 1] = s
+        }
+        p.tone = t
+    }
+}
+
+fn Devices.unit(p: Devices, at: math.Vec2) -> math.Vec2 { at.sub(p.board.from).scale(1.0 / p.board.scale) }
+
+fn Devices.say(mut p: Devices, text: str, color: u32) {
+    p.log.push((text.clone(), color))
+    if p.log.len() > 9 { p.log = p.log.view_of()[1..].to_vec() }
+}
+
+/// Takes in what requests brought.
+fn Devices.hear(mut p: Devices, input: artery.app.Input, mut ask: artery.app.Requests) {
+    for f in input.files {
+        if f.request == p.file {
+            if f.bytes is .Some(b) { for line in std.text.from_utf8_lossy(b).lines() { p.say("hello.txt: $line", INK) } } else { p.say("hello.txt is missing", WARM) }
+        }
+        if f.request == p.missing { p.say(if f.bytes is .None { "nowhere.txt is not there, as it should be" } else { "nowhere.txt is there?" }, DIM) }
+        if f.request == p.saves {
+            let before: u64 = if f.bytes is .Some(b) { std.num.parse_u64(std.text.from_utf8_lossy(b)) ?? 0 } else { 0 }
+            p.say("Saves: run number ${before + 1}", INK)
+            ask.store("runs", "${before + 1}")
+        }
+        if f.request == p.choices {
+            if f.bytes is .Some(b) {
+                let refused = try {
+                    let _ = p.controls.load(p.player, std.text.from_utf8_lossy(b))?
+                    ""
+                } catch { artery.controls.Refused { line, why } => "controls, line $line: $why" }
+                p.say(if refused == "" { "Saves: your choice of controls is back" } else { refused }, INK)
+            }
+        }
+    }
+    for name in input.unsaved { p.say("$name could not be saved", WARM) }
+    if input.pasted is .Some(text) { if p.typing { p.text.push(text) } else { p.say("Pasted: $text", COOL) } }
+    for (id, open) in input.connections {
+        p.say(if open { "Connection $id is open" } else { "Connection $id is closed" }, COOL)
+        if open { ask.send(id, "Hello from Artery") } else { p.connection = .None }
+    }
+    for m in input.messages { p.say("Connection ${m.connection}: ${std.text.from_utf8_lossy(m.bytes)}", COOL) }
+    p.text.push(input.text)
+    if p.typing && input.key_typed(artery.app.KEY_BACKSPACE) && input.composing is .None {
+        let all: Vec<std.text.Char> = [c for c in p.text.chars()]
+        p.text = ""
+        if all.len() > 0 { for c in all.view_of()[0..all.len() - 1] { p.text.push_char(c) } }
+    }
+    if p.typing && input.key_down(artery.app.KEY_ENTER) && p.text != "" {
+        if p.text.starts_with("ws://") || p.text.starts_with("wss://") {
+            p.connection = .Some(ask.connect(p.text))
+            p.say("Connecting to ${p.text}", DIM)
+        } else {
+            p.say("Typed: ${p.text}", INK)
+        }
+        p.text = ""
+    }
+    if input.key_down(artery.app.KEY_ESCAPE) {
+        if input.captured { ask.capture(false) }
+        if input.fullscreen { ask.fullscreen(false) }
+    }
+}
+
+/// Stores the controls once the player has chosen.
+fn Devices.keep_choice(mut p: Devices, mut ask: artery.app.Requests) {
+    let choosing = p.controls.is_listening(p.player)
+    if p.choosing && !choosing { ask.store("controls", p.controls.save(p.player)) }
+    p.choosing = choosing
+}
+
+/// Keeps what fades.
+fn Devices.note(mut p: Devices, input: artery.app.Input) {
+    for i in 0..256u32 {
+        let n = i.to_u64()
+        p.lit[n] = if input.key(i) || input.key_down(i) { 1.0 } else { (p.lit[n] - input.seconds * 3.0).max(0.0) }
+    }
+    for (i, b) in [(256u64, artery.app.Button.Left), (257, .Middle), (258, .Right), (259, .Back), (260, .Forward)] {
+        p.lit[i] = if input.button(b) || input.button_down(b) { 1.0 } else { (p.lit[i] - input.seconds * 3.0).max(0.0) }
+    }
+    p.wheel = p.wheel.add(input.wheel)
+    p.moved = p.moved.scale((-input.seconds * 6.0).exp()).add(input.moved)
+    p.jumped += input.seconds
+    if p.controls.take(p.player, p.jump, 0.1) { p.jumped = 0.0 }
+    p.times.push(input.times)
+    if p.times.len() > TIMES_KEPT { p.times = p.times.view_of()[1..].to_vec() }
+}
+
+fn switch_area(i: u64) -> Area { area(30.0 + (i % 4).to_f32() * 134.0, 532.0 + (i / 4).to_f32() * 54.0, 126.0, 44.0) }
+const JUMP: Area = Area { x: 896.0, y: 440.0, w: 354.0, h: 30.0 }
+
+fn Devices.press(mut p: Devices, at: math.Vec2, input: artery.app.Input, mut ask: artery.app.Requests) {
+    let typing = FIELD.holds(at)
+    if typing != p.typing {
+        p.typing = typing
+        let s = p.board.scale
+        ask.typing(typing, p.board.from.x + FIELD.x * s, p.board.from.y + FIELD.y * s, FIELD.w * s, FIELD.h * s)
+    }
+    if JUMP.holds(at) { p.controls.listen(p.player, p.jump, p.controls.used(p.player), p.controls.prompt(p.player, p.jump)) }
+    for i in 0..SWITCHES.len {
+        if !switch_area(i).holds(at) { continue }
+        match i {
+            0 => { ask.capture(!input.captured) }
+            1 => { ask.fullscreen(!input.fullscreen) }
+            2 => {
+                p.vsync = !p.vsync
+                ask.vsync(p.vsync)
+            }
+            3 => {
+                p.slow = !p.slow
+                ask.frame_limit(if p.slow { 30 } else { 0 })
+            }
+            4 => { p.tone.on = !p.tone.on }
+            5 => { for pad in input.pads { ask.rumble(pad.id, 0.8, 0.4, 0.4) } }
+            6 => {
+                ask.copy_text(if p.text == "" { "Copied from Artery" } else { p.text })
+                p.say("Copied", COOL)
+            }
+            7 => {
+                p.cursor = (p.cursor + 1) % CURSORS.len
+                ask.cursor(CURSORS[p.cursor])
+            }
+            8 => { ask.window_size(960, 540) }
+            9 => {
+                ask.forget("runs")
+                ask.forget("controls")
+                p.controls.reset(p.player)
+                p.say("Forgotten", DIM)
+            }
+            10 => { p.say(SWITCHES[SWITCHES.len + p.log.len()], WARM) }
+            _ => { ask.quit() }
+        }
+    }
+}
+
+fn Devices.set_tone(mut p: Devices, at: math.Vec2, input: artery.app.Input) {
+    p.tone.pitch = 110.0 * std.f32.pow(2.0, (at.x / WIDE).max(0.0).min(1.0) * 3.0)
+    p.tone.loud = if p.tone.on && input.focused { 0.25 * (1.0 - (at.y / HIGH).max(0.0).min(1.0)) } else { 0.0 }
+}
