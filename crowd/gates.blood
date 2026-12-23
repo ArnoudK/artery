@@ -20,19 +20,22 @@ namespace artery.crowd
     /// Those who wait and those inside, for each direction.
     priv waiting: [u32; 2]
     priv inside: [u32; 2]
+    /// The one walker allowed through now, and how long it has been at it.
+    priv holder: u32
+    priv hold_for: f32
 }
 
 /// The way ahead that is looked at for gates.
-const LOOK: f32 = 2.2
+const LOOK: f32 = 3.0
 /// How long one side goes first while the other waits.
-const TURN: f32 = 3.0
+const TURN: f32 = 12.0
 /// Those this near the middle are inside.
 const INSIDE: f32 = 0.6
 /// Those who wait keep this far off.
-const CLEAR: f32 = 1.3
+const CLEAR: f32 = 1.2
 
 /// Looks ahead of a walker for the narrowest place, and joins those at it.
-fn Crowd.look_for_gate(mut c: Crowd, mesh: artery.navigate.Mesh, mut w: Walker, near: f32) {
+fn Crowd.look_for_gate(mut c: Crowd, mesh: artery.navigate.Mesh, mut w: Walker, near: f32, probe: bool) {
     let at = flat(w.spot.at)
     if w.gate != NONE {
         let g = c.gates[w.gate.to_u64()]
@@ -43,23 +46,41 @@ fn Crowd.look_for_gate(mut c: Crowd, mesh: artery.navigate.Mesh, mut w: Walker, 
     }
     let way = w.wish.normalize_or_zero()
     if way == math.Vec2.ZERO { return }
+    for i in 0..c.gates.len() {
+        let g = c.gates[i]
+        let to_gate = g.at.sub(at)
+        if (g.height - w.spot.at.y).abs() < 1.5 && at.distance(g.at) < 1.6 && w.wish.normalize_or_zero().dot(to_gate.normalize_or_zero()) > 0.75 {
+            w.gate = i.to_u32()
+            w.side = if way.dot(g.way) >= 0.0 { 1.0 } else { -1.0 }
+            return
+        }
+    }
+    if !probe { return }
     let across = math.Vec2.new(-way.y, way.x)
     // Only one can pass where the middles of two do not fit side by side.
-    let (narrowest, place): (f32, math.Vec2) = (w.gait.radius * 2.0, math.Vec2.ZERO)
-    for i in 1..5u32 {
-        let far = i.to_f32() * LOOK * 0.25
+    let (narrowest, place, along): (f32, math.Vec2, math.Vec2) = (w.gait.radius * 2.4, math.Vec2.ZERO, way)
+    for i in 1..7u32 {
+        let far = i.to_f32() * LOOK * 0.16666667
         if far > near + 0.6 { break }
         let ahead = mesh.ray(w.spot, at.add(way.scale(far)))
         if ahead.stopped { break }
         let (left, right) = (mesh.ray(ahead.spot, flat(ahead.spot.at).sub(across)), mesh.ray(ahead.spot, flat(ahead.spot.at).add(across)))
         if !left.stopped || !right.stopped { continue }
+        // Only walls that face each other across a passage say how wide it is and which way it runs.
+        if left.wall.dot(right.wall) > -0.5 { continue }
         let width = flat(left.spot.at).distance(flat(right.spot.at))
         if width < narrowest {
             narrowest = width
             place = flat(left.spot.at).add(flat(right.spot.at)).scale(0.5)
+            // The passage runs along the walls, square to their faces.
+            let axis = math.Vec2.new(-left.wall.y, left.wall.x).normalize_or_zero()
+            along = if axis.dot(way) >= 0.0 { axis } else { axis.scale(-1.0) }
         }
     }
     if place == math.Vec2.ZERO { return }
+    // The probe crossed the passage aslant if the walker was off its line.
+    let measured = narrowest * (along.x * across.y - along.y * across.x).abs()
+    let narrow = if measured > 0.05 { measured } else { narrowest }
     for i in 0..c.gates.len() {
         let g = c.gates[i]
         if g.at.distance(place) < 1.0 && (g.height - w.spot.at.y).abs() < 1.5 {
@@ -68,27 +89,35 @@ fn Crowd.look_for_gate(mut c: Crowd, mesh: artery.navigate.Mesh, mut w: Walker, 
             return
         }
     }
-    c.gates.push(Gate { at: place, way: way, width: narrowest, open: 0.0, height: w.spot.at.y, since: 0.0, idle: 0.0, waiting: [0; 2], inside: [0; 2] })
+    c.gates.push(Gate { at: place, way: along, width: narrow, open: 0.0, height: w.spot.at.y, since: 0.0, idle: 0.0, waiting: [0; 2], inside: [0; 2], holder: NONE, hold_for: 0.0 })
     w.gate = (c.gates.len() - 1).to_u32()
     w.side = 1.0
 }
 
-/// Lets walkers through gates, or has them wait.
+/// Lets walkers through gates, or has them wait. Those let through go one side at a time, in line
+/// down the middle; the others stand back in a loose queue and come when their turn comes.
 fn Crowd.pass_gates(mut c: Crowd, mut rows: [Walker], seconds: f32) {
     if c.gates.len() == 0 { return }
     for g in mut c.gates {
         g.waiting = [0; 2]
         g.inside = [0; 2]
     }
-    for w in rows {
+    for i in 0..rows.len {
+        let w = rows[i]
         if w.gate == NONE { continue }
         let g = c.gates[w.gate.to_u64()]
         let k = if w.side > 0.0 { 0u64 } else { 1 }
-        let along = flat(w.spot.at).sub(g.at).dot(g.way) * w.side
-        if along.abs() < INSIDE { g.inside[k] += 1 } else if along < 0.0 { g.waiting[k] += 1 }
+        let at = flat(w.spot.at)
+        let along = at.sub(g.at).dot(g.way) * w.side
+        let right = math.Vec2.new(-g.way.y, g.way.x).scale(w.side)
+        let off = at.sub(g.at).dot(right)
+        let mouth = g.width * 0.5 + 0.05
+        if off.abs() <= mouth && along > -INSIDE && along < INSIDE { g.inside[k] += 1 }
+        else if along <= -INSIDE && off.abs() < 3.0 && along > -LOOK - 3.5 { g.waiting[k] += 1 }
         c.gates[w.gate.to_u64()] = g
     }
-    for g in mut c.gates {
+    for gi in 0..c.gates.len() {
+        let g = c.gates[gi]
         g.since += seconds
         let used = g.waiting[0] + g.waiting[1] + g.inside[0] + g.inside[1] > 0
         g.idle = if used { 0.0 } else { g.idle + seconds }
@@ -96,35 +125,105 @@ fn Crowd.pass_gates(mut c: Crowd, mut rows: [Walker], seconds: f32) {
         if g.open == 0.0 {
             g.open = if g.waiting[1] + g.inside[1] > g.waiting[0] + g.inside[0] { -1.0 } else { 1.0 }
             g.since = 0.0
-        } else if g.inside[ours] == 0 && g.waiting[theirs] + g.inside[theirs] > 0 && (g.waiting[ours] == 0 || g.since > TURN) {
-            g.open = -g.open
-            g.since = 0.0
+            g.holder = NONE
+        } else {
+            // Is the one chosen to go through still at it?
+            let goes = false
+            if g.holder != NONE && g.holder.to_u64() < rows.len() && g.hold_for < 10.0 {
+                let h = rows[g.holder.to_u64()]
+                if h.gate == gi.to_u32() && h.side == g.open && !(h.state is .Arrived | .Idle | .Stranded) {
+                    let dd = flat(h.spot.at).sub(g.at).dot(g.way) * h.side
+                    if dd < 0.95 { goes = true }
+                }
+            }
+            if goes {
+                g.hold_for += seconds
+            } else {
+                g.holder = NONE
+                g.hold_for = 0.0
+            }
+            if g.holder == NONE && g.inside[ours] == 0 && g.waiting[theirs] + g.inside[theirs] > 0 && (g.waiting[ours] == 0 || g.since > TURN) {
+                g.open = -g.open
+                g.since = 0.0
+            }
         }
+        // Choose the nearest in-line walker of the open side to go next.
+        if g.open != 0.0 && g.holder == NONE {
+            let (best, best_score): (u32, f32) = (NONE, -1000.0)
+            for j in 0..rows.len() {
+                if rows[j].gate != gi.to_u32() || rows[j].side != g.open { continue }
+                if rows[j].state is .Arrived | .Idle | .Stranded { continue }
+                let oat = flat(rows[j].spot.at)
+                let along = oat.sub(g.at).dot(g.way) * rows[j].side
+                if along >= 0.95 { continue }
+                let right = math.Vec2.new(-g.way.y, g.way.x).scale(rows[j].side)
+                let off = oat.sub(g.at).dot(right)
+                let score = along - off.abs() * 1.6
+                if score > best_score { best_score = score; best = j.to_u32() }
+            }
+            g.holder = best
+            g.hold_for = 0.0
+        }
+        c.gates[gi] = g
     }
-    for w in mut rows {
-        if w.gate == NONE { continue }
-        let g = c.gates[w.gate.to_u64()]
-        let at = flat(w.spot.at)
-        let along = at.sub(g.at).dot(g.way) * w.side
-        let theirs = if w.side > 0.0 { 1u64 } else { 0 }
+    for i in 0..rows.len {
+        if rows[i].gate == NONE { continue }
+        let g = c.gates[rows[i].gate.to_u64()]
+        let at = flat(rows[i].spot.at)
+        let side = rows[i].side
+        let along = at.sub(g.at).dot(g.way) * side
+        let right = math.Vec2.new(-g.way.y, g.way.x).scale(side)
+        let off = at.sub(g.at).dot(right)
+        let mouth = g.width * 0.5 + 0.05
+        let theirs = if side > 0.0 { 1u64 } else { 0 }
         let late = g.since > TURN && g.waiting[theirs] > 0
-        if w.state == .Yielding { w.state = .Walking }
-        if along > -INSIDE || (g.open == w.side && !late) || g.waiting[theirs] + g.inside[theirs] == 0 {
-            // Through the middle.
-            if along < 0.0 && w.wish != math.Vec2.ZERO && at.distance(g.at) < LOOK {
-                let aim = g.at.add(g.way.scale(w.side * 0.5)).sub(at)
-                w.wish = aim.normalize_or_zero().scale(w.wish.length())
+        let open = g.open == side
+        if rows[i].state == .Yielding { rows[i].state = .Walking }
+        let gone = along > 0.0 || g.waiting[theirs] + g.inside[theirs] == 0
+        let through = open && (!late || along > -INSIDE || g.holder == i.to_u32())
+        if gone || through {
+            // Only the holder of the gate goes through; the others of its side wait their turn.
+            if open && along <= 0.95 && g.holder != i.to_u32() {
+                rows[i].wish = math.Vec2.ZERO
+                rows[i].velocity = math.Vec2.ZERO
+                continue
+            }
+            // Go straight through the middle, lining up in front of it first.
+            let steer = rows[i].state != .Yielding && rows[i].wish != math.Vec2.ZERO
+            if steer && (rows[i].aim is .Along(_) || rows[i].aim is .Keep(_)) {
+                let way = if along > 0.0 {
+                    g.way.scale(side)
+                } else if off.abs() > mouth {
+                    // Line up square with the passage a little further on.
+                    (g.at.add(g.way.scale(side * (along + 0.35))).sub(at)).normalize_or_zero()
+                } else {
+                    (g.at.add(g.way.scale(side * 0.5)).sub(at)).normalize_or_zero()
+                }
+                if way != math.Vec2.ZERO { rows[i].wish = way.scale(rows[i].wish.length()) }
+            } else if steer {
+                // Those on a path of their own line up square with the passage and go through.
+                let way = if along > 0.0 {
+                    g.way.scale(side)
+                } else if off.abs() > mouth {
+                    (g.at.add(g.way.scale(side * along)).sub(at)).normalize_or_zero()
+                } else {
+                    (g.at.add(g.way.scale(side * 0.5)).sub(at)).normalize_or_zero()
+                }
+                if way != math.Vec2.ZERO { rows[i].wish = way.scale(rows[i].wish.length()) }
             }
             continue
         }
-        w.state = .Yielding
-        // Beside the way out, on the right.
-        let right = math.Vec2.new(-g.way.y, g.way.x).scale(w.side)
-        let off = at.sub(g.at).dot(right)
-        let spot = g.at.sub(g.way.scale(w.side * CLEAR)).add(right.scale(off.max(0.7)))
-        let to = spot.sub(at)
-        w.wish = if along > -CLEAR || off.abs() < 0.6 { at_most(to.scale(1.5), w.gait.speed * 0.6) } else { math.Vec2.ZERO }
-        w.held = 0
+        // Wait in a loose order on this side of the gate, clear of the way through.
+        rows[i].state = .Yielding
+        let lane = i % 9
+        let depth = (i / 9) % 3
+        // The place is behind the walker on this side; step there and stand.
+        let waiting_at = g.at.add(g.way.scale(-side * (CLEAR + depth.to_f32() * 0.5)))
+            .add(math.Vec2.new(-g.way.y, g.way.x).scale((lane.to_f32() - 4.0) * 0.45))
+        let to = waiting_at.sub(at)
+        let span = to.length()
+        rows[i].wish = if span > 0.3 { at_most(to.scale(1.8), rows[i].gait.speed * 0.85) } else { math.Vec2.ZERO }
+        rows[i].held = 0
     }
     // Forget what is not used, moving the last into its place.
     let i: u64 = 0

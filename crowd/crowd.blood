@@ -74,6 +74,8 @@ pub struct Walker {
     priv held: u32
     /// Where a link was entered.
     priv from: math.Vec3
+    /// Where one that arrived in a narrow place is stepping to get clear.
+    priv escape: math.Vec2
 }
 
 /// Where a walker stands and looks.
@@ -115,7 +117,7 @@ pub fn Crowd.add(mut c: Crowd, mesh: artery.navigate.Mesh, e: artery.world.Entit
     let .Some(spot) = mesh.nearest(at, 2.0) else { return false }
     c.walkers.put(e, Walker {
         spot: spot, velocity: math.Vec2.ZERO, facing: 0.0, gait: gait, aim: .Nothing, state: .Idle, path: [], next: 0, gate: NONE, side: 0.0, near: false,
-        post: flat(spot.at), wish: math.Vec2.ZERO, held: 0, from: spot.at
+        post: flat(spot.at), wish: math.Vec2.ZERO, held: 0, from: spot.at, escape: math.Vec2.ZERO
     })
     true
 }
@@ -190,6 +192,7 @@ pub fn Crowd.step(mut c: Crowd, mesh: artery.navigate.Mesh, seconds: f32) requir
     let rows = std.mem.take(mut c.walkers.rows)
     for i in 0..rows.len() { c.want(mesh, i, mut rows[i], seconds) }
     c.pass_gates(mut rows, seconds)
+    for i in 0..rows.len() { turn_from_wall(mesh, mut rows[i], (c.tick + i.to_u32()) % 8 == 0) }
     c.others.index(rows)
     c.chosen.clear()
     for i in 0..rows.len() { c.chosen.push(c.solver.choose(c.others, rows, i, seconds)) }
@@ -227,8 +230,9 @@ fn Crowd.find(mut c: Crowd, mesh: artery.navigate.Mesh) {
             left -= if spent < left { spent } else { left }
             c.walkers.rows[r].path.clear()
             for p in c.search.path { c.walkers.rows[r].path.push(p) }
-            c.walkers.rows[r].next = 1
-            c.walkers.rows[r].state = if outcome is .Found | .Near && c.search.path.len() > 1 { .Walking } else { .Stranded }
+            let ways = c.walkers.rows[r].path.len()
+            c.walkers.rows[r].next = if ways > 1 { 1 } else { 0 }
+            c.walkers.rows[r].state = if (outcome == .Found || outcome == .Near) && ways > 1 { .Walking } else if outcome == .Found { .Arrived } else { .Stranded }
         }
         c.searching = artery.world.NOBODY
         done += 1
@@ -249,11 +253,31 @@ fn Crowd.want(mut c: Crowd, mesh: artery.navigate.Mesh, row: u64, mut w: Walker,
     // Costly looks ahead are taken in turns.
     let looks = (c.tick + row.to_u32()) % 8 == 0
     match w.state {
-        .Idle | .Arrived | .Stranded | .Asking => {
-            // Back to its place, once those who jostled it have passed.
-            let away = w.post.sub(at)
-            if away.length() > w.gait.radius * 1.5 { w.wish = away.normalize_or_zero().scale(w.gait.speed * 0.4) }
+        .Idle | .Stranded | .Asking => {
             w.gate = NONE
+            return
+        },
+        .Arrived => {
+            w.gate = NONE
+            // One that came to rest in a narrow place steps along it until there is room to stand.
+            if looks {
+                let dirs: [math.Vec2; 4] = [math.Vec2.X, math.Vec2.NEG_X, math.Vec2.new(0.0, 1.0), math.Vec2.new(0.0, -1.0)]
+                let free: [f32; 4] = [0.0; 4]
+                for j in 0..4u64 { free[j] = flat(mesh.ray(w.spot, at.add(dirs[j].scale(0.7))).spot.at).distance(at) }
+                let (wide, narrow) = (free[0] + free[1], free[2] + free[3])
+                if wide < 1.0 || narrow < 1.0 {
+                    // Step along the more open direction, which is along the passage.
+                    let (axis, best) = if wide >= narrow {
+                        if free[0] >= free[1] { (0u64, free[0]) } else { (1u64, free[1]) }
+                    } else {
+                        if free[2] >= free[3] { (2u64, free[2]) } else { (3u64, free[3]) }
+                    }
+                    w.escape = if best > 0.05 { dirs[axis] } else { math.Vec2.ZERO }
+                } else {
+                    w.escape = math.Vec2.ZERO
+                }
+            }
+            if w.escape != math.Vec2.ZERO { w.wish = w.escape.scale(w.gait.speed * 0.4) }
             return
         },
         .Crossing { link, share } => {
@@ -275,9 +299,9 @@ fn Crowd.want(mut c: Crowd, mesh: artery.navigate.Mesh, row: u64, mut w: Walker,
         .Keep(goal) => {
             if looks && w.path.len() == 0 && !mesh.sees(w.spot, flat(goal)) {
                 // Round the corner by a path, looked for at once and only a little way.
-                c.search.begin(mesh, artery.navigate.Ask { from: w.spot.at, to: goal, most: 300 }, c.costs)
+                c.search.begin(mesh, artery.navigate.Ask { from: w.spot.at, to: goal, most: 4000 }, c.costs)
                 c.searching = artery.world.NOBODY
-                if c.search.step(mesh, 300) is .Found {
+                if c.search.step(mesh, 4000) is .Found {
                     for p in c.search.path { w.path.push(p) }
                     w.next = 1
                 }
@@ -285,6 +309,7 @@ fn Crowd.want(mut c: Crowd, mesh: artery.navigate.Mesh, row: u64, mut w: Walker,
             if w.path.len() > 0 { w.along_path(mesh, looks) } else { (goal, flat(goal).distance(at), artery.navigate.NO_LINK) }
         },
         _ => {
+            if w.path.len() == 0 || w.next >= w.path.len() { w.settle(.Arrived); return }
             if looks && !mesh.clear_ahead(w.spot, w.path[w.next..], 1) {
                 // Pushed off the path, or the floor has changed.
                 w.state = .Asking
@@ -309,8 +334,10 @@ fn Crowd.want(mut c: Crowd, mesh: artery.navigate.Mesh, row: u64, mut w: Walker,
     // As fast as it can still stop from.
     let speed = w.gait.speed.min((2.0 * w.gait.push * 0.5 * far).sqrt()).min(far / seconds)
     if w.aim is .Keep(_) { speed = (w.gait.speed * 1.35).min(far * 2.0) }
+    // Do not step past the corner that is being walked to.
+    if !(w.aim is .Along(_)) { speed = speed.min(near / seconds) }
     w.wish = way.normalize_or_zero().scale(speed)
-    if looks { c.look_for_gate(mesh, mut w, near) }
+    c.look_for_gate(mesh, mut w, near, looks)
 }
 
 /// Whether others who have arrived stand where it is going, so that it will come no nearer.
@@ -323,23 +350,38 @@ fn Walker.settle(mut w: Walker, state: State) {
     w.state = state
     w.post = flat(w.spot.at)
     w.path.clear()
+    w.escape = math.Vec2.ZERO
 }
 
 /// The next corner of a path and how far its end is.
 fn Walker.along_path(mut w: Walker, mesh: artery.navigate.Mesh, looks: bool) -> (math.Vec3, f32, u32) {
     let at = flat(w.spot.at)
+    if w.path.len() == 0 || w.next + 1 >= w.path.len() && w.next >= w.path.len() { return (w.spot.at, 0.0, artery.navigate.NO_LINK) }
     while w.next + 1 < w.path.len() {
         let here = w.path[w.next]
         let next = w.path[w.next + 1]
         // Links are entered at their foot. Corners are cut as soon as the one after is in sight.
         if next.link != artery.navigate.NO_LINK { return (here.at, 1.0, if flat(here.at).distance(at) < w.gait.radius { next.link } else { artery.navigate.NO_LINK }) }
         let close = flat(here.at).distance(at)
-        if close > 0.05 && !((looks || close < 1.0) && mesh.sees(w.spot, flat(next.at))) { break }
+        if close > 0.05 || (close > 0.01 && !mesh.sees(w.spot, flat(next.at))) { break }
         w.next += 1
     }
     let far = flat(w.path[w.next].at).distance(at)
     for i in (w.next + 1)..w.path.len() { far += flat(w.path[i].at).distance(flat(w.path[i - 1].at)) }
     (w.path[w.next].at, far, artery.navigate.NO_LINK)
+}
+
+/// A way that runs into a wall is turned along it, so that no corner holds a walker.
+fn turn_from_wall(mesh: artery.navigate.Mesh, mut w: Walker, probe: bool) {
+    if w.wish == math.Vec2.ZERO || !(probe || w.held > 6) { return }
+    let dir = w.wish.normalize_or_zero()
+    let from = flat(w.spot.at)
+    if flat(mesh.slide(w.spot, dir.scale(0.15)).at).distance(from) >= 0.012 { return }
+    let right = math.Vec2.new(-dir.y, dir.x)
+    let dr = flat(mesh.slide(w.spot, right.scale(0.15)).at).distance(from)
+    let dl = flat(mesh.slide(w.spot, right.scale(-0.15)).at).distance(from)
+    if dr > dl && dr > 0.04 { w.wish = right.scale(w.wish.length()) }
+    else if dl > 0.04 { w.wish = right.scale(-w.wish.length()) }
 }
 
 /// Turns and moves a walker by the velocity chosen for it.
