@@ -28,6 +28,9 @@ struct Strand { joints: Vec<u32>, tip: math.Vec3, round: f32, calm: f32, air: f3
 /// The end of a joint of a strand, and where its clip would have it.
 @derive(Copy) struct Bob { at: math.Vec3, speed: math.Vec3, goal: math.Vec3 }
 
+/// A capsule in the world.
+@derive(Copy) struct Line { from: math.Vec3, way: math.Vec3, radius: f32 }
+
 /// The swinging joints of one figure.
 pub struct Springs {
     priv strands: Vec<Strand>
@@ -36,8 +39,9 @@ pub struct Springs {
     /// Where strands hang and capsules were in the last picture, in the world.
     priv roots: Vec<artery.world.Pose>
     priv walls: Vec<artery.world.Pose>
-    /// Where the capsules are in this one.
+    /// Where the capsules are in this one, and at the time that is being worked out.
     priv walls_now: Vec<artery.world.Pose>
+    priv lines: Vec<Line>
     priv begun: bool
 }
 
@@ -47,7 +51,7 @@ const SHORT: f32 = 0.00834
 const LONGEST: f32 = 0.25
 
 pub fn Springs.new(s: Skeleton, strands: [StrandSpec], capsules: [Capsule]) -> Springs fails { Broken } {
-    let out = Springs { strands: [], capsules: [], bobs: [], roots: [], walls: [], walls_now: [], begun: false }
+    let out = Springs { strands: [], capsules: [], bobs: [], roots: [], walls: [], walls_now: [], lines: [], begun: false }
     for x in strands {
         let (top, at) = (s.joint(x.first)?, s.joint(x.last)?)
         if !s.within(at, top) { fail Broken { reason: "${x.last} does not hang from ${x.first}" } }
@@ -72,6 +76,7 @@ pub fn Springs.new(s: Skeleton, strands: [StrandSpec], capsules: [Capsule]) -> S
         out.capsules.push(c)
         out.walls.push(artery.world.Pose {})
         out.walls_now.push(artery.world.Pose {})
+        out.lines.push(Line { from: math.Vec3.ZERO, way: math.Vec3.ZERO, radius: 0.0 })
     }
     out
 }
@@ -87,14 +92,14 @@ pub fn Springs.swing(mut w: Springs, s: Skeleton, mut poses: [artery.world.Pose]
     for i in 0..w.capsules.len() { w.walls_now[i] = onto(place, s.model_pose(poses, w.capsules[i].joint)) }
     let bobs = std.mem.take(mut w.bobs)
     for i in 0..w.strands.len() {
-        let x = view_strand(w, i)
-        let root = onto(place, s.parent_pose(poses, x.joints[0]))
+        let root = onto(place, s.parent_pose(poses, w.strands[i].joints[0]))
         for k in 0..steps {
             let along: f32 = (k + 1).to_f32() / steps.to_f32()
-            w.swing_one(x, poses, if w.begun { artery.world.Pose.mix(w.roots[i], root, along) } else { root }, along, dt, mut bobs)
+            w.put_lines(along)
+            w.swing_one(w.strands[i], poses, if w.begun { artery.world.Pose.mix(w.roots[i], root, along) } else { root }, dt, mut bobs)
         }
         // Read the turns back from where the ends are.
-        let up = root
+        let (up, x) = (root, view_strand(w, i))
         for j in 0..x.joints.len() {
             let at = x.joints[j].to_u64()
             let here = onto(up, poses[at])
@@ -115,7 +120,7 @@ fn view_strand(w: Springs, i: u64) -> view Strand { w.strands[i] }
 /// The way from a joint of the strand to its end, in its own space.
 fn Strand.bone(x: Strand, poses: [artery.world.Pose], j: u64) -> math.Vec3 { if j + 1 < x.joints.len() { poses[x.joints[j + 1].to_u64()].at } else { x.tip } }
 
-fn Springs.swing_one(w: Springs, x: Strand, poses: [artery.world.Pose], root: artery.world.Pose, along: f32, dt: f32, mut bobs: [Bob]) {
+fn Springs.swing_one(w: Springs, x: Strand, poses: [artery.world.Pose], root: artery.world.Pose, dt: f32, mut bobs: [Bob]) {
     let (up, way) = (root, Swung.after(x.round, x.calm, dt))
     for j in 0..x.joints.len() {
         let here = onto(up, poses[x.joints[j].to_u64()])
@@ -129,11 +134,11 @@ fn Springs.swing_one(w: Springs, x: Strand, poses: [artery.world.Pose], root: ar
             let to = goal.add(sag).add(off.scale(way.stay)).add(speed.scale(way.go))
             let free = to
             let after = carried.add(off.scale(-x.round * x.round * way.go)).add(speed.scale(way.keep))
-            for _ in 0..6 {
-                to = here.at.add(bend_within(bone, to.sub(here.at), x.most).scale(long))
-                to = w.keep_out(along, to, x.radius)
-            }
             to = here.at.add(bend_within(bone, to.sub(here.at), x.most).scale(long))
+            for _ in 0..6 {
+                let .Some(out) = w.pushed_out(to, x.radius) else { break }
+                to = here.at.add(bend_within(bone, out.sub(here.at), x.most).scale(long))
+            }
             b = Bob { at: to, speed: after.add(to.sub(free).scale(1.0 / dt)), goal: goal }
         }
         bobs[x.first + j] = b
@@ -159,23 +164,32 @@ fn Swung.after(round: f32, calm: f32, time: f32) -> Swung {
 fn bend_within(bone: math.Vec3, v: math.Vec3, most: f32) -> math.Vec3 {
     let (a, b) = (bone.normalize_or_zero(), v.normalize_or_zero())
     if b.length() < 0.5 { return a }
+    if a.dot(b) >= most.min(std.f32.PI).cos() { return b }
     let angle: f32 = a.cross(b).length().atan2(a.dot(b))
     if angle <= most { b } else { math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(a, b), most / angle).mul_vec3(a).normalize_or_zero() }
 }
 
-/// Moves a point out of the capsules.
-fn Springs.keep_out(w: Springs, along: f32, point: math.Vec3, radius: f32) -> math.Vec3 {
-    let out = point
+/// Puts the capsules where they are at a share of the way from the last picture to this one.
+fn Springs.put_lines(mut w: Springs, along: f32) {
     for i in 0..w.capsules.len() {
-        let c = w.capsules[i]
-        let now = w.walls_now[i]
+        let (c, now) = (w.capsules[i], w.walls_now[i])
         let at = if w.begun { artery.world.Pose.mix(w.walls[i], now, along) } else { now }
-        let (a, b) = (onto(at, artery.world.Pose { at: c.from }).at, onto(at, artery.world.Pose { at: c.to }).at)
-        let line = b.sub(a)
-        let share: f32 = if line.length_sq() > 0.0 { (out.sub(a).dot(line) / line.length_sq()).max(0.0).min(1.0) } else { 0.0 }
-        let away = out.sub(a.add(line.scale(share)))
-        let room: f32 = c.radius * at.scale.x + radius
-        if away.length() < room && away.length() > 0.000001 { out = out.add(away.scale(room / away.length() - 1.0)) }
+        let from = onto(at, artery.world.Pose { at: c.from }).at
+        w.lines[i] = Line { from: from, way: onto(at, artery.world.Pose { at: c.to }).at.sub(from), radius: c.radius * at.scale.x }
     }
-    out
+}
+
+/// Where a point goes that is in a capsule. Nothing if it is in none.
+fn Springs.pushed_out(w: Springs, point: math.Vec3, radius: f32) -> Option<math.Vec3> {
+    let (out, pushed) = (point, false)
+    for l in w.lines {
+        let share: f32 = if l.way.length_sq() > 0.0 { (out.sub(l.from).dot(l.way) / l.way.length_sq()).max(0.0).min(1.0) } else { 0.0 }
+        let away = out.sub(l.from.add(l.way.scale(share)))
+        let (far, room): (f32, f32) = (away.length(), l.radius + radius)
+        if far < room && far > 0.000001 {
+            out = out.add(away.scale(room / far - 1.0))
+            pushed = true
+        }
+    }
+    if pushed { .Some(out) } else { .None }
 }
