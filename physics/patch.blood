@@ -65,7 +65,7 @@ fn Pose2.lines_near(p: Pose2) -> Near {
     let d = b.sub(a)
     let gap: f32 = d.length()
     // Lines that cross part square to both.
-    let n = if gap > TOUCH { d.scale(1.0 / gap) } else {
+    let n = if gap > 1.0e-5 { d.scale(1.0 / gap) } else {
         let square = unit(ha.cross(hb))
         if square.length_sq() > 0.5 { square } else if la > 0.0 { math.Vec3.X } else { math.Vec3.Y }
     }
@@ -90,10 +90,12 @@ fn Pose2.press(p: Pose2, hulls: [Hull], way: math.Vec3, near: Option<Near>, far:
     // Both ways round, `cut` holds points of one and `spare` how they lie to the other, with the gap in X.
     if w.a.len > 2 && w.b.len > 1 && look_a * 1.01 >= look_b {
         cut_by(w.b, w.a, n, mut w.cut, mut w.spare)
-        gather(w.cut, w.a, n, 1.0, p.a.round, p.b.round, near, far)
+        let out = gather(w.cut, w.a, n, 1.0, p.a.round, p.b.round, near, far)
+        if near is .None { p.or_rims(hulls, out, w, n, far) } else { out }
     } else if w.b.len > 2 && w.a.len > 1 {
         cut_by(w.a, w.b, n.neg(), mut w.cut, mut w.spare)
-        gather(w.cut, w.b, n, -1.0, p.a.round, p.b.round, near, far)
+        let out = gather(w.cut, w.b, n, -1.0, p.a.round, p.b.round, near, far)
+        if near is .None { p.or_rims(hulls, out, w, n, far) } else { out }
     } else if w.a.len == 2 && w.b.len == 2 {
         two_lines(w.a, w.b, n, p.a.round, p.b.round, near, far)
     } else { only(near) }
@@ -107,6 +109,46 @@ fn only(near: Option<Near>) -> Patch {
     out.at[0] = x.a.add(x.b).scale(0.5)
     out.gap[0] = x.gap
     out.id[0] = 0xFFFF
+    out
+}
+
+/// The patch, or when it is empty or does not hold the deepest point, as when edges cross, the
+/// point where the edges do.
+fn Pose2.or_rims(p: Pose2, hulls: [Hull], found: Patch, w: Bench, n: math.Vec3, far: f32) -> Patch {
+    let (deep, deepest): (f32, f32) = (p.across(hulls, n).gap - p.a.round - p.b.round, FAR)
+    for i in 0..found.count { deepest = least(deepest, found.gap[i]) }
+    if deepest < deep + 0.01 { return found }
+    if deep > far { return Patch.NONE }
+    only(.Some(p.rims_near(w.a, w.b, n, deep)))
+}
+
+/// Where the rims of two faces that miss each other pass the closest, seen along `n`.
+fn Pose2.rims_near(p: Pose2, a: Poly, b: Poly, n: math.Vec3, deep: f32) -> Near {
+    let (best, out) = (FAR, Near { a: math.Vec3.ZERO, b: math.Vec3.ZERO, normal: n, gap: FAR })
+    for i in 0..a.len {
+        let o = a.at[i]
+        let u = a.at[if i + 1 == a.len { 0 } else { i + 1 }].sub(o)
+        let flat_u = along(u, n, -u.dot(n))
+        for j in 0..b.len {
+            let q = b.at[j]
+            let v = b.at[if j + 1 == b.len { 0 } else { j + 1 }].sub(q)
+            let flat_v = along(v, n, -v.dot(n))
+            let (d, uu, vv, uv) = (q.sub(o), flat_u.length_sq() + 1.0e-12, flat_v.length_sq() + 1.0e-12, flat_u.dot(flat_v))
+            let det: f32 = uu * vv - uv * uv
+            let s: f32 = if det > 1.0e-5 * uu * vv { held((d.dot(flat_u) * vv - d.dot(flat_v) * uv) / det, 0.0, 1.0) } else { 0.5 }
+            let t: f32 = held((s * uv - d.dot(flat_v)) / vv, 0.0, 1.0)
+            s = held((t * uv + d.dot(flat_u)) / uu, 0.0, 1.0)
+            let (x, y) = (along(o, u, s), along(q, v, t))
+            let gap: f32 = y.sub(x).dot(n)
+            let aside: f32 = along(y.sub(x), n, -gap).length()
+            // Of all that cross, the pair that is the deepest in.
+            let score: f32 = if aside < 0.001 { gap - 1000.0 } else { aside }
+            if score < best {
+                best = score
+                out = Near { a: along(x, n, p.a.round), b: along(y, n, -p.b.round), normal: n, gap: deep }
+            }
+        }
+    }
     out
 }
 
@@ -141,7 +183,14 @@ fn cut_by(face: Poly, by: Poly, n: math.Vec3, mut out: Poly, mut spare: Poly) {
 }
 
 @overflow(wrap)
-fn cut_id(a: u32, b: u32, side: u64) -> u32 { ((a + b) * 0x9E3779B1 ^ (a ^ b) * 0x85EBCA6B) + (side.to_u32() + 1) * 0xC2B2AE35 }
+fn cut_id(a: u32, b: u32, side: u64) -> u32 {
+    // The same whichever end comes first.
+    let (low, high) = (if a < b { a } else { b }, if a < b { b } else { a })
+    let h = low * 0x9E3779B1 + 0x7F4A7C15
+    h = (h ^ h >> 15) + high * 0x85EBCA6B
+    h = (h ^ h >> 13) * 0xC2B2AE35 + side.to_u32() * 0x27D4EB2F
+    h ^ h >> 16
+}
 
 /// Turns the points of `cut` into a patch, given the face they lie over.
 /// `sense` is 1 when that face is the first solid's.
@@ -264,7 +313,7 @@ fn Pose2.touch_facet(p: Pose2, hulls: [Hull], far: f32, middle: math.Vec3, mut w
     } else {
         let soft = Pose2 { a: p.a, b: p.b.softened(), f: p.f }
         let s = Simplex { c: [Corner { w: math.Vec3.ZERO, a: math.Vec3.ZERO, b: math.Vec3.ZERO }; 4], share: [0.0f32; 4], len: 0 }
-        let n = soft.walk(hulls, far + soft.b.round, mut s)
+        let n = soft.walk(hulls, far + soft.b.round, soft.back(), mut s)
         if n.gap - soft.b.round > far { return Patch.NONE }
         // Cores that cross part along the facet's own direction.
         let known = if n.normal.length_sq() > 0.5 { n } else { soft.across(hulls, t.normal) }
