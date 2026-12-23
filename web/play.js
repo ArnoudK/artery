@@ -176,7 +176,12 @@ export class Player {
             if (check) {
                 check.shaders++;
                 shader.getCompilationInfo().then(info => {
-                    for (const m of info.messages) if (m.type === "error") check.why.push(`line ${m.lineNum}: ${m.message}`);
+                    for (const m of info.messages) {
+                        if (m.type !== "error") continue;
+                        const line = m.lineNum >= check.userLine ? m.lineNum - check.userLine + 1 : m.lineNum;
+                        const said = `line ${line}:${m.linePos}: ${m.message}`;
+                        if (!check.compile.includes(said)) check.compile.push(said);
+                    }
                     check.shaders--;
                     this.finishCheck(check);
                 }, e => {
@@ -213,7 +218,7 @@ export class Player {
             break;
         case 17: this.startTiming(); break;
         case 44: {
-            const check = { request: words[w], shaders: 0, scope: false, reported: false, why: [] };
+            const check = { request: words[w], userLine: words[w + 1], shaders: 0, scope: false, reported: false, compile: [], why: [] };
             this.checks.push(check);
             device.pushErrorScope("validation");
             break;
@@ -240,7 +245,11 @@ export class Player {
     finishCheck(check) {
         if (!check.scope || check.shaders > 0 || check.reported) return;
         check.reported = true;
-        const text = check.why.join("\n");
+        const sourceLine = n => +n >= check.userLine ? +n - check.userLine + 1 : +n;
+        const translated = check.why.map(t => t
+            .replace(/wgsl:(\d+):(\d+)/g, (_, l, c) => `wgsl:${sourceLine(l)}:${c}`)
+            .replace(/\bline (\d+)\b/gi, (_, l) => `line ${sourceLine(l)}`)).join("\n");
+        const text = check.compile.length ? check.compile.join("\n") : translated;
         const bytes = new TextEncoder().encode(text);
         const payload = new Uint32Array(3 + Math.ceil(bytes.length / 4));
         payload[0] = check.request;
