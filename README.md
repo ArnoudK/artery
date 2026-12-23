@@ -81,6 +81,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/minds` | A town square of walkers, queued at doors, fleeing and chased by guards, seen from above with what they see and why |
 | `demos/devices` | Every key, stick, finger, typed text, clipboard, file, save and tone the hosts report, with actions bound to them |
 | `demos/interface` | Embergate: a game's title, settings, HUD, dialog and inventory over a 3D scene, in two art directions |
+| `demos/together` | Walkers pushing crates in one yard, online over WebSockets or inside one process for a shot; `--server`, `--report` |
 | `demos/sound` | Three rooms and moving sources seen from above, with meters and music; `sound_demo --wav FOLDER` writes WAV files to listen to |
 | `demos/water` | A coast, lake, pond and river with foam, reflections, refraction and an underwater view |
 | `demos/fx` | A stone court at dusk with fire, smoke, sparks, lightning, rain and a timed blast |

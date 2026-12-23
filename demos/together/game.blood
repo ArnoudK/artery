@@ -1,0 +1,178 @@
+/// The window's side of the yard: input, camera, foxes, crates and the glowing home patch,
+/// drawn through `artery.engine`. With a picture-only host it runs the server and clients inside
+/// over a pretend line; otherwise it connects to the command-line server at localhost:8765.
+namespace artery.together
+
+pub const DEFAULT_SERVER: str = "ws://127.0.0.1:8765"
+
+@derive(Copy) struct FoxVis { id: u32, e: artery.world.Entity }
+
+pub struct Together {
+    hands: artery.engine.Hands
+    eye: artery.engine.Follow
+    cast: artery.engine.CastId
+    speed: artery.animate.ParameterId
+    crates: Vec<artery.world.Entity>
+    goal: artery.world.Entity
+    goal_mesh: artery.render.MeshId
+    goal_dim: artery.render.MaterialId
+    goal_bright: artery.render.MaterialId
+    foxes: Vec<FoxVis>
+    scene: artery.net.WorldView
+    online: Option<artery.net.Link<Yard>>
+    offline: Option<Offline>
+    jump: bool
+    player: u32
+    own: u32
+    feet: math.Vec3
+}
+
+fn gaits(m: artery.model.Model) -> artery.animate.Rig fails { artery.animate.Broken } {
+    let skeleton = artery.animate.Skeleton.of(m)?
+    let clips: Vec<(str, artery.animate.ClipSpec)> = []
+    let steps: [(str, Option<f32>); 3] = [("Survey", .None), ("Walk", .Some(0.33)), ("Run", .Some(0.22))]
+    for (name, lands) in steps {
+        let marks: Vec<artery.animate.Mark> = []
+        if lands is .Some(at) { marks.push(artery.animate.Mark { name: "right", at: at, beat: true }) }
+        clips.push((name.clone(), artery.animate.ClipSpec { loops: true, tolerance: 0.2, marks: move marks }))
+    }
+    let made = artery.engine.clips_of(m, skeleton, move clips)?
+    artery.animate.Rig.new(artery.animate.RigSpec {
+        skeleton: move skeleton, clips: move made, parameters: [artery.animate.Parameter { name: "speed", ease: 0.15 }]
+        layers: [artery.animate.LayerSpec { name: "all", states: artery.animate.MachineSpec { first: "goes", states: [artery.animate.StateSpec { name: "goes", plays: .Space {
+            it: artery.animate.SpaceSpec { x: "speed", points: [
+                artery.animate.SpacePoint { clip: "Survey", x: 0.0 }, artery.animate.SpacePoint { clip: "Walk", x: WALKS }, artery.animate.SpacePoint { clip: "Run", x: RUNS }
+            ] }
+        } }] } }]
+    })?
+}
+
+fn yard_look(mut s: artery.engine.Stage, mut gpu: artery.gpu.Stream) {
+    s.scene.light = artery.render.Light.at(16.5, 172.0, 0.87)
+    let ground = s.paint_of(mut gpu, v3(0.12, 0.19, 0.10), 0.95, 0.0)
+    let wall = s.paint_of(mut gpu, v3(0.44, 0.40, 0.34), 0.9, 0.0)
+    let span = (YARD_HALF + 2.0) * 2.0
+    s.block(mut gpu, artery.world.Pose { at: v3(0.0, -0.5, 0.0) }, v3(span, 1.0, span), ground, artery.physics.BodySpec { motion: .Static })
+    let h = 0.75
+    s.block(mut gpu, artery.world.Pose { at: v3(-YARD_HALF - 0.25, h, 0.0) }, v3(0.5, h * 2.0, YARD_HALF * 2.0 + 1.0), wall, artery.physics.BodySpec { motion: .Static })
+    s.block(mut gpu, artery.world.Pose { at: v3(YARD_HALF + 0.25, h, 0.0) }, v3(0.5, h * 2.0, YARD_HALF * 2.0 + 1.0), wall, artery.physics.BodySpec { motion: .Static })
+    s.block(mut gpu, artery.world.Pose { at: v3(0.0, h, -YARD_HALF - 0.25) }, v3(YARD_HALF * 2.0 + 1.0, h * 2.0, 0.5), wall, artery.physics.BodySpec { motion: .Static })
+    s.block(mut gpu, artery.world.Pose { at: v3(0.0, h, YARD_HALF + 0.25) }, v3(YARD_HALF * 2.0 + 1.0, h * 2.0, 0.5), wall, artery.physics.BodySpec { motion: .Static })
+    // Two lamps at the north corners give the yard long dusk shadows.
+    for x in [-7.2f32, 7.2] {
+        let e = s.spawn(artery.world.Pose { at: v3(x, 2.3, -8.6) })
+        s.lamps.put(e, artery.render.Lamp { at: math.Vec3.ZERO, color: v3(1.0, 0.68, 0.38), lumens: 900.0, reach: 16.0, radius: 0.12, shadows: x < 0.0 })
+    }
+}
+
+impl artery.engine.Game for Together {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) { let _ = s.assets.model(mut out.ask, "Fox.glb") }
+
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
+        let model = s.assets.model(mut out.ask, "Fox.glb")
+        let rig = try { gaits(s.assets.look_model(model))? } catch { artery.animate.Broken { reason } => { fail artery.engine.Broken { why: reason } } }
+        let speed = try { rig.parameter("speed")? } catch { artery.animate.Broken { reason } => { fail artery.engine.Broken { why: reason } } }
+        let cast = s.cast(model, FOX_HEIGHT, .Some(move rig))?
+        yard_look(mut s, mut out.gpu)
+
+        let crate_mesh = s.renderer.add_mesh(mut out.gpu, artery.render.Mesh.block(v3(0.7, 0.7, 0.7), 0.04))
+        let crate_mat = s.paint_of(mut out.gpu, v3(0.14, 0.38, 0.55), 0.6, 0.0)
+        let crates: Vec<artery.world.Entity> = []
+        for i in 0..CRATE_COUNT {
+            let e = s.spawn(artery.world.Pose { at: crate_spot(i), turn: math.Quat.IDENTITY })
+            s.props.put(e, artery.engine.Prop { mesh: crate_mesh, material: crate_mat })
+            crates.push(e)
+        }
+        let goal_mesh = s.renderer.add_mesh(mut out.gpu, artery.render.Mesh.block(v3(HOME_HALF * 2.0, 0.03, HOME_HALF * 2.0), 0.01))
+        let goal_dim = s.paint_of(mut out.gpu, v3(0.34, 0.27, 0.11), 0.75, 0.0)
+        let goal_bright = s.renderer.add_material(mut out.gpu, artery.render.Material {
+            emission: v3(2.0, 1.2, 0.35), ..artery.render.Material.plain(v3(0.7, 0.45, 0.12), 0.45, 0.0)
+        })
+        let goal = s.spawn(artery.world.Pose { at: v3(0.0, 0.03, 0.0) })
+        s.props.put(goal, artery.engine.Prop { mesh: goal_mesh, material: goal_dim })
+
+        let mode_online: Option<artery.net.Link<Yard>> = .None
+        let mode_offline: Option<Offline> = .None
+        if s.host.shot { mode_offline = .Some(Offline.new()) }
+        else { mode_online = .Some(artery.net.Link.new<Yard>(DEFAULT_SERVER, artery.net.ClientConfig { name: "fox", max_lead: 24 })) }
+        Together {
+            hands: s.hands(artery.controls.Devices {}),
+            eye: artery.engine.Follow { turn: 0.0, down: 0.82, far: 10.4, high: 1.2, fov: 1.12 },
+            cast: cast, speed: speed, crates: move crates, goal: goal, goal_mesh: goal_mesh, goal_dim: goal_dim, goal_bright: goal_bright,
+            foxes: [], scene: artery.net.WorldView { entities: [], values: .Null }, online: move mode_online, offline: move mode_offline,
+            jump: false, player: 0, own: 0, feet: v3(0.0, 0.02, 4.5)
+        }
+    }
+
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) {
+        let _ = out
+        if s.controls.take(g.hands.player, g.hands.jump, 0.1) { g.jump = true }
+        let seen: Vec<u32> = []
+        for e in g.scene.entities {
+            if is_crate(e.id) {
+                let ci = (e.id - 1u32).to_u64()
+                if ci < g.crates.len() {
+                    let ent = g.crates[ci]
+                    s.jump_to(ent, artery.world.Pose { at: e.at, turn: e.turn })
+                }
+            } else if is_bot(e.id) || is_player_walker(e.id) {
+                seen.push(e.id)
+                if !g.foxes.any({ f => f.id == e.id }) {
+                    let ent = s.spawn(artery.world.Pose { at: e.at, turn: e.turn })
+                    s.act(ent, g.cast)
+                    g.foxes.push(FoxVis { id: e.id, e: ent })
+                }
+                for fi in 0..g.foxes.len() {
+                    if g.foxes[fi].id == e.id {
+                        let ent = g.foxes[fi].e
+                        s.jump_to(ent, artery.world.Pose { at: e.at, turn: e.turn })
+                        let speed = math.Vec2.new(e.speed.x, e.speed.z).length()
+                        s.set(ent, g.speed, speed)
+                    }
+                }
+            }
+        }
+        let kept: Vec<FoxVis> = []
+        for f in g.foxes {
+            if seen.contains(f.id) { kept.push(f) } else { s.end(f.e) }
+        }
+        g.foxes = move kept
+        let home = home_of(g.scene)
+        let mat = if home > 0u32 { g.goal_bright } else { g.goal_dim }
+        s.props.put(g.goal, artery.engine.Prop { mesh: g.goal_mesh, material: mat })
+    }
+
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {
+        g.eye.look(s.controls.look(g.hands.player, g.hands.look))
+        let stick = s.controls.stick(g.hands.player, g.hands.go)
+        let way = g.eye.way(stick)
+        let run = s.controls.held(g.hands.player, g.hands.run)
+        let actions: u32 = (if g.jump { ACTION_JUMP } else { 0 }) | (if run { ACTION_RUN } else { 0 })
+        g.jump = false
+        let local = artery.net.PlayerInput { tick: 0, way: math.Vec2.new(way.x, way.z), actions: actions }
+
+        if g.online is .Some(_) {
+            let .Some(link) = std.mem.take(mut g.online) else { return }
+            artery.net.Link.frame(mut link, input, local, mut out)
+            g.player = artery.net.Link.player(link)
+            g.own = artery.net.Link.own_entity(link)
+            g.scene = artery.net.Link.scene(link)
+            if artery.net.Link.why(link) is .Some(r) { s.fail(artery.net.Refusal.explain(r)) }
+            g.online = .Some(move link)
+        } else if g.offline is .Some(_) {
+            let .Some(off) = std.mem.take(mut g.offline) else { return }
+            g.player = Offline.player(off)
+            g.scene = Offline.frame(mut off, input.seconds, local)
+            g.offline = .Some(move off)
+        }
+        let feet = g.feet
+        for e in g.scene.entities {
+            if e.id == g.own || (e.owner is .Some(o) && o == g.player && g.player != 0) {
+                feet = e.at
+                break
+            }
+        }
+        g.feet = feet
+        s.look_from(g.eye.camera(mut s, feet, artery.physics.BodyId.NONE, input.seconds))
+    }
+}

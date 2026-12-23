@@ -1,0 +1,275 @@
+namespace together
+
+const PORT: u16 = 8765
+const TICK_NS: u64 = 16_666_666
+
+struct WireConn {
+    id: u32
+    fd: std.os.Fd
+    tx: std.bytes.Bytes
+    tx_at: u64
+    wanting: bool
+    close_after: bool
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    let written = try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = written
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: together [--assets FOLDER] [--shot FILE [SECONDS [WIDTH HEIGHT]]] | together --server [--port N] [--address 127.0.0.1] | together --report")
+    1u8
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+} {
+    let server = false
+    let report = false
+    let i = 0u64
+    loop {
+        let .Some(a) = std.sys.Env.arg(i) else { break }
+        if a == "--server" { server = true }
+        if a == "--report" { report = true }
+        i += 1
+    }
+    if server && report { return usage() }
+    if server {
+        let port = PORT
+        let addr = std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1])
+        let i2 = 0u64
+        while std.sys.Env.arg(i2) is .Some(a) {
+            if a == "--server" { i2 += 1; continue }
+            if a == "--port" {
+                let .Some(v) = std.sys.Env.arg(i2 + 1u64) else { return usage() }
+                let parsed: Option<u16> = try { .Some(std.num.parse_u16(v)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+                let .Some(n) = parsed else { return usage() }
+                port = n
+                i2 += 2u64
+                continue
+            }
+            if a == "--address" {
+                let .Some(v) = std.sys.Env.arg(i2 + 1u64) else { return usage() }
+                let parsed: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(v)?) } catch { std.Malformed { .. } => .None }
+                let .Some(ip) = parsed else { return usage() }
+                addr = ip
+                i2 += 2u64
+                continue
+            }
+            return usage()
+        }
+        return serve(port, addr)
+    }
+    if report { return run_report() }
+    provide { artery.desktop.Player } { artery.desktop.run<artery.engine.Engine<artery.together.Together>>("Together") }
+}
+
+fn run_report() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let traffic = artery.together.measure_traffic(4, 60, 240, 25_000_000, 8_000_000, 1234)
+    for i in 0..traffic.players {
+        say("client ${i + 1}: ${traffic.up_bps[i]} B/s up, ${traffic.down_bps[i]} B/s down")
+    }
+    for one_way_ms in [25u64, 75, 150] {
+        let stats = artery.together.measure_error(one_way_ms * 1_000_000, 120, 180, 77 + one_way_ms)
+        say("error at ${one_way_ms * 2} ms: ${(stats.avg * 1000.0).round().to_u64()} mm average, ${(stats.worst * 1000.0).round().to_u64()} mm worst")
+    }
+    for players in [10u32, 50, 200] {
+        let (ns_per_tick, bytes_tick) = measure_server(players, 90)
+        say("server ${players} clients: ${ns_per_tick / 1000} us a tick, ${bytes_tick} bytes a tick")
+    }
+    0u8
+}
+
+fn measure_server(players: u32, ticks: u32) -> (u64, u64) needs { std.sys.Clock } {
+    let cfg = artery.net.ServerConfig {
+        tick_hz: 60, snapshot_ticks: 2, interest: 40.0, budget: 900, max_players: players,
+        reconnect_ns: 4_000_000_000, history_ticks: 128, max_packet: 16_384, outbox_bytes: 1_000_000_000
+    }
+    let s = artery.net.Server.new<artery.together.Yard>(artery.together.Yard.new(), cfg, 0)
+    let hello = artery.net.encode(.Hello { version: artery.net.PROTOCOL_VERSION, name: "bench", resume: 0 })
+    for i in 0..players {
+        let conn = i + 1u32
+        artery.net.Server.open(mut s, conn, 0)
+        artery.net.Server.data(mut s, conn, hello.view_of(), 0)
+    }
+    let _ = artery.net.Server.take_out(mut s)
+    let packets: Vec<Vec<u8>> = []
+    for t in 1..=ticks {
+        let phase = (t / 20u32) % 2
+        let way = math.Vec2.new(if phase == 0 { 1.0 } else { -1.0 }, 0.4)
+        packets.push(artery.net.encode(.Inputs { first_tick: t.to_u64(), inputs: [(way, 0u32)] }))
+    }
+    let sum_bytes: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for t in 1..=ticks {
+        let now = t.to_u64() * TICK_NS
+        let pkt = packets[(t - 1u32).to_u64()]
+        for i in 0..players { artery.net.Server.data(mut s, i + 1u32, pkt.view_of(), now) }
+        artery.net.Server.advance(mut s, now)
+        for o in artery.net.Server.take_out(mut s) { sum_bytes += o.bytes.len() }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed = if t1 > t0 { t1 - t0 } else { 0u64 }
+    (elapsed / ticks.to_u64(), sum_bytes / ticks.to_u64())
+}
+
+fn find_conn(conns: Vec<WireConn>, id: u32) -> Option<u64> {
+    for i in 0..conns.len() { if conns[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn watch(conns: Vec<WireConn>, mut poller: std.sys.Poller, idx: u64) -> bool needs { std.sys.Poll } {
+    let interest = if conns[idx].wanting { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let ok = try { std.sys.Poll.modify_fd(mut poller, conns[idx].fd.borrow(), std.sys.Token { raw: conns[idx].id.to_u64() }, interest)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+fn close_conn(mut conns: Vec<WireConn>, mut poller: std.sys.Poller, mut host: artery.net.Host<artery.together.Yard>, id: u32, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(idx) = find_conn(conns, id) else { return }
+    let dead: WireConn = try { conns.remove(idx)? } catch { std.NotFound => return }
+    let fd = dead.fd
+    let dropped = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = dropped
+    std.sys.Net.close_quiet(move fd)
+    artery.net.Host.closed(mut host, id, now)
+}
+
+fn flush_conns(mut conns: Vec<WireConn>, mut poller: std.sys.Poller, mut host: artery.net.Host<artery.together.Yard>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = 0u64
+    while i < conns.len() {
+        if conns[i].tx.len() > 262_144u64 {
+            let id = conns[i].id
+            close_conn(mut conns, mut poller, mut host, id, now)
+            continue
+        }
+        if conns[i].close_after && conns[i].tx_at >= conns[i].tx.len() {
+            let id = conns[i].id
+            close_conn(mut conns, mut poller, mut host, id, now)
+            continue
+        }
+        if conns[i].tx_at < conns[i].tx.len() {
+            let sent = try { std.sys.Net.send_from(conns[i].fd, conns[i].tx, conns[i].tx_at)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64
+                std.sys.IoError { .. } => {
+                    let id = conns[i].id
+                    close_conn(mut conns, mut poller, mut host, id, now)
+                    continue
+                }
+            }
+            if sent > 0u64 {
+                conns[i].tx_at += sent
+                if conns[i].tx_at >= conns[i].tx.len() {
+                    conns[i].tx = std.bytes.Bytes.new()
+                    conns[i].tx_at = 0
+                    if conns[i].close_after {
+                        let id = conns[i].id
+                        close_conn(mut conns, mut poller, mut host, id, now)
+                        continue
+                    }
+                }
+            }
+            let wanting = conns[i].tx_at < conns[i].tx.len()
+            if wanting != conns[i].wanting {
+                conns[i].wanting = wanting
+                if !watch(conns, mut poller, i) {
+                    let id = conns[i].id
+                    close_conn(mut conns, mut poller, mut host, id, now)
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn take_host_out(mut host: artery.net.Host<artery.together.Yard>, mut conns: Vec<WireConn>) {
+    for o in artery.net.Host.take_out(mut host) {
+        let .Some(i) = find_conn(conns, o.conn) else { continue }
+        if !o.bytes.is_empty() { conns[i].tx.push_bytes(o.bytes.view_of()) }
+        if o.close { conns[i].close_after = true }
+    }
+}
+
+fn serve(port: u16, addr: std.sys.Ipv4Addr) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.v4(addr, port), std.sys.ListenOptions { backlog: 128 })? } catch {
+        std.sys.IoError { .. } => { say("could not listen on ${std.sys.Ipv4Addr.text(addr)}:$port"); return 1u8 }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let ok = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { say("could not make the listener non-blocking"); return 1u8 }
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { say("could not open a poller"); return 1u8 } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let reg = try { std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    if !reg { say("could not watch the listener"); return 1u8 }
+    let cfg = artery.net.ServerConfig {
+        tick_hz: 60, snapshot_ticks: 2, interest: 40.0, budget: 900, max_players: 12,
+        reconnect_ns: 4_000_000_000, history_ticks: 128, max_packet: 16_384, outbox_bytes: 1_048_576
+    }
+    let start = std.sys.Clock.now()
+    let host = artery.net.Host.new<artery.together.Yard>(artery.together.Yard.new(), cfg, start)
+    let conns: Vec<WireConn> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let next_conn: u32 = 1
+    let last_players = 0u64
+    say("Together server on ${std.sys.Ipv4Addr.text(addr)}:$port")
+    while true {
+        let now = std.sys.Clock.now()
+        artery.net.Host.advance(mut host, now)
+        take_host_out(mut host, mut conns)
+        flush_conns(mut conns, mut poller, mut host, now)
+        events.clear()
+        let waited = try { std.sys.Poll.wait(mut poller, mut events, .Some(4_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        let _ = waited
+        for k in 0..events.len() {
+            let tok = events[k].token.raw
+            if tok == 0u64 {
+                if events[k].readable {
+                    for _ in 0..32u32 {
+                        let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                            .Ok(v) => v,
+                            .Err(err) => {
+                                if err.kind is std.sys.IoKind.WouldBlock { break }
+                                break
+                            }
+                        }
+                        if next_conn == 0u32 { std.sys.Net.close_quiet(move fd); continue }
+                        let id = next_conn
+                        next_conn += 1
+                        let reg_ok = try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: id.to_u64() }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                        if !reg_ok { std.sys.Net.close_quiet(move fd); continue }
+                        conns.push(WireConn { id: id, fd: fd, tx: std.bytes.Bytes.new(), tx_at: 0, wanting: false, close_after: false })
+                        artery.net.Host.open(mut host, id, std.sys.Clock.now())
+                    }
+                }
+                continue
+            }
+            let id = tok.to_u32()
+            let .Some(ci) = find_conn(conns, id) else { continue }
+            let fd = conns[ci].fd
+            if events[k].readable || events[k].hangup || events[k].error {
+                let buf = std.bytes.Bytes.with_capacity(4096)
+                let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut buf, 4096)?) } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => .None
+                    std.sys.IoError { .. } => .Some(0u64)
+                }
+                if got is .Some(0u64) {
+                    close_conn(mut conns, mut poller, mut host, id, std.sys.Clock.now())
+                    continue
+                }
+                if got is .Some(n) {
+                    if n > 0u64 { artery.net.Host.data(mut host, id, buf.view_of()[0..n], std.sys.Clock.now()) }
+                }
+            }
+        }
+        take_host_out(mut host, mut conns)
+        flush_conns(mut conns, mut poller, mut host, std.sys.Clock.now())
+        let players = artery.net.Server.player_count(host.server)
+        if players != last_players { say("players: $players"); last_players = players }
+    }
+    std.Vec.drain_with<WireConn>(move conns) { move c => {
+        let fd = c.fd
+        std.sys.Net.close_quiet(move fd)
+    } }
+    0u8
+}

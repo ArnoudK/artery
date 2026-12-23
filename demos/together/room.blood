@@ -1,0 +1,221 @@
+/// A pretend network for the demo: a pure server and several pure clients sharing one process
+/// with seeded per-connection delay and different timing between connections. `Offline` uses it
+/// for `--shot`; the reporter uses it for bytes and prediction error.
+namespace artery.together
+
+pub struct WireEvent {
+    priv due: u64
+    priv order: u64
+    priv kind: u8
+    priv peer: u32
+    priv conn: u32
+    bytes: Vec<u8>
+}
+
+pub struct RoomPeer {
+    pub client: artery.net.Client<Yard>
+    pub conn: u32
+    pub link: bool
+}
+
+pub struct Room {
+    pub server: artery.net.Server<Yard>
+    pub peers: Vec<RoomPeer>
+    priv events: Vec<WireEvent>
+    priv order: u64
+    pub now_ns: u64
+    priv delay_ns: u64
+    priv jitter_ns: u64
+    priv dice: artery.world.Dice
+    priv conn_next: u32
+    priv bias: Map<u32, u64>
+    priv next_free: Map<u64, u64>
+    priv up: Vec<u64>
+    priv down: Vec<u64>
+}
+
+fn wire_bytes(len: u64, masked: bool) -> u64 {
+    if len < 126u64 { len + if masked { 6 } else { 2 } }
+    else if len <= 65535u64 { len + if masked { 8 } else { 4 } }
+    else { len + if masked { 14 } else { 10 } }
+}
+
+fn room_make(players: u32, delay_ns: u64, jitter_ns: u64, seed: u64) -> Room {
+    let cfg = artery.net.ServerConfig {
+        tick_hz: 60, snapshot_ticks: 2, interest: 40.0, budget: 900, max_players: 12,
+        reconnect_ns: 4_000_000_000, history_ticks: 128, max_packet: 16_384, outbox_bytes: 1_048_576
+    }
+    let peers: Vec<RoomPeer> = []
+    let up: Vec<u64> = []
+    let down: Vec<u64> = []
+    for i in 0..players {
+        let name = "fox$i"
+        peers.push(RoomPeer { client: artery.net.Client.new<Yard>(artery.net.ClientConfig { name: name, max_lead: 24 }), conn: 0, link: false })
+        up.push(0)
+        down.push(0)
+    }
+    Room {
+        server: artery.net.Server.new<Yard>(Yard.new(), cfg, 0), peers: move peers, events: [], order: 0,
+        now_ns: 0, delay_ns: delay_ns, jitter_ns: jitter_ns, dice: artery.world.Dice { state: seed },
+        conn_next: 1, bias: Map.new(), next_free: Map.new(), up: move up, down: move down
+    }
+}
+
+/// A room with `players` clients over a line whose one-way delay is `delay_ns` plus up to
+/// `jitter_ns`, each connection taking its own seeded share.
+pub fn Room.new(players: u32, delay_ns: u64, jitter_ns: u64, seed: u64) -> Room {
+    room_make(players, delay_ns, jitter_ns, seed)
+}
+
+fn Room.schedule(mut r: Room, conn: u32, dir: u64, now_ns: u64) -> u64 {
+    let key = (conn.to_u64() << 1) | dir
+    let bias = r.bias.lookup(conn) ?? 0u64
+    let base = now_ns + r.delay_ns + bias
+    let prev = r.next_free.lookup(key) ?? 0u64
+    let due = std.num.max(base, prev)
+    r.next_free.insert(key, due)
+    due
+}
+
+fn Room.push(mut r: Room, due: u64, kind: u8, peer: u32, conn: u32, bytes: Vec<u8>) {
+    r.order += 1
+    let old = r.order
+    r.events.push(WireEvent { due: due, order: old, kind: kind, peer: peer, conn: conn, bytes: bytes.clone() })
+}
+
+fn Room.peer_of(r: Room, conn: u32) -> Option<u32> {
+    for i in 0..r.peers.len() { if r.peers[i].conn == conn && r.peers[i].link { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn Room.deliver(mut r: Room, now_ns: u64) {
+    let evs = std.mem.take(mut r.events)
+    evs.sort_by({ a, b => a.due.cmp(b.due).then(a.order.cmp(b.order)) })
+    let kept: Vec<WireEvent> = []
+    for e in evs {
+        if e.due > now_ns { kept.push(e.clone()); continue }
+        match e.kind {
+            0 => { if r.peer_of(e.conn) is .Some(_) { artery.net.Server.data(mut r.server, e.conn, e.bytes.view_of(), e.due) } }
+            1 => { if r.peer_of(e.conn) is .Some(_) { artery.net.Client.receive(mut r.peers[e.peer.to_u64()].client, e.bytes.view_of(), e.due) } }
+            2 => {
+                if r.peers[e.peer.to_u64()].conn == e.conn && !r.peers[e.peer.to_u64()].link {
+                    r.peers[e.peer.to_u64()].link = true
+                    artery.net.Client.opened(mut r.peers[e.peer.to_u64()].client, e.due)
+                }
+            }
+            3 => {
+                if r.peers[e.peer.to_u64()].conn == e.conn {
+                    r.peers[e.peer.to_u64()].link = false
+                    artery.net.Client.closed(mut r.peers[e.peer.to_u64()].client, e.due)
+                }
+            }
+            4 => {
+                artery.net.Server.closed(mut r.server, e.conn, e.due)
+                if r.peers[e.peer.to_u64()].conn == e.conn {
+                    r.peers[e.peer.to_u64()].link = false
+                    r.peers[e.peer.to_u64()].conn = 0
+                }
+            }
+            _ => {}
+        }
+    }
+    for e in kept { r.events.push(e.clone()) }
+}
+
+fn Room.flush_clients(mut r: Room, now_ns: u64) {
+    for i in 0..r.peers.len() {
+        if !r.peers[i].link { continue }
+        let conn = r.peers[i].conn
+        for pkt in artery.net.Client.take_out(mut r.peers[i].client) {
+            let due = r.schedule(conn, 0, now_ns)
+            r.up[i] += wire_bytes(pkt.len(), true)
+            r.push(due, 0, i.to_u32(), conn, pkt)
+        }
+    }
+}
+
+fn Room.flush_server(mut r: Room, now_ns: u64) {
+    for o in artery.net.Server.take_out(mut r.server) {
+        let due = r.schedule(o.conn, 1, now_ns)
+        let .Some(pi) = r.peer_of(o.conn) else { continue }
+        let has = !o.bytes.is_empty()
+        r.down[pi.to_u64()] += wire_bytes(o.bytes.len(), false)
+        if has { r.push(due, 1, pi, o.conn, o.bytes) }
+        if o.close {
+            r.push(due, 3, pi, o.conn, [])
+            r.push(due, 4, pi, o.conn, [])
+        }
+    }
+}
+
+/// Runs one frame of the room at `now_ns` with one input for each client.
+pub fn Room.step(mut r: Room, now_ns: u64, inputs: Vec<artery.net.PlayerInput>) {
+    r.now_ns = now_ns
+    r.deliver(now_ns)
+    for i in 0..r.peers.len() {
+        if artery.net.Client.wants_close(mut r.peers[i].client) {
+            if r.peers[i].link && r.peers[i].conn != 0 { artery.net.Server.closed(mut r.server, r.peers[i].conn, now_ns) }
+            artery.net.Client.closed(mut r.peers[i].client, now_ns)
+            r.peers[i].link = false
+            r.peers[i].conn = 0
+            continue
+        }
+        if artery.net.Client.wants_connect(mut r.peers[i].client) {
+            let conn = r.conn_next
+            r.conn_next += 1
+            let bias = if r.jitter_ns > 0u64 { r.dice.below((r.jitter_ns + 1u64).to_u32()).to_u64() } else { 0u64 }
+            r.bias.insert(conn, bias)
+            r.peers[i].conn = conn
+            r.peers[i].link = false
+            artery.net.Server.open(mut r.server, conn, now_ns)
+            let due = r.schedule(conn, 1, now_ns)
+            r.push(due, 2, i.to_u32(), conn, [])
+        }
+    }
+    r.flush_clients(now_ns)
+    artery.net.Server.advance(mut r.server, now_ns)
+    r.flush_server(now_ns)
+    for i in 0..r.peers.len() {
+        let inp = if i < inputs.len() { inputs[i] } else { artery.net.PlayerInput {} }
+        artery.net.Client.advance(mut r.peers[i].client, now_ns, inp)
+    }
+    r.flush_clients(now_ns)
+    r.deliver(now_ns)
+}
+
+pub fn Room.scene(r: Room, client: u32) -> artery.net.WorldView {
+    artery.net.Client.scene(r.peers[client.to_u64()].client, r.now_ns)
+}
+
+pub fn Room.playing(r: Room, client: u32) -> bool {
+    artery.net.Client.phase(r.peers[client.to_u64()].client) == artery.net.Phase.Playing
+}
+
+pub fn Room.correction(r: Room, client: u32) -> f32 {
+    artery.net.Client.correction(r.peers[client.to_u64()].client)
+}
+
+pub fn Room.bytes(r: Room, client: u32) -> (u64, u64) {
+    (r.up[client.to_u64()], r.down[client.to_u64()])
+}
+
+pub fn Room.quiet_bytes(mut r: Room) {
+    for i in 0..r.up.len() {
+        r.up[i] = 0
+        r.down[i] = 0
+    }
+}
+
+pub fn Room.player(r: Room, client: u32) -> u32 {
+    artery.net.Client.player(r.peers[client.to_u64()].client)
+}
+
+pub fn Room.own(r: Room, client: u32) -> Option<artery.net.EntityState> {
+    let id = artery.net.Client.own_entity(r.peers[client.to_u64()].client)
+    let pl = artery.net.Client.player(r.peers[client.to_u64()].client)
+    let v = artery.net.Client.scene(r.peers[client.to_u64()].client, r.now_ns)
+    for e in v.entities {
+        if e.id == id || (e.owner is .Some(o) && o == pl) { return .Some(e.clone()) }
+    }
+    .None
+}

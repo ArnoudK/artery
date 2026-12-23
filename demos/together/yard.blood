@@ -1,0 +1,208 @@
+/// The shared rules of the yard: a fenced square with a home patch in the middle, pushable
+/// crates and walkers driven by players or by two quiet bots. `Yard` is an `artery.net.Sim`, so
+/// the server and every client's prediction run this same code.
+namespace artery.together
+
+pub const CRATE_COUNT: u32 = 10
+pub const BOT_COUNT: u32 = 2
+pub const BOT_FIRST_ID: u32 = 100
+pub const WALKER_FIRST_ID: u32 = 1000
+pub const YARD_HALF: f32 = 10.0
+pub const HOME_HALF: f32 = 2.35
+pub const FOX_HEIGHT: f32 = 0.9
+const WALKS: f32 = 1.9
+const RUNS: f32 = 3.5
+const CRATE_HALF: f32 = 0.35
+
+pub const ACTION_JUMP: u32 = 1
+pub const ACTION_RUN: u32 = 2
+
+@derive(Copy) pub struct Crate { pub id: u32, pub body: artery.physics.BodyId }
+struct WalkerEnt {
+    pub id: u32
+    pub owner: Option<u32>
+    pub bot: Option<u32>
+    pub it: artery.physics.Walker
+    pub turn: math.Quat
+    pub went: math.Vec3
+}
+
+pub struct Yard {
+    pub space: artery.physics.Space
+    pub query: artery.physics.Query
+    pub crates: Vec<Crate>
+    pub walkers: Vec<WalkerEnt>
+    pub home: u32
+    pub time: f32
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// A crate id: 1 to `CRATE_COUNT`; walkers use `BOT_FIRST_ID` upward, and players `WALKER_FIRST_ID + player`.
+pub fn is_crate(id: u32) -> bool { id >= 1 && id <= CRATE_COUNT }
+pub fn is_bot(id: u32) -> bool { id >= BOT_FIRST_ID && id < BOT_FIRST_ID + BOT_COUNT }
+pub fn is_player_walker(id: u32) -> bool { id >= WALKER_FIRST_ID }
+pub fn player_of(id: u32) -> u32 { id - WALKER_FIRST_ID }
+
+fn add_static(mut s: artery.physics.Space, at: math.Vec3, half: math.Vec3) {
+    let b = s.add_body(artery.physics.BodySpec { motion: .Static, at: at })
+    let _ = s.add_shape(b, artery.physics.ShapeSpec { form: .Box { half: half }, friction: 0.9 })
+}
+
+fn add_crate(mut y: Yard, id: u32, at: math.Vec3, turn: math.Quat, velocity: math.Vec3) {
+    let body = y.space.add_body(artery.physics.BodySpec {
+        at: at, turn: turn, velocity: velocity, mass: .Some(2.6), damping: 0.35, spin_damping: 2.5,
+        locks: artery.physics.LOCK_TURN_X | artery.physics.LOCK_TURN_Z
+    })
+    let _ = y.space.add_shape(body, artery.physics.ShapeSpec { form: .Box { half: v3(CRATE_HALF, CRATE_HALF, CRATE_HALF) }, friction: 0.55, bounce: 0.05 })
+    y.crates.push(Crate { id: id, body: body })
+}
+
+fn spot(slot: u32) -> (math.Vec3, math.Quat) {
+    let angle = slot.to_f32() * std.f32.TAU / 8.0 + 0.35
+    let at = v3(angle.cos() * 8.2, 0.02, angle.sin() * 8.2)
+    let turn = math.Quat.from_rotation_y((-at.x).atan2(-at.z))
+    (at, turn)
+}
+
+fn shell() -> Yard {
+    let space = artery.physics.Space.new()
+    add_static(mut space, v3(0.0, -0.5, 0.0), v3(YARD_HALF + 2.0, 0.5, YARD_HALF + 2.0))
+    let wall_h = 0.75
+    add_static(mut space, v3(-YARD_HALF - 0.25, wall_h, 0.0), v3(0.25, wall_h, YARD_HALF + 0.5))
+    add_static(mut space, v3(YARD_HALF + 0.25, wall_h, 0.0), v3(0.25, wall_h, YARD_HALF + 0.5))
+    add_static(mut space, v3(0.0, wall_h, -YARD_HALF - 0.25), v3(YARD_HALF + 0.5, wall_h, 0.25))
+    add_static(mut space, v3(0.0, wall_h, YARD_HALF + 0.25), v3(YARD_HALF + 0.5, wall_h, 0.25))
+    Yard { space: move space, query: artery.physics.Query.new(), crates: [], walkers: [], home: 0, time: 0.0 }
+}
+
+fn walker_at(id: u32, owner: Option<u32>, bot: Option<u32>, at: math.Vec3, turn: math.Quat, went: math.Vec3) -> WalkerEnt {
+    WalkerEnt {
+        id: id, owner: owner, bot: bot,
+        it: artery.physics.Walker { feet: at, radius: 0.28, standing: FOX_HEIGHT, crouched: 0.65, push: 420.0 },
+        turn: turn, went: went
+    }
+}
+
+pub fn crate_spot(i: u32) -> math.Vec3 {
+    let angle = (i.to_f32() + 0.5) * std.f32.TAU / CRATE_COUNT.to_f32() + 0.2
+    let radius = 4.9 + if i % 2 == 0 { 0.0 } else { 1.45 }
+    v3(angle.cos() * radius, CRATE_HALF + 0.02, angle.sin() * radius)
+}
+
+pub fn Yard.new() -> Yard {
+    let y = shell()
+    for i in 0..CRATE_COUNT { add_crate(mut y, i + 1, crate_spot(i), math.Quat.IDENTITY, math.Vec3.ZERO) }
+    for bi in 0..BOT_COUNT {
+        let (at, turn) = spot(6 + bi)
+        y.walkers.push(walker_at(BOT_FIRST_ID + bi, .None, .Some(bi), at, turn, math.Vec3.ZERO))
+    }
+    y
+}
+
+impl artery.net.Sim for Yard {
+    fn join(mut y: Self, player: u32) -> u32 {
+        let id = WALKER_FIRST_ID + player
+        for w in y.walkers { if w.id == id { return id } }
+        let (at, turn) = spot((player + 5u32) % 6u32)
+        y.walkers.push(walker_at(id, .Some(player), .None, at, turn, math.Vec3.ZERO))
+        id
+    }
+
+    fn leave(mut y: Self, player: u32) {
+        let kept: Vec<WalkerEnt> = []
+        for w in y.walkers { if !(w.owner is .Some(o) && o == player) { kept.push(w.clone()) } }
+        y.walkers = move kept
+    }
+
+    fn step(mut y: Self, inputs: artery.net.Inputs, dt: f32) {
+        y.time += dt
+        let walkers = std.mem.take(mut y.walkers)
+        for item in mut walkers {
+            let (way, actions) = if item.owner is .Some(player) {
+                match inputs.get(player) {
+                    .Some(inp) => (inp.way, inp.actions),
+                    .None => (math.Vec2.ZERO, 0u32),
+                }
+            } else if item.bot is .Some(bi) {
+                let index = ((y.time * 0.11 + bi.to_f32() * 3.0).floor().to_i32() % y.crates.len().to_i32()).to_u32()
+                let crate = y.crates[index.to_u64()]
+                let target = y.space.place(crate.body).at
+                let to = target.sub(item.it.feet)
+                let flat = math.Vec2.new(to.x, to.z)
+                let way = if flat.length() > 0.35 { flat.normalize_or_zero() } else {
+                    let a = y.time * 0.7 + bi.to_f32() * 1.9
+                    math.Vec2.new(a.cos(), a.sin())
+                }
+                (way, 0u32)
+            } else { (math.Vec2.ZERO, 0u32) }
+            let speed = if actions & ACTION_RUN != 0 { RUNS } else { WALKS }
+            let wish = v3(way.x * speed, 0.0, way.y * speed)
+            let jump = if actions & ACTION_JUMP != 0 { 4.3f32 } else { 0.0 }
+            let from = item.it.feet
+            let turn = item.turn
+            artery.physics.Walker.walk(mut item.it, mut y.space, mut y.query, wish, jump, false, dt)
+            let to = item.it.feet
+            item.went = to.sub(from).scale(1.0 / dt)
+            if wish.x * wish.x + wish.z * wish.z > 0.0001 {
+                let target_turn = math.Quat.from_rotation_y(wish.x.atan2(wish.z))
+                item.turn = math.Quat.slerp(turn, target_turn, (dt * 10.0).min(1.0))
+            }
+        }
+        y.walkers = move walkers
+        y.space.step(dt)
+        let home = 0u32
+        for c in y.crates {
+            let at = y.space.place(c.body).at
+            if at.x.abs() <= HOME_HALF && at.z.abs() <= HOME_HALF { home += 1 }
+        }
+        y.home = home
+    }
+
+    fn view(y: Self) -> artery.net.WorldView {
+        let out: Vec<artery.net.EntityState> = []
+        for c in y.crates {
+            let frame = y.space.place(c.body)
+            out.push(artery.net.EntityState {
+                id: c.id, owner: .None, at: frame.at, turn: frame.turn, speed: y.space.velocity(c.body), value: .Null
+            })
+        }
+        for w in y.walkers {
+            out.push(artery.net.EntityState { id: w.id, owner: w.owner, at: w.it.feet, turn: w.turn, speed: w.went, value: .Null })
+        }
+        let values = artery.store.object([("home", artery.store.number_u(y.home.to_u64()))])
+        artery.net.WorldView { entities: move out, values: move values }
+    }
+
+    fn restore(view: artery.net.WorldView) -> Self {
+        let y = shell()
+        for e in view.entities {
+            if is_crate(e.id) {
+                add_crate(mut y, e.id, e.at, e.turn, e.speed)
+            } else if is_player_walker(e.id) {
+                y.walkers.push(walker_at(e.id, .Some(player_of(e.id)), .None, e.at, e.turn, e.speed))
+            } else if is_bot(e.id) {
+                y.walkers.push(walker_at(e.id, .None, .Some(e.id - BOT_FIRST_ID), e.at, e.turn, e.speed))
+            }
+        }
+        let home = 0u32
+        for c in y.crates {
+            let at = y.space.place(c.body).at
+            if at.x.abs() <= HOME_HALF && at.z.abs() <= HOME_HALF { home += 1 }
+        }
+        y.home = home
+        y
+    }
+}
+
+/// Reads the game's own value tree from a snapshot.
+pub fn home_of(view: artery.net.WorldView) -> u32 {
+    if view.values is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "home" {
+                if values[i].as_u64() is .Some(n) { return n.to_u32() }
+            }
+        }
+    }
+    0
+}
