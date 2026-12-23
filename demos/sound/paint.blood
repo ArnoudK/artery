@@ -1,0 +1,144 @@
+/// Draws boxes, rings and letters over a plain ground, all in one go.
+namespace artery.demo.sound
+
+/// A colour as the screen has it, and how much of it.
+@derive(Copy) struct Paint { r: f32, g: f32, b: f32, a: f32 = 1.0 }
+
+fn paint(rgb: u32) -> Paint { Paint { r: (rgb >> 16 & 255).to_f32() / 255.0, g: (rgb >> 8 & 255).to_f32() / 255.0, b: (rgb & 255).to_f32() / 255.0 } }
+fn Paint.faint(p: Paint, a: f32) -> Paint { Paint { r: p.r, g: p.g, b: p.b, a: p.a * a } }
+fn Paint.toward(p: Paint, q: Paint, t: f32) -> Paint {
+    Paint { r: p.r + (q.r - p.r) * t, g: p.g + (q.g - p.g) * t, b: p.b + (q.b - p.b) * t, a: p.a + (q.a - p.a) * t }
+}
+
+@derive(Copy) struct Area { x: f32, y: f32, w: f32, h: f32 }
+
+fn area(x: f32, y: f32, w: f32, h: f32) -> Area { Area { x: x, y: y, w: w, h: h } }
+fn Area.holds(a: Area, p: math.Vec2) -> bool { p.x >= a.x && p.y >= a.y && p.x < a.x + a.w && p.y < a.y + a.h }
+
+/// Words of one box: its place, its colour, and a sign's dots or its corners and line.
+const BOX_WORDS: u64 = 12
+const SIGN: u32 = 0x80000000
+
+struct Board {
+    /// Pixels for each unit, and where the units begin.
+    scale: f32 = 1.0
+    from: math.Vec2 = math.Vec2.ZERO
+    words: Vec<u32>
+    room: u64 = 0
+    boxes: artery.gpu.Buffer
+    size: artery.gpu.Buffer
+    group: artery.gpu.BindGroup
+    pipeline: artery.gpu.Pipeline
+}
+
+const WGSL: str = r"
+@group(0) @binding(0) var<uniform> screen: vec4f;
+struct Seen { @builtin(position) at: vec4f, @location(0) p: vec2f, @location(1) half: vec2f, @location(2) color: vec4f, @location(3) @interpolate(flat) more: vec4u };
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) box: vec4f, @location(1) color: vec4f, @location(2) more: vec4u) -> Seen {
+    let corner = vec2f(f32(i & 1u), f32(i >> 1u));
+    // Half a pixel more on each side, for soft edges.
+    let half = box.zw * 0.5;
+    let p = (corner * 2.0 - 1.0) * (half + 1.0);
+    let at = (box.xy + half + p) / screen.xy;
+    return Seen(vec4f(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0), p, half, color, more);
+}
+fn dot_at(p: vec2f, more: vec4u) -> f32 {
+    let cell = vec2i(floor(p));
+    if (cell.x < 0 || cell.y < 0 || cell.x > 4 || cell.y > 6) { return 0.0; }
+    let bit = u32(cell.x * 7 + cell.y);
+    let word = select(more.x, more.y, bit >= 32u);
+    return f32((word >> (bit % 32u)) & 1u);
+}
+@fragment fn fs(s: Seen) -> @location(0) vec4f {
+    var cover = 0.0;
+    if (s.more.w != 0u) {
+        let dots = vec2f(5.0, 7.0) / (s.half * 2.0);
+        for (var i = 0; i < 16; i++) {
+            let off = (vec2f(f32(i % 4), f32(i / 4)) + 0.5) / 4.0 - 0.5;
+            cover += dot_at((s.p + s.half + off) * dots, s.more) / 16.0;
+        }
+    } else {
+        let round = bitcast<f32>(s.more.x);
+        let line = bitcast<f32>(s.more.y);
+        let q = abs(s.p) - s.half + round;
+        let d = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - round;
+        cover = clamp(0.5 - d, 0.0, 1.0);
+        if (line > 0.0) { cover *= clamp(0.5 + d + line, 0.0, 1.0); }
+    }
+    let a = s.color.a * cover;
+    return vec4f(s.color.rgb * a, a);
+}
+"
+
+fn Board.new(mut g: artery.gpu.Stream) -> Board {
+    let layout = g.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }])
+    let size = g.buffer(artery.gpu.UNIFORM, 16)
+    let shader = g.shader(WGSL)
+    let pipeline = g.pipeline(artery.gpu.PipelineSpec {
+        shader: shader, layouts: [layout], vertices: [artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Uint4], per_instance: true }]
+        colors: [artery.gpu.ColorSpec { format: .Screen, blend: .Over }], depth: .None, cull: .None, topology: .Strip
+    })
+    g.free_shader(shader)
+    let room: u64 = 1024
+    Board {
+        words: [], room: room, size: size, group: g.bind_group(layout, [.Buffer { it: size }]), pipeline: pipeline
+        boxes: g.buffer(artery.gpu.VERTICES, room * BOX_WORDS * 4)
+    }
+}
+
+fn Board.put(mut b: Board, a: Area, p: Paint, more: [u32; 4]) {
+    for f in [b.from.x + a.x * b.scale, b.from.y + a.y * b.scale, a.w * b.scale, a.h * b.scale, p.r, p.g, p.b, p.a] { b.words.push(f.to_bits()) }
+    for w in more { b.words.push(w) }
+}
+
+/// A filled box with round corners.
+fn Board.fill(mut b: Board, a: Area, round: f32, p: Paint) { b.put(a, p, [(round * b.scale).to_bits(), 0, 0, 0]) }
+/// Its outline.
+fn Board.ring(mut b: Board, a: Area, round: f32, line: f32, p: Paint) { b.put(a, p, [(round * b.scale).to_bits(), (line * b.scale).max(1.0).to_bits(), 0, 0]) }
+fn Board.disc(mut b: Board, at: math.Vec2, radius: f32, p: Paint) { b.fill(area(at.x - radius, at.y - radius, radius * 2.0, radius * 2.0), radius, p) }
+fn Board.circle(mut b: Board, at: math.Vec2, radius: f32, line: f32, p: Paint) {
+    b.ring(area(at.x - radius, at.y - radius, radius * 2.0, radius * 2.0), radius, line, p)
+}
+
+/// The letters of a text.
+fn letters(text: str) -> Vec<std.text.Char> { [c for c in text.chars()] }
+
+/// How wide a text is, `dot` being the size of one of its dots.
+fn wide(text: str, dot: f32) -> f32 { letters(text).len().to_f32() * 6.0 * dot }
+
+fn Board.write(mut b: Board, x: f32, y: f32, dot: f32, text: str, p: Paint) {
+    let left = x
+    for letter in letters(text) {
+        let bits = sign_of(letter)
+        if bits != 0 { b.put(area(left, y, dot * 5.0, dot * 7.0), p, [(bits & 0xFFFFFFFF).to_u32(), (bits >> 32).to_u32(), 0, SIGN]) }
+        left += dot * 6.0
+    }
+}
+
+/// Text in the middle of a box, smaller if it is too long.
+fn Board.write_in(mut b: Board, a: Area, dot: f32, text: str, p: Paint) {
+    let d = dot.min((a.w - 4.0) / (wide(text, 1.0) - 1.0).max(1.0))
+    b.write(a.x + (a.w - wide(text, d) + d) * 0.5, a.y + (a.h - 7.0 * d) * 0.5, d, text, p)
+}
+
+/// Draws all of it, and begins anew.
+fn Board.show(mut b: Board, mut g: artery.gpu.Stream, width: u32, height: u32, ground: Paint) {
+    let count = b.words.len() / BOX_WORDS
+    if count > b.room {
+        g.free_buffer(b.boxes)
+        b.room = count * 2
+        b.boxes = g.buffer(artery.gpu.VERTICES, b.room * BOX_WORDS * 4)
+    }
+    g.write_floats(b.size, 0, [width.to_f32(), height.to_f32(), 0.0, 0.0])
+    g.write(b.boxes, 0, b.words)
+    g.begin_pass(artery.gpu.PassSpec {
+        label: "board", depth: .None
+        colors: [artery.gpu.ColorTarget { texture: artery.gpu.SCREEN, load: .Clear { to: artery.gpu.Color { r: ground.r, g: ground.g, b: ground.b, a: 1.0 } } }]
+    })
+    g.set_pipeline(b.pipeline)
+    g.set_bind_group(0, b.group)
+    g.set_vertices(0, b.boxes, 0)
+    if count > 0 { g.draw(4, 0, count.to_u32()) }
+    g.end_pass()
+    b.words.clear()
+}

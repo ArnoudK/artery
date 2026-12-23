@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, and an interface demo. Sound and an editor are still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, an interface demo, and sound. An editor is still to come.
 
 ## Building
 
@@ -61,6 +61,10 @@ In the browser the files are in `assets`, beside the page.
 | `ui` | Immediate interfaces: layout, themes, widgets, focus for several players, text fields, localisation and accessibility |
 | `tools` | Developer overlay of frame times, a console of commands and an inspector for structures |
 | `app` | What a program is to its host: keys, input events, requests, saves, sound and recordings |
+| `signal` | Spectra, filters, resampling and noise |
+| `sound_files` | Reads WAV, FLAC, Ogg Vorbis, MP3 and QOA, whole or streamed, and writes WAV and QOA |
+| `sound` | Mixes voices, space with HRTF and panning, rooms, buses, layered music and events |
+| `synth` | Procedural sound: oscillators, FM, impacts, footsteps, weather, engines and hums |
 | `controls` | Named actions and axes players bind to keys, buttons and sticks, with contexts, buffering and rebinding |
 | `desktop` | Plays streams with wgpu, and owns its Wayland or X11 window, input, gamepads, sound and files |
 | `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js`, `input.js`, `sound.js` and `helper.js` |
@@ -72,6 +76,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/minds` | A town square of walkers, queued at doors, fleeing and chased by guards, seen from above with what they see and why |
 | `demos/devices` | Every key, stick, finger, typed text, clipboard, file, save and tone the hosts report, with actions bound to them |
 | `demos/interface` | Embergate: a game's title, settings, HUD, dialog and inventory over a 3D scene, in two art directions |
+| `demos/sound` | Three rooms and moving sources seen from above, with meters and music; `sound_demo --wav FOLDER` writes WAV files to listen to |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 

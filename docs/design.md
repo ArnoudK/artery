@@ -18,7 +18,10 @@ The README lists the packages. This says what they owe each other. Read it befor
 2. calls `Places.settle(clock.between())`, poses the figures for the picture, and gathers what to draw;
 3. draws through `artery.render.Renderer`, then any interface over it with a pass that keeps `SCREEN`.
 
-`sound` is called apart from frames, for as many samples as the host needs.
+`sound` is called apart from frames, for as many samples as the host needs, and fills interleaved
+stereo by calling `artery.sound.Mixer.fill`, which allocates nothing. Games read `Mixer.events`
+in their steps and clear them after; `Mixer.loudness` and `Mixer.level` read meters. A game makes
+its sounds with `artery.sound_files` or `artery.synth` and plays them through `artery.sound`.
 
 Files, saves and messages are asked for through `Output.ask` and arrive in a later `Input`. Code that loads is a state machine that is given arrivals.
 
