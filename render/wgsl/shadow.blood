@@ -1,0 +1,238 @@
+/// Shadows of the sun and of lamps.
+namespace artery.render
+
+const SHADOW_WGSL: str = r"
+// Where the nth of `count` taps lies on a disc, turned by `turn`, after Vogel.
+fn on_disc(n: i32, count: i32, turn: f32) -> vec2f {
+    let r = sqrt((f32(n) + 0.5) / f32(count));
+    let a = f32(n) * 2.39996323 + turn * 6.2831853;
+    return vec2f(cos(a), sin(a)) * r;
+}
+
+// A 5x5 tent over nine bilinear taps, after Ignacio Castano's shadow mapping for The Witness.
+fn tent_shadow(uv: vec2f, layer: i32, depth: f32, low: vec2f, high: vec2f) -> f32 {
+    let size = f32(textureDimensions(shadows).x);
+    let at = uv * size;
+    let base = floor(at + 0.5);
+    let s = at + 0.5 - base;
+    let corner = (base - 0.5) / size;
+    let uw = vec3f(4.0 - 3.0 * s.x, 7.0, 1.0 + 3.0 * s.x);
+    let vw = vec3f(4.0 - 3.0 * s.y, 7.0, 1.0 + 3.0 * s.y);
+    let u = vec3f((3.0 - 2.0 * s.x) / uw.x - 2.0, (3.0 + s.x) / uw.y, s.x / uw.z + 2.0) / size;
+    let v = vec3f((3.0 - 2.0 * s.y) / vw.x - 2.0, (3.0 + s.y) / vw.y, s.y / vw.z + 2.0) / size;
+    var lit = 0.0;
+    for (var y = 0; y < 3; y++) {
+        for (var x = 0; x < 3; x++) {
+            lit += uw[x] * vw[y] * textureSampleCompareLevel(shadows, shadow_test, clamp(corner + vec2f(u[x], v[y]), low, high), layer, depth);
+        }
+    }
+    return lit / 144.0;
+}
+
+// The same over a disc of `radius`, for wide soft edges.
+fn disc_shadow(uv: vec2f, layer: i32, depth: f32, radius: f32, turn: f32, low: vec2f, high: vec2f) -> f32 {
+    var lit = 0.0;
+    for (var i = 0; i < DISC_TAPS; i++) {
+        lit += textureSampleCompareLevel(shadows, shadow_test, clamp(uv + on_disc(i, DISC_TAPS, turn) * radius, low, high), layer, depth);
+    }
+    return lit / f32(DISC_TAPS);
+}
+
+// The mean depth of what stands before `depth` near a point, or -1 when nothing does.
+fn blockers(uv: vec2f, layer: i32, depth: f32, radius: f32, turn: f32, low: vec2f, high: vec2f) -> f32 {
+    let size = f32(textureDimensions(shadows).x);
+    var sum = 0.0;
+    var count = 0.0;
+    for (var i = 0; i < SEARCH_TAPS; i++) {
+        let at = clamp(uv + on_disc(i, SEARCH_TAPS, turn) * radius, low, high);
+        let d = textureLoad(shadows, vec2i(at * size), layer, 0);
+        if (d < depth) {
+            sum += d;
+            count += 1.0;
+        }
+    }
+    return select(-1.0, sum / count, count > 0.0);
+}
+
+// The share of the sun one cascade lets by, and how much it has to say, fading out over the last
+// tenth of its sides and its depth.
+fn cascade(i: i32, world: vec3f, normal: vec3f, slope: f32, turn: f32) -> vec2f {
+    let layer = i32(frame.layers.x) + i;
+    let texel = frame.texel[i];
+    // Stepping off the surface keeps it from shading itself.
+    let off = world + normal * texel * (0.6 + 2.0 * slope);
+    let p = frame.shadow[i] * vec4f(off, 1.0);
+    let edge = max(abs(p.x), abs(p.y));
+    // Metres to its far side, as a share of half its width. What lies past that is for the next one.
+    let beyond = (1.0 - p.z) * frame.shadow_deep[i] / (texel * f32(textureDimensions(shadows).x) * 0.5);
+    let weight = saturate(min(0.97 - edge, beyond - 0.03) * 10.0);
+    if (weight <= 0.0) { return vec2f(1.0, 0.0); }
+    let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
+    if (!has(HAS_SOFT_SUN)) { return vec2f(tent_shadow(uv, layer, p.z, vec2f(0.0), vec2f(1.0)), weight); }
+    // The further what stands before the sun, the softer the edge of its shadow.
+    let size = f32(textureDimensions(shadows).x);
+    let widest = min(40.0 * frame.soft.x / texel, 20.0) / size;
+    let before = blockers(uv, layer, p.z - 2.0 * slope * widest * size * texel / frame.shadow_deep[i], widest, turn, vec2f(0.0), vec2f(1.0));
+    if (before < 0.0) { return vec2f(1.0, weight); }
+    let radius = min((p.z - before) * frame.shadow_deep[i] * frame.soft.x / texel, 20.0);
+    if (radius < 1.5) { return vec2f(tent_shadow(uv, layer, p.z, vec2f(0.0), vec2f(1.0)), weight); }
+    let depth = p.z - radius * slope * texel / frame.shadow_deep[i];
+    return vec2f(disc_shadow(uv, layer, depth, radius / size, turn, vec2f(0.0), vec2f(1.0)), weight);
+}
+
+// Small gaps that no shadow map holds, found by walking over the depths on the screen towards the light.
+fn contact(world: vec3f, normal: vec3f, to: vec3f, at: vec2f) -> f32 {
+    let deep = dot(world - frame.eye.xyz, frame.forward.xyz);
+    let reach = frame.soft.y * (1.0 + deep * 0.1);
+    let from_at = world + normal * (0.002 + 0.0015 * deep);
+    let a = frame.view_proj * vec4f(from_at, 1.0);
+    let b = frame.view_proj * vec4f(from_at + to * reach, 1.0);
+    if (b.w <= 0.01) { return 1.0; }
+    let turn = dither(at);
+    for (var i = 0; i < 10; i++) {
+        let t = (f32(i) + turn) / 10.0;
+        let p = mix(a, b, t);
+        let on = p.xy / p.w;
+        if (any(abs(on) > vec2f(1.0))) { return 1.0; }
+        let hidden = p.w - scene_depth((on * vec2f(0.5, -0.5) + 0.5) * frame.time.zw);
+        if (hidden > 0.002 * deep && hidden < 0.1 * reach + 0.01 * deep) { return smoothstep(0.6, 1.0, t); }
+    }
+    return 1.0;
+}
+
+// The share of the sun that reaches a point.
+fn sunlight(world: vec3f, normal: vec3f, at: vec2f) -> f32 {
+    let slope = 1.0 - saturate(dot(normal, frame.to_sun.xyz));
+    let turn = dither(at + 17.0);
+    var lit = 0.0;
+    var left = 1.0;
+    for (var i = 0; i < i32(frame.layers.y) && left > 0.0; i++) {
+        let c = cascade(i, world, normal, slope, turn);
+        lit += left * c.y * c.x;
+        left *= 1.0 - c.y;
+    }
+    lit += left;
+    if (!SEE_THROUGH && frame.soft.y > 0.0 && lit > 0.0) { lit *= contact(world, normal, frame.to_sun.xyz, at); }
+    return lit;
+}
+"
+
+/// Lamps: four numbers each times four, then their faces of shadow. `Lamps.write` puts them there.
+const LAMP_WGSL: str = r"
+// Turns `l` towards the mirror ray `r`, as far as a round light `size` wide reaches.
+fn nearest_of(l: vec3f, r: vec3f, size: f32) -> vec3f {
+    let off = r - l * dot(l, r);
+    let far = length(off);
+    if (dot(l, r) > 0.0 && far <= size) { return r; }
+    return normalize(l * sqrt(1.0 - size * size) + off / max(far, 1e-5) * size);
+}
+
+// The share of a lamp that reaches a point, by the face of its shadows that looks that way.
+fn lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, at: vec2f) -> f32 {
+    let head = lamps[lamp * 4u];
+    let more = lamps[lamp * 4u + 3u];
+    if (more.z < 0.0) { return 1.0; }
+    var face = u32(more.z);
+    if (lamps[lamp * 4u + 1u].w != 1.0) {
+        let d = -to;
+        let a = abs(d);
+        if (a.x >= a.y && a.x >= a.z) { face += select(0u, 5u, d.x < 0.0); }
+        else if (a.y >= a.z) { face += select(10u, 15u, d.y < 0.0); }
+        else { face += select(20u, 25u, d.z < 0.0); }
+    }
+    let m = mat4x4f(lamps[face], lamps[face + 1u], lamps[face + 2u], lamps[face + 3u]);
+    let place = lamps[face + 4u];
+    let layer = i32(place.w);
+    let slope = 1.0 - saturate(dot(normal, to));
+    let texel = more.w * away;
+    let p = m * vec4f(world + normal * texel * (1.0 + 2.5 * slope), 1.0);
+    if (p.w <= 0.0) { return 1.0; }
+    let depth = p.z / p.w;
+    let uv = place.xy + (p.xy / p.w * vec2f(0.5, -0.5) + 0.5) * place.z;
+    let half_texel = 0.5 / f32(textureDimensions(shadows).x);
+    let low = place.xy + half_texel;
+    let high = place.xy + place.z - half_texel;
+    let wide = lamps[lamp * 4u + 2u].w;
+    if (wide <= 0.0 || !has(HAS_SOFT_SUN)) { return tent_shadow(uv, layer, depth, low, high); }
+    // Depth to metres and back, by the same near and far as the faces are drawn with.
+    let reach = 1.0 / sqrt(head.w);
+    let near = reach * 0.002;
+    let a = reach / (reach - near);
+    let b = near * a;
+    let share = 2.0 * half_texel / (texel);
+    let widest = min(wide * share, 12.0 * 2.0 * half_texel);
+    let turn = dither(at + 5.0);
+    let before = blockers(uv, layer, depth - b / (p.w * p.w) * widest / share * slope * 2.0, widest, turn, low, high);
+    if (before < 0.0) { return 1.0; }
+    let blocker = b / (a - before);
+    let radius = min(wide * max(p.w - blocker, 0.0) / max(blocker, near) * share, 12.0 * 2.0 * half_texel);
+    if (radius < 3.0 * half_texel) { return tent_shadow(uv, layer, depth, low, high); }
+    return disc_shadow(uv, layer, depth - b / (p.w * p.w) * radius / share * slope, radius, turn, low, high);
+}
+
+// What a lamp gives a point with the mirror ray `r`.
+fn lamp_beam(lamp: u32, p: Placed, r: vec3f, normal: vec3f) -> Beam {
+    let head = lamps[lamp * 4u];
+    let color = lamps[lamp * 4u + 1u];
+    let axis = lamps[lamp * 4u + 2u];
+    let more = lamps[lamp * 4u + 3u];
+    var to = head.xyz - p.world;
+    let away2 = dot(to, to);
+    // Light ends at its reach without an edge.
+    let part = away2 * head.w;
+    let end = saturate(1.0 - part * part);
+    if (end <= 0.0) { return Beam(vec3f(0.0, 1.0, 0.0), vec3f(0.0), 0.0, vec3f(0.0, 1.0, 0.0), 0.0); }
+    var glint = to;
+    var fall = 1.0 / max(away2, max(axis.w * axis.w, 1e-4));
+    if (color.w == 2.0) {
+        // A tube shines from all along it, and is mirrored where the mirror ray passes it nearest.
+        let a = to - axis.xyz;
+        let b = to + axis.xyz;
+        let la = length(a);
+        let lb = length(b);
+        fall = 2.0 / max(la * lb + dot(a, b), 2.0 * max(axis.w * axis.w, 1e-4));
+        to = a / max(la, 1e-4) + b / max(lb, 1e-4);
+        let along = b - a;
+        let ra = dot(r, along);
+        glint = a + along * saturate((dot(r, a) * ra - dot(a, along)) / max(dot(along, along) - ra * ra, 1e-6));
+    }
+    let l = normalize(to);
+    let away = length(glint);
+    let size = min(axis.w / max(away, axis.w), 0.99);
+    var light = color.rgb * fall * end * end;
+    if (color.w == 1.0) {
+        let cone = saturate(-dot(l, axis.xyz) * more.x + more.y);
+        light *= cone * cone;
+    }
+    var open = 1.0;
+    let facing_it = select(-1.0, 1.0, dot(normal, l) > 0.0);
+    if (any(light > vec3f(0.0))) { open = lamp_shadow(lamp, p.world, normal * facing_it, l, sqrt(away2), p.at); }
+    return Beam(l, light, open, nearest_of(glint / max(away, 1e-4), r, size), size);
+}
+"
+
+/// Walks the lamps that may reach a point: those of its tile of the picture that also are in its slice of depth.
+const LAMP_WALK_WGSL: str = r"
+fn lit_by_lamps(s: Surface, p: Placed, r: vec3f, n: vec3f) -> vec3f {
+    var out = vec3f(0.0);
+    let words = frame.lists.y;
+    if (words == 0u) { return out; }
+    let across = (frame.view_proj * vec4f(p.world, 1.0)).xyw;
+    let on = saturate(across.xy / across.z * vec2f(0.5, -0.5) + 0.5);
+    let tile = min(vec2u(on * vec2f(TILES)), vec2u(TILES) - 1u);
+    let slice = u32(clamp(log2(max(across.z, 0.01) / SLICE_FROM) * SLICES_A_DOUBLING + 1.0, 0.0, f32(SLICES - 1)));
+    let first = frame.lists.x;
+    let by_tile = first + MOST_SEEN + (tile.y * u32(TILES.x) + tile.x) * words;
+    let by_slice = first + MOST_SEEN + (u32(TILES.x * TILES.y) + slice) * words;
+    for (var w = 0u; w < words; w++) {
+        var mask = lists[by_tile + w] & lists[by_slice + w];
+        while (mask != 0u) {
+            let bit = firstTrailingBit(mask);
+            mask &= mask - 1u;
+            let b = lamp_beam(lists[first + w * 32u + bit], p, r, n);
+            if (any(b.color > vec3f(0.0)) && b.open > 0.0) { out += light(s, p, b); }
+        }
+    }
+    return out;
+}
+"

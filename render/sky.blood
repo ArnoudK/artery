@@ -1,0 +1,254 @@
+/// The sun, the moon and the stars by time and place, and the textures that hold the sky's light.
+namespace artery.render
+
+/// Sunlight above the air, in kilolux.
+const SUN_ABOVE: math.Vec3 = math.Vec3 { x: 131.0, y: 128.0, z: 124.0 }
+/// The full moon's.
+const MOON_ABOVE: math.Vec3 = math.Vec3 { x: 0.00034, y: 0.00032, z: 0.00029 }
+/// How far the earth's axis leans.
+const LEAN: f32 = 0.40910518
+
+const VIEW_WIDE: u32 = 256
+const VIEW_TALL: u32 = 144
+/// Texels along a side of the cubes that surfaces mirror, and their levels, each rougher than the last.
+const CUBE_SIDE: u32 = 128
+const CUBE_LEVELS: u32 = 6
+/// Clouds drift slowly, so what they mirror is only looked at every so many pictures.
+const CLOUDS_EVERY: u64 = 8
+
+fn turned_by(up: f32, north: f32, east: f32) -> math.Vec3 { v3(east, up, -north) }
+
+/// Where something at a `height` above the sky's equator stands when it is `past` its highest place
+/// by an angle, seen from a latitude. North is -Z and east is X.
+fn seen_from(latitude: f32, height: f32, past: f32) -> math.Vec3 {
+    let (sl, cl, sh, ch): (f32, f32, f32, f32) = (latitude.sin(), latitude.cos(), height.sin(), height.cos())
+    turned_by(sl * sh + cl * ch * past.cos(), cl * sh - sl * ch * past.cos(), -ch * past.sin()).normalize_or_zero()
+}
+
+/// Real light for an `hour` from 0 to 24 by the sun, a day of the year from 0, and a latitude in
+/// radians. The moon is new on day 0 and full on day 15. It is best seen with `Exposure.Auto`, since
+/// day and night differ by a million times.
+pub fn Light.at(hour: f32, day: f32, latitude: f32) -> Light {
+    let date: f32 = day + hour / 24.0
+    let season: f32 = TAU * (date - 80.0) / 365.25
+    let past: f32 = TAU * (hour - 12.0) / 24.0
+    let phase: f32 = TAU * date / 29.53
+    let air = Air {
+        to_sun: seen_from(latitude, LEAN * season.sin(), past)
+        to_moon: seen_from(latitude, LEAN * (season + phase).sin(), past - phase)
+        star_turn: past + season, pole: turned_by(latitude.sin(), latitude.cos(), 0.0)
+    }
+    Light.under(air)
+}
+
+/// The light under a sky that a program has set up itself. Whichever of sun and moon is brighter
+/// casts the shadows.
+pub fn Light.under(air: Air) -> Light {
+    let sun = SUN_ABOVE.mul(air.passes(air.to_sun))
+    let moon = air.moonlight().mul(air.passes(air.to_moon))
+    let by_day = sun.y >= moon.y
+    Light {
+        to_sun: if by_day { air.to_sun } else { air.to_moon }, sun: if by_day { sun } else { moon }
+        zenith: math.Vec3.ZERO, horizon: math.Vec3.ZERO, ground: v3(0.16, 0.15, 0.12), sky: .Air { it: air }
+    }
+}
+
+/// The moon's light above the air, which falls faster than the lit share of its face.
+fn Air.moonlight(a: Air) -> math.Vec3 {
+    let lit: f32 = (0.5 - 0.5 * a.to_sun.dot(a.to_moon)).max(0.0)
+    MOON_ABOVE.scale(lit.pow(3.3))
+}
+
+/// What a kilometre of air takes from light `high` kilometres up.
+fn Air.takes_at(a: Air, high: f32) -> math.Vec3 {
+    let (thin, dust): (f32, f32) = ((-high / 8.0).exp(), (-high / 1.2).exp())
+    let ozone: f32 = (1.0 - (high - 25.0).abs() / 15.0).max(0.0)
+    v3(0.005802, 0.013558, 0.0331).scale(thin).add(math.Vec3.splat(0.00444 * a.dust * dust)).add(v3(0.00065, 0.001881, 0.000085).scale(ozone))
+}
+
+/// The same for a metre near the ground.
+fn Air.takes(a: Air) -> math.Vec3 { a.takes_at(0.2).scale(0.001) }
+
+/// The share of light from a direction that reaches the ground, down to where the last of a disc sets.
+fn Air.passes(a: Air, to: math.Vec3) -> math.Vec3 {
+    let size: f32 = 0.0047 * a.disc
+    let shown: f32 = ((to.y + size) / (size * 2.0)).max(0.0).min(1.0)
+    if shown == 0.0 { return math.Vec3.ZERO }
+    let up: f32 = to.y.max(0.0005)
+    let r: f32 = 6360.2
+    let far: f32 = -r * up + (r * r * (up * up - 1.0) + 6460.0 * 6460.0).max(0.0).sqrt()
+    let sum = math.Vec3.ZERO
+    let last: f32 = 0.0
+    for i in 0..40u32 {
+        // Most of the air is near the ground, so the steps are short there.
+        let part: f32 = (i + 1).to_f32() / 40.0
+        let next: f32 = far * part * part
+        let t: f32 = (last + next) * 0.5
+        sum = sum.add(a.takes_at((r * r + t * t + 2.0 * r * t * up).sqrt() - 6360.0).scale(next - last))
+        last = next
+    }
+    v3((-sum.x).exp(), (-sum.y).exp(), (-sum.z).exp()).scale(shown)
+}
+
+/// The numbers of `AIR_WGSL`.
+fn air_numbers(light: Light) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let (a, kind, sun): (Air, f32, math.Vec3) = match light.sky {
+        .Fade => (Air { to_sun: light.to_sun }, 0.0, light.sun)
+        .Air { it } => (it, 1.0, SUN_ABOVE)
+        .Image { strength, .. } => (Air { to_sun: light.to_sun }, 2.0, math.Vec3.splat(strength))
+    }
+    let moon = if light.sky is .Air { .. } { a.moonlight() } else { math.Vec3.ZERO }
+    for v in [a.to_sun, sun, a.to_moon, moon] { push4(mut out, v.x, v.y, v.z, 0.0) }
+    push4(mut out, a.stars, a.dust, kind, a.disc)
+    let side = a.pole.cross(if a.pole.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+    let other = a.pole.cross(side)
+    let (s, c): (f32, f32) = (a.star_turn.sin(), a.star_turn.cos())
+    for v in [side.scale(c).add(other.scale(s)), other.scale(c).sub(side.scale(s)), a.pole] { push4(mut out, v.x, v.y, v.z, 0.0) }
+    push4(mut out, if light.sky is .Air { .. } { a.clouds } else { 0.0 }, a.cloud_height, a.wind, a.cloud_depth)
+    out
+}
+
+struct Skies {
+    clear: artery.gpu.Texture
+    many: artery.gpu.Texture
+    view: artery.gpu.Texture
+    /// Stands in for a picture of the sky.
+    blank: artery.gpu.Texture
+    images: Vec<artery.gpu.Texture>
+    /// The sky's cube, then those of the mirrors, by roughness.
+    mirrors: artery.gpu.Texture
+    mirror_count: u32
+    probes: artery.gpu.Texture
+    /// What the textures were made from.
+    air: Vec<f32>
+    rest: Vec<f32>
+    drawn: u64
+    fresh: bool
+}
+
+fn target_texture(mut gpu: artery.gpu.Stream, format: artery.gpu.Format, width: u32, height: u32) -> artery.gpu.Texture {
+    gpu.texture(artery.gpu.TextureSpec { format: format, width: width, height: height, target: true })
+}
+
+fn light_spec(width: u32, height: u32) -> TexSpec { TexSpec { format: LIGHT_FORMAT, width: width, height: height } }
+
+/// The texture that holds light by direction: see `by_direction` in the shaders.
+const PROBES_TALL: u32 = 704
+
+fn cubes_spec(count: u32) -> TexSpec {
+    TexSpec { format: LIGHT_FORMAT, width: CUBE_SIDE, height: CUBE_SIDE, layers: 6 * (count + 1), mips: CUBE_LEVELS, shape: .CubeArray }
+}
+
+fn Skies.new(mut gpu: artery.gpu.Stream) -> Skies {
+    Skies {
+        clear: target_texture(mut gpu, LIGHT_FORMAT, 256, 64), many: target_texture(mut gpu, LIGHT_FORMAT, 32, 32)
+        view: target_texture(mut gpu, LIGHT_FORMAT, VIEW_WIDE, VIEW_TALL)
+        blank: gpu.texture(artery.gpu.TextureSpec { format: LIGHT_FORMAT, width: 1, height: 1 }), images: []
+        mirrors: gpu.texture(cubes_spec(0).gpu(false, true)), mirror_count: 0
+        probes: target_texture(mut gpu, LIGHT_FORMAT, PROBES_WIDE, PROBES_TALL), air: [], rest: [], drawn: 0, fresh: true
+    }
+}
+
+/// Adds a picture of the whole sky, twice as wide as high, its middle towards -Z, as four halves a
+/// texel. Its light is in kilonits once `Sky.Image.strength` has scaled it.
+pub fn Renderer.add_sky_image(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, halves: [u8]) -> SkyImageId
+    requires width == height * 2 && height > 0
+{
+    assert halves.len == width.to_u64() * height.to_u64() * 8
+    let it = gpu.texture(artery.gpu.TextureSpec { format: .Rgba16Float, width: width, height: height })
+    gpu.write_texture(it, .Rgba16Float, 0, 0, width, height, halves)
+    r.skies.images.push(it)
+    SkyImageId { at: (r.skies.images.len() - 1).to_u32() }
+}
+
+/// What shaders that show the sky are bound to.
+struct SkyTakes { air: Take, clear: Tex, view: Tex, image: Tex }
+
+fn Renderer.sky_takes(r: Renderer, s: SkyTakes, frame: Take) -> [Take; 6] {
+    [s.air, .Whole { it: s.clear }, .Sampler { it: r.clamped }, .Whole { it: s.view }, frame, .Whole { it: s.image }]
+}
+
+/// Adds the passes that bring the sky's textures up to date. `frame` is that of the main view.
+fn Renderer.draw_sky(mut r: Renderer, mut gpu: artery.gpu.Stream, light: Light, eye_height: f32, frame: Take, mirrors: Tex, probes: Tex) -> SkyTakes {
+    let numbers = air_numbers(light)
+    let air = r.graph.numbers(numbers)
+    let clear = r.graph.outside(r.skies.clear, light_spec(256, 64))
+    let many = r.graph.outside(r.skies.many, light_spec(32, 32))
+    let view = r.graph.outside(r.skies.view, light_spec(VIEW_WIDE, VIEW_TALL))
+    let image = if light.sky is .Image { it, .. } { r.skies.images[it.at.to_u64()] } else { r.skies.blank }
+    let out = SkyTakes { air: air, clear: clear, view: view, image: r.graph.outside(image, light_spec(1, 1)) }
+    // Heights count by ten metres, which no one sees.
+    let rest: Vec<f32> = [(eye_height * 0.1).floor(), light.ground.x, light.ground.y, light.ground.z, light.zenith.x, light.zenith.y, light.zenith.z
+        light.horizon.x, light.horizon.y, light.horizon.z, light.sun.x, light.sun.y, light.sun.z, match light.sky { .Image { it, .. } => it.at.to_f32(), _ => -1.0 }]
+    let changed = r.skies.fresh || !same_floats(numbers, r.skies.air) || !same_floats(rest, r.skies.rest)
+    let clouded = light.sky is .Air { it } && it.clouds > 0.0 && r.skies.drawn + CLOUDS_EVERY <= r.graph.now
+    if !changed && !clouded { return out }
+    let first = r.skies.fresh
+    r.skies.fresh = false
+    r.skies.air = numbers
+    r.skies.rest = rest
+    r.skies.drawn = r.graph.now
+    let smooth: Take = .Sampler { it: r.clamped }
+    if first {
+        let table = r.fx(mut gpu, .Table, .Screen, 1)
+        r.graph.cover_area("table of shine", table, [], [To { tex: probes }], [0.0, 0.0, 64.0, 64.0])
+    }
+    if light.sky is .Air { .. } && changed {
+        let (thin, again, seen) = (r.fx(mut gpu, .AirClear, .Screen, 1), r.fx(mut gpu, .AirMany, .Screen, 1), r.fx(mut gpu, .AirView, .Screen, 1))
+        r.graph.cover("air", thin, [air], [To { tex: clear }])
+        r.graph.cover("air", again, [air, .Whole { it: clear }, smooth], [To { tex: many }])
+        r.graph.cover("air", seen, [air, .Whole { it: clear }, smooth, .Whole { it: many }, frame], [To { tex: view }])
+    }
+    let cube = r.graph.texture(cubes_spec(0))
+    let paint = r.fx(mut gpu, .SkyCube, .Screen, 1)
+    let given = r.sky_takes(out, frame)
+    r.graph.compute("sky cube", paint, [given[0], given[1], given[2], given[3], given[4], given[5], cube_level(cube, 0, 0)], CUBE_SIDE / 8, CUBE_SIDE / 8, 6)
+    r.spread_cube(mut gpu, cube, mirrors, 0)
+    // Even light from a small level is as good as from a large one.
+    let spread = r.fx(mut gpu, .SkySpread, .Screen, 1)
+    let tiles = r.graph.numbers(tile_numbers([(64.0, 0.0, 14.0, 1.0, 0.0, 0.0, 0.0)]))
+    r.graph.tiles("sky light", spread, [tiles, .Level { it: cube, shape: .Array, mip: 4, mips: 1, layer: 0, layers: 6 }], probes, 1)
+    out
+}
+
+fn same_floats(a: [f32], b: [f32]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+fn cube_level(it: Tex, mip: u32, cube: u32) -> Take { .Level { it: it, shape: .Array, mip: mip, mips: 1, layer: cube * 6, layers: 6 } }
+
+/// Makes the smaller levels of `cube`, and from it what each roughness mirrors into one cube of `mirrors`.
+fn Renderer.spread_cube(mut r: Renderer, mut gpu: artery.gpu.Stream, cube: Tex, mirrors: Tex, which: u32) {
+    let (half, rough) = (r.fx(mut gpu, .CubeHalf, .Screen, 1), r.fx(mut gpu, .CubeRough, .Screen, 1))
+    for mip in 1..CUBE_LEVELS {
+        let groups = std.num.max((CUBE_SIDE >> mip) / 8, 1)
+        r.graph.compute("cube levels", half, [cube_level(cube, mip - 1, 0), cube_level(cube, mip, 0)], groups, groups, 6)
+    }
+    for mip in 0..CUBE_LEVELS {
+        let groups = std.num.max((CUBE_SIDE >> mip) / 8, 1)
+        let how = r.graph.numbers([mip.to_f32() / (CUBE_LEVELS - 1).to_f32(), 32.0, 0.0, 0.0])
+        r.graph.compute("cube shine", rough, [
+            .Level { it: cube, shape: .Cube, mip: 0, mips: CUBE_LEVELS, layer: 0, layers: 6 }, .Sampler { it: r.clamped }, cube_level(mirrors, mip, which), how
+        ], groups, groups, 6)
+    }
+}
+
+/// The uniform of `TILE_WGSL`: corner, texels inside and share, then three numbers of the tile's own.
+fn tile_numbers(tiles: [(f32, f32, f32, f32, f32, f32, f32)]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in tiles {
+        push4(mut out, t.0, t.1, t.2, t.3)
+        push4(mut out, t.4, t.5, t.6, 0.0)
+    }
+    while out.len() < 128 { out.push(0.0) }
+    out
+}
+
+/// A pass that draws `count` tiles over what is there.
+fn Graph.tiles(mut g: Graph, label: str, effect: Effect, takes: [Take], to: Tex, count: u32) {
+    let own = g.bind(effect.layout, takes, .None)
+    g.add(label, .Cover { vertices: 4, instances: count, area: .None }, .Some(effect.pipeline), [.Some(own), .None], [To { tex: to, load: .Keep }], .None)
+}

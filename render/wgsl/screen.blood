@@ -1,0 +1,309 @@
+/// What is worked out on the screen from the solid scene's depth, normals and motion.
+namespace artery.render
+
+/// The corners of a triangle that covers the picture.
+const COVER_WGSL: str = r"
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+}
+"
+
+/// Depth as metres in front of the eye. Where nothing is, it is very far.
+const METRES_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var depths: texture_depth_2d;
+@group(0) @binding(2) var out: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= textureDimensions(out))) { return; }
+    let d = textureLoad(depths, id.xy, 0);
+    let across = across_at(vec2f(id.xy) + 0.5);
+    textureStore(out, id.xy, vec4f(select(metres(across, d), 1e6, d <= 0.0), 0.0, 0.0, 0.0));
+}
+"
+
+/// Its smaller levels, each texel taken from one of the four below it by turns, so that all of them
+/// are depths that something has.
+const METRES_LEVELS_WGSL: str = r"
+@group(0) @binding(0) var from_all: texture_2d<f32>;
+@group(0) @binding(1) var out1: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var out2: texture_storage_2d<r32float, write>;
+@group(0) @binding(3) var out3: texture_storage_2d<r32float, write>;
+@group(0) @binding(4) var out4: texture_storage_2d<r32float, write>;
+
+fn below(p: vec2u) -> vec2u { return p * 2u + ((p.yx & vec2u(1u)) ^ vec2u(1u)); }
+fn load(p: vec2u) -> vec4f { return textureLoad(from_all, min(p, textureDimensions(from_all) - 1u), 0); }
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let p = id.xy;
+    if (all(p < textureDimensions(out1))) { textureStore(out1, p, load(below(p))); }
+    if (all(p < textureDimensions(out2))) { textureStore(out2, p, load(below(below(p)))); }
+    if (all(p < textureDimensions(out3))) { textureStore(out3, p, load(below(below(below(p))))); }
+    if (all(p < textureDimensions(out4))) { textureStore(out4, p, load(below(below(below(below(p)))))); }
+}
+"
+
+/// How much of its sky each point sees and which way that lies, by the horizons round it on the
+/// screen: ground truth ambient occlusion after Jimenez, with bent normals after Intel's XeGTAO.
+const OPENNESS_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var solid_metres: texture_2d<f32>;
+@group(0) @binding(2) var facts: texture_2d<f32>;
+// The reach in metres, how many slices and steps.
+@group(0) @binding(3) var<uniform> how: vec4f;
+const PI = 3.14159265;
+
+// In front of the eye: right, up and away.
+fn seen_at(at: vec2f, level: i32) -> vec3f {
+    let size = vec2f(textureDimensions(solid_metres, level));
+    let d = textureLoad(solid_metres, vec2i(clamp(at / exp2(f32(level)), vec2f(0.0), size - 1.0)), level).r;
+    let a = across_at(at);
+    return vec3f(a.x * length(frame.right.xyz), a.y * length(frame.up.xyz), 1.0) * d;
+}
+
+fn turned(v: vec3f, to: vec3f) -> vec3f {
+    // Turns (0, 0, -1) to `to`, and `v` with it.
+    let c = -to.z;
+    let x = vec3f(to.y, -to.x, 0.0);
+    return v * c + cross(x, v) + x * dot(x, v) / (1.0 + c);
+}
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let p = seen_at(at.xy, 0);
+    if (p.z > 5000.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    let world_n = unfold(textureLoad(facts, vec2i(at.xy), 0).xy);
+    let wide = normalize(frame.right.xyz);
+    let tall = normalize(frame.up.xyz);
+    let n = vec3f(dot(world_n, wide), dot(world_n, tall), dot(world_n, frame.forward.xyz));
+    let v = normalize(-p);
+    let here = p * 0.9995;
+    let reach = how.x;
+    let pixels = min(reach / (p.z * length(frame.up.xyz)) * frame.time.w * 0.5, frame.time.w * 0.25);
+    if (pixels < 1.5) { return vec4f(world_n, 1.0); }
+    let slices = i32(how.y);
+    let steps = i32(how.z);
+    let turn = dither(at.xy);
+    let shift = fract(turn * 7.31 + dither(at.yx + 31.0));
+    var open = 0.0;
+    var way = vec3f(0.0);
+    for (var i = 0; i < slices; i++) {
+        let a = (f32(i) + turn) / f32(slices) * PI;
+        let along = vec3f(cos(a), sin(a), 0.0);
+        let on = vec2f(along.x, -along.y) * pixels;
+        let ortho = along - dot(along, v) * v;
+        let axis = normalize(cross(ortho, v));
+        let flat_n = n - axis * dot(n, axis);
+        let long = length(flat_n);
+        let cn = saturate(dot(flat_n, v) / max(long, 1e-4));
+        let g = sign(dot(ortho, flat_n)) * acos(cn);
+        let low0 = cos(g + PI * 0.5);
+        let low1 = cos(g - PI * 0.5);
+        var high0 = low0;
+        var high1 = low1;
+        for (var j = 0; j < steps; j++) {
+            let s = (f32(j) + shift) / f32(steps);
+            let far = max(s * s * pixels, 1.3 + f32(j));
+            let step = round(on / pixels * far);
+            let level = i32(clamp(log2(far) - 3.3, 0.0, 4.0));
+            let d0 = seen_at(at.xy + step, level) - here;
+            let d1 = seen_at(at.xy - step, level) - here;
+            let l0 = length(d0);
+            let l1 = length(d1);
+            // Things near the edge of its reach count less, so none begins to matter at once.
+            high0 = max(high0, mix(low0, dot(d0 / l0, v), saturate((1.0 - l0 / reach) * 2.0)));
+            high1 = max(high1, mix(low1, dot(d1 / l1, v), saturate((1.0 - l1 / reach) * 2.0)));
+        }
+        let h0 = -acos(clamp(high1, -1.0, 1.0));
+        let h1 = acos(clamp(high0, -1.0, 1.0));
+        let arc = (2.0 * cn + 2.0 * (h0 + h1) * sin(g) - cos(2.0 * h0 - g) - cos(2.0 * h1 - g)) * 0.25;
+        open += long * arc;
+        let t0 = (6.0 * sin(h0 - g) - sin(3.0 * h0 - g) + 6.0 * sin(h1 - g) - sin(3.0 * h1 - g) + 16.0 * sin(g) - 3.0 * (sin(h0 + g) + sin(h1 + g))) / 12.0;
+        let t1 = (-cos(3.0 * h0 - g) - cos(3.0 * h1 - g) + 8.0 * cos(g) - 3.0 * (cos(h0 + g) + cos(h1 + g))) / 12.0;
+        way += turned(vec3f(along.xy * t0, -t1), v) * long;
+    }
+    let bent = normalize(way + n * 0.001);
+    return vec4f(wide * bent.x + tall * bent.y + frame.forward.xyz * bent.z, clamp(open / f32(slices), 0.02, 1.0));
+}
+"
+
+/// Takes the noise out of the above, without mixing what lies at different depths.
+const OPENNESS_SMOOTH_WGSL: str = r"
+@group(0) @binding(0) var rough: texture_2d<f32>;
+@group(0) @binding(1) var solid_metres: texture_2d<f32>;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let p = vec2i(at.xy);
+    let last = vec2i(textureDimensions(rough)) - 1;
+    let d = textureLoad(solid_metres, p, 0).r;
+    let left = textureLoad(solid_metres, clamp(p - vec2i(1, 0), vec2i(0), last), 0).r;
+    let right = textureLoad(solid_metres, clamp(p + vec2i(1, 0), vec2i(0), last), 0).r;
+    let above = textureLoad(solid_metres, clamp(p - vec2i(0, 1), vec2i(0), last), 0).r;
+    let below = textureLoad(solid_metres, clamp(p + vec2i(0, 1), vec2i(0), last), 0).r;
+    // A surface seen at a slant changes its depth steadily, and that is no edge.
+    let slope = vec2f(select(right - d, d - left, abs(d - left) < abs(right - d)), select(below - d, d - above, abs(d - above) < abs(below - d)));
+    var sum = vec4f(0.0);
+    var all = 0.0;
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            let q = clamp(p + vec2i(x, y), vec2i(0), last);
+            let off = textureLoad(solid_metres, q, 0).r - d - dot(slope, vec2f(f32(x), f32(y)));
+            let w = exp2(-abs(off) / (d * 0.004 + 0.001) - 0.15 * f32(x * x + y * y));
+            sum += textureLoad(rough, q, 0) * w;
+            all += w;
+        }
+    }
+    let mean = sum / max(all, 1e-4);
+    return vec4f(normalize(mean.xyz + vec3f(0.0, 1e-5, 0.0)), mean.a);
+}
+"
+
+/// What shiny surfaces mirror of the screen itself, found by walking along the mirrored ray over the
+/// depths. Its colours are the last picture's, before what is seen through.
+const MIRRORED_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var solid_metres: texture_2d<f32>;
+@group(0) @binding(2) var facts: texture_2d<f32>;
+@group(0) @binding(3) var motions: texture_2d<f32>;
+@group(0) @binding(4) var last_color: texture_2d<f32>;
+@group(0) @binding(5) var smooth_clamped: sampler;
+// The roughness from which on it is not worth it, and how many steps.
+@group(0) @binding(6) var<uniform> how: vec4f;
+
+fn depth_at(at: vec2f) -> f32 {
+    return textureLoad(solid_metres, vec2i(clamp(at, vec2f(0.0), frame.time.zw - 1.0)), 0).r;
+}
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let fact = textureLoad(facts, vec2i(at.xy), 0);
+    let d = depth_at(at.xy);
+    let fade_rough = saturate((how.x - fact.z) / (how.x * 0.3));
+    if (d > 5000.0 || fade_rough <= 0.0) { return vec4f(0.0); }
+    let across = across_at(at.xy);
+    let world = place_at(across, d);
+    let v = normalize(world - frame.eye.xyz);
+    var n = unfold(fact.xy);
+    if (has_noise()) {
+        // Rough surfaces mirror a little to every side, a different one each picture.
+        let a2 = pow(fact.z, 4.0);
+        let u = dither(at.xy + 3.0) * 0.7;
+        let turn = dither(at.yx + 71.0) * 6.2831853;
+        let c = sqrt((1.0 - u) / (1.0 + (a2 - 1.0) * u));
+        let side = normalize(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(n.z) > 0.9), n));
+        let m = (side * cos(turn) + cross(n, side) * sin(turn)) * sqrt(max(1.0 - c * c, 0.0)) + n * c;
+        if (dot(m, v) < 0.0) { n = m; }
+    }
+    let r = reflect(v, n);
+    let from_at = world + n * d * 0.002;
+    let a = frame.view_proj * vec4f(from_at, 1.0);
+    // The ray ends where it leaves the picture or comes too near the eye.
+    var long = max(d * 2.0, 20.0);
+    let away = dot(r, frame.forward.xyz);
+    if (away < 0.0) { long = min(long, (a.w - 0.05) / -away); }
+    let b = frame.view_proj * vec4f(from_at + r * long, 1.0);
+    let half_size = frame.time.zw * vec2f(0.5, -0.5);
+    let p0 = (a.xy / a.w) * half_size + frame.time.zw * 0.5;
+    var p1 = (b.xy / b.w) * half_size + frame.time.zw * 0.5;
+    var w1 = 1.0 / b.w;
+    let span = p1 - p0;
+    let room = max(select((0.0 - p0) / span, (frame.time.zw - p0) / span, span > vec2f(0.0)), vec2f(0.0));
+    let cut = min(min(room.x, room.y), 1.0);
+    p1 = p0 + span * cut;
+    let w0 = 1.0 / a.w;
+    w1 = mix(w0, w1, cut);
+    let pixels = max(abs(p1.x - p0.x), abs(p1.y - p0.y));
+    if (pixels < 1.0) { return vec4f(0.0); }
+    let steps = min(how.y, pixels);
+    var before = 0.0;
+    var hit = -1.0;
+    let shift = dither(at.xy + 11.0);
+    for (var i = 0.0; i < steps; i += 1.0) {
+        let s = (i + shift + 0.3) / steps;
+        // Steps grow with the way, since what is near matters most.
+        let t = s * mix(s, 1.0, 0.35);
+        let deep = 1.0 / mix(w0, w1, t);
+        let there = depth_at(mix(p0, p1, t));
+        let last_deep = 1.0 / mix(w0, w1, before);
+        if (deep > there && deep - there < abs(deep - last_deep) + 0.03 * deep + 0.05) {
+            hit = t;
+            break;
+        }
+        before = t;
+    }
+    if (hit < 0.0) { return vec4f(0.0); }
+    var low = before;
+    for (var i = 0; i < 5; i++) {
+        let mid = (low + hit) * 0.5;
+        if (1.0 / mix(w0, w1, mid) > depth_at(mix(p0, p1, mid))) { hit = mid; } else { low = mid; }
+    }
+    let on = mix(p0, p1, hit);
+    let there = depth_at(on);
+    let met = place_at(across_at(on), there);
+    // What is seen from behind is not what the mirror shows.
+    if (dot(unfold(textureLoad(facts, vec2i(on), 0).xy), r) > 0.1) { return vec4f(0.0); }
+    let moved = textureLoad(motions, vec2i(on), 0).xy;
+    if (moved.x > 10.0) { return vec4f(0.0); }
+    let uv = on / frame.time.zw - moved;
+    let edge = min(uv, 1.0 - uv) * vec2f(12.0, 8.0);
+    let near = saturate(min(edge.x, edge.y));
+    let blur = fact.z * fact.z * distance(met, world) / max(there, 0.1) * frame.time.w * 0.35;
+    let color = textureSampleLevel(last_color, smooth_clamped, uv, log2(max(blur, 1.0))).rgb;
+    let sure = near * fade_rough * saturate(2.0 - 2.0 * hit * cut) * saturate(1.5 + 3.0 * away);
+    // Lone bright points would sparkle.
+    return vec4f(min(color, vec3f(200.0)) * sure, sure);
+}
+"
+
+/// Decals: boxes that paint what lies inside them.
+const DECAL_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var texels: sampler;
+@group(0) @binding(2) var solid_metres: texture_2d<f32>;
+@group(0) @binding(3) var facts: texture_2d<f32>;
+
+struct Material { tint: vec4f, scale: vec4f, emission: vec4f, coat: vec4f, sheen: vec4f, thin: vec4f, soft: vec4f, clear: vec4f, murk: vec4f }
+@group(1) @binding(0) var<uniform> material: Material;
+@group(1) @binding(1) var color_map: texture_2d<f32>;
+@group(1) @binding(2) var normal_map: texture_2d<f32>;
+@group(1) @binding(3) var surface_map: texture_2d<f32>;
+
+// The box in the world and the world in the box, then how strong it is.
+struct Box { x: vec4f, y: vec4f, z: vec4f, ix: vec4f, iy: vec4f, iz: vec4f, how: vec4f }
+@group(2) @binding(0) var<storage, read> boxes: array<Box>;
+
+struct Between { @builtin(position) at: vec4f, @location(0) @interpolate(flat) box: u32 }
+
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Between {
+    // The far sides of a box, so that it also paints with the eye inside it.
+    let corners = array(0u, 2u, 1u, 1u, 2u, 3u, 4u, 5u, 6u, 5u, 7u, 6u, 0u, 1u, 4u, 1u, 5u, 4u, 2u, 6u, 3u, 3u, 6u, 7u, 0u, 4u, 2u, 2u, 4u, 6u, 1u, 3u, 5u, 3u, 7u, 5u);
+    let c = corners[v];
+    let p = vec4f(vec3f(f32(c & 1u), f32((c >> 1u) & 1u), f32(c >> 2u)) - 0.5, 1.0);
+    let b = boxes[i];
+    return Between(frame.view_proj * vec4f(dot(b.x, p), dot(b.y, p), dot(b.z, p), 1.0), i);
+}
+
+struct Paint { @location(0) color: vec4f, @location(1) bump: vec4f }
+
+@fragment fn fs(in: Between) -> Paint {
+    let b = boxes[in.box];
+    let d = textureLoad(solid_metres, vec2i(in.at.xy), 0).r;
+    let world = vec4f(place_at(across_at(in.at.xy), d), 1.0);
+    let p = vec3f(dot(b.ix, world), dot(b.iy, world), dot(b.iz, world));
+    let uv = vec2f(p.x + 0.5, p.z + 0.5);
+    let along = vec3f(b.x.x, b.y.x, b.z.x);
+    let down = vec3f(b.x.z, b.y.z, b.z.z);
+    // Textures shrink by what a pixel covers, since neighbouring pixels may lie on other things.
+    let level = log2(max(d * length(frame.up.xyz) * 2.0 / frame.time.w / min(length(along), length(down)) * f32(textureDimensions(color_map).x), 1.0));
+    let paint = textureSampleLevel(color_map, texels, uv, level);
+    let bump = textureSampleLevel(normal_map, texels, uv, level).xyz * 2.0 - 1.0;
+    let orm = textureSampleLevel(surface_map, texels, uv, level).rgb;
+    if (any(abs(p) > vec3f(0.5))) { discard; }
+    let n = unfold(textureLoad(facts, vec2i(in.at.xy), 0).xy);
+    let up = normalize(vec3f(b.x.y, b.y.y, b.z.y));
+    // It lies on what faces it, and fades towards its top and bottom.
+    let a = paint.a * material.tint.a * b.how.x * smoothstep(0.1, 0.4, dot(n, up)) * smoothstep(0.5, 0.35, abs(p.y));
+    if (a < 0.002) { discard; }
+    let t = normalize(along - n * dot(along, n));
+    let bent = normalize(t * bump.x * material.scale.z + normalize(down - n * dot(down, n)) * bump.y * material.scale.z + n * max(bump.z, 0.05));
+    return Paint(vec4f(paint.rgb * material.tint.rgb * a, a), vec4f(vec3f(fold(bent), max(orm.g, 0.05)) * a, a));
+}
+"

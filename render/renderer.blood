@@ -1,376 +1,643 @@
-/// Draws a scene: shadows of the sun in three cascades, the depth of what is solid, lit surfaces and
-/// sky into a multisampled high-range picture, then what light shines through, and that onto the screen.
+/// Draws scenes. A picture is made in these steps:
 ///
-/// Depth in the picture runs from 1 at the near plane to 0 at infinity, which keeps it precise far
-/// away. Things out of sight are left out of each pass, and the rest are drawn in batches that
-/// share a mesh and material.
+/// 1. what changed goes to the GPU: things, lamps, and the lists of what each view sees;
+/// 2. shadows, first those of lamps that changed, then the sun's;
+/// 3. the sky's light, and a few probes that look round;
+/// 4. for each picture its depth, its light, what is seen through, and then lens and film.
+///
+/// Each step is a pass of `Graph`, which leaves out what nobody reads. `picture.blood` has the
+/// passes of step 4, `scene.blood` what a scene is, and `quality.blood` what can be turned off.
 namespace artery.render
-
-const CASCADES: u64 = 3
-const SHADOW_SIZE: u32 = 2048
-const SAMPLES: u32 = 4
-/// How far behind a cascade, towards the sun, things still cast shadows into it.
-const CASTER_REACH: f32 = 80.0
-const ROW_FLOATS: u64 = 12
-
-@derive(Copy, Eq) pub struct MeshId { at: u64 }
-@derive(Copy, Eq) pub struct MaterialId { at: u64 }
-
-/// How a surface looks, as three RGBA8 images of one size that repeat.
-pub struct Material {
-    pub width: u32
-    pub height: u32
-    /// As sRGB.
-    pub color: Vec<u8>
-    /// Directions, X along U and Y along V.
-    pub normal: Vec<u8>
-    /// Occlusion, roughness and metalness.
-    pub surface: Vec<u8>
-    /// Metres one repeat covers.
-    pub size: math.Vec2
-    pub tint: math.Vec3 = math.Vec3.ONE
-}
-
-/// A mesh somewhere in the world.
-@derive(Copy) pub struct Thing { pub mesh: MeshId, pub material: MaterialId, pub place: math.Transform }
-
-@derive(Copy) pub struct Camera {
-    pub eye: math.Vec3
-    pub target: math.Vec3
-    /// Top to bottom, in radians.
-    pub fov: f32 = 0.8
-    pub near: f32 = 0.05
-}
-
-/// Light on the scene. Colours are linear, and `exposure` scales them to the screen.
-pub struct Light {
-    pub to_sun: math.Vec3
-    pub sun: math.Vec3
-    pub zenith: math.Vec3
-    pub horizon: math.Vec3
-    pub ground: math.Vec3
-    pub haze: f32 = 0.0
-    pub shadow_distance: f32 = 40.0
-    pub exposure: f32 = 1.0
-    pub contrast: f32 = 1.0
-    pub saturation: f32 = 1.0
-}
-
-@derive(Copy) struct MeshOnGpu { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32, center: math.Vec3, radius: f32 }
-
-/// What the passes draw into, which follows the screen's size.
-@derive(Copy) struct Targets {
-    width: u32
-    height: u32
-    color: artery.gpu.Texture
-    depth: artery.gpu.Texture
-    light: artery.gpu.Texture
-    /// The solid scene's depth, and a copy of its light, for what is seen through.
-    solid_depth: artery.gpu.Texture
-    solid_color: artery.gpu.Texture
-    scene: artery.gpu.BindGroup
-    through: artery.gpu.BindGroup
-    screen: artery.gpu.BindGroup
-}
-
-/// What the scene's bind groups hold besides the targets.
-@derive(Copy) struct SceneParts {
-    layout: artery.gpu.Layout
-    frame: artery.gpu.Buffer
-    texels: artery.gpu.Sampler
-    clamped: artery.gpu.Sampler
-    shadow_map: artery.gpu.Texture
-    shadow_test: artery.gpu.Sampler
-    /// Stands in for the solid scene's light while that is being drawn.
-    dark: artery.gpu.Texture
-}
-
-/// Where things are, which grows with their number. Each pass keeps its own list.
-@derive(Copy) struct Room { things: u64, rows: artery.gpu.Buffer, group: artery.gpu.BindGroup }
-
-pub struct Renderer {
-    priv meshes: Vec<MeshOnGpu>
-    priv materials: Vec<artery.gpu.BindGroup>
-    priv surfaces: Vec<SurfacePipelines>
-    priv standard: SurfaceId
-    priv frame: artery.gpu.Buffer
-    priv cascades: [artery.gpu.Buffer; 3]
-    priv look: artery.gpu.Buffer
-    priv parts: SceneParts
-    priv depth_group: artery.gpu.BindGroup
-    priv shadow_groups: [artery.gpu.BindGroup; 3]
-    priv scene_layout: artery.gpu.Layout
-    priv depth_layout: artery.gpu.Layout
-    priv material_layout: artery.gpu.Layout
-    priv rows_layout: artery.gpu.Layout
-    priv screen_layout: artery.gpu.Layout
-    priv sky_pipeline: artery.gpu.Pipeline
-    priv screen_pipeline: artery.gpu.Pipeline
-    priv targets: Targets
-    priv room: Room
-    priv order: Vec<u64>
-    priv rows: Vec<f32>
-    priv numbers: Vec<f32>
-    priv before: Option<math.Mat4>
-    priv seconds: f32
-}
 
 const BOTH: u32 = artery.gpu.VERTEX | artery.gpu.FRAGMENT
 
-pub fn Renderer.new(mut gpu: artery.gpu.Stream) -> Renderer {
-    let depth_layout = gpu.layout([
-        artery.gpu.Slot { kind: .Uniform, stages: BOTH }, artery.gpu.Slot { kind: .Filter, stages: BOTH }, artery.gpu.Slot { kind: .Filter, stages: BOTH }
-    ])
-    let scene_layout = gpu.layout([
-        artery.gpu.Slot { kind: .Uniform, stages: BOTH }, artery.gpu.Slot { kind: .Filter, stages: BOTH }, artery.gpu.Slot { kind: .Filter, stages: BOTH }
-        artery.gpu.Slot { kind: .DepthArray, stages: artery.gpu.FRAGMENT }, artery.gpu.Slot { kind: .Compare, stages: artery.gpu.FRAGMENT }
-        artery.gpu.Slot { kind: .Depth, stages: artery.gpu.FRAGMENT }, artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }
-    ])
-    let image = artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }
-    let material_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: BOTH }, image, image, image])
-    let rows_layout = gpu.layout([artery.gpu.Slot { kind: .Storage, stages: artery.gpu.VERTEX }])
-    let screen_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.FRAGMENT }, image])
-    let sky_shader = gpu.shader("$SHARED_WGSL$SKY_WGSL$SKY_PASS_WGSL")
-    let sky_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
-        shader: sky_shader, layouts: [scene_layout], vertices: [], colors: [artery.gpu.ColorSpec { format: .Rgba16Float }]
-        depth: .Some(artery.gpu.DepthSpec { compare: .GreaterEqual, write: false }), cull: .None, samples: SAMPLES
-    })
-    let screen_shader = gpu.shader(SCREEN_WGSL)
-    let screen_pipeline = gpu.pipeline(artery.gpu.PipelineSpec {
-        shader: screen_shader, layouts: [screen_layout], vertices: [], colors: [artery.gpu.ColorSpec { format: .Screen }], depth: .None, cull: .None
-    })
-    gpu.free_shader(sky_shader)
-    gpu.free_shader(screen_shader)
+@derive(Copy) struct CanvasOnGpu { texture: artery.gpu.Texture, width: u32, height: u32, light: bool }
 
-    let frame = gpu.buffer(artery.gpu.UNIFORM, FRAME_FLOATS * 4)
-    let cascades = [frame_buffer(mut gpu), frame_buffer(mut gpu), frame_buffer(mut gpu)]
-    let look = gpu.buffer(artery.gpu.UNIFORM, 16)
-    let shadow_map = gpu.texture(artery.gpu.TextureSpec {
-        format: .Depth32, width: SHADOW_SIZE, height: SHADOW_SIZE, layers: CASCADES.to_u32(), shape: .Array, target: true
-    })
-    let shadow_test = gpu.sampler(artery.gpu.SamplerSpec { compare: .Some(.LessEqual) })
-    let texels = gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat, anisotropy: 8 })
-    let clamped = gpu.sampler(artery.gpu.SamplerSpec {})
-    let dark = gpu.texture(artery.gpu.TextureSpec { format: .Rgba16Float, width: 1, height: 1 })
-    let parts = SceneParts { layout: scene_layout, frame: frame, texels: texels, clamped: clamped, shadow_map: shadow_map, shadow_test: shadow_test, dark: dark }
-    let depth_group = gpu.bind_group(depth_layout, [.Buffer { it: frame }, .Sampler { it: texels }, .Sampler { it: clamped }])
-    let shadow_groups = [
-        gpu.bind_group(depth_layout, [.Buffer { it: cascades[0] }, .Sampler { it: texels }, .Sampler { it: clamped }])
-        gpu.bind_group(depth_layout, [.Buffer { it: cascades[1] }, .Sampler { it: texels }, .Sampler { it: clamped }])
-        gpu.bind_group(depth_layout, [.Buffer { it: cascades[2] }, .Sampler { it: texels }, .Sampler { it: clamped }])
-    ]
-    let targets = Targets.new(mut gpu, 1, 1, parts, screen_layout, look)
-    let room = Room.new(mut gpu, 64, rows_layout)
-    let r = Renderer {
-        meshes: [], materials: [], surfaces: [], standard: SurfaceId { at: 0 }, frame: frame, cascades: cascades, look: look
-        parts: parts, depth_group: depth_group, shadow_groups: shadow_groups, scene_layout: scene_layout, depth_layout: depth_layout
-        material_layout: material_layout, rows_layout: rows_layout, screen_layout: screen_layout, sky_pipeline: sky_pipeline
-        screen_pipeline: screen_pipeline, targets: targets, room: room, order: [], rows: [], numbers: [], before: .None, seconds: 0.0
-    }
-    r.standard = r.add_surface(mut gpu, SurfaceSpec {
-        code: STANDARD_WGSL, layouts: [material_layout, rows_layout], vertices: [artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float4, .Float2] }]
-    })
-    r
+/// What `Renderer.pick` asked for, kept until the answer comes.
+struct Asked { request: u32, items: Vec<Item>, things: Vec<(u32, u32)> }
+
+/// What was found under the pointer.
+@derive(Copy, Eq) pub enum Found {
+    Nothing
+    /// The thing's place in the list and its id, and how many metres away.
+    Thing { at: u32, id: u32, away: f32 }
+    /// One of the program's own draws, and which of its instances.
+    Draw { at: u32, instance: u32, away: f32 }
 }
 
-fn frame_buffer(mut gpu: artery.gpu.Stream) -> artery.gpu.Buffer { gpu.buffer(artery.gpu.UNIFORM, FRAME_FLOATS * 4) }
-
-pub fn Renderer.add_mesh(mut r: Renderer, mut gpu: artery.gpu.Stream, mesh: Mesh) -> MeshId requires mesh.vertices.len() > 0 && mesh.indices.len() > 0 {
-    let floats = mesh.floats()
-    let vertices = gpu.buffer(artery.gpu.VERTICES, floats.len() * 4)
-    gpu.write_floats(vertices, 0, floats)
-    let indices = gpu.buffer(artery.gpu.INDICES, mesh.indices.len() * 4)
-    gpu.write(indices, 0, mesh.indices)
-    let (low, high) = (mesh.vertices[0].position, mesh.vertices[0].position)
-    for v in mesh.vertices {
-        low = low.min(v.position)
-        high = high.max(v.position)
-    }
-    let center = low.add(high).scale(0.5)
-    let radius: f32 = 0.0
-    for v in mesh.vertices { radius = radius.max(v.position.distance(center)) }
-    r.meshes.push(MeshOnGpu { vertices: vertices, indices: indices, count: mesh.indices.len().to_u32(), center: center, radius: radius })
-    MeshId { at: r.meshes.len() - 1 }
+pub struct Renderer {
+    priv graph: Graph
+    priv quality: Quality
+    priv effects: Vec<MadeFx>
+    priv meshes: Vec<MeshOnGpu>
+    priv materials: Vec<MaterialOnGpu>
+    priv bends: Vec<bool>
+    priv surfaces: Vec<SurfaceOnGpu>
+    /// The surfaces of `Material`, by how they are seen.
+    priv standard: Vec<(See, bool, SurfaceId)>
+    priv canvases: Vec<CanvasOnGpu>
+    priv grades: Vec<artery.gpu.Texture>
+    priv things: Things
+    priv items: Vec<Item>
+    priv shots: Vec<Shot>
+    priv lamps: Lamps
+    priv skies: Skies
+    priv probes: Probes
+    priv kept: Vec<Kept>
+    /// What the sky's shader is bound to in this picture.
+    priv sky_bind: Option<Bind>
+    priv scene_layout: LayoutId
+    priv depth_layout: LayoutId
+    priv material_layout: LayoutId
+    priv rows_layout: LayoutId
+    priv boxes_layout: LayoutId
+    priv empty_group: artery.gpu.BindGroup
+    priv rows_group: artery.gpu.BindGroup
+    priv texels: artery.gpu.Sampler
+    priv clamped: artery.gpu.Sampler
+    priv shadow_test: artery.gpu.Sampler
+    priv shadows: Option<artery.gpu.Texture>
+    priv shadow_layers: u32
+    priv blank_array: artery.gpu.Texture
+    priv blank_volume: artery.gpu.Texture
+    priv blank_metres: artery.gpu.Texture
+    priv frames: Vec<f32>
+    priv frames_buffer: artery.gpu.Buffer
+    priv frames_space: u64
+    priv lines_buffer: artery.gpu.Buffer
+    priv lines_space: u64
+    priv boxes_buffer: artery.gpu.Buffer
+    priv boxes_space: u64
+    priv picked_buffer: artery.gpu.Buffer
+    priv picking: Option<(u32, math.Vec2)>
+    priv asked: Vec<Asked>
+    priv time: f32
+    priv seconds: f32
 }
 
-pub fn Renderer.add_material(mut r: Renderer, mut gpu: artery.gpu.Stream, m: Material) -> MaterialId requires m.size.x > 0.0 && m.size.y > 0.0 {
-    let color = add_image(mut gpu, m.width, m.height, m.color, true, .Color)
-    let normal = add_image(mut gpu, m.width, m.height, m.normal, false, .Direction)
-    let surface = add_image(mut gpu, m.width, m.height, m.surface, false, .Color)
-    let numbers = gpu.buffer(artery.gpu.UNIFORM, 32)
-    gpu.write_floats(numbers, 0, [m.tint.x, m.tint.y, m.tint.z, 1.0, 1.0 / m.size.x, 1.0 / m.size.y, 1.0, 0.0])
-    r.materials.push(gpu.bind_group(r.material_layout, [
-        .Buffer { it: numbers }, .Texture { it: color }, .Texture { it: normal }, .Texture { it: surface }
-    ]))
-    MaterialId { at: r.materials.len() - 1 }
-}
-
-/// Puts an RGBA8 image on the GPU with all its mips.
-pub fn add_image(mut gpu: artery.gpu.Stream, width: u32, height: u32, texels: [u8], srgb: bool, kind: artery.texture.Texels) -> artery.gpu.Texture {
-    let (w, h) = (width.to_u64(), height.to_u64())
-    let levels = artery.texture.level_count(w, h)
-    let chain: Vec<u8> = Vec.filled(artery.texture.plain_bytes(w, h, levels), 0)
-    artery.texture.build_mips(texels, w, h, srgb, kind, mut chain)
-    let format: artery.gpu.Format = if srgb { .Rgba8Srgb } else { .Rgba8 }
-    let texture = gpu.texture(artery.gpu.TextureSpec { format: format, width: width, height: height, mips: levels })
-    let at: u64 = 0
-    for level in 0..levels {
-        let bytes = w * h * 4
-        gpu.write_texture(texture, format, level, 0, w.to_u32(), h.to_u32(), chain[at..at + bytes])
-        at += bytes
-        w = artery.texture.half(w)
-        h = artery.texture.half(h)
-    }
-    texture
-}
-
-/// Adds the work of one picture, `width` by `height` pixels and `seconds` after the last.
-pub fn Renderer.draw(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, seconds: f32, camera: Camera, light: Light,
-    things: [Thing], draws: [Draw]) requires width > 0 && height > 0
-{
-    r.fit(mut gpu, width, height, things.len)
-    r.seconds += seconds
-    let view = View.new(camera, light, width.to_f32() / height.to_f32())
-    let before = r.before ?? view.view_proj
-
-    // Things that share a mesh and material come together, so they draw as one.
-    r.order.clear()
-    for i in 0..things.len { r.order.push(i) }
-    r.order.sort_by_key { i => things[i].material.at << 32 | things[i].mesh.at }
-
-    r.rows.clear()
-    let shadowed: Vec<Vec<Draw>> = []
-    for c in view.cascades { shadowed.push(r.gather(things, draws) { (center: math.Vec3, radius: f32) -> bool => c.sees(center, radius) }) }
-    let seen = r.gather(things, draws) { (center: math.Vec3, radius: f32) -> bool => view.sees(center, radius) }
-    // What light shines through goes from far to near.
-    seen.sort_by_key { d => (-d.center.sub(view.eye).dot(view.forward) * 1024.0).to_i64() * (if r.surfaces[d.surface.at].see is .Through { 1i64 } else { 0i64 }) }
-
-    let time = [r.seconds, seconds, width.to_f32(), height.to_f32()]
-    view.write(light, view.view_proj, before, time, mut r.numbers)
-    gpu.write_floats(r.frame, 0, r.numbers)
-    for i in 0..CASCADES {
-        view.write(light, view.cascades[i].matrix, before, time, mut r.numbers)
-        gpu.write_floats(r.cascades[i], 0, r.numbers)
-    }
-    gpu.write_floats(r.look, 0, [light.exposure, light.contrast, light.saturation, 0.0])
-    gpu.write_floats(r.room.rows, 0, r.rows)
-    r.before = .Some(view.view_proj)
-
-    for i in 0..CASCADES {
-        gpu.begin_pass(artery.gpu.PassSpec {
-            label: "sun shadows $i", colors: [], depth: .Some(artery.gpu.DepthTarget { texture: r.parts.shadow_map, layer: i.to_u32(), clear: .Some(1.0) })
-        })
-        gpu.set_bind_group(0, r.shadow_groups[i])
-        r.record(mut gpu, shadowed[i], .Shadows)
-        gpu.end_pass()
-    }
-
-    let t = r.targets
-    gpu.begin_pass(artery.gpu.PassSpec { label: "depth", colors: [], depth: .Some(artery.gpu.DepthTarget { texture: t.solid_depth, clear: .Some(0.0) }) })
-    gpu.set_bind_group(0, r.depth_group)
-    r.record(mut gpu, seen, .Depth)
-    gpu.end_pass()
-
-    let see_through = false
-    for d in seen { if r.surfaces[d.surface.at].see is .Through { see_through = true } }
-    gpu.begin_pass(artery.gpu.PassSpec {
-        label: "solid", colors: [artery.gpu.ColorTarget { texture: t.color, resolve: .Some(t.light), keep: see_through }]
-        depth: .Some(artery.gpu.DepthTarget { texture: t.depth, clear: .Some(0.0), keep: see_through })
-    })
-    gpu.set_bind_group(0, t.scene)
-    r.record(mut gpu, seen, .Solid)
-    gpu.set_pipeline(r.sky_pipeline)
-    gpu.draw(3, 0, 1)
-    gpu.end_pass()
-
-    if see_through {
-        gpu.copy_texture(t.light, 0, t.solid_color, 0, width, height)
-        gpu.begin_pass(artery.gpu.PassSpec {
-            label: "see through", colors: [artery.gpu.ColorTarget { texture: t.color, resolve: .Some(t.light), load: .Keep, keep: false }]
-            depth: .Some(artery.gpu.DepthTarget { texture: t.depth, clear: .None, keep: false })
-        })
-        gpu.set_bind_group(0, t.through)
-        r.record(mut gpu, seen, .Through)
-        gpu.end_pass()
-    }
-
-    gpu.begin_pass(artery.gpu.PassSpec { label: "screen", colors: [artery.gpu.ColorTarget { texture: artery.gpu.SCREEN }], depth: .None })
-    gpu.set_pipeline(r.screen_pipeline)
-    gpu.set_bind_group(0, r.targets.screen)
-    gpu.draw(3, 0, 1)
-    gpu.end_pass()
-}
-
-/// Lists what `sees` keeps, given a ball round each: the things as batches, then the draws.
-fn Renderer.gather(mut r: Renderer, things: [Thing], draws: [Draw], sees: (math.Vec3, f32) -> bool) -> Vec<Draw> {
-    let out: Vec<Draw> = []
-    let (mesh_at, material_at) = (NO_SURFACE, NO_SURFACE)
-    for i in r.order {
-        let thing = things[i]
-        let (mesh, p) = (r.meshes[thing.mesh.at], thing.place)
-        let grown: f32 = p.x_axis.length_sq().max(p.y_axis.length_sq()).max(p.z_axis.length_sq()).sqrt()
-        let center = p.transform_point3(mesh.center)
-        if !sees(center, mesh.radius * grown) { continue }
-        let at = (r.rows.len() / ROW_FLOATS).to_u32()
-        for f in [p.x_axis.x, p.y_axis.x, p.z_axis.x, p.translation.x, p.x_axis.y, p.y_axis.y, p.z_axis.y, p.translation.y,
-            p.x_axis.z, p.y_axis.z, p.z_axis.z, p.translation.z] { r.rows.push(f) }
-        if mesh_at == thing.mesh.at && material_at == thing.material.at {
-            let last = out.len() - 1
-            out[last].instances += 1
-            continue
-        }
-        mesh_at = thing.mesh.at
-        material_at = thing.material.at
-        out.push(Draw {
-            surface: r.standard, groups: [.Some(r.materials[material_at]), .Some(r.room.group), .None], vertices: [.Some(mesh.vertices), .None]
-            indices: .Some(mesh.indices), count: mesh.count, first_instance: at, center: center, radius: mesh.radius * grown
-        })
-    }
-    for d in draws { if sees(d.center, d.radius) { out.push(d.clone()) } }
+fn slots_for(kinds: [artery.gpu.Kind], stages: u32) -> Vec<artery.gpu.Slot> {
+    let out: Vec<artery.gpu.Slot> = []
+    for k in kinds { out.push(artery.gpu.Slot { kind: k, stages: stages }) }
     out
 }
 
-/// Makes room for the picture and the things, when either has changed.
-fn Renderer.fit(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, things: u64) {
-    if r.targets.width != width || r.targets.height != height {
-        let t = r.targets
-        for g in [t.scene, t.through, t.screen] { gpu.free_bind_group(g) }
-        for it in [t.color, t.depth, t.light, t.solid_depth, t.solid_color] { gpu.free_texture(it) }
-        r.targets = Targets.new(mut gpu, width, height, r.parts, r.screen_layout, r.look)
+pub fn Renderer.new(mut gpu: artery.gpu.Stream, quality: Quality = Quality {}) -> Renderer {
+    let graph = Graph.new(mut gpu)
+    let depth_layout = graph.layout(mut gpu, slots_for([.UniformAt, .Filter, .Filter], BOTH))
+    // The first three are for every stage. Compute reads them all for the light in fog.
+    let slots = slots_for([.UniformAt, .Filter, .Filter], BOTH | artery.gpu.COMPUTE)
+    for s in slots_for([.DepthArray, .Compare, .Raw, .Image, .ImageArray, .ImageCubeArray, .Image, .ImageVolume, .Storage, .Storage],
+        artery.gpu.FRAGMENT | artery.gpu.COMPUTE) { slots.push(s) }
+    let scene_layout = graph.layout(mut gpu, slots)
+    let material_layout = graph.layout(mut gpu, slots_for([.Uniform, .Image, .Image, .Image], artery.gpu.FRAGMENT | artery.gpu.VERTEX))
+    let rows_layout = graph.layout(mut gpu, slots_for([.Storage, .Storage, .Storage], artery.gpu.VERTEX))
+    let boxes_layout = graph.layout(mut gpu, slots_for([.Storage], BOTH))
+    let empty_layout = graph.layout(mut gpu, [])
+    let empty_group = gpu.bind_group(graph.gpu_layout(empty_layout), [])
+    let r = Renderer {
+        graph: graph, quality: quality, effects: [], meshes: [], materials: [], bends: [], surfaces: [], standard: [], canvases: [], grades: []
+        things: Things.new(mut gpu), items: [], shots: [], lamps: Lamps.new(mut gpu), skies: Skies.new(mut gpu), probes: Probes.new(), kept: [], sky_bind: .None
+        scene_layout: scene_layout, depth_layout: depth_layout, material_layout: material_layout, rows_layout: rows_layout, boxes_layout: boxes_layout
+        empty_group: empty_group, rows_group: empty_group, texels: gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat, anisotropy: quality.anisotropy })
+        clamped: gpu.sampler(artery.gpu.SamplerSpec {}), shadow_test: gpu.sampler(artery.gpu.SamplerSpec { compare: .Some(.LessEqual) })
+        shadows: .None, shadow_layers: 0, blank_array: gpu.texture(artery.gpu.TextureSpec { format: LIGHT_FORMAT, width: 1, height: 1, shape: .Array })
+        blank_volume: gpu.texture(artery.gpu.TextureSpec { format: LIGHT_FORMAT, width: 1, height: 1, shape: .Volume })
+        blank_metres: gpu.texture(artery.gpu.TextureSpec { format: .R32Float, width: 1, height: 1 }), frames: []
+        frames_buffer: gpu.buffer(artery.gpu.UNIFORM, 64 * FRAME_STEP * 4), frames_space: 64 * FRAME_STEP
+        lines_buffer: gpu.buffer(artery.gpu.STORAGE, 4096), lines_space: 1024, boxes_buffer: gpu.buffer(artery.gpu.STORAGE, 4096), boxes_space: 1024
+        picked_buffer: gpu.buffer(artery.gpu.STORAGE, 16), picking: .None, asked: [], time: 0.0, seconds: 0.0
     }
-    if r.room.things < things {
-        gpu.free_bind_group(r.room.group)
-        gpu.free_buffer(r.room.rows)
-        let space = r.room.things
-        while space < things { space = space * 2 }
-        r.room = Room.new(mut gpu, space, r.rows_layout)
+    quality.check()
+    r.lamps.set_layers(quality.lamp_maps)
+    r
+}
+
+fn Quality.check(q: Quality) {
+    assert q.scale > 0.2 && q.scale <= 1.0
+    assert q.shadow_size >= 256 && q.shadow_size <= 8192 && q.shadow_size % 256 == 0
+    assert q.cascades >= 1 && q.cascades <= 4 && q.lamp_maps <= 8 && q.openness <= 3
+    assert q.fog[0] == 0 || q.fog[1] > 0 && q.fog[2] > 1
+}
+
+/// Changes how much work goes into pictures, from the next one on. Shaders may have to be made
+/// anew, so do this in a menu and not in play.
+pub fn Renderer.set_quality(mut r: Renderer, mut gpu: artery.gpu.Stream, quality: Quality) {
+    quality.check()
+    let old = r.quality
+    r.quality = quality
+    if old.anisotropy != quality.anisotropy {
+        // Groups that hold the old sampler are dropped with it.
+        let was = r.texels
+        r.texels = gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat, anisotropy: quality.anisotropy })
+        r.graph.drop_groups_with(mut gpu, .Sampler { it: was })
+        gpu.free_sampler(was)
+    }
+    if old.shadow_size != quality.shadow_size || old.lamp_maps != quality.lamp_maps {
+        if r.shadows is .Some(t) { r.graph.free_texture(mut gpu, t) }
+        r.shadows = .None
+        r.lamps.set_layers(quality.lamp_maps)
+    }
+    for i in 0..r.kept.len() { r.kept[i].forget(mut r.graph, mut gpu) }
+    if (old.smoothing is .Samples) != (quality.smoothing is .Samples) || old.shadow_taps != quality.shadow_taps { r.rebuild_surfaces(mut gpu) }
+}
+
+pub fn Renderer.quality(r: Renderer) -> Quality { r.quality }
+
+/// Draws a scene from one camera onto the whole screen, `width` by `height` pixels and `seconds`
+/// after the last.
+pub fn Renderer.draw(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, seconds: f32, camera: Camera, light: Light,
+    things: [Thing], draws: [Draw]) requires width > 0 && height > 0
+{
+    let look = Look {}
+    let picture = Picture { camera: camera, look: look }
+    let given = Given { light: light, things: things, draws: draws, lamps: [], decals: [], mirrors: [], grid: .None, lines: [] }
+    r.paint_given(mut gpu, width, height, seconds, given, [picture])
+}
+
+/// Finds what is at a pixel of the first picture of the next `paint`, counted from that picture's top
+/// left. The answer comes a few pictures later: give `Input.gpu_words` to `picked` until it knows `request`.
+pub fn Renderer.pick(mut r: Renderer, request: u32, at: math.Vec2) { r.picking = .Some((request, at)) }
+
+/// What a `pick` found, once its words are among those that came.
+pub fn Renderer.picked(mut r: Renderer, request: u32, words: [u32]) -> Option<Found> {
+    let which: Option<u64> = .None
+    for i in 0..r.asked.len() { if r.asked[i].request == request { which = .Some(i) } }
+    let .Some(i) = which else { return .None }
+    assert words.len == 4
+    let (item, instance, away) = (std.f32.from_bits(words[0]), std.f32.from_bits(words[1]), std.f32.from_bits(words[2]))
+    let out: Found = .Nothing
+    if item > 0.0 {
+        let it = r.asked[i].items[(item - 1.0).to_u64()]
+        if it.draw != artery.gpu.NONE {
+            out = .Draw { at: it.draw, instance: instance.to_u32(), away: away }
+        } else {
+            let t = r.asked[i].things[(instance.to_u32() - it.first).to_u64() + pick_start(r.asked[i].items, (item - 1.0).to_u64())]
+            out = .Thing { at: t.0, id: t.1, away: away }
+        }
+    }
+    let _ = try { r.asked.swap_remove(i)? } catch { std.NotFound => { return .Some(out) } }
+    .Some(out)
+}
+
+/// How many instances of things come before an item.
+fn pick_start(items: [Item], n: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n { if items[i].draw == artery.gpu.NONE { sum += items[i].instances.to_u64() } }
+    sum
+}
+
+/// Adds what is in sight to the list of items, and gives where it lies there. What is see-through comes
+/// last, from far to near.
+fn Renderer.look(mut r: Renderer, s: Sight, draws: [Draw]) -> (u32, u32) {
+    let from = r.items.len()
+    let items = std.mem.take(mut r.items)
+    let seen: Vec<Item> = []
+    r.things.gather(s, r.meshes, r.materials, mut seen)
+    let through: Vec<Item> = []
+    for i in seen { if r.materials[i.material.to_u64()].through { through.push(i) } else { items.push(i) } }
+    for n in 0..draws.len {
+        let d = draws[n]
+        if d.radius < s.least || d.instances == 0 || !s.planes.sees(d.center, d.radius) { continue }
+        let it = Item { draw: n.to_u32(), mesh: 0, material: 0, first: 0, instances: d.instances, deep: d.center.sub(s.eye).dot(s.forward) }
+        if r.surfaces[d.surface.at].spec.see is .Through { through.push(it) } else { items.push(it) }
+    }
+    through.sort_by_key { i => (-i.deep * 1024.0).max(-1000000000.0).min(1000000000.0).to_i64() }
+    for i in through { items.push(i) }
+    let to = items.len()
+    r.items = items
+    (from.to_u32(), to.to_u32())
+}
+
+fn View.sight(v: View) -> Sight { Sight { planes: v.planes, eye: v.eye, forward: v.forward, tall: v.tall, least: 0.0 } }
+
+/// Draws a scene in one or more pictures: split screens, a mirror's canvas before the picture that
+/// shows it, a map. Pictures are drawn in order, and each keeps its place in the list from one call to the
+/// next. `width` and `height` are the screen's.
+pub fn Renderer.paint(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, seconds: f32, scene: Scene, pictures: [Picture])
+    requires width > 0 && height > 0 && pictures.len > 0
+{
+    let given = Given {
+        light: scene.light, things: scene.things, draws: scene.draws, lamps: scene.lamps, decals: scene.decals, mirrors: scene.mirrors, grid: scene.grid
+        lines: scene.lines
+    }
+    r.paint_given(mut gpu, width, height, seconds, given, pictures)
+}
+
+fn Renderer.paint_given(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, seconds: f32, scene: Given, pictures: [Picture]) {
+    r.graph.begin(mut gpu)
+    r.time += seconds
+    r.seconds = seconds
+    r.items.clear()
+    r.shots.clear()
+    r.frames.clear()
+    let (light, q) = (scene.light, r.quality)
+    r.things.update(mut r.graph, mut gpu, scene.things, r.meshes)
+    for d in scene.draws { if !d.still && d.shadows { r.things.note(Ball { center: d.center, radius: d.radius }) } }
+
+    // Where each picture is seen from.
+    while r.kept.len() < pictures.len { r.kept.push(Kept.new(mut gpu)) }
+    let plans: Vec<Plan> = []
+    let views: Vec<View> = []
+    for i in 0..pictures.len {
+        let p = r.plan_picture(mut gpu, i, pictures[i], light, width, height, scene.decals.len > 0)
+        views.push(p.view)
+        plans.push(p)
+    }
+
+    let maps = q.lamp_maps + (if scene.grid is .Some(_) || scene.mirrors.len > 0 { 1u32 } else { 0 })
+    for p in plans { maps += p.cascades.len().to_u32() }
+    r.fit_shadows(mut gpu, std.num.max(maps, 1))
+
+    // Shadows: the maps of lamps first in the array, then the sun's for each picture and for probes.
+    r.probes.plan(scene, q.probes, r.graph.now)
+    let probing = r.probes.captures.len() > 0 || r.probes.mirror is .Some(_)
+    let sunny = light.sun.x > 0.0 || light.sun.y > 0.0 || light.sun.z > 0.0
+    let things = std.mem.take(mut r.things.moved)
+    let all = r.things.all_moved
+    r.lamps.plan(scene.lamps, views, r.graph.now, q.lamp_views) { (center: math.Vec3, radius: f32) -> bool => all || any_near(things, center, radius) }
+    r.things.moved = things
+    let layers = q.lamp_maps
+    let told_none = Told.none(width.to_f32(), height.to_f32())
+    let shadow_passes: Vec<(str, u32, u32, u32, bool)> = []
+    for layer in 0..q.lamp_maps {
+        let from = r.shots.len().to_u32()
+        for n in 0..r.lamps.drawing.len() {
+            let m = r.lamps.drawing[n]
+            for f in 0..m.count { if m.faces[f.to_u64()].layer == layer { r.shoot_lamp(m, f, views[0], light, told_none, scene.draws) } }
+        }
+        let to = r.shots.len().to_u32()
+        if to > from { shadow_passes.push(("lamp shadows", layer, from, to, true)) }
+    }
+    for i in 0..plans.len() {
+        if !sunny { break }
+        for c in 0..plans[i].cascades.len() {
+            let at = r.shots.len().to_u32()
+            r.shoot_sun(plans[i].cascades[c], plans[i].view, light, told_none, scene.draws)
+            shadow_passes.push(("sun shadows", layers + c.to_u32(), at, at + 1, false))
+        }
+        plans[i].shots = layers
+        layers += plans[i].cascades.len().to_u32()
+    }
+    let around: Vec<Cascade> = []
+    let around_layer = layers
+    if probing && sunny {
+        around.push(r.probes.sun_box(light, q.shadow_size))
+        let at = r.shots.len().to_u32()
+        r.shoot_sun(around[0], views[0], light, told_none, scene.draws)
+        shadow_passes.push(("sun shadows", layers, at, at + 1, false))
+        layers += 1
+    }
+
+    // What each view is told, and what it sees.
+    let mirrors_at = r.lamps.write(scene.lamps, r.graph.now, q.shadow_size, scene.mirrors)
+    if probing { r.shoot_probes(light, scene, around, around_layer, mirrors_at) }
+    for i in 0..plans.len() { r.shoot_picture(i, mut plans[i], scene, mirrors_at) }
+    let picking = r.shoot_pick(plans[0], light, scene)
+
+    // Everything that shaders read from buffers.
+    r.lamps.upload(mut r.graph, mut gpu)
+    r.things.write_picks(mut r.graph, mut gpu)
+    let (lines, boxes): (Vec<f32>, Vec<f32>) = ([], [])
+    for l in scene.lines {
+        push4(mut lines, l.from.x, l.from.y, l.from.z, 0.0)
+        push4(mut lines, l.to.x, l.to.y, l.to.z, 0.0)
+        push4(mut lines, l.color.x, l.color.y, l.color.z, l.pixels)
+    }
+    for d in scene.decals {
+        let back = d.place.try_inverse()
+        // A box without a volume holds nothing.
+        assert back is .Some(_)
+        for p in [d.place, back ?? math.Transform.IDENTITY] { for f in row_of(p) { boxes.push(f) } }
+        push4(mut boxes, d.strength, 0.0, 0.0, 0.0)
+    }
+    r.fill(mut gpu, lines, boxes)
+
+    r.rows_group = r.graph.group(mut gpu, r.rows_layout, [.Buffer { it: r.things.rows_buffer }, .Buffer { it: r.things.before_buffer }, .Buffer { it: r.things.picks_buffer }])
+    r.add_passes(mut gpu, scene, plans, shadow_passes, picking)
+    r.graph.compile(mut gpu)
+    r.play(mut gpu, scene)
+    if picking is .Some(p) { gpu.read_buffer(p.request, r.picked_buffer, 0, 16) }
+}
+
+/// Makes sure that the array of shadow maps has enough layers. What lamps had in an old one is drawn again.
+fn Renderer.fit_shadows(mut r: Renderer, mut gpu: artery.gpu.Stream, layers: u32) {
+    if r.shadows is .Some(t) {
+        if r.shadow_layers >= layers { return }
+        r.graph.free_texture(mut gpu, t)
+    }
+    let q = r.quality
+    r.shadows = .Some(gpu.texture(TexSpec { format: .Depth32, width: q.shadow_size, height: q.shadow_size, layers: layers, shape: .Array }.gpu(true, false)))
+    r.shadow_layers = layers
+    r.lamps.set_layers(q.lamp_maps)
+}
+
+fn any_near(balls: [Ball], center: math.Vec3, radius: f32) -> bool {
+    for b in balls {
+        let near = radius + b.radius
+        if b.center.distance_sq(center) < near * near { return true }
+    }
+    false
+}
+
+/// Settles a picture's sizes and what it needs.
+fn Renderer.plan_picture(mut r: Renderer, mut gpu: artery.gpu.Stream, i: u64, picture: Picture, light: Light, width: u32, height: u32, decals: bool) -> Plan {
+    let q = r.quality
+    let (x, y, w, h) = (0u32, 0u32, width, height)
+    if picture.into is .Screen { area } {
+        assert area[0] >= 0.0 && area[1] >= 0.0 && area[2] > 0.0 && area[3] > 0.0 && area[0] + area[2] <= 1.0001 && area[1] + area[3] <= 1.0001
+        x = std.num.min((area[0] * width.to_f32() + 0.5).to_u32(), width - 1)
+        y = std.num.min((area[1] * height.to_f32() + 0.5).to_u32(), height - 1)
+        w = std.num.max(std.num.min(((area[0] + area[2]) * width.to_f32() + 0.5).to_u32(), width) - x, 1)
+        h = std.num.max(std.num.min(((area[1] + area[3]) * height.to_f32() + 0.5).to_u32(), height) - y, 1)
+    }
+    let effects = true
+    if picture.into is .Canvas { it } {
+        let c = r.canvases[it.at.to_u64()]
+        w = c.width
+        h = c.height
+        // What is itself seen in another picture gets its smoothing there.
+        effects = !c.light
+    }
+    let scale: f32 = if effects { q.scale } else { 1.0 }
+    let (iw, ih) = (std.num.max((w.to_f32() * scale + 0.5).to_u32(), 1), std.num.max((h.to_f32() * scale + 0.5).to_u32(), 1))
+    r.kept[i].fit(mut r.graph, mut gpu, w, h, iw, ih)
+    let steady = q.smoothing is .Time && effects
+    let jitter = if steady { shift_of(r.kept[i].count, iw, ih, scale) } else { math.Vec2.ZERO }
+    let view = View.new(picture.camera, w.to_f32() / h.to_f32(), jitter)
+    let (openness, mirrored) = (q.openness > 0 && effects, q.mirror_steps > 0 && effects)
+    let cascades = if light.sun.x > 0.0 || light.sun.y > 0.0 || light.sun.z > 0.0 {
+        cascades_of(view, light, if effects { q.cascades } else { std.num.min(q.cascades, 2) }, q.shadow_size, picture.camera.near)
+    } else { [] }
+    Plan {
+        view: view, camera: picture.camera, look: picture.look, light: light, into: picture.into, width: w, height: h, x: x, y: y, inner_width: iw, inner_height: ih
+        frame: 0, shots: 0, solid_from: 0, marks_from: 0, marks_to: 0, see_through: false, reads_color: false, effects: effects
+        facts: openness || mirrored || steady || decals || picture.look.shutter > 0.0 && effects, fog: q.fog[0] > 0 && light.haze > 0.0 && effects
+        openness: openness, mirrored: mirrored, decals: decals, cascades: cascades
     }
 }
 
-fn target(mut gpu: artery.gpu.Stream, format: artery.gpu.Format, width: u32, height: u32, samples: u32) -> artery.gpu.Texture {
-    gpu.texture(artery.gpu.TextureSpec { format: format, width: width, height: height, samples: samples, target: true })
+fn Renderer.shoot_lamp(mut r: Renderer, m: LampMap, face: u32, eye: View, light: Light, told: Told, draws: [Draw]) {
+    let v = m.lamp.face_view(face)
+    let side = (m.cells * r.quality.shadow_size / CELLS).to_f32()
+    let f = m.faces[face.to_u64()]
+    let cell = (r.quality.shadow_size / CELLS).to_f32()
+    let (from, to) = r.look(v.sight(), draws)
+    let frame = write_frame(mut r.frames, v.steady, eye, light, told, 0)
+    r.shots.push(Shot { way: .Shadow, frame: frame, from: from, to: to, area: .Some([f.x.to_f32() * cell, f.y.to_f32() * cell, side, side]), wipe: true })
 }
 
-fn Targets.new(mut gpu: artery.gpu.Stream, width: u32, height: u32, parts: SceneParts, layout: artery.gpu.Layout, look: artery.gpu.Buffer) -> Targets {
-    let (color, depth) = (target(mut gpu, .Rgba16Float, width, height, SAMPLES), target(mut gpu, .Depth32, width, height, SAMPLES))
-    let (light, solid_color) = (target(mut gpu, .Rgba16Float, width, height, 1), target(mut gpu, .Rgba16Float, width, height, 1))
-    let solid_depth = target(mut gpu, .Depth32, width, height, 1)
-    let (scene, through) = (parts.group(mut gpu, solid_depth, parts.dark), parts.group(mut gpu, solid_depth, solid_color))
-    let screen = gpu.bind_group(layout, [.Buffer { it: look }, .Texture { it: light }])
-    Targets {
-        width: width, height: height, color: color, depth: depth, light: light, solid_depth: solid_depth, solid_color: solid_color
-        scene: scene, through: through, screen: screen
+fn Renderer.shoot_sun(mut r: Renderer, c: Cascade, eye: View, light: Light, told: Told, draws: [Draw]) {
+    // What is smaller than a texel leaves no shadow that could be seen.
+    let (from, to) = r.look(Sight { planes: c.planes, eye: eye.eye, forward: eye.forward, tall: eye.tall, least: c.texel * 0.75 }, draws)
+    let frame = write_frame(mut r.frames, c.matrix, eye, light, told, 0)
+    r.shots.push(Shot { way: .Shadow, frame: frame, from: from, to: to })
+}
+
+/// What those who look round see, six sides each.
+fn Renderer.shoot_probes(mut r: Renderer, light: Light, scene: Given, around: [Cascade], layer: u32, mirrors_at: u32) {
+    let all: Vec<Capture> = []
+    for c in r.probes.captures { all.push(c) }
+    let grid = all.len()
+    if r.probes.mirror is .Some(m) { all.push(m) }
+    for i in 0..all.len() {
+        let c = all[i]
+        let side = if i < grid { PROBE_SIDE } else { CUBE_SIDE }
+        let at = r.shots.len().to_u32()
+        if i < grid { r.probes.captures[i].shots = at } else { r.probes.mirror = .Some(Capture { at: c.at, probe: c.probe, row: 0, share: 1.0, shots: at }) }
+        for s in 0..6u32 {
+            let v = View.side(c.at, s, PROBE_NEAR, 1.0)
+            let sight = v.sight()
+            sight.least = if i < grid { 0.02 } else { 0.0 }
+            let (from, to) = r.look(sight, scene.draws)
+            let (lists, words) = r.lamps.list(scene.lamps, v)
+            let told = Told.none((side * 6).to_f32(), side.to_f32())
+            told.time = r.time
+            told.first_layer = layer
+            for a in around { told.cascades.push(a) }
+            told.grid = scene.grid
+            told.lists = lists
+            told.words = words
+            told.mirrors_at = mirrors_at
+            told.flags = if scene.grid is .Some(_) { 32 } else { 0 }
+            let frame = write_frame(mut r.frames, v.view_proj, v, light, told, 1)
+            r.shots.push(Shot {
+                way: .Look, frame: frame, from: from, to: to, sky: true
+                area: .Some([(s * side).to_f32(), (c.row * side).to_f32(), side.to_f32(), side.to_f32()])
+            })
+        }
     }
 }
 
-fn SceneParts.group(p: SceneParts, mut gpu: artery.gpu.Stream, depth: artery.gpu.Texture, color: artery.gpu.Texture) -> artery.gpu.BindGroup {
-    gpu.bind_group(p.layout, [
-        .Buffer { it: p.frame }, .Sampler { it: p.texels }, .Sampler { it: p.clamped }, .Texture { it: p.shadow_map }, .Sampler { it: p.shadow_test }
-        .Texture { it: depth }, .Texture { it: color }
-    ])
+/// The three shots of a picture, and one for each thing that is outlined.
+fn Renderer.shoot_picture(mut r: Renderer, i: u64, mut p: Plan, scene: Given, mirrors_at: u32) {
+    let (q, k) = (r.quality, r.kept[i])
+    let first_layer = p.shots
+    let steady = q.smoothing is .Time && p.effects
+    let (from, to) = r.look(p.view.sight(), scene.draws)
+    for n in from.to_u64()..to.to_u64() {
+        let it = r.items[n]
+        if it.draw != artery.gpu.NONE {
+            let s = r.surfaces[scene.draws[it.draw.to_u64()].surface.at].spec
+            if !(s.see is .Through) { continue }
+            p.see_through = true
+            if s.code.contains("scene_color") || s.code.contains("scene_blur") || s.code.contains(".clear") { p.reads_color = true }
+        } else if r.materials[it.material.to_u64()].through {
+            p.see_through = true
+            if r.bends[it.material.to_u64()] { p.reads_color = true }
+        }
+    }
+    let (lists, words) = r.lamps.list(scene.lamps, p.view)
+    let told = Told.none(p.inner_width.to_f32(), p.inner_height.to_f32())
+    told.before = if k.count > 0 { k.before } else { p.view.steady }
+    told.before_jitter = k.before_jitter
+    told.time = r.time
+    told.seconds = r.seconds
+    told.first_layer = first_layer
+    for c in p.cascades { told.cascades.push(c) }
+    told.contact = if q.contact_shadows && p.effects { 0.12 } else { 0.0 }
+    // What is kept of the fog counts from the second picture on.
+    told.turn = if steady && k.fog_count == k.count && k.count > 0 { (k.count % 64 + 1).to_f32() } else { 0.0 }
+    told.mip_bias = if steady { q.scale.log2() - 0.5 } else { q.scale.log2() }
+    told.fog_near = p.camera.near
+    told.fog_far = p.light.shadow_distance * 1.5
+    told.grid = scene.grid
+    told.lists = lists
+    told.words = words
+    told.mirrors = scene.mirrors.len.to_u32()
+    told.mirrors_at = mirrors_at
+    told.flags = (if p.openness { 1u32 } else { 0 }) | (if p.mirrored { 2 } else { 0 }) | (if p.decals { 4 } else { 0 }) | (if p.fog { 8 } else { 0 })
+        | (if q.shadow_taps > 0 { 16 } else { 0 }) | (if scene.grid is .Some(_) { 32 } else { 0 }) | (if steady { 64 } else { 0 })
+    p.frame = write_frame(mut r.frames, p.view.view_proj, p.view, p.light, told, 0)
+    p.shots = r.shots.len().to_u32()
+    r.shots.push(Shot { way: if p.facts { .Facts } else { .Depth }, frame: p.frame, from: from, to: to })
+    r.shots.push(Shot { way: .Light, frame: p.frame, from: from, to: to, sky: true })
+    r.shots.push(Shot { way: .Light, frame: p.frame, from: from, to: to, through: true })
+
+    p.marks_from = r.shots.len().to_u32()
+    for mark in 1..9u32 {
+        let at = r.items.len().to_u32()
+        for n in 0..scene.things.len {
+            if scene.things[n].mark != mark { continue }
+            let b = r.things.ball(n)
+            if !p.view.sees(b.center, b.radius) { continue }
+            r.items.push(Item { draw: artery.gpu.NONE, mesh: scene.things[n].mesh.at, material: scene.things[n].material.at, first: r.things.picks.len().to_u32(), instances: 1, deep: 0.0 })
+            r.things.picks.push(n.to_u32())
+        }
+        for n in 0..scene.draws.len {
+            let d = scene.draws[n]
+            if d.mark == mark && p.view.sees(d.center, d.radius) {
+                r.items.push(Item { draw: n.to_u32(), mesh: 0, material: 0, first: 0, instances: d.instances, deep: 0.0 })
+            }
+        }
+        if r.items.len().to_u32() == at { continue }
+        let frame = write_frame(mut r.frames, p.view.steady, p.view, p.light, told, mark)
+        r.shots.push(Shot { way: .Mark, frame: frame, from: at, to: r.items.len().to_u32() })
+    }
+    p.marks_to = r.shots.len().to_u32()
+    r.kept[i].before = p.view.steady
+    r.kept[i].before_jitter = p.view.jitter
 }
 
-fn Room.new(mut gpu: artery.gpu.Stream, things: u64, layout: artery.gpu.Layout) -> Room {
-    let rows = gpu.buffer(artery.gpu.STORAGE, things * (CASCADES + 1) * ROW_FLOATS * 4)
-    Room { things: things, rows: rows, group: gpu.bind_group(layout, [.Buffer { it: rows }]) }
+/// The shots that find what is under the pointer.
+@derive(Copy) struct Picking { request: u32, from: u32, to: u32 }
+
+/// Looks through the one pixel that is asked for, with a shot for each thing that may be there.
+fn Renderer.shoot_pick(mut r: Renderer, p: Plan, light: Light, scene: Given) -> Option<Picking> {
+    let .Some(asked) = r.picking else { return .None }
+    r.picking = .None
+    let (w, h) = (p.width.to_f32(), p.height.to_f32())
+    let v = p.view
+    let (x, y): (f32, f32) = ((asked.1.x / w * 2.0 - 1.0) * v.wide, (1.0 - asked.1.y / h * 2.0) * v.tall)
+    let forward = v.forward.add(v.right.scale(x)).add(v.up.scale(y)).normalize_or_zero()
+    let right = forward.cross(v.up).normalize_or_zero()
+    let one = View.along(v.eye, right, right.cross(forward), forward, v.tall / h, v.tall / h, p.camera.near, math.Vec2.ZERO)
+    if p.camera.before is .Some(plane) { one.cut(plane) }
+    let (from, to) = r.look(one.sight(), scene.draws)
+    let told = Told.none(1.0, 1.0)
+    told.time = r.time
+    let (at, kept, names) = (r.shots.len().to_u32(), 0u32, 0u32)
+    let _ = names
+    let out = Asked { request: asked.0, items: [], things: [] }
+    for n in from..to {
+        let it = r.items[n.to_u64()]
+        kept += 1
+        let frame = write_frame(mut r.frames, one.view_proj, one, light, told, kept)
+        r.shots.push(Shot { way: .Pick, frame: frame, from: n, to: n + 1 })
+        out.items.push(it)
+        if it.draw == artery.gpu.NONE {
+            for i in 0..it.instances {
+                let thing = r.things.picks[(it.first + i).to_u64()] & ~MOVES
+                out.things.push((thing, scene.things[thing.to_u64()].id))
+            }
+        }
+    }
+    r.asked.push(out)
+    .Some(Picking { request: asked.0, from: at, to: r.shots.len().to_u32() })
+}
+
+/// Writes the frames, lines and boxes, making room where there is not enough.
+fn Renderer.fill(mut r: Renderer, mut gpu: artery.gpu.Stream, lines: [f32], boxes: [f32]) {
+    if r.frames_space < r.frames.len() {
+        while r.frames_space < r.frames.len() { r.frames_space = r.frames_space * 2 }
+        r.graph.free_buffer(mut gpu, r.frames_buffer)
+        r.frames_buffer = gpu.buffer(artery.gpu.UNIFORM, r.frames_space * 4)
+    }
+    gpu.write_floats(r.frames_buffer, 0, r.frames)
+    if r.lines_space < lines.len {
+        while r.lines_space < lines.len { r.lines_space = r.lines_space * 2 }
+        r.graph.free_buffer(mut gpu, r.lines_buffer)
+        r.lines_buffer = gpu.buffer(artery.gpu.STORAGE, r.lines_space * 4)
+    }
+    gpu.write_floats(r.lines_buffer, 0, lines)
+    if r.boxes_space < boxes.len {
+        while r.boxes_space < boxes.len { r.boxes_space = r.boxes_space * 2 }
+        r.graph.free_buffer(mut gpu, r.boxes_buffer)
+        r.boxes_buffer = gpu.buffer(artery.gpu.STORAGE, r.boxes_space * 4)
+    }
+    gpu.write_floats(r.boxes_buffer, 0, boxes)
+}
+
+/// Adds every pass of the pictures.
+fn Renderer.add_passes(mut r: Renderer, mut gpu: artery.gpu.Stream, scene: Given, plans: [Plan], shadow_passes: [(str, u32, u32, u32, bool)],
+    picking: Option<Picking>)
+{
+    let q = r.quality
+    let size = TexSpec { format: .Depth32, width: q.shadow_size, height: q.shadow_size, layers: r.shadow_layers, shape: .Array }
+    if r.skies.mirror_count < scene.mirrors.len.to_u32() {
+        r.graph.free_texture(mut gpu, r.skies.mirrors)
+        r.skies.mirror_count = scene.mirrors.len.to_u32()
+        r.skies.mirrors = gpu.texture(cubes_spec(r.skies.mirror_count).gpu(false, true))
+        r.skies.fresh = true
+        r.probes.looked.clear()
+    }
+    let shared = Shared {
+        shadows: r.graph.outside(r.shadows ?? artery.gpu.SCREEN, size), mirrors: r.graph.outside(r.skies.mirrors, cubes_spec(r.skies.mirror_count))
+        probes: r.graph.outside(r.skies.probes, light_spec(PROBES_WIDE, PROBES_TALL)), blank: r.graph.outside(r.skies.blank, light_spec(1, 1))
+        blank_metres: r.graph.outside(r.blank_metres, TexSpec { format: .R32Float, width: 1, height: 1 })
+        blank_array: r.graph.outside(r.blank_array, TexSpec { format: LIGHT_FORMAT, width: 1, height: 1, shape: .Array })
+        blank_volume: r.graph.outside(r.blank_volume, TexSpec { format: LIGHT_FORMAT, width: 1, height: 1, shape: .Volume })
+    }
+    let depth_bind = r.graph.bind(r.depth_layout, [r.frame_take(0), .Sampler { it: r.texels }, .Sampler { it: r.clamped }], .None)
+    for p in shadow_passes {
+        r.graph.add(p.0, .Scene { from: p.2, to: p.3 }, .None, [.Some(depth_bind), .None], [],
+            .Some(DepthTo { tex: shared.shadows, layer: p.1, clear: if p.4 { .None } else { .Some(1.0) } }))
+    }
+    let sky = r.draw_sky(mut gpu, scene.light, plans[0].view.eye.y, r.frame_take(plans[0].frame), shared.mirrors, shared.probes)
+    let sky_pass = r.fx(mut gpu, .SkyPass, .Screen, 1)
+    let takes = r.sky_takes(sky, r.frame_take(0))
+    r.sky_bind = .Some(r.graph.bind(sky_pass.layout, takes, .Some(0)))
+    if r.probes.captures.len() > 0 || r.probes.mirror is .Some(_) {
+        // Probes cannot read what they are writing, but a mirror may show what the last one saw.
+        let bind = r.graph.bind(r.scene_layout, r.scene_takes(shared, shared.blank_metres, shared.blank, shared.blank_array, shared.blank_volume), .None)
+        r.draw_probes(mut gpu, bind, shared.mirrors, shared.probes)
+    }
+    let on_screen = false
+    for i in 0..plans.len {
+        r.draw_picture(mut gpu, i, plans[i], shared, !on_screen, scene.decals.len, scene.lines.len)
+        if plans[i].into is .Screen { .. } { on_screen = true }
+        if plans[i].fog { r.kept[i].fog_count = r.kept[i].count + 1 }
+        r.kept[i].count += 1
+    }
+    if picking is .Some(p) {
+        let (found, depth) = (r.graph.texture(TexSpec { format: .Rgba32Float, width: 1, height: 1 }), r.graph.texture(TexSpec { format: .Depth32, width: 1, height: 1 }))
+        r.graph.add("pick", .Scene { from: p.from, to: p.to }, .None, [.Some(depth_bind), .None], [To { tex: found }], .Some(DepthTo { tex: depth, clear: .Some(0.0), keep: false }))
+        let read = r.fx(mut gpu, .PickRead, .Screen, 1)
+        r.graph.compute("pick", read, [.Whole { it: found }, .Buffer { it: r.picked_buffer }], 1, 1, 1)
+    }
+}
+
+/// Writes the passes to the stream, with the draws of those that show the scene.
+fn Renderer.play(mut r: Renderer, mut gpu: artery.gpu.Stream, scene: Given) {
+    for i in 0..r.graph.passes.len() {
+        if !r.graph.passes[i].needed { continue }
+        r.graph.play(mut gpu, i)
+        match r.graph.passes[i].job {
+            .Decals { count } => {
+                let boxes = r.graph.group(mut gpu, r.boxes_layout, [.Buffer { it: r.boxes_buffer }])
+                gpu.set_bind_group(2, boxes)
+                for n in 0..count {
+                    gpu.set_bind_group(1, r.materials[scene.decals[n.to_u64()].material.at.to_u64()].group)
+                    gpu.draw(36, n, 1)
+                }
+                gpu.end_pass()
+            }
+            .Scene { from, to } => {
+                let .Some(bind) = r.graph.passes[i].groups[0] else { continue }
+                let group = r.graph.group_of(mut gpu, bind)
+                for n in from..to {
+                    let shot = r.shots[n.to_u64()]
+                    r.record(mut gpu, shot, group, scene.draws)
+                    if shot.sky && r.sky_bind is .Some(b) {
+                        let many: u32 = if shot.way is .Light && r.quality.smoothing is .Samples { 4 } else { 1 }
+                        let sky = r.fx(mut gpu, .SkyPass, .Screen, many)
+                        gpu.set_pipeline(artery.gpu.Pipeline { id: sky.pipeline })
+                        gpu.set_bind_group_at(0, r.graph.group_of(mut gpu, b), shot.frame)
+                        gpu.draw(3, 0, 1)
+                    }
+                }
+                gpu.end_pass()
+            }
+            _ => {}
+        }
+    }
 }

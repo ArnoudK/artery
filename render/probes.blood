@@ -1,0 +1,142 @@
+/// Light that has bounced: a grid of probes that see what is round them, and mirrors that hold what
+/// shiny things nearby show. A few look round anew in each picture, so light that changes finds its
+/// way into every corner within seconds.
+namespace artery.render
+
+/// Pixels along a side of what a probe of the grid sees, and of what a mirror does.
+const PROBE_SIDE: u32 = 16
+/// Tiles that one pass can draw, two for each probe.
+const TILES_A_PASS: u64 = 16
+const MOST_PROBES: u32 = 2048
+/// How much of what a probe knew goes when it looks again.
+const PROBE_SHARE: f32 = 0.4
+/// A mirror that is up to date looks again after this many pictures, one mirror at a time.
+const MIRROR_REST: u64 = 30
+const PROBE_NEAR: f32 = 0.03
+
+/// A place that looks round in this picture. `row` counts rows of the strip it is drawn into.
+@derive(Copy) struct Capture { at: math.Vec3, probe: u32, row: u32, share: f32, shots: u32 }
+
+struct Probes {
+    grid: Option<Grid>
+    next: u32
+    /// Whether every probe has looked at least twice, so that light has bounced a few times.
+    rounds: u32
+    mirrors: Vec<Mirror>
+    /// The picture in which each mirror last looked, or 0.
+    looked: Vec<u64>
+    captures: Vec<Capture>
+    mirror: Option<Capture>
+}
+
+fn Probes.new() -> Probes { Probes { grid: .None, next: 0, rounds: 0, mirrors: [], looked: [], captures: [], mirror: .None } }
+
+fn Grid.many(g: Grid) -> u32 { g.count[0] * g.count[1] * g.count[2] }
+
+fn Grid.least(g: Grid) -> f32 { g.step.x.min(g.step.y).min(g.step.z) }
+
+fn Grid.place(g: Grid, i: u32) -> math.Vec3 {
+    let (x, y, z) = (i % g.count[0], i / g.count[0] % g.count[1], i / g.count[0] / g.count[1])
+    g.low.add(v3(x.to_f32() * g.step.x, y.to_f32() * g.step.y, z.to_f32() * g.step.z))
+}
+
+fn Grid.same(a: Grid, b: Grid) -> bool { a.low == b.low && a.step == b.step && a.count == b.count }
+
+/// Chooses who looks round in this picture.
+fn Probes.plan(mut p: Probes, scene: Given, budget: u32, now: u64) {
+    p.captures.clear()
+    p.mirror = .None
+    if scene.grid is .Some(g) {
+        assert g.many() > 0 && g.many() <= MOST_PROBES && g.least() > 0.0
+        let fresh = if p.grid is .Some(old) { !old.same(g) } else { true }
+        if fresh {
+            p.next = 0
+            p.rounds = 0
+        }
+        p.grid = .Some(g)
+        // A new grid hurries.
+        let many = std.num.min(if p.rounds < 2 { std.num.max(budget * 4, 8) } else { budget }, g.many())
+        for row in 0..many {
+            p.captures.push(Capture { at: g.place(p.next), probe: p.next, row: row, share: if p.rounds == 0 { 1.0 } else { PROBE_SHARE }, shots: 0 })
+            p.next += 1
+            if p.next == g.many() {
+                p.next = 0
+                p.rounds += 1
+            }
+        }
+    } else {
+        p.grid = .None
+    }
+    let same = p.mirrors.len() == scene.mirrors.len
+    if same { for i in 0..p.mirrors.len() { if p.mirrors[i].at != scene.mirrors[i].at { same = false } } }
+    if !same {
+        p.looked.clear()
+        for _ in 0..scene.mirrors.len { p.looked.push(0) }
+    }
+    p.mirrors.clear()
+    for m in scene.mirrors { p.mirrors.push(m) }
+    let (oldest, which): (u64, Option<u64>) = (now, .None)
+    for i in 0..p.looked.len() {
+        if p.looked[i] < oldest {
+            oldest = p.looked[i]
+            which = .Some(i)
+        }
+    }
+    if which is .Some(i) && (oldest == 0 || oldest + MIRROR_REST <= now) {
+        p.looked[i] = now
+        p.mirror = .Some(Capture { at: p.mirrors[i].at, probe: i.to_u32(), row: 0, share: 1.0, shots: 0 })
+    }
+}
+
+/// The sunlight that all who look round this picture share: one box about all of them.
+fn Probes.sun_box(p: Probes, light: Light, size: u32) -> Cascade {
+    let (low, high) = (math.Vec3.splat(1000000.0), math.Vec3.splat(-1000000.0))
+    if p.captures.len() > 0 && p.grid is .Some(g) {
+        low = g.low.sub(g.step)
+        high = g.place(g.many() - 1).add(g.step)
+    }
+    if p.mirror is .Some(m) {
+        low = low.min(p.mirrors[m.probe.to_u64()].low)
+        high = high.max(p.mirrors[m.probe.to_u64()].high)
+    }
+    Cascade.round(low.add(high).scale(0.5), high.sub(low).length() * 0.5 + 1.0, light.to_sun, size)
+}
+
+/// Adds the passes of those that look round. `scene` is what surfaces are bound to, and the shots of
+/// each capture lie one after the other.
+fn Renderer.draw_probes(mut r: Renderer, mut gpu: artery.gpu.Stream, scene: Bind, mirrors: Tex, probes: Tex) {
+    let captures = r.probes.captures.len()
+    if captures > 0 && r.probes.grid is .Some(g) {
+        let (wide, tall) = (PROBE_SIDE * 6, PROBE_SIDE * captures.to_u32())
+        let strips = r.graph.texture(light_spec(wide, tall))
+        let depths = r.graph.texture(TexSpec { format: .Depth32, width: wide, height: tall })
+        let from = r.probes.captures[0].shots
+        r.graph.add("probes", .Scene { from: from, to: from + captures.to_u32() * 6 }, .None, [.Some(scene), .None], [To { tex: strips }],
+            .Some(DepthTo { tex: depths, clear: .Some(0.0) }))
+        let spread = r.fx(mut gpu, .ProbeSpread, .Screen, 1)
+        let least = g.least()
+        let at: u64 = 0
+        while at < captures {
+            let tiles: Vec<(f32, f32, f32, f32, f32, f32, f32)> = []
+            while at < captures && tiles.len() + 2 <= TILES_A_PASS {
+                let c = r.probes.captures[at]
+                let row = c.row.to_f32()
+                tiles.push(((c.probe % 128 * 8).to_f32(), (64 + c.probe / 128 * 8).to_f32(), 6.0, c.share, row, PROBE_NEAR, 0.0))
+                tiles.push(((c.probe % 64 * 16).to_f32(), (192 + c.probe / 64 * 16).to_f32(), 14.0, c.share, row, PROBE_NEAR, least * 1.75))
+                at += 1
+            }
+            let numbers = r.graph.numbers(tile_numbers(tiles))
+            r.graph.tiles("probe light", spread, [numbers, .Whole { it: strips }, .Whole { it: depths }], probes, tiles.len().to_u32())
+        }
+    }
+    if r.probes.mirror is .Some(m) {
+        let strip = r.graph.texture(light_spec(CUBE_SIDE * 6, CUBE_SIDE))
+        let depth = r.graph.texture(TexSpec { format: .Depth32, width: CUBE_SIDE * 6, height: CUBE_SIDE })
+        r.graph.add("mirror", .Scene { from: m.shots, to: m.shots + 6 }, .None, [.Some(scene), .None], [To { tex: strip }],
+            .Some(DepthTo { tex: depth, clear: .Some(0.0), keep: false }))
+        let cube = r.graph.texture(cubes_spec(0))
+        let fill = r.fx(mut gpu, .CubeFromStrip, .Screen, 1)
+        r.graph.compute("mirror cube", fill, [.Whole { it: strip }, cube_level(cube, 0, 0)], CUBE_SIDE / 8, CUBE_SIDE / 8, 6)
+        r.spread_cube(mut gpu, cube, mirrors, m.probe + 1)
+    }
+}

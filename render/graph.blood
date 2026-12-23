@@ -1,0 +1,499 @@
+/// The work of a picture as a list of passes that say what they read and write.
+///
+/// Passes are added in the order they run. `compile` leaves out those whose results nobody uses,
+/// finds a texture for each one that lives only within the picture, and lets those whose times do
+/// not overlap share one. `begin_pass` and `end_pass` then write a pass to the stream. Textures,
+/// views and bind groups are kept from picture to picture, so a picture like the last makes none.
+namespace artery.render
+
+/// Pictures that a bind group, a view and a texture outlive their last use. A group goes before the
+/// views it holds, and those before their textures.
+const GROUP_REST: u64 = 3
+const VIEW_REST: u64 = 5
+const TEXTURE_REST: u64 = 8
+
+/// A texture of the picture being put together.
+@derive(Copy, Eq) struct Tex { at: u32 }
+
+@derive(Copy, Eq) struct TexSpec {
+    format: artery.gpu.Format
+    width: u32
+    height: u32
+    layers: u32 = 1
+    mips: u32 = 1
+    samples: u32 = 1
+    shape: artery.gpu.Shape = .Flat
+}
+
+@derive(Copy, Eq) struct LayoutId { at: u32 }
+
+/// Something a pass has in its bind group. Whether it reads or writes it follows from the layout.
+@derive(Copy, Eq) enum Take {
+    Buffer { it: artery.gpu.Buffer }
+    Part { it: artery.gpu.Buffer, at: u32, bytes: u32 }
+    /// What `Graph.numbers` gave.
+    Numbers { at: u32, bytes: u32 }
+    Sampler { it: artery.gpu.Sampler }
+    Whole { it: Tex }
+    Level { it: Tex, shape: artery.gpu.Shape, mip: u32, mips: u32, layer: u32, layers: u32 }
+}
+
+@derive(Copy) struct To {
+    tex: Tex
+    mip: u32 = 0
+    layer: u32 = 0
+    resolve: Option<Tex> = .None
+    load: artery.gpu.Load = .Clear { to: artery.gpu.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+    keep: bool = true
+}
+
+@derive(Copy) struct DepthTo { tex: Tex, layer: u32 = 0, clear: Option<f32>, keep: bool = true }
+
+@derive(Copy) enum Job {
+    /// Draws made by the vertex shader alone, inside a box of pixels when there is one.
+    Cover { vertices: u32, instances: u32, area: Option<[f32; 4]> }
+    Compute { x: u32, y: u32, z: u32 }
+    /// Draws the renderer's shots `from` up to `to`.
+    Scene { from: u32, to: u32 }
+    /// Paints that many of the scene's decals.
+    Decals { count: u32 }
+    Copy { from: Tex, to: Tex }
+}
+
+/// A shader with what it is bound to, made by `effects.blood`.
+@derive(Copy) struct Effect { pipeline: u32, layout: LayoutId, on_scene: bool }
+
+struct Pass {
+    label: str
+    job: Job
+    pipeline: Option<u32>
+    /// Groups 0 and 1: their layouts and where their takes lie.
+    groups: [Option<Bind>; 2]
+    colors: (u32, u32)
+    depth: Option<DepthTo>
+    needed: bool
+}
+
+/// `offset` is for a layout that begins with a `UniformAt`.
+@derive(Copy) struct Bind { layout: LayoutId, from: u32, to: u32, offset: Option<u32> }
+
+@derive(Copy) struct Held {
+    spec: TexSpec
+    /// A texture from outside, or the one that was found for it.
+    real: Option<artery.gpu.Texture>
+    outside: bool
+    target: bool
+    storage: bool
+    wanted: bool
+    first: u32
+    last: u32
+}
+
+@derive(Copy) struct Pooled { spec: TexSpec, target: bool, storage: bool, texture: artery.gpu.Texture, busy: bool, last: u64 }
+@derive(Copy) struct Viewed { of: u32, spec: artery.gpu.ViewSpec, view: artery.gpu.Texture, last: u64 }
+struct Grouped { hash: u64, layout: u32, things: Vec<artery.gpu.Bound>, group: artery.gpu.BindGroup, last: u64 }
+struct Laid { slots: Vec<artery.gpu.Slot>, layout: artery.gpu.Layout }
+
+struct Graph {
+    now: u64
+    layouts: Vec<Laid>
+    passes: Vec<Pass>
+    takes: Vec<Take>
+    colors: Vec<To>
+    held: Vec<Held>
+    numbers: Vec<f32>
+    numbers_buffer: artery.gpu.Buffer
+    numbers_room: u64
+    pool: Vec<Pooled>
+    views: Vec<Viewed>
+    groups: Vec<Grouped>
+    bound: Vec<artery.gpu.Bound>
+}
+
+fn Graph.new(mut gpu: artery.gpu.Stream) -> Graph {
+    Graph {
+        now: 0, layouts: [], passes: [], takes: [], colors: [], held: [], numbers: [], numbers_buffer: gpu.buffer(artery.gpu.UNIFORM, 16384)
+        numbers_room: 4096, pool: [], views: [], groups: [], bound: []
+    }
+}
+
+/// Starts the next picture, and frees what has not been used for a while.
+fn Graph.begin(mut g: Graph, mut gpu: artery.gpu.Stream) {
+    g.now += 1
+    g.passes.clear()
+    g.takes.clear()
+    g.colors.clear()
+    g.held.clear()
+    g.numbers.clear()
+    let i: u64 = 0
+    while i < g.groups.len() {
+        if g.groups[i].last + GROUP_REST < g.now { g.drop_group(mut gpu, i) } else { i += 1 }
+    }
+    i = 0
+    while i < g.views.len() {
+        if g.views[i].last + VIEW_REST < g.now { g.drop_view(mut gpu, i) } else { i += 1 }
+    }
+    i = 0
+    while i < g.pool.len() {
+        if g.pool[i].last + TEXTURE_REST < g.now {
+            gpu.free_texture(g.pool[i].texture)
+            let last = g.pool.len() - 1
+            g.pool[i] = g.pool[last]
+            g.pool.truncate(last)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn Graph.drop_group(mut g: Graph, mut gpu: artery.gpu.Stream, i: u64) {
+    gpu.free_bind_group(g.groups[i].group)
+    let _ = try { g.groups.swap_remove(i)? } catch { std.NotFound => { return } }
+}
+
+fn Graph.drop_view(mut g: Graph, mut gpu: artery.gpu.Stream, i: u64) {
+    gpu.free_texture(g.views[i].view)
+    let last = g.views.len() - 1
+    g.views[i] = g.views[last]
+    g.views.truncate(last)
+}
+
+/// Frees a texture from outside with all the graph has made of it.
+fn Graph.free_texture(mut g: Graph, mut gpu: artery.gpu.Stream, it: artery.gpu.Texture) {
+    let i: u64 = 0
+    while i < g.views.len() {
+        if g.views[i].of == it.id {
+            let view = g.views[i].view
+            g.drop_groups_with(mut gpu, .Texture { it: view })
+            g.drop_view(mut gpu, i)
+        } else {
+            i += 1
+        }
+    }
+    g.drop_groups_with(mut gpu, .Texture { it: it })
+    gpu.free_texture(it)
+}
+
+/// The same for a buffer.
+fn Graph.free_buffer(mut g: Graph, mut gpu: artery.gpu.Stream, it: artery.gpu.Buffer) {
+    g.drop_groups_with(mut gpu, .Buffer { it: it })
+    gpu.free_buffer(it)
+}
+
+fn Graph.drop_groups_with(mut g: Graph, mut gpu: artery.gpu.Stream, it: artery.gpu.Bound) {
+    let i: u64 = 0
+    while i < g.groups.len() {
+        let holds = false
+        for b in g.groups[i].things { if same_thing(b, it) { holds = true } }
+        if holds { g.drop_group(mut gpu, i) } else { i += 1 }
+    }
+}
+
+fn same_thing(a: artery.gpu.Bound, b: artery.gpu.Bound) -> bool {
+    match a {
+        .Buffer { it } => b is .Buffer { it: other } && other.id == it.id
+        .Part { it, .. } => b is .Buffer { it: other } && other.id == it.id
+        .Texture { it } => b is .Texture { it: other } && other.id == it.id
+        .Sampler { it } => b is .Sampler { it: other } && other.id == it.id
+    }
+}
+
+/// The layout with these slots, which is made once.
+fn Graph.layout(mut g: Graph, mut gpu: artery.gpu.Stream, slots: [artery.gpu.Slot]) -> LayoutId {
+    for i in 0..g.layouts.len() {
+        if g.layouts[i].slots.len() != slots.len { continue }
+        let same = true
+        for j in 0..slots.len { if g.layouts[i].slots[j] != slots[j] { same = false } }
+        if same { return LayoutId { at: i.to_u32() } }
+    }
+    let kept: Vec<artery.gpu.Slot> = []
+    for s in slots { kept.push(s) }
+    g.layouts.push(Laid { slots: kept, layout: gpu.layout(slots) })
+    LayoutId { at: (g.layouts.len() - 1).to_u32() }
+}
+
+fn Graph.gpu_layout(g: Graph, it: LayoutId) -> artery.gpu.Layout { g.layouts[it.at.to_u64()].layout }
+
+/// A texture that lives within this picture and holds nothing yet.
+fn Graph.texture(mut g: Graph, spec: TexSpec) -> Tex {
+    g.held.push(Held { spec: spec, real: .None, outside: false, target: false, storage: false, wanted: false, first: artery.gpu.NONE, last: 0 })
+    Tex { at: (g.held.len() - 1).to_u32() }
+}
+
+/// A texture that someone else keeps. What is written to it counts as used.
+fn Graph.outside(mut g: Graph, texture: artery.gpu.Texture, spec: TexSpec) -> Tex {
+    let t = g.texture(spec)
+    g.held[t.at.to_u64()].real = .Some(texture)
+    g.held[t.at.to_u64()].outside = true
+    t
+}
+
+fn Graph.spec(g: Graph, t: Tex) -> TexSpec { g.held[t.at.to_u64()].spec }
+
+/// Numbers for one pass's uniform, which must fill it.
+fn Graph.numbers(mut g: Graph, floats: [f32]) -> Take {
+    let at = g.numbers.len()
+    for f in floats { g.numbers.push(f) }
+    while g.numbers.len() % 64 != 0 { g.numbers.push(0.0) }
+    .Numbers { at: (at * 4).to_u32(), bytes: ((g.numbers.len() - at) * 4).to_u32() }
+}
+
+fn Graph.bind(mut g: Graph, layout: LayoutId, takes: [Take], offset: Option<u32>) -> Bind {
+    assert takes.len == g.layouts[layout.at.to_u64()].slots.len()
+    let from = g.takes.len().to_u32()
+    for t in takes { g.takes.push(t) }
+    Bind { layout: layout, from: from, to: g.takes.len().to_u32(), offset: offset }
+}
+
+fn Graph.add(mut g: Graph, label: str, job: Job, pipeline: Option<u32>, groups: [Option<Bind>; 2], colors: [To], depth: Option<DepthTo>) {
+    let from = g.colors.len().to_u32()
+    for c in colors { g.colors.push(c) }
+    g.passes.push(Pass {
+        label: label.clone(), job: job, pipeline: pipeline, groups: groups, colors: (from, g.colors.len().to_u32()), depth: depth, needed: false
+    })
+}
+
+/// A pass that fills its targets with one effect.
+fn Graph.cover(mut g: Graph, label: str, effect: Effect, takes: [Take], colors: [To]) {
+    let own = g.bind(effect.layout, takes, .None)
+    g.add(label, .Cover { vertices: 3, instances: 1, area: .None }, .Some(effect.pipeline), [.Some(own), .None], colors, .None)
+}
+
+/// The same within a box of pixels.
+fn Graph.cover_area(mut g: Graph, label: str, effect: Effect, takes: [Take], colors: [To], area: [f32; 4]) {
+    let own = g.bind(effect.layout, takes, .None)
+    g.add(label, .Cover { vertices: 3, instances: 1, area: .Some(area) }, .Some(effect.pipeline), [.Some(own), .None], colors, .None)
+}
+
+fn Graph.compute(mut g: Graph, label: str, effect: Effect, takes: [Take], x: u32, y: u32, z: u32) {
+    let own = g.bind(effect.layout, takes, .None)
+    g.add(label, .Compute { x: x, y: y, z: z }, .Some(effect.pipeline), [.Some(own), .None], [], .None)
+}
+
+fn writes_texture(k: artery.gpu.Kind) -> bool { k is .Write { .. } || k is .WriteArray { .. } || k is .WriteVolume { .. } }
+
+/// Marks what a pass reads and writes. `each` gets the texture, and whether it is written, as a target, and in a shader.
+fn Graph.touched(g: Graph, p: Pass, mut out: Vec<(u32, bool, bool, bool)>) {
+    out.clear()
+    for i in 0..2u64 {
+        let .Some(b) = p.groups[i] else { continue }
+        for n in b.from..b.to {
+            let kind = g.layouts[b.layout.at.to_u64()].slots[(n - b.from).to_u64()].kind
+            let written = writes_texture(kind)
+            match g.takes[n.to_u64()] {
+                .Whole { it } => out.push((it.at, written, false, written))
+                .Level { it, .. } => out.push((it.at, written, false, written))
+                _ => {}
+            }
+        }
+    }
+    for n in p.colors.0..p.colors.1 {
+        let c = g.colors[n.to_u64()]
+        out.push((c.tex.at, true, true, false))
+        if c.load is .Keep { out.push((c.tex.at, false, true, false)) }
+        if c.resolve is .Some(r) { out.push((r.at, true, true, false)) }
+    }
+    if p.depth is .Some(d) {
+        out.push((d.tex.at, true, true, false))
+        if d.clear is .None { out.push((d.tex.at, false, true, false)) }
+    }
+    if p.job is .Copy { from, to } {
+        out.push((from.at, false, false, false))
+        out.push((to.at, true, false, false))
+    }
+}
+
+/// Whether a pass writes a buffer, which someone outside may read.
+fn Graph.writes_buffer(g: Graph, p: Pass) -> bool {
+    for i in 0..2u64 {
+        let .Some(b) = p.groups[i] else { continue }
+        for s in g.layouts[b.layout.at.to_u64()].slots { if s.kind is .StorageWrite { return true } }
+    }
+    false
+}
+
+/// Finds out which passes are needed, and gives each texture a real one for as long as it is used.
+fn Graph.compile(mut g: Graph, mut gpu: artery.gpu.Stream) {
+    let touched: Vec<(u32, bool, bool, bool)> = []
+    let i = g.passes.len()
+    while i > 0 {
+        i -= 1
+        g.touched(g.passes[i], mut touched)
+        let needed = g.writes_buffer(g.passes[i])
+        for t in touched { if t.1 && (g.held[t.0.to_u64()].outside || g.held[t.0.to_u64()].wanted) { needed = true } }
+        g.passes[i].needed = needed
+        if !needed { continue }
+        for t in touched {
+            let at = t.0.to_u64()
+            if !t.1 { g.held[at].wanted = true }
+            if t.2 { g.held[at].target = true }
+            if t.3 { g.held[at].storage = true }
+            g.held[at].first = i.to_u32()
+            if g.held[at].last == 0 { g.held[at].last = i.to_u32() + 1 }
+        }
+    }
+    for i in 0..g.pool.len() { g.pool[i].busy = false }
+    for i in 0..g.passes.len() {
+        if !g.passes[i].needed { continue }
+        for t in 0..g.held.len() {
+            let h = g.held[t]
+            if !h.outside && h.last > 0 && h.first == i.to_u32() { g.held[t].real = .Some(g.find_texture(mut gpu, h)) }
+        }
+        for t in 0..g.held.len() {
+            let h = g.held[t]
+            if !h.outside && h.last == i.to_u32() + 1 && h.real is .Some(r) {
+                for j in 0..g.pool.len() { if g.pool[j].texture.id == r.id { g.pool[j].busy = false } }
+            }
+        }
+    }
+    if g.numbers.len() > g.numbers_room {
+        g.free_buffer(mut gpu, g.numbers_buffer)
+        while g.numbers_room < g.numbers.len() { g.numbers_room = g.numbers_room * 2 }
+        g.numbers_buffer = gpu.buffer(artery.gpu.UNIFORM, g.numbers_room * 4)
+    }
+    gpu.write_floats(g.numbers_buffer, 0, g.numbers)
+}
+
+fn Graph.find_texture(mut g: Graph, mut gpu: artery.gpu.Stream, h: Held) -> artery.gpu.Texture {
+    for i in 0..g.pool.len() {
+        let p = g.pool[i]
+        if !p.busy && p.spec == h.spec && p.target == h.target && p.storage == h.storage {
+            g.pool[i].busy = true
+            g.pool[i].last = g.now
+            return p.texture
+        }
+    }
+    let made = gpu.texture(h.spec.gpu(h.target, h.storage))
+    g.pool.push(Pooled { spec: h.spec, target: h.target, storage: h.storage, texture: made, busy: true, last: g.now })
+    made
+}
+
+fn TexSpec.gpu(s: TexSpec, target: bool, storage: bool) -> artery.gpu.TextureSpec {
+    artery.gpu.TextureSpec {
+        format: s.format, width: s.width, height: s.height, layers: s.layers, mips: s.mips, samples: s.samples, shape: s.shape
+        target: target, storage: storage
+    }
+}
+
+fn Graph.real(g: Graph, t: Tex) -> artery.gpu.Texture {
+    let real = g.held[t.at.to_u64()].real
+    // Every pass that reads a texture comes after one that fills it.
+    assert real is .Some(_)
+    real ?? artery.gpu.SCREEN
+}
+
+fn Graph.view(mut g: Graph, mut gpu: artery.gpu.Stream, of: artery.gpu.Texture, spec: artery.gpu.ViewSpec) -> artery.gpu.Texture {
+    for i in 0..g.views.len() {
+        let v = g.views[i]
+        if v.of == of.id && v.spec.shape == spec.shape && v.spec.first_mip == spec.first_mip && v.spec.mips == spec.mips
+            && v.spec.first_layer == spec.first_layer && v.spec.layers == spec.layers
+        {
+            g.views[i].last = g.now
+            return v.view
+        }
+    }
+    let view = gpu.view(of, spec)
+    g.views.push(Viewed { of: of.id, spec: spec, view: view, last: g.now })
+    view
+}
+
+@overflow(wrap)
+fn mixed(h: u64, x: u32) -> u64 { (h ^ x.to_u64()) * 0x100000001B3 }
+
+fn hash_of(layout: u32, things: [artery.gpu.Bound]) -> u64 {
+    let h = mixed(0xCBF29CE484222325, layout)
+    for t in things {
+        h = match t {
+            .Buffer { it } => mixed(mixed(h, 1), it.id)
+            .Part { it, at, bytes } => mixed(mixed(mixed(h, it.id), at), bytes)
+            .Texture { it } => mixed(mixed(h, 2), it.id)
+            .Sampler { it } => mixed(mixed(h, 3), it.id)
+        }
+    }
+    h
+}
+
+/// The bind group with these things, from an earlier picture when there is one.
+fn Graph.group(mut g: Graph, mut gpu: artery.gpu.Stream, layout: LayoutId, things: [artery.gpu.Bound]) -> artery.gpu.BindGroup {
+    let hash = hash_of(layout.at, things)
+    for i in 0..g.groups.len() {
+        if g.groups[i].hash != hash || g.groups[i].layout != layout.at || g.groups[i].things.len() != things.len { continue }
+        let same = true
+        for j in 0..things.len { if g.groups[i].things[j] != things[j] { same = false } }
+        if same {
+            g.groups[i].last = g.now
+            return g.groups[i].group
+        }
+    }
+    let kept: Vec<artery.gpu.Bound> = Vec.with_capacity(things.len)
+    for t in things { kept.push(t) }
+    let made = gpu.bind_group(g.gpu_layout(layout), things)
+    g.groups.push(Grouped { hash: hash, layout: layout.at, things: kept, group: made, last: g.now })
+    made
+}
+
+fn Graph.set_group(mut g: Graph, mut gpu: artery.gpu.Stream, at: u32, b: Bind) {
+    let group = g.group_of(mut gpu, b)
+    if b.offset is .Some(offset) { gpu.set_bind_group_at(at, group, offset) } else { gpu.set_bind_group(at, group) }
+}
+
+/// The bind group that `bind` asked for.
+fn Graph.group_of(mut g: Graph, mut gpu: artery.gpu.Stream, b: Bind) -> artery.gpu.BindGroup {
+    let bound = std.mem.take(mut g.bound)
+    bound.clear()
+    for n in b.from..b.to {
+        bound.push(match g.takes[n.to_u64()] {
+            .Buffer { it } => .Buffer { it: it }, .Part { it, at, bytes } => .Part { it: it, at: at, bytes: bytes }
+            .Numbers { at, bytes } => .Part { it: g.numbers_buffer, at: at, bytes: bytes }, .Sampler { it } => .Sampler { it: it }
+            .Whole { it } => .Texture { it: g.real(it) }
+            .Level { it, shape, mip, mips, layer, layers } => .Texture { it: g.view(mut gpu, g.real(it), artery.gpu.ViewSpec {
+                shape: shape, first_mip: mip, mips: mips, first_layer: layer, layers: layers
+            }) }
+        })
+    }
+    let group = g.group(mut gpu, b.layout, bound)
+    g.bound = bound
+    group
+}
+
+/// Writes a pass up to its draws, and all of it unless it draws the scene or decals.
+fn Graph.play(mut g: Graph, mut gpu: artery.gpu.Stream, i: u64) {
+    let (job, pipeline, groups) = (g.passes[i].job, g.passes[i].pipeline, g.passes[i].groups)
+    if job is .Copy { from, to } {
+        let spec = g.spec(to)
+        gpu.copy_texture(g.real(from), 0, g.real(to), 0, spec.width, spec.height)
+        return
+    }
+    if job is .Compute { x, y, z } {
+        gpu.begin_compute(g.passes[i].label)
+        if pipeline is .Some(p) { gpu.set_compute_pipeline(artery.gpu.ComputePipeline { id: p }) }
+        for n in 0..2u64 { if groups[n] is .Some(b) { g.set_group(mut gpu, n.to_u32(), b) } }
+        gpu.dispatch(x, y, z)
+        gpu.end_compute()
+        return
+    }
+    let colors: Vec<artery.gpu.ColorTarget> = []
+    for n in g.passes[i].colors.0..g.passes[i].colors.1 {
+        let c = g.colors[n.to_u64()]
+        colors.push(artery.gpu.ColorTarget {
+            texture: g.real(c.tex), mip: c.mip, layer: c.layer, resolve: match c.resolve { .Some(r) => .Some(g.real(r)), .None => .None }
+            load: c.load, keep: c.keep
+        })
+    }
+    let depth: Option<artery.gpu.DepthTarget> = match g.passes[i].depth {
+        .Some(d) => .Some(artery.gpu.DepthTarget { texture: g.real(d.tex), layer: d.layer, clear: d.clear, keep: d.keep }), .None => .None
+    }
+    gpu.begin_pass(artery.gpu.PassSpec { label: g.passes[i].label.clone(), colors: colors, depth: depth })
+    // Each shot of the scene has its own place in the frames, so those bind for themselves.
+    if job is .Scene { .. } { return }
+    if pipeline is .Some(p) { gpu.set_pipeline(artery.gpu.Pipeline { id: p }) }
+    for n in 0..2u64 { if groups[n] is .Some(b) { g.set_group(mut gpu, n.to_u32(), b) } }
+    if job is .Cover { vertices, instances, area } {
+        if area is .Some(a) {
+            gpu.viewport(a[0], a[1], a[2], a[3])
+            gpu.scissor(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32())
+        }
+        gpu.draw(vertices, 0, instances)
+        gpu.end_pass()
+    }
+}

@@ -1,0 +1,369 @@
+/// Lamps as shaders read them: which may reach each part of a picture, and where their shadows are.
+namespace artery.render
+
+/// Parts of a picture that keep their own list of lamps: tiles across and down, and slices away. A
+/// lamp counts for a point when both its tile and its slice name it.
+const TILES: (u32, u32) = (32, 18)
+const SLICES: u32 = 24
+/// The first slice ends here, and this many follow for each doubling of the distance.
+const SLICE_FROM: f32 = 0.5
+const SLICES_A_DOUBLING: f32 = 2.0
+/// The lamps that one view can have. Those that light the least of it are left out.
+const MOST_SEEN: u64 = 256
+
+/// Tiles across a shadow map at their smallest.
+const CELLS: u32 = 16
+/// Faces reach a little past a quarter turn, so that blur finds something beyond their edges.
+const FACE_SPARE: f32 = 1.05
+/// The near side of a lamp's shadows, as a share of its reach.
+const FACE_NEAR: f32 = 0.002
+
+/// One view of a lamp in the shadow maps, in cells.
+@derive(Copy) struct Face { layer: u32, x: u32, y: u32 }
+
+/// Shadows that are kept for a lamp from picture to picture.
+@derive(Copy) struct LampMap {
+    key: u32
+    lamp: Lamp
+    /// Cells along the side of each face.
+    cells: u32
+    count: u32
+    faces: [Face; 6]
+    used: u64
+    drawn: bool
+    due: bool
+    share: f32
+}
+
+struct Lamps {
+    maps: Vec<LampMap>
+    /// Which cells of the shadow maps are taken, layer by layer.
+    taken: Vec<bool>
+    layers: u32
+    floats: Vec<f32>
+    lists: Vec<u32>
+    /// The maps to draw this picture.
+    drawing: Vec<LampMap>
+    space: u64
+    list_space: u64
+    buffer: artery.gpu.Buffer
+    lists_buffer: artery.gpu.Buffer
+}
+
+fn Lamps.new(mut gpu: artery.gpu.Stream) -> Lamps {
+    Lamps {
+        maps: [], taken: [], layers: 0, floats: [], lists: [], drawing: [], space: 1024, list_space: 4096
+        buffer: gpu.buffer(artery.gpu.STORAGE, 4096), lists_buffer: gpu.buffer(artery.gpu.STORAGE, 16384)
+    }
+}
+
+/// The ball round all that a lamp lights.
+fn Lamp.ball(l: Lamp) -> Ball {
+    if l.kind is .Spot { outer, .. } {
+        let half: f32 = outer * 0.5
+        let away: f32 = if half < 0.785 { l.reach / (2.0 * half.cos()) } else { l.reach * half.cos().max(0.0) }
+        let radius: f32 = if half < 0.785 { away } else if half < 1.5707 { l.reach * half.sin() } else { l.reach }
+        return Ball { center: l.at.add(l.toward.normalize_or_zero().scale(away)), radius: radius }
+    }
+    Ball { center: l.at, radius: l.reach }
+}
+
+/// Kilocandela, which over the distance squared give kilolux.
+fn Lamp.strength(l: Lamp) -> math.Vec3 {
+    let spread: f32 = if l.kind is .Spot { .. } { std.f32.PI } else { 4.0 * std.f32.PI }
+    l.color.scale(l.lumens * 0.001 / spread)
+}
+
+fn Lamp.same_shape(a: Lamp, b: Lamp) -> bool {
+    a.at == b.at && a.reach == b.reach && a.toward == b.toward && match a.kind {
+        .Ball => b.kind is .Ball, .Tube { .. } => b.kind is .Tube { .. }
+        .Spot { outer, .. } => b.kind is .Spot { outer: other, .. } && other == outer
+    }
+}
+
+fn Lamp.faces(l: Lamp) -> u32 { if l.kind is .Spot { outer, .. } && outer < 2.8 { 1 } else { 6 } }
+
+/// What a face of a lamp's shadows sees.
+fn Lamp.face_view(l: Lamp, face: u32) -> View {
+    let near: f32 = l.reach * FACE_NEAR
+    let v = if l.faces() == 1 {
+        let half: f32 = if l.kind is .Spot { outer, .. } { (outer * 0.5).tan() * FACE_SPARE } else { FACE_SPARE }
+        let forward = l.toward.normalize_or_zero()
+        let right = forward.cross(if forward.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+        View.along(l.at, right, right.cross(forward), forward, half, half, near, math.Vec2.ZERO)
+    } else {
+        View.side(l.at, face, near, FACE_SPARE)
+    }
+    // Shadows use depth from 0 at the lamp to 1 at its reach.
+    let a: f32 = l.reach / (l.reach - near)
+    v.fill(v.forward.scale(a).extend(-a * v.forward.dot(l.at) - a * near))
+    v
+}
+
+/// How much of a picture a lamp may light, about 1 when it fills it.
+fn Lamp.share(l: Lamp, v: View) -> f32 {
+    let b = l.ball()
+    if !v.sees(b.center, b.radius) { return 0.0 }
+    let away: f32 = b.center.distance(v.eye)
+    b.radius / ((away - b.radius).max(b.radius * 0.35) * v.tall)
+}
+
+/// Keeps `layers` shadow maps for lamps. Another number makes all of them be drawn anew.
+fn Lamps.set_layers(mut s: Lamps, layers: u32) {
+    s.layers = layers
+    s.maps.clear()
+    s.taken = Vec.filled((layers * CELLS * CELLS).to_u64(), false)
+}
+
+fn Lamps.mark(mut s: Lamps, f: Face, cells: u32, taken: bool) {
+    for y in f.y..f.y + cells { for x in f.x..f.x + cells { s.taken[((f.layer * CELLS + y) * CELLS + x).to_u64()] = taken } }
+}
+
+fn Lamps.free_map(mut s: Lamps, i: u64) {
+    let m = s.maps[i]
+    for n in 0..m.count { s.mark(m.faces[n.to_u64()], m.cells, false) }
+    let last = s.maps.len() - 1
+    s.maps[i] = s.maps[last]
+    s.maps.truncate(last)
+}
+
+/// Finds room for `count` faces, or takes none.
+fn Lamps.take(mut s: Lamps, count: u32, cells: u32) -> Option<[Face; 6]> {
+    let none = Face { layer: 0, x: 0, y: 0 }
+    let (out, found) = ([none, none, none, none, none, none], 0u32)
+    for layer in 0..s.layers {
+        for gy in 0..CELLS / cells {
+            for gx in 0..CELLS / cells {
+                if found == count { return .Some(out) }
+                let f = Face { layer: layer, x: gx * cells, y: gy * cells }
+                let free = true
+                for y in f.y..f.y + cells { for x in f.x..f.x + cells { if s.taken[((layer * CELLS + y) * CELLS + x).to_u64()] { free = false } } }
+                if !free { continue }
+                s.mark(f, cells, true)
+                out[found.to_u64()] = f
+                found += 1
+            }
+        }
+    }
+    if found == count { return .Some(out) }
+    for n in 0..found { s.mark(out[n.to_u64()], cells, false) }
+    .None
+}
+
+/// Decides where each lamp's shadows go and which must be drawn, at most `budget` views of lamps
+/// besides those that have none yet. `stirs` tells whether something in a ball has moved.
+fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32, stirs: (math.Vec3, f32) -> bool) {
+    s.drawing.clear()
+    let wanted: Vec<(u32, f32)> = []
+    if s.layers > 0 {
+        for i in 0..lamps.len {
+            if !lamps[i].shadows { continue }
+            let share: f32 = 0.0
+            for v in views { share = share.max(lamps[i].share(v)) }
+            if share > 0.0 { wanted.push((i.to_u32(), share)) }
+        }
+    }
+    wanted.sort_by_key { w => -(w.1 * 65536.0).min(1000000000.0).to_i64() }
+    for w in wanted {
+        let lamp = lamps[w.0.to_u64()]
+        let key = if lamp.id > 0 { lamp.id | 0x80000000 } else { w.0 }
+        // Half a map for a lamp that fills the picture, and less for others.
+        let cells = CELLS / 2
+        let fills: f32 = w.1
+        while cells > 1 && fills < 1.0 {
+            cells = cells / 2
+            fills = fills * 2.0
+        }
+        let at: Option<u64> = .None
+        for i in 0..s.maps.len() { if s.maps[i].key == key { at = .Some(i) } }
+        if at is .Some(i) {
+            let m = s.maps[i]
+            // Its size changes only when it is quite wrong, so that shadows do not flicker between two.
+            if m.count == lamp.faces() && cells <= m.cells && cells * 4 > m.cells {
+                s.maps[i].used = now
+                s.maps[i].share = w.1
+                if !m.lamp.same_shape(lamp) || stirs(lamp.ball().center, lamp.ball().radius) { s.maps[i].due = true }
+                s.maps[i].lamp = lamp
+                continue
+            }
+            if m.count == lamp.faces() && cells > m.cells {
+                if s.take(lamp.faces(), cells) is .Some(faces) {
+                    s.free_map(i)
+                    s.maps.push(LampMap { key: key, lamp: lamp, cells: cells, count: lamp.faces(), faces: faces, used: now, drawn: false, due: true, share: w.1 })
+                    continue
+                }
+                s.maps[i].used = now
+                s.maps[i].share = w.1
+                if !m.lamp.same_shape(lamp) || stirs(lamp.ball().center, lamp.ball().radius) { s.maps[i].due = true }
+                s.maps[i].lamp = lamp
+                continue
+            }
+            s.free_map(i)
+        }
+        loop {
+            if s.take(lamp.faces(), cells) is .Some(faces) {
+                s.maps.push(LampMap { key: key, lamp: lamp, cells: cells, count: lamp.faces(), faces: faces, used: now, drawn: false, due: true, share: w.1 })
+                break
+            }
+            // Room is made by lamps that are out of sight, then by those that matter less.
+            let (least, which): (f32, Option<u64>) = (w.1 * 0.5, .None)
+            for i in 0..s.maps.len() {
+                let m = s.maps[i]
+                let worth: f32 = if m.used < now { 0.0 } else { m.share }
+                if worth < least {
+                    least = worth
+                    which = .Some(i)
+                }
+            }
+            if which is .Some(i) { s.free_map(i) } else if cells > 1 { cells = cells / 2 } else { break }
+        }
+    }
+    // The oldest of those that changed go first, and one that was never drawn cannot wait.
+    let left = budget
+    loop {
+        let (best, which): (f32, Option<u64>) = (0.0, .None)
+        for i in 0..s.maps.len() {
+            let m = s.maps[i]
+            if m.used != now || !m.due { continue }
+            let worth: f32 = if m.drawn { m.share } else { 1000000000.0 }
+            if worth > best {
+                best = worth
+                which = .Some(i)
+            }
+        }
+        let .Some(i) = which else { break }
+        if s.maps[i].drawn && left < s.maps[i].count { break }
+        left -= std.num.min(left, s.maps[i].count)
+        s.maps[i].due = false
+        s.maps[i].drawn = true
+        s.drawing.push(s.maps[i])
+    }
+}
+
+/// Puts the lamps, their faces of shadow and the mirrors where shaders find them. Gives the place of
+/// the first mirror.
+fn Lamps.write(mut s: Lamps, lamps: [Lamp], now: u64, map_size: u32, mirrors: [Mirror]) -> u32 {
+    s.floats.clear()
+    s.lists.clear()
+    let faces: Vec<f32> = []
+    for i in 0..lamps.len {
+        let l = lamps[i]
+        assert l.reach > 0.0 && l.radius >= 0.0 && l.lumens >= 0.0
+        let (kind, axis, scale, offset): (f32, math.Vec3, f32, f32) = match l.kind {
+            .Ball => (0.0, math.Vec3.ZERO, 0.0, 0.0)
+            .Spot { inner, outer } => {
+                let (wide, narrow): (f32, f32) = ((outer * 0.5).cos(), (inner * 0.5).cos())
+                let k: f32 = 1.0 / (narrow - wide).max(0.001)
+                (1.0, l.toward.normalize_or_zero(), k, -wide * k)
+            }
+            .Tube { half } => (2.0, half, 0.0, 0.0)
+        }
+        let (first, texel): (f32, f32) = (-1.0, 0.0)
+        let key = if l.id > 0 { l.id | 0x80000000 } else { i.to_u32() }
+        for m in s.maps {
+            if m.key != key || m.used != now || !m.drawn || !l.shadows { continue }
+            first = (lamps.len * 4 + faces.len() / 4).to_f32()
+            let pixels = m.cells * map_size / CELLS
+            for n in 0..m.count {
+                // What was drawn, even where the lamp has moved since.
+                let v = m.lamp.face_view(n)
+                texel = 2.0 * v.wide / pixels.to_f32()
+                let f = m.faces[n.to_u64()]
+                push_matrix(mut faces, v.steady)
+                push4(mut faces, f.x.to_f32() / CELLS.to_f32(), f.y.to_f32() / CELLS.to_f32(), m.cells.to_f32() / CELLS.to_f32(), f.layer.to_f32())
+            }
+        }
+        let c = l.strength()
+        push4(mut s.floats, l.at.x, l.at.y, l.at.z, 1.0 / (l.reach * l.reach))
+        push4(mut s.floats, c.x, c.y, c.z, kind)
+        push4(mut s.floats, axis.x, axis.y, axis.z, l.radius)
+        push4(mut s.floats, scale, offset, first, texel)
+    }
+    for f in faces { s.floats.push(f) }
+    let mirrors_at = (s.floats.len() / 4).to_u32()
+    for i in 0..mirrors.len {
+        let m = mirrors[i]
+        // The first cube is the sky's.
+        push4(mut s.floats, m.at.x, m.at.y, m.at.z, (i + 1).to_f32())
+        push4(mut s.floats, m.low.x, m.low.y, m.low.z, m.fade.max(0.001))
+        push4(mut s.floats, m.high.x, m.high.y, m.high.z, 0.0)
+    }
+    mirrors_at
+}
+
+/// Adds the lists of one view, and gives where they begin and how many words a mask of lamps has.
+fn Lamps.list(mut s: Lamps, lamps: [Lamp], v: View) -> (u32, u32) {
+    let seen: Vec<(u32, f32)> = []
+    for i in 0..lamps.len {
+        let share = lamps[i].share(v)
+        if share > 0.0 && lamps[i].lumens > 0.0 { seen.push((i.to_u32(), share)) }
+    }
+    if seen.len() > MOST_SEEN {
+        seen.sort_by_key { w => -(w.1 * 65536.0).min(1000000000.0).to_i64() }
+        seen.truncate(MOST_SEEN)
+    }
+    let words = (seen.len() + 31) / 32
+    if words == 0 { return (0, 0) }
+    let base = s.lists.len()
+    for n in 0..MOST_SEEN { s.lists.push(if n < seen.len() { seen[n].0 } else { 0 }) }
+    let (tiles, slices) = (s.lists.len(), s.lists.len() + (TILES.0 * TILES.1).to_u64() * words)
+    for _ in 0..((TILES.0 * TILES.1 + SLICES).to_u64() * words) { s.lists.push(0) }
+    for n in 0..seen.len() {
+        let b = lamps[seen[n].0.to_u64()].ball()
+        let d = b.center.sub(v.eye)
+        let deep: f32 = d.dot(v.forward)
+        let (word, bit) = (n / 32, 1u32 << (n % 32).to_u32())
+        for i in slice_of(deep - b.radius)..slice_of(deep + b.radius) + 1 {
+            let at = slices + i.to_u64() * words + word
+            s.lists[at] = s.lists[at] | bit
+        }
+        let (left, right) = seen_between(d.dot(v.right), deep, b.radius, v.wide)
+        let (bottom, top) = seen_between(d.dot(v.up), deep, b.radius, v.tall)
+        // The picture may be shifted by a part of a pixel.
+        let (sx, sy): (f32, f32) = (v.jitter.x, v.jitter.y)
+        let (x0, x1) = (tile_of((left + sx) * 0.5 + 0.5, TILES.0), tile_of((right + sx) * 0.5 + 0.5, TILES.0))
+        let (y0, y1) = (tile_of(0.5 - (top + sy) * 0.5, TILES.1), tile_of(0.5 - (bottom + sy) * 0.5, TILES.1))
+        for y in y0..y1 + 1 {
+            for x in x0..x1 + 1 {
+                let at = tiles + (y * TILES.0 + x).to_u64() * words + word
+                s.lists[at] = s.lists[at] | bit
+            }
+        }
+    }
+    (base.to_u32(), words.to_u32())
+}
+
+fn slice_of(deep: f32) -> u32 {
+    ((deep.max(0.01) / SLICE_FROM).log2() * SLICES_A_DOUBLING + 1.0).max(0.0).min(SLICES.to_f32() - 1.0).to_u32()
+}
+
+fn tile_of(share: f32, tiles: u32) -> u32 { (share * tiles.to_f32()).max(0.0).min(tiles.to_f32() - 1.0).to_u32() }
+
+/// Where a ball begins and ends along one side of the picture, as -1 to 1. `off` is how far its
+/// middle lies beside the view's.
+fn seen_between(off: f32, deep: f32, radius: f32, half: f32) -> (f32, f32) {
+    let far: f32 = (off * off + deep * deep).sqrt()
+    if far <= radius * 1.0001 { return (-1.0, 1.0) }
+    let (middle, wide): (f32, f32) = (off.atan2(deep), (radius / far).asin())
+    let edge: f32 = 1.5707
+    let low: f32 = if middle - wide <= -edge { -1000000.0 } else if middle - wide >= edge { 1000000.0 } else { (middle - wide).tan() / half }
+    let high: f32 = if middle + wide >= edge { 1000000.0 } else if middle + wide <= -edge { -1000000.0 } else { (middle + wide).tan() / half }
+    // A hair wider, for what rounding does on the other side.
+    (low - 0.001, high + 0.001)
+}
+
+/// Writes the numbers once every view has its lists.
+fn Lamps.upload(mut s: Lamps, mut g: Graph, mut gpu: artery.gpu.Stream) {
+    if s.space < s.floats.len() {
+        while s.space < s.floats.len() { s.space = s.space * 2 }
+        g.free_buffer(mut gpu, s.buffer)
+        s.buffer = gpu.buffer(artery.gpu.STORAGE, s.space * 4)
+    }
+    if s.list_space < s.lists.len() {
+        while s.list_space < s.lists.len() { s.list_space = s.list_space * 2 }
+        g.free_buffer(mut gpu, s.lists_buffer)
+        s.lists_buffer = gpu.buffer(artery.gpu.STORAGE, s.list_space * 4)
+    }
+    gpu.write_floats(s.buffer, 0, s.floats)
+    gpu.write(s.lists_buffer, 0, s.lists)
+}

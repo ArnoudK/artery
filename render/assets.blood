@@ -1,0 +1,106 @@
+/// Puts meshes, materials, canvases and tables of colour on the GPU.
+namespace artery.render
+
+pub fn Renderer.add_mesh(mut r: Renderer, mut gpu: artery.gpu.Stream, mesh: Mesh) -> MeshId requires mesh.vertices.len() > 0 && mesh.indices.len() > 0 {
+    let floats = mesh.floats()
+    let vertices = gpu.buffer(artery.gpu.VERTICES, floats.len() * 4)
+    gpu.write_floats(vertices, 0, floats)
+    let indices = gpu.buffer(artery.gpu.INDICES, mesh.indices.len() * 4)
+    gpu.write(indices, 0, mesh.indices)
+    let (low, high) = (mesh.vertices[0].position, mesh.vertices[0].position)
+    for v in mesh.vertices {
+        low = low.min(v.position)
+        high = high.max(v.position)
+    }
+    let center = low.add(high).scale(0.5)
+    let radius: f32 = 0.0
+    for v in mesh.vertices { radius = radius.max(v.position.distance(center)) }
+    r.meshes.push(MeshOnGpu { vertices: vertices, indices: indices, count: mesh.indices.len().to_u32(), center: center, radius: radius, coarser: .None })
+    MeshId { at: (r.meshes.len() - 1).to_u32() }
+}
+
+/// Gives a mesh one that stands in for it where the ball round it covers less than `share` of half the
+/// picture's height, such as 0.1. That one may have a coarser one in turn, up to three in all.
+pub fn Renderer.set_coarser(mut r: Renderer, mesh: MeshId, coarser: MeshId, share: f32) requires share > 0.0 && mesh != coarser {
+    assert r.meshes[coarser.at.to_u64()].coarser is .None || r.meshes[mesh.at.to_u64()].coarser is .None
+    r.meshes[mesh.at.to_u64()].coarser = .Some((coarser.at, share))
+}
+
+pub fn Renderer.add_material(mut r: Renderer, mut gpu: artery.gpu.Stream, m: Material) -> MaterialId requires m.size.x > 0.0 && m.size.y > 0.0 {
+    let kind: artery.texture.Texels = if m.see is .Holes { .Cutout { cutoff: 0.5 } } else { .Color }
+    let color = add_image(mut gpu, m.width, m.height, m.color, true, kind)
+    let normal = add_image(mut gpu, m.width, m.height, m.normal, false, .Direction)
+    let surface = add_image(mut gpu, m.width, m.height, m.surface, false, .Color)
+    let numbers: Vec<f32> = []
+    push4(mut numbers, m.tint.x, m.tint.y, m.tint.z, m.alpha)
+    push4(mut numbers, 1.0 / m.size.x, 1.0 / m.size.y, m.relief, 0.0)
+    push4(mut numbers, m.emission.x, m.emission.y, m.emission.z, 0.0)
+    push4(mut numbers, m.coat, m.coat_roughness, m.stretch, m.gleam)
+    push4(mut numbers, m.sheen.x, m.sheen.y, m.sheen.z, m.sheen_roughness)
+    push4(mut numbers, m.thin.x, m.thin.y, m.thin.z, 0.0)
+    push4(mut numbers, m.soft.x, m.soft.y, m.soft.z, 0.0)
+    push4(mut numbers, m.clear, m.bending, m.thickness, 0.0)
+    push4(mut numbers, m.murk.x, m.murk.y, m.murk.z, 0.0)
+    let buffer = gpu.buffer(artery.gpu.UNIFORM, numbers.len() * 4)
+    gpu.write_floats(buffer, 0, numbers)
+    let group = gpu.bind_group(r.graph.gpu_layout(r.material_layout), [
+        .Buffer { it: buffer }, .Texture { it: color }, .Texture { it: normal }, .Texture { it: surface }
+    ])
+    let surface_id = r.standard_surface(mut gpu, m.see, m.both_sides)
+    r.materials.push(MaterialOnGpu { group: group, surface: surface_id, through: m.see is .Through })
+    r.bends.push(m.clear > 0.0)
+    MaterialId { at: (r.materials.len() - 1).to_u32() }
+}
+
+fn Renderer.standard_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, see: See, both_sides: bool) -> SurfaceId {
+    for s in r.standard { if s.0 == see && s.1 == both_sides { return s.2 } }
+    let layouts = [r.graph.gpu_layout(r.material_layout), r.graph.gpu_layout(r.rows_layout)]
+    let made = r.add_surface(mut gpu, SurfaceSpec {
+        code: STANDARD_WGSL.clone(), layouts: layouts_of(layouts), vertices: [artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float4, .Float2] }]
+        see: see, cull: if both_sides { .None } else { .Back }
+    })
+    r.standard.push((see, both_sides, made))
+    made
+}
+
+/// Puts an RGBA8 image on the GPU with all its mips.
+pub fn add_image(mut gpu: artery.gpu.Stream, width: u32, height: u32, texels: [u8], srgb: bool, kind: artery.texture.Texels) -> artery.gpu.Texture {
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let levels = artery.texture.level_count(w, h)
+    let chain: Vec<u8> = Vec.filled(artery.texture.plain_bytes(w, h, levels), 0)
+    artery.texture.build_mips(texels, w, h, srgb, kind, mut chain)
+    let format: artery.gpu.Format = if srgb { .Rgba8Srgb } else { .Rgba8 }
+    let texture = gpu.texture(artery.gpu.TextureSpec { format: format, width: width, height: height, mips: levels })
+    let at: u64 = 0
+    for level in 0..levels {
+        let bytes = w * h * 4
+        gpu.write_texture(texture, format, level, 0, w.to_u32(), h.to_u32(), chain[at..at + bytes])
+        at += bytes
+        w = artery.texture.half(w)
+        h = artery.texture.half(h)
+    }
+    texture
+}
+
+/// Adds a picture that the scene can be drawn into and that surfaces can show. With `light` it holds
+/// the scene's light as it is, for a mirror: a surface gives that off, and film and lens come after.
+/// Without, it holds a finished picture, for a screen or a map.
+pub fn Renderer.add_canvas(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32, height: u32, light: bool) -> CanvasId requires width > 0 && height > 0 {
+    let format: artery.gpu.Format = if light { LIGHT_FORMAT } else { .Rgba8Srgb }
+    r.canvases.push(CanvasOnGpu { texture: target_texture(mut gpu, format, width, height), width: width, height: height, light: light })
+    CanvasId { at: (r.canvases.len() - 1).to_u32() }
+}
+
+/// The canvas as a texture, to bind to a surface of one's own.
+pub fn Renderer.canvas(r: Renderer, it: CanvasId) -> artery.gpu.Texture { r.canvases[it.at.to_u64()].texture }
+
+/// Adds a table of colours, `side` texels along red, green and blue, as RGBA8. Red runs fastest and blue
+/// slowest, and what goes in and comes out is as the screen has it. 16 or 32 a side are usual.
+pub fn Renderer.add_grade(mut r: Renderer, mut gpu: artery.gpu.Stream, side: u32, texels: [u8]) -> GradeId requires side > 1 {
+    let slice = side.to_u64() * side.to_u64() * 4
+    assert texels.len == slice * side.to_u64()
+    let it = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: side, height: side, layers: side, shape: .Volume })
+    for z in 0..side.to_u64() { gpu.write_texture(it, .Rgba8, 0, z.to_u32(), side, side, texels[z * slice..(z + 1) * slice]) }
+    r.grades.push(it)
+    GradeId { at: (r.grades.len() - 1).to_u32() }
+}

@@ -1,0 +1,333 @@
+/// The scene's things as the GPU has them, and which of them each view sees.
+///
+/// One buffer holds where every thing is, and only what changed is written to it. Things are kept in
+/// the order of their materials and meshes, with the balls round them in lists of their own that can
+/// be tested eight at a time. A view then lists the rows it sees, and draws those that share a mesh
+/// and material as one.
+namespace artery.render
+
+const ROW_FLOATS: u64 = 12
+/// Marks a row whose place in the last picture is known to differ.
+const MOVES: u32 = 0x80000000
+/// More moving things than this count as everything having moved.
+const MOST_MOVED: u64 = 4096
+/// Ids up to this are followed.
+const MOST_IDS: u32 = 1048576
+
+@derive(Copy) struct Ball { center: math.Vec3, radius: f32 }
+
+@derive(Copy) struct Run { mesh: u32, material: u32, from: u32, to: u32 }
+
+/// What a view draws: things that share a mesh and material, or one of the program's own draws.
+@derive(Copy) struct Item { draw: u32, mesh: u32, material: u32, first: u32, instances: u32, deep: f32 }
+
+struct Things {
+    rows: Vec<f32>
+    /// For the next few: by place in the program's list.
+    meshes: Vec<u32>
+    materials: Vec<u32>
+    ids: Vec<u32>
+    moves: Vec<bool>
+    /// Where in the sorted lists a thing is, and which thing is there.
+    rank: Vec<u32>
+    order: Vec<u32>
+    runs: Vec<Run>
+    /// The balls round things, sorted, with some to spare at the end.
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
+    r: Vec<f32>
+    /// Where an id was in the last list, plus one.
+    by_id: Vec<u32>
+    /// What moved, came or went since the last picture.
+    moved: Vec<Ball>
+    all_moved: bool
+    picks: Vec<u32>
+    space: u64
+    pick_space: u64
+    rows_buffer: artery.gpu.Buffer
+    before_buffer: artery.gpu.Buffer
+    picks_buffer: artery.gpu.Buffer
+}
+
+fn Things.new(mut gpu: artery.gpu.Stream) -> Things {
+    let bytes = 64 * ROW_FLOATS * 4
+    Things {
+        rows: [], meshes: [], materials: [], ids: [], moves: [], rank: [], order: [], runs: [], x: [], y: [], z: [], r: [], by_id: [], moved: []
+        all_moved: true, picks: [], space: 64, pick_space: 256, rows_buffer: gpu.buffer(artery.gpu.STORAGE, bytes)
+        before_buffer: gpu.buffer(artery.gpu.STORAGE, bytes), picks_buffer: gpu.buffer(artery.gpu.STORAGE, 1024)
+    }
+}
+
+fn row_of(p: math.Transform) -> [f32; 12] {
+    [p.x_axis.x, p.y_axis.x, p.z_axis.x, p.translation.x, p.x_axis.y, p.y_axis.y, p.z_axis.y, p.translation.y
+        p.x_axis.z, p.y_axis.z, p.z_axis.z, p.translation.z]
+}
+
+/// The ball round a mesh where a thing puts it.
+fn ball_of(p: math.Transform, mesh: MeshOnGpu) -> Ball {
+    let grown: f32 = p.x_axis.length_sq().max(p.y_axis.length_sq()).max(p.z_axis.length_sq()).sqrt()
+    Ball { center: p.transform_point3(mesh.center), radius: mesh.radius * grown }
+}
+
+fn Things.note(mut t: Things, b: Ball) { if t.moved.len() < MOST_MOVED { t.moved.push(b) } else { t.all_moved = true } }
+
+fn Things.ball(t: Things, i: u64) -> Ball {
+    let at = t.rank[i].to_u64()
+    Ball { center: v3(t.x[at], t.y[at], t.z[at]), radius: t.r[at] }
+}
+
+/// Takes in this picture's things and writes what changed.
+fn Things.update(mut t: Things, mut g: Graph, mut gpu: artery.gpu.Stream, things: [Thing], meshes: [MeshOnGpu]) {
+    t.moved.clear()
+    t.all_moved = false
+    t.picks.clear()
+    let same = t.ids.len() == things.len
+    if same {
+        for i in 0..things.len {
+            if t.ids[i] != things[i].id || t.meshes[i] != things[i].mesh.at || t.materials[i] != things[i].material.at {
+                same = false
+                break
+            }
+        }
+    }
+    if same { t.update_places(mut gpu, things, meshes) } else { t.replace(mut g, mut gpu, things, meshes) }
+}
+
+/// The common case: the same things as last time, some of them elsewhere.
+fn Things.update_places(mut t: Things, mut gpu: artery.gpu.Stream, things: [Thing], meshes: [MeshOnGpu]) {
+    // Changed rows are written in runs, which may take in a few that did not change.
+    let (from, to) = (0u64, 0u64)
+    for i in 0..things.len {
+        let row = row_of(things[i].place)
+        let at = i * ROW_FLOATS
+        let moves = false
+        for k in 0..ROW_FLOATS { if t.rows[at + k] != row[k] { moves = true } }
+        t.moves[i] = moves
+        if !moves { continue }
+        if i > to + 4 {
+            t.write_rows(mut gpu, from, to)
+            from = i
+        } else if to == 0 {
+            from = i
+        }
+        gpu.write_floats(t.before_buffer, at * 4, t.rows[at..at + ROW_FLOATS])
+        to = i + 1
+        t.note(t.ball(i))
+        for k in 0..ROW_FLOATS { t.rows[at + k] = row[k] }
+        t.set_ball(i, ball_of(things[i].place, meshes[things[i].mesh.at.to_u64()]))
+        t.note(t.ball(i))
+    }
+    t.write_rows(mut gpu, from, to)
+}
+
+fn Things.write_rows(t: Things, mut gpu: artery.gpu.Stream, from: u64, to: u64) {
+    if to > from { gpu.write_floats(t.rows_buffer, from * ROW_FLOATS * 4, t.rows[from * ROW_FLOATS..to * ROW_FLOATS]) }
+}
+
+fn Things.set_ball(mut t: Things, i: u64, b: Ball) {
+    let at = t.rank[i].to_u64()
+    t.x[at] = b.center.x
+    t.y[at] = b.center.y
+    t.z[at] = b.center.z
+    t.r[at] = b.radius
+}
+
+/// Things came, went or changed places in the list.
+fn Things.replace(mut t: Things, mut g: Graph, mut gpu: artery.gpu.Stream, things: [Thing], meshes: [MeshOnGpu]) {
+    let (old_rows, old_ids, old_meshes) = (std.mem.take(mut t.rows), std.mem.take(mut t.ids), std.mem.take(mut t.meshes))
+    let stays: Vec<bool> = Vec.filled(old_ids.len(), false)
+    let old_balls: Vec<Ball> = Vec.with_capacity(old_ids.len())
+    for i in 0..old_ids.len() { old_balls.push(t.ball(i)) }
+    t.materials.clear()
+    t.moves.clear()
+    if t.space < things.len {
+        while t.space < things.len { t.space = t.space * 2 }
+        g.free_buffer(mut gpu, t.rows_buffer)
+        g.free_buffer(mut gpu, t.before_buffer)
+        t.rows_buffer = gpu.buffer(artery.gpu.STORAGE, t.space * ROW_FLOATS * 4)
+        t.before_buffer = gpu.buffer(artery.gpu.STORAGE, t.space * ROW_FLOATS * 4)
+    }
+    let before: Vec<f32> = Vec.with_capacity(things.len * ROW_FLOATS)
+    for i in 0..things.len {
+        let thing = things[i]
+        assert thing.mesh.at.to_u64() < meshes.len
+        let row = row_of(thing.place)
+        let was: Option<u64> = if thing.id > 0 {
+            if thing.id.to_u64() < t.by_id.len() && t.by_id[thing.id.to_u64()] > 0 { .Some((t.by_id[thing.id.to_u64()] - 1).to_u64()) } else { .None }
+        } else if i < old_ids.len() && old_ids[i] == 0 { .Some(i) } else { .None }
+        let moves = false
+        if was is .Some(j) && old_meshes[j] == thing.mesh.at {
+            stays[j] = true
+            for k in 0..ROW_FLOATS {
+                if old_rows[j * ROW_FLOATS + k] != row[k] { moves = true }
+                before.push(old_rows[j * ROW_FLOATS + k])
+            }
+            if moves {
+                t.note(old_balls[j])
+                t.note(ball_of(thing.place, meshes[thing.mesh.at.to_u64()]))
+            }
+        } else {
+            for k in 0..ROW_FLOATS { before.push(row[k]) }
+            t.note(ball_of(thing.place, meshes[thing.mesh.at.to_u64()]))
+        }
+        for k in 0..ROW_FLOATS { t.rows.push(row[k]) }
+        t.ids.push(thing.id)
+        t.meshes.push(thing.mesh.at)
+        t.materials.push(thing.material.at)
+        t.moves.push(moves)
+    }
+    for j in 0..stays.len() { if !stays[j] { t.note(old_balls[j]) } }
+    gpu.write_floats(t.rows_buffer, 0, t.rows)
+    gpu.write_floats(t.before_buffer, 0, before)
+    for id in old_ids { if id > 0 { t.by_id[id.to_u64()] = 0 } }
+    for i in 0..things.len {
+        let id = things[i].id
+        if id == 0 { continue }
+        assert id < MOST_IDS
+        while t.by_id.len() <= id.to_u64() { t.by_id.push(0) }
+        t.by_id[id.to_u64()] = i.to_u32() + 1
+    }
+    t.sort()
+    for i in 0..things.len { t.set_ball(i, ball_of(things[i].place, meshes[things[i].mesh.at.to_u64()])) }
+}
+
+/// Puts things of one material and mesh side by side, by counting them.
+fn Things.sort(mut t: Things) {
+    let n = t.meshes.len()
+    let by_mesh = counted(t.meshes, [])
+    t.order = counted(t.materials, by_mesh)
+    t.rank = Vec.filled(n, 0)
+    t.runs.clear()
+    for at in 0..n {
+        let i = t.order[at].to_u64()
+        t.rank[i] = at.to_u32()
+        let last = t.runs.len()
+        if last > 0 && t.runs[last - 1].mesh == t.meshes[i] && t.runs[last - 1].material == t.materials[i] {
+            t.runs[last - 1].to += 1
+        } else {
+            t.runs.push(Run { mesh: t.meshes[i], material: t.materials[i], from: at.to_u32(), to: at.to_u32() + 1 })
+        }
+    }
+    t.x = Vec.filled(n + 8, 0.0)
+    t.y = Vec.filled(n + 8, 0.0)
+    t.z = Vec.filled(n + 8, 0.0)
+    t.r = Vec.filled(n + 8, 0.0)
+}
+
+/// The places of `keys` from least to greatest, keeping the order of `from` among equals.
+fn counted(keys: [u32], from: [u32]) -> Vec<u32> {
+    let starts: Vec<u32> = [0]
+    for k in keys {
+        while starts.len() < k.to_u64() + 2 { starts.push(0) }
+        starts[k.to_u64() + 1] += 1
+    }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let out: Vec<u32> = Vec.filled(keys.len, 0)
+    for n in 0..keys.len {
+        let i = if from.len > 0 { from[n] } else { n.to_u32() }
+        let k = keys[i.to_u64()].to_u64()
+        out[starts[k].to_u64()] = i
+        starts[k] += 1
+    }
+    out
+}
+
+/// How a view chooses what to draw and how finely.
+@derive(Copy) struct Sight {
+    planes: Planes
+    eye: math.Vec3
+    forward: math.Vec3
+    /// Half the picture's height one metre away.
+    tall: f32
+    /// Leaves out balls smaller than this.
+    least: f32
+}
+
+/// Adds what is in sight to `out`.
+fn Things.gather(mut t: Things, s: Sight, meshes: [MeshOnGpu], materials: [MaterialOnGpu], mut out: Vec<Item>) {
+    let planes: [[simd<f32, 8>; 4]; 6] = [lanes(s.planes.it[0]), lanes(s.planes.it[1]), lanes(s.planes.it[2]), lanes(s.planes.it[3])
+        lanes(s.planes.it[4]), lanes(s.planes.it[5])]
+    let zero: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let least: simd<f32, 8> = std.simd.f32x8.splat(s.least)
+    // By level of detail: the rows of the run at hand.
+    let levels: [Vec<u32>; 4] = [[], [], [], []]
+    for run in t.runs {
+        let mesh = meshes[run.mesh.to_u64()]
+        let through = materials[run.material.to_u64()].through
+        let start = t.picks.len()
+        let at = run.from.to_u64()
+        let to = run.to.to_u64()
+        while at < to {
+            let (x, y, z, r) = (std.simd.f32x8.load_slice(t.x, at), std.simd.f32x8.load_slice(t.y, at), std.simd.f32x8.load_slice(t.z, at),
+                std.simd.f32x8.load_slice(t.r, at))
+            let inside = r.sub(least)
+            for i in 0..6u64 {
+                inside = inside.min(x.mul(planes[i][0]).add(y.mul(planes[i][1])).add(z.mul(planes[i][2])).add(planes[i][3]).add(r))
+            }
+            let mask = std.simd.boolx8.bitmask(inside >= zero)
+            if to - at < 8 { mask = mask & (1u32 << (to - at).to_u32()) - 1 }
+            while mask != 0 {
+                let n = at + mask.trailing_zeros().to_u64()
+                mask = mask & mask - 1
+                let i = t.order[n].to_u64()
+                let pick = i.to_u32() | (if t.moves[i] { MOVES } else { 0 })
+                if mesh.coarser is .None && !through {
+                    t.picks.push(pick)
+                    continue
+                }
+                let away = v3(t.x[n], t.y[n], t.z[n]).sub(s.eye)
+                let (level, which) = (0u64, run.mesh)
+                let share: f32 = t.r[n] / (away.length() * s.tall).max(0.0001)
+                loop {
+                    let .Some(c) = meshes[which.to_u64()].coarser else { break }
+                    if share >= c.1 || level == 3 { break }
+                    which = c.0
+                    level += 1
+                }
+                if through {
+                    // Each on its own, since they are drawn from far to near.
+                    out.push(Item { draw: artery.gpu.NONE, mesh: which, material: run.material, first: t.picks.len().to_u32(), instances: 1, deep: away.dot(s.forward) })
+                    t.picks.push(pick)
+                } else {
+                    levels[level].push(pick)
+                }
+            }
+            at += 8
+        }
+        if through { continue }
+        if mesh.coarser is .None {
+            let many = t.picks.len() - start
+            if many > 0 {
+                out.push(Item { draw: artery.gpu.NONE, mesh: run.mesh, material: run.material, first: start.to_u32(), instances: many.to_u32(), deep: 0.0 })
+            }
+            continue
+        }
+        let which = run.mesh
+        for level in 0..4u64 {
+            if levels[level].len() > 0 {
+                out.push(Item {
+                    draw: artery.gpu.NONE, mesh: which, material: run.material, first: t.picks.len().to_u32(), instances: levels[level].len().to_u32(), deep: 0.0
+                })
+                for p in levels[level] { t.picks.push(p) }
+                levels[level].clear()
+            }
+            let .Some(c) = meshes[which.to_u64()].coarser else { break }
+            which = c.0
+        }
+    }
+}
+
+fn lanes(p: math.Vec4) -> [simd<f32, 8>; 4] {
+    [std.simd.f32x8.splat(p.x), std.simd.f32x8.splat(p.y), std.simd.f32x8.splat(p.z), std.simd.f32x8.splat(p.w)]
+}
+
+/// Writes the lists of what the picture's views see. Call it before the groups with the buffer are made.
+fn Things.write_picks(mut t: Things, mut g: Graph, mut gpu: artery.gpu.Stream) {
+    if t.pick_space < t.picks.len() {
+        while t.pick_space < t.picks.len() { t.pick_space = t.pick_space * 2 }
+        g.free_buffer(mut gpu, t.picks_buffer)
+        t.picks_buffer = gpu.buffer(artery.gpu.STORAGE, t.pick_space * 4)
+    }
+    gpu.write(t.picks_buffer, 0, t.picks)
+}

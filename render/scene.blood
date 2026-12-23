@@ -1,0 +1,278 @@
+/// What a scene is made of, as a program tells it to the renderer for each picture.
+namespace artery.render
+
+@derive(Copy, Eq) pub struct MeshId { at: u32 }
+@derive(Copy, Eq) pub struct MaterialId { at: u32 }
+
+/// How a surface looks, as three RGBA8 images of one size that repeat, and what else there is to it.
+/// `Material.plain` makes one without images.
+pub struct Material {
+    pub width: u32
+    pub height: u32
+    /// As sRGB, with alpha for holes and what is seen through.
+    pub color: Vec<u8>
+    /// Directions, X along U and Y along V.
+    pub normal: Vec<u8>
+    /// Occlusion, roughness and metalness.
+    pub surface: Vec<u8>
+    /// Metres one repeat covers.
+    pub size: math.Vec2
+    pub tint: math.Vec3 = math.Vec3.ONE
+    pub alpha: f32 = 1.0
+    pub see: See = .Solid
+    /// Whether it is seen from behind too.
+    pub both_sides: bool = false
+    /// How strong the relief is.
+    pub relief: f32 = 1.0
+    /// Light it gives off, in kilonits: a lit screen is about 0.3.
+    pub emission: math.Vec3 = math.Vec3.ZERO
+    /// The share of light it mirrors seen straight on, unless it is metal.
+    pub gleam: f32 = 0.04
+    /// A clear layer on top, as on a car, from 0 to 1.
+    pub coat: f32 = 0.0
+    pub coat_roughness: f32 = 0.1
+    /// How much highlights stretch across U, from 0 to 1, or along it, down to -1.
+    pub stretch: f32 = 0.0
+    /// What fine fibres scatter back, as on velvet.
+    pub sheen: math.Vec3 = math.Vec3.ZERO
+    pub sheen_roughness: f32 = 0.5
+    /// The light that passes through a thin thing, such as a leaf or paper.
+    pub thin: math.Vec3 = math.Vec3.ZERO
+    /// How far light of each colour wanders under the surface, from 0 to 1, as in skin and wax.
+    pub soft: math.Vec3 = math.Vec3.ZERO
+    /// How clear it is, for what is seen `Through`: 1 for glass and water. What is behind it is then
+    /// bent by `bending` over `thickness` metres, and `murk` is what a metre of it takes from light.
+    pub clear: f32 = 0.0
+    pub bending: f32 = 1.5
+    pub thickness: f32 = 0.0
+    pub murk: math.Vec3 = math.Vec3.ZERO
+}
+
+/// A material that is the same all over. Its colour is linear.
+pub fn Material.plain(color: math.Vec3, roughness: f32, metal: f32) -> Material {
+    Material {
+        width: 1, height: 1, color: [255, 255, 255, 255], normal: [128, 128, 255, 255], surface: [255, share_byte(roughness), share_byte(metal), 255]
+        size: math.Vec2.ONE, tint: color
+    }
+}
+
+fn share_byte(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_i32().to_u8() }
+
+/// A mesh somewhere in the world.
+///
+/// `id` follows a thing from picture to picture, for motion and for picking. It is a small number
+/// from 1, such as an entity's index plus one. Things without one are told apart by their place in
+/// the list. `mark` from 1 to 8 outlines a thing in that colour of `Look.marks`.
+@derive(Copy) pub struct Thing { pub mesh: MeshId, pub material: MaterialId, pub place: math.Transform, pub id: u32 = 0, pub mark: u32 = 0 }
+
+@derive(Copy) pub struct Camera {
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    /// Top to bottom, in radians.
+    pub fov: f32 = 0.8
+    pub near: f32 = 0.05
+    /// Roughly where the top of the picture is. Not along the way it looks.
+    pub up: math.Vec3 = math.Vec3.Y
+    /// Shows only what lies on the side of this plane that its normal points to: a normal, and how
+    /// far along it the plane lies.
+    pub before: Option<math.Vec4> = .None
+}
+
+/// The camera that sees what a mirror shows, for a plane like `before`. Its picture is the mirror's
+/// with left and right swapped: a point of the mirror finds itself at `1 - u, v` of this camera's.
+pub fn Camera.mirrored(c: Camera, plane: math.Vec4) -> Camera {
+    let n = plane.truncate()
+    let (eye, target) = (c.eye.sub(n.scale(2.0 * (n.dot(c.eye) - plane.w))), c.target.sub(n.scale(2.0 * (n.dot(c.target) - plane.w))))
+    Camera { eye: eye, target: target, fov: c.fov, near: c.near, up: c.up.sub(n.scale(2.0 * n.dot(c.up))), before: .Some(plane) }
+}
+
+/// Where a point lies in a picture `width` by `height` pixels, from its top left, and how many metres
+/// in front of the eye. For text and signs that a program draws over the picture. Nothing for what
+/// lies behind the eye.
+pub fn Camera.on_picture(c: Camera, width: f32, height: f32, point: math.Vec3) -> Option<math.Vec3> requires width > 0.0 && height > 0.0 {
+    let v = View.new(c, width / height, math.Vec2.ZERO)
+    let p = v.view_proj.mul_vec4(point.extend(1.0))
+    if p.w < c.near { return .None }
+    .Some(v3((p.x / p.w * 0.5 + 0.5) * width, (0.5 - p.y / p.w * 0.5) * height, p.w))
+}
+
+/// The way that a pixel of such a picture looks, for finding what the pointer is over.
+pub fn Camera.through_pixel(c: Camera, width: f32, height: f32, at: math.Vec2) -> math.Vec3 requires width > 0.0 && height > 0.0 {
+    let v = View.new(c, width / height, math.Vec2.ZERO)
+    v.forward.add(v.right.scale((at.x / width * 2.0 - 1.0) * v.wide)).add(v.up.scale((1.0 - at.y / height * 2.0) * v.tall)).normalize_or_zero()
+}
+
+/// The sky, and how it lights what is under it.
+@derive(Copy) pub enum Sky {
+    /// Fades between `Light.zenith`, `horizon` and `ground`.
+    Fade
+    /// Real air, lit by the sun and the moon.
+    Air { it: Air }
+    /// A picture all round from `Renderer.add_sky_image`, times `strength`.
+    Image { it: SkyImageId, strength: f32 }
+}
+
+@derive(Copy, Eq) pub struct SkyImageId { at: u32 }
+
+/// What the sky's light comes from. `Light.at` fills it in for a time and place on earth.
+@derive(Copy) pub struct Air {
+    pub to_sun: math.Vec3
+    pub to_moon: math.Vec3 = math.Vec3.NEG_Y
+    /// Dust and mist in the air: 1 on a clear day, 5 on a hazy one.
+    pub dust: f32 = 1.0
+    /// The share of the sky under clouds, and how thick they are.
+    pub clouds: f32 = 0.0
+    pub cloud_depth: f32 = 0.7
+    /// Kilometres up, and metres a second that they drift.
+    pub cloud_height: f32 = 2.0
+    pub wind: f32 = 8.0
+    pub stars: f32 = 1.0
+    /// How large the sun and the moon look, 1 being as they are.
+    pub disc: f32 = 1.0
+    /// How far the stars have turned round the pole, and the pole itself.
+    pub star_turn: f32 = 0.0
+    pub pole: math.Vec3 = math.Vec3.Y
+}
+
+/// Light on the scene. Colours are linear, and `exposure` scales them to the screen.
+///
+/// `sun` is what falls on a surface that faces it, and the sky's colours are its light. `Light.at`
+/// gives real ones, in kilolux and kilonits; others are fine as long as they and all lamps agree.
+@derive(Copy) pub struct Light {
+    pub to_sun: math.Vec3
+    pub sun: math.Vec3
+    pub zenith: math.Vec3
+    pub horizon: math.Vec3
+    pub ground: math.Vec3
+    /// Fog: what a metre of it takes from light, at `fog_base` metres up and below.
+    pub haze: f32 = 0.0
+    pub shadow_distance: f32 = 40.0
+    pub exposure: f32 = 1.0
+    pub contrast: f32 = 1.0
+    pub saturation: f32 = 1.0
+    pub sky: Sky = .Fade
+    /// The share by which fog thins with each metre up.
+    pub fog_fall: f32 = 0.0
+    pub fog_base: f32 = 0.0
+    /// How much fog throws sunlight forward, from 0 to 0.95, and how strongly the sun lights it.
+    pub fog_glow: f32 = 0.6
+    pub shafts: f32 = 1.0
+    /// How wide the sun looks, in radians, for the softness of shadows.
+    pub sun_size: f32 = 0.0093
+}
+
+@derive(Copy) pub enum LampKind {
+    /// A ball that shines to all sides.
+    Ball
+    /// A cone `inner` radians wide from its middle at full strength, that fades out at `outer`.
+    Spot { inner: f32, outer: f32 }
+    /// A tube, `half` from its middle to one end.
+    Tube { half: math.Vec3 }
+}
+
+/// A lamp. It gives `lumens`: a candle 12, a bulb 800, a street lamp 10000. A spot's cone narrows
+/// its light without gathering it, so turning one never changes how bright it is.
+@derive(Copy) pub struct Lamp {
+    pub at: math.Vec3
+    pub color: math.Vec3 = math.Vec3.ONE
+    pub lumens: f32
+    pub kind: LampKind = .Ball
+    /// Where a spot shines.
+    pub toward: math.Vec3 = math.Vec3.NEG_Y
+    /// Metres to its surface. Larger lamps make softer shadows and wider highlights.
+    pub radius: f32 = 0.03
+    /// Metres at which its light ends.
+    pub reach: f32 = 10.0
+    pub shadows: bool = false
+    /// Follows a lamp that moves in the list, as `Thing.id` does, so that its shadows can be kept.
+    pub id: u32 = 0
+}
+
+/// A material painted on whatever is solid inside a box, down along the box's Y. The box is the
+/// place's unit cube.
+@derive(Copy) pub struct Decal { pub material: MaterialId, pub place: math.Transform, pub strength: f32 = 1.0 }
+
+/// A line over the picture, for tools and debugging. Where something hides it, it shows faintly.
+@derive(Copy) pub struct Line { pub from: math.Vec3, pub to: math.Vec3, pub color: math.Vec3, pub pixels: f32 = 1.5 }
+
+/// The edges of a box, as lines.
+pub fn box_lines(place: math.Transform, color: math.Vec3, mut out: Vec<Line>) {
+    for i in 0..8u32 {
+        for axis in 0..3u32 {
+            if i >> axis & 1 != 0 { continue }
+            let j = i | 1u32 << axis
+            out.push(Line { from: place.transform_point3(corner_of(i)), to: place.transform_point3(corner_of(j)), color: color })
+        }
+    }
+}
+
+fn corner_of(i: u32) -> math.Vec3 {
+    let side = [-0.5f32, 0.5]
+    v3(side[(i & 1).to_u64()], side[(i >> 1 & 1).to_u64()], side[(i >> 2 & 1).to_u64()])
+}
+
+/// Three circles round a ball, as lines.
+pub fn ball_lines(center: math.Vec3, radius: f32, color: math.Vec3, mut out: Vec<Line>) {
+    for axis in 0..3u32 {
+        let last = math.Vec3.ZERO
+        for i in 0..25u32 {
+            let a: f32 = TAU * i.to_f32() / 24.0
+            let (s, c): (f32, f32) = (a.sin() * radius, a.cos() * radius)
+            let p = center.add(if axis == 0 { v3(0.0, s, c) } else if axis == 1 { v3(s, 0.0, c) } else { v3(s, c, 0.0) })
+            if i > 0 { out.push(Line { from: last, to: p, color: color }) }
+            last = p
+        }
+    }
+}
+
+/// A place that shiny things nearby mirror. What it sees counts within its box, whose sides should
+/// be where the walls are, and fades out over `fade` metres outside of it.
+@derive(Copy) pub struct Mirror { pub at: math.Vec3, pub low: math.Vec3, pub high: math.Vec3, pub fade: f32 = 0.5 }
+
+/// Probes that carry light round a room: `count` along each axis, `step` metres apart, from `low`
+/// on. At most 2048, and none should stand inside a wall. Walls should be thicker than nothing:
+/// a fifth of a step keeps light from leaking through them.
+@derive(Copy) pub struct Grid { pub low: math.Vec3, pub step: math.Vec3, pub count: [u32; 3] }
+
+
+/// All that there is to see. A program keeps one, changes it as its world moves, and gives it to
+/// `Renderer.paint`, which only reads it.
+pub struct Scene {
+    pub light: Light
+    pub things: Vec<Thing> = []
+    pub draws: Vec<Draw> = []
+    pub lamps: Vec<Lamp> = []
+    pub decals: Vec<Decal> = []
+    pub mirrors: Vec<Mirror> = []
+    pub grid: Option<Grid> = .None
+    pub lines: Vec<Line> = []
+}
+
+/// The same as the renderer passes it around.
+struct Given {
+    light: Light
+    things: [Thing]
+    draws: [Draw]
+    lamps: [Lamp]
+    decals: [Decal]
+    mirrors: [Mirror]
+    grid: Option<Grid>
+    lines: [Line]
+}
+
+/// Where a picture goes.
+@derive(Copy) pub enum Into {
+    /// A part of the screen, as shares from its top left: x, y, width and height.
+    Screen { area: [f32; 4] }
+    /// A texture from `Renderer.add_canvas`.
+    Canvas { it: CanvasId }
+}
+
+@derive(Copy, Eq) pub struct CanvasId { at: u32 }
+
+/// One view of the scene.
+pub struct Picture {
+    pub camera: Camera
+    pub into: Into = .Screen { area: [0.0, 0.0, 1.0, 1.0] }
+    pub look: Look = Look {}
+}

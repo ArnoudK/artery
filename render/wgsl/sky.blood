@@ -1,0 +1,389 @@
+/// The sky: light scattered by air, the sun, the moon and stars, or a plain fade or picture instead.
+namespace artery.render
+
+/// What sky shaders are told, in the order `Air.numbers` puts it.
+const AIR_WGSL: str = r"
+struct Air {
+    to_sun: vec4f,
+    // Outside the air, in kilolux.
+    sun: vec4f,
+    to_moon: vec4f,
+    moon: vec4f,
+    // How bright the stars are, how much dust hangs in the air, which kind of sky it is, and how large
+    // sun and moon look, 1 being as they are.
+    more: vec4f,
+    // The axes of the stars' sky.
+    stars_x: vec4f,
+    stars_y: vec4f,
+    stars_z: vec4f,
+    // The share of clouds, how high they are, how fast they drift, and how thick.
+    clouds: vec4f,
+}
+
+const PI = 3.14159265;
+const GROUND = 6360.0;
+const TOP = 6460.0;
+const RAYLEIGH = vec3f(0.005802, 0.013558, 0.0331);
+
+// How much air of each kind lies `high` kilometres up: thin air, dust, ozone.
+fn air_at(high: f32) -> vec3f {
+    return vec3f(exp(-high / 8.0), exp(-high / 1.2), max(1.0 - abs(high - 25.0) / 15.0, 0.0));
+}
+fn taken_by(air: vec3f, dust: f32) -> vec3f {
+    return RAYLEIGH * air.x + 0.00444 * dust * air.y + vec3f(0.00065, 0.001881, 0.000085) * air.z;
+}
+
+// Kilometres along a ray until it meets a ball round the earth's middle, or -1.
+fn to_ball(from_at: vec3f, dir: vec3f, radius: f32) -> f32 {
+    let b = dot(from_at, dir);
+    let h = b * b - dot(from_at, from_at) + radius * radius;
+    if (h < 0.0) { return -1.0; }
+    let near = -b - sqrt(h);
+    return select(-b + sqrt(h), near, near >= 0.0);
+}
+
+// Where the table of clear air holds a height and the cosine of a way up from there.
+fn clear_uv(r: f32, up: f32) -> vec2f {
+    let h = sqrt(TOP * TOP - GROUND * GROUND);
+    let rho = sqrt(max(r * r - GROUND * GROUND, 0.0));
+    let d = max(-r * up + sqrt(max(r * r * (up * up - 1.0) + TOP * TOP, 0.0)), 0.0);
+    let low = TOP - r;
+    let high = rho + h;
+    return vec2f((d - low) / (high - low), rho / h);
+}
+"
+
+/// The share of light that gets through the air, by height and way.
+const AIR_CLEAR_WGSL: str = r"
+@group(0) @binding(0) var<uniform> air: Air;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let uv = at.xy / vec2f(256.0, 64.0);
+    let h = sqrt(TOP * TOP - GROUND * GROUND);
+    let rho = h * uv.y;
+    let r = sqrt(rho * rho + GROUND * GROUND);
+    let low = TOP - r;
+    let d = low + uv.x * (rho + h - low);
+    let up = select((h * h - rho * rho - d * d) / (2.0 * r * d), 1.0, d == 0.0);
+    var sum = vec3f(0.0);
+    for (var i = 0; i < 40; i++) {
+        let t = d * (f32(i) + 0.5) / 40.0;
+        let high = sqrt(r * r + t * t + 2.0 * r * t * clamp(up, -1.0, 1.0)) - GROUND;
+        sum += taken_by(air_at(high), air.more.y) * d / 40.0;
+    }
+    return vec4f(exp(-sum), 1.0);
+}
+"
+
+/// One march through the air, shared by the tables of light.
+const AIR_MARCH_WGSL: str = r"
+@group(0) @binding(1) var clear_air: texture_2d<f32>;
+@group(0) @binding(2) var smooth_clamped: sampler;
+
+fn clear_to(at: vec3f, dir: vec3f) -> vec3f {
+    let r = length(at);
+    if (to_ball(at, dir, GROUND) > 0.0 && dot(at, dir) < 0.0) { return vec3f(0.0); }
+    return textureSampleLevel(clear_air, smooth_clamped, clear_uv(r, dot(at, dir) / r), 0.0).rgb;
+}
+"
+
+/// Light that bounces between air more than once, after Hillaire.
+const AIR_MANY_WGSL: str = r"
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let uv = (pixel.xy - 0.5) / 31.0;
+    let up = uv.x * 2.0 - 1.0;
+    let sun = vec3f(sqrt(max(1.0 - up * up, 0.0)), up, 0.0);
+    let from_at = vec3f(0.0, GROUND + 0.01 + uv.y * (TOP - GROUND - 0.02), 0.0);
+    var light = vec3f(0.0);
+    var again = vec3f(0.0);
+    for (var i = 0; i < 64; i++) {
+        let z = 1.0 - (f32(i) + 0.5) / 32.0;
+        let a = f32(i) * 2.39996323;
+        let dir = vec3f(sqrt(1.0 - z * z) * cos(a), z, sqrt(1.0 - z * z) * sin(a));
+        let ground = to_ball(from_at, dir, GROUND);
+        let far = select(to_ball(from_at, dir, TOP), ground, ground > 0.0);
+        var kept = vec3f(1.0);
+        for (var j = 0; j < 20; j++) {
+            let step = far / 20.0;
+            let at = from_at + dir * step * (f32(j) + 0.3);
+            let much = air_at(length(at) - GROUND);
+            let taken = taken_by(much, air.more.y);
+            let spread = RAYLEIGH * much.x + 0.003996 * air.more.y * much.y;
+            let passed = exp(-taken * step);
+            let share = kept * (1.0 - passed) / max(taken, vec3f(1e-7));
+            light += share * spread * clear_to(at, sun) / (4.0 * PI);
+            again += share * spread;
+            kept *= passed;
+        }
+        if (ground > 0.0) {
+            let at = from_at + dir * ground;
+            light += kept * clear_to(at, sun) * saturate(dot(normalize(at), sun)) * 0.3 / PI;
+        }
+    }
+    return vec4f(light / 64.0 / (1.0 - again / 64.0), 1.0);
+}
+"
+
+/// The sky all round the eye without the sun and moon themselves.
+const AIR_VIEW_WGSL: str = r"
+@group(0) @binding(3) var many: texture_2d<f32>;
+@group(0) @binding(4) var<uniform> frame: Frame;
+
+fn from_many(at: vec3f, dir: vec3f) -> vec3f {
+    let r = length(at);
+    let uv = vec2f(dot(at, dir) / r * 0.5 + 0.5, (r - GROUND) / (TOP - GROUND));
+    return textureSampleLevel(many, smooth_clamped, (uv * 31.0 + 0.5) / 32.0, 0.0).rgb;
+}
+
+fn dust_phase(c: f32) -> f32 {
+    let g = 0.8;
+    return 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * c, 1.5));
+}
+
+fn from_lamp(at: vec3f, much: vec3f, dir: vec3f, to: vec3f, light: vec3f) -> vec3f {
+    let c = dot(dir, to);
+    let clear = clear_to(at, to);
+    let thin = RAYLEIGH * much.x;
+    let dust = 0.003996 * air.more.y * much.y;
+    return light * (clear * (thin * 3.0 / (16.0 * PI) * (1.0 + c * c) + dust * dust_phase(c)) + (thin + dust) * from_many(at, to));
+}
+
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let uv = pixel.xy / vec2f(256.0, 144.0);
+    let v = uv.y * 2.0 - 1.0;
+    let from_at = vec3f(0.0, GROUND + max(frame.eye.y * 0.001, 0.0) + 0.2, 0.0);
+    // More rows lie near the horizon, which sinks as the eye rises.
+    let horizon = -acos(clamp(GROUND / from_at.y, 0.0, 1.0));
+    let latitude = clamp(horizon + sign(v) * v * v * PI * 0.5, -PI * 0.5, PI * 0.5);
+    let turn = uv.x * 2.0 * PI;
+    let dir = vec3f(cos(latitude) * sin(turn), sin(latitude), cos(latitude) * cos(turn));
+    let ground = to_ball(from_at, dir, GROUND);
+    let far = select(to_ball(from_at, dir, TOP), ground, ground > 0.0);
+    var light = vec3f(0.0);
+    var kept = vec3f(1.0);
+    var last = 0.0;
+    for (var i = 0; i < 32; i++) {
+        let part = (f32(i) + 1.0) / 32.0;
+        let next = far * part * part;
+        let step = next - last;
+        let at = from_at + dir * (last + step * 0.4);
+        last = next;
+        let much = air_at(max(length(at) - GROUND, 0.0));
+        let taken = taken_by(much, air.more.y);
+        let passed = exp(-taken * step);
+        let here = from_lamp(at, much, dir, air.to_sun.xyz, air.sun.rgb) + from_lamp(at, much, dir, air.to_moon.xyz, air.moon.rgb);
+        light += kept * here * (1.0 - passed) / max(taken, vec3f(1e-7));
+        kept *= passed;
+    }
+    if (ground > 0.0) {
+        let at = from_at + dir * ground;
+        let up = normalize(at);
+        let sun = air.sun.rgb * (clear_to(at, air.to_sun.xyz) * saturate(dot(up, air.to_sun.xyz)) + from_many(at, air.to_sun.xyz) * PI);
+        let moon = air.moon.rgb * (clear_to(at, air.to_moon.xyz) * saturate(dot(up, air.to_moon.xyz)) + from_many(at, air.to_moon.xyz) * PI);
+        light += kept * (sun + moon) * frame.ground.rgb / PI;
+    }
+    return vec4f(light, 1.0);
+}
+"
+
+/// The sky's light along a direction, whichever kind it is. Its shaders have these at group 0.
+const SKY_LIGHT_WGSL: str = r"
+@group(0) @binding(0) var<uniform> air: Air;
+@group(0) @binding(1) var clear_air: texture_2d<f32>;
+@group(0) @binding(2) var smooth_clamped: sampler;
+@group(0) @binding(3) var sky_view: texture_2d<f32>;
+@group(0) @binding(4) var<uniform> frame: Frame;
+@group(0) @binding(5) var sky_image: texture_2d<f32>;
+
+fn hash(p: vec3f) -> vec3f {
+    var q = vec3u(vec3i(p)) * vec3u(1597334673u, 3812015801u, 2798796415u);
+    q = vec3u(q.x ^ q.y ^ q.z) * vec3u(1597334673u, 3812015801u, 2798796415u);
+    q ^= q >> vec3u(15u);
+    q *= 2246822519u;
+    q ^= q >> vec3u(13u);
+    return vec3f(q >> vec3u(8u)) / 16777216.0;
+}
+
+fn noise(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = mix(mix(hash(i).x, hash(i + vec3f(1.0, 0.0, 0.0)).x, u.x), mix(hash(i + vec3f(0.0, 1.0, 0.0)).x, hash(i + vec3f(1.0, 1.0, 0.0)).x, u.x), u.y);
+    let b = mix(mix(hash(i + vec3f(0.0, 0.0, 1.0)).x, hash(i + vec3f(1.0, 0.0, 1.0)).x, u.x), mix(hash(i + vec3f(0.0, 1.0, 1.0)).x, hash(i + vec3f(1.0)).x, u.x), u.y);
+    return mix(a, b, u.z);
+}
+
+fn billows(p: vec3f, octaves: i32) -> f32 {
+    var q = p;
+    var sum = 0.0;
+    var size = 0.5;
+    for (var i = 0; i < octaves; i++) {
+        sum += noise(q) * size;
+        q = q.yzx * 2.03 + 11.7;
+        size *= 0.5;
+    }
+    return sum / (1.0 - size * 2.0);
+}
+
+// The sky without sun, moon, stars or clouds.
+fn sky_light(dir: vec3f) -> vec3f {
+    if (air.more.z == 1.0) {
+        let horizon = -acos(clamp(GROUND / (GROUND + max(frame.eye.y * 0.001, 0.0) + 0.2), 0.0, 1.0));
+        let l = (asin(clamp(dir.y, -1.0, 1.0)) - horizon) / (PI * 0.5);
+        let v = 0.5 + 0.5 * sign(l) * sqrt(min(abs(l), 1.0));
+        let u = fract(atan2(dir.x, dir.z) / (2.0 * PI));
+        // Read both sides of the seam, which no sampler here joins.
+        let x = u * 256.0 - 0.5;
+        let part = fract(x);
+        let y = clamp(v, 0.5 / 144.0, 1.0 - 0.5 / 144.0);
+        let a = textureSampleLevel(sky_view, smooth_clamped, vec2f((f32((i32(floor(x)) + 256) % 256) + 0.5) / 256.0, y), 0.0).rgb;
+        let b = textureSampleLevel(sky_view, smooth_clamped, vec2f((f32((i32(floor(x)) + 257) % 256) + 0.5) / 256.0, y), 0.0).rgb;
+        return mix(a, b, part);
+    }
+    if (air.more.z == 2.0) {
+        let uv = vec2f(atan2(dir.x, -dir.z) / (2.0 * PI) + 0.5, acos(clamp(dir.y, -1.0, 1.0)) / PI);
+        return textureSampleLevel(sky_image, smooth_clamped, uv, 0.0).rgb * air.sun.rgb;
+    }
+    let above = mix(frame.zenith.rgb, frame.horizon.rgb, pow(1.0 - max(dir.y, 0.0), 5.0));
+    let near = max(dot(dir, frame.to_sun.xyz), 0.0);
+    let glow = 0.10 * pow(near, 90.0) + 0.03 * pow(near, 8.0);
+    return mix(frame.ground.rgb, above, smoothstep(-0.004, 0.004, dir.y)) + frame.sun.rgb * glow * smoothstep(-0.024, 0.024, dir.y);
+}
+
+fn from_ground() -> vec3f { return vec3f(0.0, GROUND + 0.2 + max(frame.eye.y * 0.001, 0.0), 0.0); }
+
+fn clear_up(dir: vec3f) -> vec3f {
+    if (to_ball(from_ground(), dir, GROUND) > 0.0 && dir.y < 0.0) { return vec3f(0.0); }
+    let r = from_ground().y;
+    return textureSampleLevel(clear_air, smooth_clamped, clear_uv(r, dir.y), 0.0).rgb;
+}
+
+// A thin sheet of cloud: its light, and the share of the sky that it lets by.
+fn clouds(dir: vec3f) -> vec4f {
+    if (air.clouds.x <= 0.0 || dir.y < 0.01) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    let height = air.clouds.y;
+    let far = height / (dir.y + 0.03);
+    let at = (frame.eye.xz * 0.001 + dir.xz * far) + vec2f(1.0, 0.35) * air.clouds.z * frame.time.x * 0.001;
+    let shape = billows(vec3f(at * 0.55, frame.time.x * 0.0005), 6);
+    let wisps = billows(vec3f(at.x * 2.1 + shape * 2.0, at.y * 2.1, 7.0 + frame.time.x * 0.001), 4);
+    let edge = 1.0 - air.clouds.x;
+    let much = smoothstep(edge * 0.75 + 0.05, edge * 0.75 + 0.35, shape * 0.75 + wisps * 0.25);
+    let toward = select(air.to_moon.xyz, air.to_sun.xyz, air.to_sun.y > -0.1);
+    // The side towards the light is thinner a little further on.
+    let ahead = billows(vec3f((at + toward.xz * 0.25) * 0.55, frame.time.x * 0.0005), 4);
+    let depth = much * air.clouds.w * 3.0;
+    let shade = exp(-depth * (0.35 + 0.9 * saturate(ahead - shape + 0.35)));
+    let fade = smoothstep(0.01, 0.12, dir.y);
+    let kept = mix(1.0, exp(-depth), fade);
+    let c = dot(dir, toward);
+    let g = 0.6;
+    let phase = 0.6 * (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * c, 1.5)) + 0.4 / (4.0 * PI);
+    let sun = air.sun.rgb * clear_up(normalize(air.to_sun.xyz + vec3f(0.0, 0.03, 0.0))) + air.moon.rgb * clear_up(air.to_moon.xyz);
+    let above = sky_light(vec3f(0.0, 1.0, 0.0));
+    return vec4f((sun * phase * 5.0 * shade + above * 1.2) * (1.0 - kept), kept);
+}
+"
+
+/// Paints the sky into a cube, from which all rougher views of it come.
+const SKY_CUBE_WGSL: str = r"
+@group(0) @binding(6) var cube: texture_storage_2d_array<rgba16float, write>;
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(cube).x;
+    if (id.x >= size || id.y >= size) { return; }
+    let dir = cube_dir(id.z, (vec2f(id.xy) + 0.5) / f32(size) * 2.0 - 1.0);
+    let c = clouds(dir);
+    textureStore(cube, id.xy, id.z, vec4f(min(sky_light(dir) * c.a + c.rgb, vec3f(60000.0)), 1.0));
+}
+"
+
+/// The way that a cube's texel looks, `p` running from -1 to 1 right and down its face.
+const CUBE_WGSL: str = r"
+fn cube_dir(face: u32, p: vec2f) -> vec3f {
+    switch (face) {
+        case 0u: { return normalize(vec3f(1.0, -p.y, -p.x)); }
+        case 1u: { return normalize(vec3f(-1.0, -p.y, p.x)); }
+        case 2u: { return normalize(vec3f(p.x, 1.0, p.y)); }
+        case 3u: { return normalize(vec3f(p.x, -1.0, -p.y)); }
+        case 4u: { return normalize(vec3f(p.x, -p.y, 1.0)); }
+        default: { return normalize(vec3f(-p.x, -p.y, -1.0)); }
+    }
+}
+"
+
+/// The sky behind everything, with the sun, the moon and the stars.
+const SKY_PASS_WGSL: str = r"
+struct Corner { @builtin(position) at: vec4f, @location(0) across: vec2f }
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Corner {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+    return Corner(vec4f(p, 0.0, 1.0), p);
+}
+
+fn stars(dir: vec3f, pixel: f32) -> vec3f {
+    let d = vec3f(dot(dir, air.stars_x.xyz), dot(dir, air.stars_y.xyz), dot(dir, air.stars_z.xyz));
+    let a = abs(d);
+    var on = d.xy / a.z;
+    var side = 1.0 + step(0.0, d.z);
+    if (a.x >= a.y && a.x >= a.z) { on = d.yz / a.x; side = 3.0 + step(0.0, d.x); }
+    else if (a.y >= a.z) { on = d.zx / a.y; side = 5.0 + step(0.0, d.y); }
+    var out = vec3f(0.0);
+    // Few bright ones and many faint ones.
+    for (var layer = 0; layer < 2; layer++) {
+        let cells = select(140.0, 28.0, layer == 0);
+        let cell = floor(on * cells);
+        for (var k = 0; k < 9; k++) {
+            let c = cell + vec2f(f32(k % 3) - 1.0, f32(k / 3) - 1.0);
+            let h = hash(vec3f(c + 512.0, side + f32(layer) * 8.0));
+            let more = hash(vec3f(c + 512.0, side + 100.0 + f32(layer) * 8.0));
+            if (more.x > select(0.35, 0.55, layer == 0)) { continue; }
+            let away = length((c + 0.15 + 0.7 * h.xy - on * cells) / cells);
+            let size = max(pixel * 0.9, 0.0003);
+            let light = pow(h.z, 5.0) * select(0.0012, 0.02, layer == 0) + select(0.0001, 0.0015, layer == 0);
+            let heat = mix(vec3f(1.0, 0.72, 0.5), vec3f(0.65, 0.78, 1.0), more.y);
+            let blink = 1.0 + 0.25 * sin(frame.time.x * (3.0 + 5.0 * more.z) + h.x * 40.0) * (1.0 - saturate(dir.y * 1.5));
+            out += heat * light * blink * exp(-away * away / (size * size)) * min(1.0, 1e-6 / (size * size) + 0.1);
+        }
+    }
+    // The band of our own galaxy, with its dark lanes.
+    let band = exp(-pow(d.z * 3.2 + 0.25 * (billows(d * 3.0, 3) - 0.5), 2.0));
+    let dust = smoothstep(0.35, 0.65, billows(d * 6.0 + 3.0, 5));
+    return out + vec3f(0.9, 0.85, 1.0) * 0.00018 * band * (0.25 + 0.75 * dust) * (0.6 + 0.8 * billows(d * 14.0, 3));
+}
+
+// The moon's face, lit from where the sun is.
+fn moon(dir: vec3f) -> vec4f {
+    let m = air.to_moon.xyz;
+    let size = 0.0046 * air.more.w;
+    let side = normalize(cross(m, vec3f(0.0, 1.0, 0.0)) + vec3f(1e-5, 0.0, 0.0));
+    let on = vec2f(dot(dir, side), dot(dir, cross(side, m))) / size;
+    let out2 = dot(on, on);
+    if (out2 > 1.0 || dot(dir, m) < 0.0) { return vec4f(0.0); }
+    let n = side * on.x + cross(side, m) * on.y - m * sqrt(1.0 - out2);
+    let lit = saturate(dot(n, air.to_sun.xyz) * 4.0) * 0.7 + saturate(dot(n, air.to_sun.xyz)) * 0.3;
+    let seas = billows(vec3f(on * 1.7 + 4.0, 1.0), 5);
+    let face = mix(0.45, 1.0, smoothstep(0.4, 0.6, seas));
+    return vec4f(vec3f(1.0, 0.96, 0.88) * (lit * 2.5 + 0.0008) * face, smoothstep(1.0, 0.97, out2));
+}
+
+@fragment fn fs(in: Corner) -> @location(0) vec4f {
+    let dir = normalize(frame.forward.xyz + frame.right.xyz * (in.across.x - frame.jitter.x) + frame.up.xyz * (in.across.y - frame.jitter.y));
+    var out = sky_light(dir);
+    let veil = clouds(dir);
+    if (air.more.z == 1.0) {
+        let clear = clear_up(dir);
+        let m = moon(dir);
+        out += (stars(dir, length(frame.up.xyz) * 2.0 / frame.time.w) * air.more.x * (1.0 - m.a) + m.rgb * m.a) * clear;
+        let size = 0.00465 * air.more.w;
+        let from_sun = length(dir - air.to_sun.xyz) / size;
+        // Probes get the sun by its shadows and not from its disc, which few of their pixels would hit.
+        if (from_sun < 1.0 && frame.layers.z == 0u) {
+            let rim = 1.0 - 0.6 * (1.0 - sqrt(1.0 - from_sun * from_sun));
+            out += min(air.sun.rgb * clear * rim / (PI * size * size), vec3f(50000.0)) * smoothstep(1.0, 0.9, from_sun);
+        }
+    } else if (air.more.z == 0.0 && frame.layers.z == 0u) {
+        out += frame.sun.rgb * smoothstep(0.99994, 0.99998, dot(dir, frame.to_sun.xyz)) * 20.0;
+    }
+    return vec4f(min(out * veil.a + veil.rgb, vec3f(60000.0)), 1.0);
+}
+"

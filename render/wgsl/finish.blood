@@ -1,0 +1,184 @@
+/// The last steps of a picture that already has a screen's colours.
+namespace artery.render
+
+/// Smooths edges by their contrast alone, after Lottes' FXAA.
+const EDGES_WGSL: str = r"
+@group(0) @binding(0) var smooth_clamped: sampler;
+@group(0) @binding(1) var picture: texture_2d<f32>;
+
+fn grey(uv: vec2f) -> f32 { return dot(textureSampleLevel(picture, smooth_clamped, uv, 0.0).rgb, vec3f(0.299, 0.587, 0.114)); }
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let t = 1.0 / vec2f(textureDimensions(picture));
+    let uv = at.xy * t;
+    let m = grey(uv);
+    let n = grey(uv - vec2f(0.0, t.y)); let s = grey(uv + vec2f(0.0, t.y));
+    let w = grey(uv - vec2f(t.x, 0.0)); let e = grey(uv + vec2f(t.x, 0.0));
+    let high = max(m, max(max(n, s), max(w, e)));
+    let range = high - min(m, min(min(n, s), min(w, e)));
+    if (range < max(0.0312, high * 0.125)) { return textureSampleLevel(picture, smooth_clamped, uv, 0.0); }
+    let nw = grey(uv - t); let ne = grey(uv + vec2f(t.x, -t.y)); let sw = grey(uv + vec2f(-t.x, t.y)); let se = grey(uv + t);
+    let across = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e);
+    let down = abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
+    let level = across >= down;
+    let a = select(w, n, level);
+    let b = select(e, s, level);
+    let steeper = abs(a - m) >= abs(b - m);
+    let grade = 0.25 * max(abs(a - m), abs(b - m));
+    var side = select(t.x, t.y, level);
+    if (steeper) { side = -side; }
+    let mean = 0.5 * (m + select(b, a, steeper));
+    var on = uv + select(vec2f(side * 0.5, 0.0), vec2f(0.0, side * 0.5), level);
+    let step = select(vec2f(0.0, t.y), vec2f(t.x, 0.0), level);
+    var p0 = on - step;
+    var p1 = on + step;
+    var d0 = grey(p0) - mean;
+    var d1 = grey(p1) - mean;
+    for (var i = 1; i < 12; i++) {
+        let far = select(1.0, 2.0, i > 5) * select(1.0, 2.0, i > 9);
+        if (abs(d0) < grade) { p0 -= step * far; d0 = grey(p0) - mean; }
+        if (abs(d1) < grade) { p1 += step * far; d1 = grey(p1) - mean; }
+        if (abs(d0) >= grade && abs(d1) >= grade) { break; }
+    }
+    let l0 = select(uv.y - p0.y, uv.x - p0.x, level);
+    let l1 = select(p1.y - uv.y, p1.x - uv.x, level);
+    let nearer = select(d1, d0, l0 < l1);
+    var shift = 0.5 - min(l0, l1) / (l0 + l1);
+    if ((nearer < 0.0) == (m < mean)) { shift = 0.0; }
+    let around = (2.0 * (n + s + w + e) + nw + ne + sw + se) / 12.0;
+    let lone = smoothstep(0.0, 1.0, saturate(abs(around - m) / range));
+    shift = max(shift, lone * lone * 0.75);
+    on = uv + select(vec2f(side * shift, 0.0), vec2f(0.0, side * shift), level);
+    return textureSampleLevel(picture, smooth_clamped, on, 0.0);
+}
+"
+
+/// Draws a small picture larger along its edges, after AMD's FSR 1.
+const ENLARGE_WGSL: str = r"
+@group(0) @binding(0) var picture: texture_2d<f32>;
+// The finished picture's size.
+@group(0) @binding(1) var<uniform> how: vec4f;
+
+fn load(p: vec2i) -> vec3f { return textureLoad(picture, clamp(p, vec2i(0), vec2i(textureDimensions(picture)) - 1), 0).rgb; }
+fn grey(c: vec3f) -> f32 { return c.b * 0.5 + c.r * 0.5 + c.g; }
+
+fn lean(dir: ptr<function, vec2f>, long: ptr<function, f32>, w: f32, a: f32, b: f32, c: f32, d: f32, e: f32) {
+    // The way and the length of an edge at one of the four texels round the point.
+    let dc = d - c;
+    let cb = c - b;
+    var lx = max(abs(dc), abs(cb));
+    let dx = d - b;
+    (*dir).x += dx * w;
+    lx = saturate(abs(dx) / max(lx, 1e-5));
+    *long += lx * lx * w;
+    let ec = e - c;
+    let ca = c - a;
+    var ly = max(abs(ec), abs(ca));
+    let dy = e - a;
+    (*dir).y += dy * w;
+    ly = saturate(abs(dy) / max(ly, 1e-5));
+    *long += ly * ly * w;
+}
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(picture));
+    let pp = at.xy / how.xy * size - 0.5;
+    let base = vec2i(floor(pp));
+    let f = pp - floor(pp);
+    let offs = array(vec2i(0, -1), vec2i(1, -1), vec2i(-1, 0), vec2i(0, 0), vec2i(1, 0), vec2i(2, 0), vec2i(-1, 1), vec2i(0, 1), vec2i(1, 1), vec2i(2, 1), vec2i(0, 2), vec2i(1, 2));
+    var c: array<vec3f, 12>;
+    var l: array<f32, 12>;
+    for (var i = 0; i < 12; i++) { c[i] = load(base + offs[i]); l[i] = grey(c[i]); }
+    var dir = vec2f(0.0);
+    var long = 0.0;
+    lean(&dir, &long, (1.0 - f.x) * (1.0 - f.y), l[0], l[2], l[3], l[4], l[7]);
+    lean(&dir, &long, f.x * (1.0 - f.y), l[1], l[3], l[4], l[5], l[8]);
+    lean(&dir, &long, (1.0 - f.x) * f.y, l[3], l[6], l[7], l[8], l[10]);
+    lean(&dir, &long, f.x * f.y, l[4], l[7], l[8], l[9], l[11]);
+    let r = dot(dir, dir);
+    if (r < 1.0 / 32768.0) { dir = vec2f(1.0, 0.0); } else { dir = dir / sqrt(r); }
+    long = long * 0.5;
+    long *= long;
+    let stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+    let len2 = vec2f(1.0 + (stretch - 1.0) * long, 1.0 - 0.5 * long);
+    let lobe = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * long;
+    let clip = 1.0 / lobe;
+    var sum = vec3f(0.0);
+    var all = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let off = vec2f(offs[i]) - f;
+        let v = vec2f(dot(off, dir), dot(off, vec2f(-dir.y, dir.x))) * len2;
+        let d2 = min(dot(v, v), clip);
+        var wb = 2.0 / 5.0 * d2 - 1.0;
+        var wa = lobe * d2 - 1.0;
+        wb *= wb;
+        wa *= wa;
+        wb = 25.0 / 16.0 * wb - (25.0 / 16.0 - 1.0);
+        let w = wb * wa;
+        sum += c[i] * w;
+        all += w;
+    }
+    let low = min(min(c[3], c[4]), min(c[7], c[8]));
+    let high = max(max(c[3], c[4]), max(c[7], c[8]));
+    return vec4f(clamp(sum / all, low, high), 1.0);
+}
+"
+
+/// Sharpens without ringing, after AMD's RCAS, and draws outlines round what is marked.
+const FINISH_WGSL: str = r"
+struct Finish {
+    // How sharp, how wide outlines are, and whether there are any.
+    how: vec4f,
+    // The colours of the marks, from 1.
+    marks: array<vec4f, 8>,
+    // The corner of the picture on its target.
+    place: vec4f,
+}
+@group(0) @binding(0) var<uniform> finish: Finish;
+@group(0) @binding(1) var picture: texture_2d<f32>;
+@group(0) @binding(2) var marks: texture_2d<f32>;
+
+fn load(p: vec2i) -> vec3f { return textureLoad(picture, clamp(p, vec2i(0), vec2i(textureDimensions(picture)) - 1), 0).rgb; }
+fn mark_at(uv: vec2f) -> u32 {
+    let size = vec2f(textureDimensions(marks));
+    return u32(textureLoad(marks, vec2i(clamp(uv * size, vec2f(0.0), size - 1.0)), 0).r * 255.0 + 0.5);
+}
+
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let at = pixel.xy - finish.place.xy;
+    let p = vec2i(at);
+    let e = load(p);
+    var out = e;
+    if (finish.how.x > 0.0) {
+        let b = load(p - vec2i(0, 1)); let d = load(p - vec2i(1, 0)); let f = load(p + vec2i(1, 0)); let h = load(p + vec2i(0, 1));
+        let low = min(min(b, d), min(f, h));
+        let high = max(max(b, d), max(f, h));
+        let hit_low = low / max(4.0 * high, vec3f(1e-5));
+        let hit_high = (1.0 - high) / min(4.0 * low - 4.0, vec3f(-1e-5));
+        let lobes = max(-hit_low, hit_high);
+        let lobe = max(-0.1875, min(max(lobes.r, max(lobes.g, lobes.b)), 0.0)) * finish.how.x;
+        out = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    }
+    if (finish.how.z > 0.0) {
+        let size = vec2f(textureDimensions(picture));
+        let own = mark_at(at / size);
+        var found = 0u;
+        var near = 1e9;
+        for (var i = 0; i < 24; i++) {
+            let a = f32(i) * 0.785398 + f32(i / 8) * 0.26;
+            let r = finish.how.y * f32(1 + i / 8) / 3.0;
+            let m = mark_at((at + vec2f(cos(a), sin(a)) * r) / size);
+            if (m != own && r < near) { found = max(m, own); near = r; }
+        }
+        if (found > 0u && own == 0u) {
+            let paint = finish.marks[min(found - 1u, 7u)];
+            out = mix(out, paint.rgb, paint.a * (1.0 - 0.5 * step(finish.how.y * 0.9, near)));
+        }
+    }
+    let grain = fract(52.9829189 * fract(dot(floor(at), vec2f(0.06711056, 0.00583715))));
+    out = saturate(saturate(out) + (grain - 0.5) / 255.0);
+    // Some targets encode by themselves.
+    if (DECODE) { out = select(pow((out + 0.055) / 1.055, vec3f(2.4)), out / 12.92, out <= vec3f(0.04045)); }
+    return vec4f(out, 1.0);
+}
+"

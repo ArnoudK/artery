@@ -1,0 +1,432 @@
+/// From the scene's light to a picture: smoothing over time, lens and film.
+namespace artery.render
+
+/// Motion since the last picture in shares of the picture, also where only the sky is.
+const MOTION_WGSL: str = r"
+fn motion_at(motions: texture_2d<f32>, p: vec2i) -> vec2f {
+    let m = textureLoad(motions, clamp(p, vec2i(0), vec2i(textureDimensions(motions)) - 1), 0).xy;
+    if (m.x < 10.0) { return m; }
+    let across = across_at(vec2f(p) + 0.5);
+    let then = frame.before * vec4f(place_at(across, 1.0) - frame.eye.xyz, 0.0);
+    return (across - then.xy / max(then.w, 1e-4)) * vec2f(0.5, -0.5);
+}
+fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
+"
+
+/// Joins each picture with those before it, which were all shifted a little within a pixel. That
+/// smooths edges, highlights and noise, and draws more pixels than the scene was rendered with.
+const SMOOTHING_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var smooth_clamped: sampler;
+@group(0) @binding(2) var colors: texture_2d<f32>;
+@group(0) @binding(3) var solid_metres: texture_2d<f32>;
+@group(0) @binding(4) var motions: texture_2d<f32>;
+@group(0) @binding(5) var history: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read> seen: array<f32>;
+// The finished picture's size, and whether there is a history.
+@group(0) @binding(7) var<uniform> how: vec4f;
+
+// Colours by brightness and tint, dimmed so that a bright point counts no more than its neighbours.
+fn soften(c: vec3f) -> vec3f {
+    let d = c / (1.0 / seen[0] + luma(c));
+    return vec3f(dot(d, vec3f(0.25, 0.5, 0.25)), dot(d, vec3f(0.5, 0.0, -0.5)), dot(d, vec3f(-0.25, 0.5, -0.25)));
+}
+fn harden(y: vec3f) -> vec3f {
+    let d = max(vec3f(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z), vec3f(0.0));
+    return d / max(1.0 - luma(d), 0.0005) / seen[0];
+}
+
+// The history between texels, sharp, in five taps after Catmull and Rom.
+fn recall(uv: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(history));
+    let at = uv * size;
+    let mid = floor(at - 0.5) + 0.5;
+    let f = at - mid;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let p0 = (mid - 1.0) / size;
+    let p12 = (mid + w2 / w12) / size;
+    let p3 = (mid + 2.0) / size;
+    var sum = textureSampleLevel(history, smooth_clamped, vec2f(p12.x, p0.y), 0.0) * w12.x * w0.y;
+    sum += textureSampleLevel(history, smooth_clamped, vec2f(p0.x, p12.y), 0.0) * w0.x * w12.y;
+    let middle = textureSampleLevel(history, smooth_clamped, p12, 0.0);
+    sum += middle * w12.x * w12.y;
+    sum += textureSampleLevel(history, smooth_clamped, vec2f(p3.x, p12.y), 0.0) * w3.x * w12.y;
+    sum += textureSampleLevel(history, smooth_clamped, vec2f(p12.x, p3.y), 0.0) * w12.x * w3.y;
+    let all = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return vec4f(max(sum.rgb / all, vec3f(0.0)), middle.a);
+}
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let inner = frame.time.zw;
+    let uv = at.xy / how.xy;
+    // Where this point of the finished picture lies in the shifted one.
+    let on = uv * inner + frame.jitter.xy * inner * vec2f(0.5, -0.5);
+    let middle = vec2i(floor(on));
+    let last = vec2i(inner) - 1;
+    var sum = vec3f(0.0);
+    var all = 0.0;
+    var mean = vec3f(0.0);
+    var square = vec3f(0.0);
+    var nearest = 1e9;
+    var nearest_at = middle;
+    var best = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let p = clamp(middle + vec2i(x, y), vec2i(0), last);
+            let c = soften(textureLoad(colors, p, 0).rgb);
+            let off = vec2f(p) + 0.5 - on;
+            let w = exp(-2.3 * dot(off, off));
+            sum += c * w;
+            all += w;
+            best = max(best, w);
+            mean += c;
+            square += c * c;
+            let d = textureLoad(solid_metres, p, 0).r;
+            if (d < nearest) { nearest = d; nearest_at = p; }
+        }
+    }
+    let now = sum / all;
+    mean /= 9.0;
+    let spread = sqrt(max(square / 9.0 - mean * mean, vec3f(0.0)));
+    // An edge moves with what lies in front.
+    let moved = motion_at(motions, nearest_at);
+    let then = uv - moved;
+    if (how.z == 0.0 || any(then < vec2f(0.0)) || any(then > vec2f(1.0))) { return vec4f(harden(now), 1.0); }
+    let old = recall(then);
+    var kept = soften(old.rgb);
+    // What the last pictures say must fit in with what is there now, or it has been covered or moved.
+    let speed = length(moved * how.xy);
+    let wide = spread * mix(1.6, 1.0, saturate(speed * 0.1)) + 0.0005;
+    let off = (kept - mean) / wide;
+    let far = max(max(abs(off.x), abs(off.y)), abs(off.z));
+    if (far > 1.0) { kept = mean + (kept - mean) / far; }
+    let count = min(old.a * mix(1.0, 0.6, saturate(far * 0.25 - 0.5)) + best, 24.0);
+    let share = clamp(best / count, 0.03, 1.0);
+    return vec4f(harden(mix(kept, now, share)), count);
+}
+"
+
+/// Counts how bright the picture's parts are.
+const COUNT_WGSL: str = r"
+@group(0) @binding(0) var colors: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> bins: array<atomic<u32>, 128>;
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(colors);
+    let p = id.xy * 4u + 2u;
+    if (any(p >= size)) { return; }
+    let c = textureLoad(colors, p, 0).rgb;
+    let l = log2(max(dot(c, vec3f(0.2126, 0.7152, 0.0722)), 1e-7));
+    // The middle of the picture matters more than its rim.
+    let on = (vec2f(p) / vec2f(size) - 0.5) * 2.0;
+    let w = u32(16.0 * exp(-dot(on, on)) + 1.0);
+    atomicAdd(&bins[u32(clamp((l + 20.0) * 4.0, 0.0, 127.0))], w);
+}
+"
+
+/// Finds the exposure that makes the picture as bright as it should be, and moves towards it.
+const EXPOSURE_WGSL: str = r"
+@group(0) @binding(0) var<storage, read_write> bins: array<u32, 128>;
+@group(0) @binding(1) var<storage, read_write> seen: array<f32>;
+struct How { low: f32, high: f32, bias: f32, up: f32, down: f32, seconds: f32, fresh: f32, fixed_part: f32 }
+@group(0) @binding(2) var<uniform> how: How;
+
+@compute @workgroup_size(1) fn cs() {
+    var all = 0.0;
+    for (var i = 0u; i < 128u; i++) { all += f32(bins[i]); }
+    // The darkest half and the brightest few say little about how bright the scene is.
+    var from_count = all * 0.45;
+    var to_count = all * 0.97;
+    var sum = 0.0;
+    var counted = 0.0;
+    for (var i = 0u; i < 128u; i++) {
+        let n = f32(bins[i]);
+        let part = max(min(n, to_count) - max(from_count, 0.0), 0.0);
+        sum += part * ((f32(i) + 0.5) / 4.0 - 20.0);
+        counted += part;
+        from_count -= n;
+        to_count -= n;
+        bins[i] = 0u;
+    }
+    let level = sum / max(counted, 1.0);
+    // Eyes make up for much of the dark but not for all of it: a night stays a night.
+    let ev = clamp(-level + log2(0.18) + how.bias + min(level + 3.0, 0.0) * 0.22, how.low, how.high);
+    let last = log2(max(seen[1], 1e-9));
+    let speed = select(how.up, how.down, ev < last);
+    let now = select(mix(last, ev, 1.0 - exp(-how.seconds * speed)), ev, how.fresh > 0.0);
+    seen[1] = exp2(now);
+    seen[0] = seen[1] * how.fixed_part;
+}
+"
+
+/// Halves the picture for glow and blur, with a wide kernel so that nothing flickers, after Jimenez.
+const HALF_WGSL: str = r"
+@group(0) @binding(0) var smooth_clamped: sampler;
+@group(0) @binding(1) var colors: texture_2d<f32>;
+// Whether lone bright points are held back.
+@group(0) @binding(2) var<uniform> how: vec4f;
+
+fn tap(uv: vec2f) -> vec3f { return textureSampleLevel(colors, smooth_clamped, uv, 0.0).rgb; }
+fn calm(c: vec3f) -> f32 { return 1.0 / (1.0 + max(c.r, max(c.g, c.b)) * how.y); }
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let t = 1.0 / vec2f(textureDimensions(colors));
+    let uv = at.xy * 2.0 * t;
+    let a = tap(uv + t * vec2f(-2.0, -2.0)); let b = tap(uv + t * vec2f(0.0, -2.0)); let c = tap(uv + t * vec2f(2.0, -2.0));
+    let d = tap(uv + t * vec2f(-2.0, 0.0)); let e = tap(uv); let f = tap(uv + t * vec2f(2.0, 0.0));
+    let g = tap(uv + t * vec2f(-2.0, 2.0)); let h = tap(uv + t * vec2f(0.0, 2.0)); let i = tap(uv + t * vec2f(2.0, 2.0));
+    let j = tap(uv + t * vec2f(-1.0, -1.0)); let k = tap(uv + t * vec2f(1.0, -1.0)); let l = tap(uv + t * vec2f(-1.0, 1.0)); let m = tap(uv + t);
+    let boxes = array((j + k + l + m) * 0.25, (a + b + d + e) * 0.25, (b + c + e + f) * 0.25, (d + e + g + h) * 0.25, (e + f + h + i) * 0.25);
+    if (how.x > 0.0) {
+        var sum = vec3f(0.0);
+        var all = 0.0;
+        for (var n = 0; n < 5; n++) {
+            let w = select(0.125, 0.5, n == 0) * calm(boxes[n]);
+            sum += boxes[n] * w;
+            all += w;
+        }
+        return vec4f(sum / all, 1.0);
+    }
+    return vec4f(boxes[0] * 0.5 + (boxes[1] + boxes[2] + boxes[3] + boxes[4]) * 0.125, 1.0);
+}
+"
+
+/// Spreads a small level over the next larger one.
+const GLOW_WGSL: str = r"
+@group(0) @binding(0) var smooth_clamped: sampler;
+@group(0) @binding(1) var small: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> how: vec4f;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let t = 1.0 / vec2f(textureDimensions(small));
+    let uv = at.xy * 0.5 * t;
+    var sum = vec3f(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            sum += textureSampleLevel(small, smooth_clamped, uv + vec2f(f32(x), f32(y)) * t, 0.0).rgb * f32((2 - abs(x)) * (2 - abs(y)));
+        }
+    }
+    return vec4f(sum / 16.0 * how.x, how.x);
+}
+"
+
+/// How far each point is out of focus, in pixels of the half-size picture: before what is sharp it is below 0.
+const FOCUS_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var smooth_clamped: sampler;
+@group(0) @binding(2) var colors: texture_2d<f32>;
+@group(0) @binding(3) var solid_metres: texture_2d<f32>;
+// Metres to what is sharp, pixels of blur at infinity, and the most there may be.
+@group(0) @binding(4) var<uniform> how: vec4f;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let uv = at.xy * 2.0 / vec2f(textureDimensions(colors));
+    let d = textureLoad(solid_metres, vec2i(uv * frame.time.zw), 0).r;
+    let blur = clamp((d - how.x) / d * how.y, -how.z, how.z);
+    return vec4f(min(textureSampleLevel(colors, smooth_clamped, uv, 0.0).rgb, vec3f(500.0)), blur);
+}
+"
+
+/// Gathers the blur of a lens in one spiral, after Gustafsson.
+const LENS_WGSL: str = r"
+@group(0) @binding(0) var smooth_clamped: sampler;
+@group(0) @binding(1) var sharp: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> how: vec4f;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(sharp));
+    let mid = textureLoad(sharp, vec2i(at.xy), 0);
+    var sum = mid.rgb;
+    var all = 1.0;
+    var cover = 0.0;
+    var r = 1.0;
+    var turn = fract(52.9829189 * fract(dot(floor(at.xy), vec2f(0.06711056, 0.00583715)))) * 6.2831853;
+    let widest = how.z;
+    var taps = 0.0;
+    while (r < widest) {
+        let off = vec2f(cos(turn), sin(turn)) * r;
+        let there = textureSampleLevel(sharp, smooth_clamped, (at.xy + off) / size, 0.0);
+        var blur = abs(there.a);
+        // What lies behind does not spread over what is sharper than it.
+        if (there.a > mid.a) { blur = min(blur, abs(mid.a) * 2.0); }
+        let m = smoothstep(r - 0.75, r + 0.75, blur);
+        sum += mix(sum / all, there.rgb, m);
+        all += 1.0;
+        if (there.a < mid.a - 0.5) { cover += m; }
+        taps += 1.0;
+        turn += 2.39996323;
+        r += max(widest * 0.35, 2.0) / r;
+    }
+    return vec4f(sum / all, max(saturate(abs(mid.a) - 0.5), saturate(cover / taps * 3.0)));
+}
+"
+
+/// Lays the blurred picture over the sharp one.
+const LENS_JOIN_WGSL: str = r"
+@group(0) @binding(0) var smooth_clamped: sampler;
+@group(0) @binding(1) var colors: texture_2d<f32>;
+@group(0) @binding(2) var blurred: texture_2d<f32>;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let b = textureSampleLevel(blurred, smooth_clamped, at.xy / vec2f(textureDimensions(colors)), 0.0);
+    return vec4f(mix(textureLoad(colors, vec2i(at.xy), 0).rgb, b.rgb, b.a), 1.0);
+}
+"
+
+/// The fastest motion in and round each tile, in shares of the picture.
+const FASTEST_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var motions: texture_2d<f32>;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let first = (vec2i(at.xy) - 1) * TILE_SIZE;
+    var out = vec2f(0.0);
+    for (var y = 0; y < TILE_SIZE * 3; y += 4) {
+        for (var x = 0; x < TILE_SIZE * 3; x += 4) {
+            let m = motion_at(motions, first + vec2i(x, y) + 2);
+            if (dot(m, m) > dot(out, out)) { out = m; }
+        }
+    }
+    return vec4f(out, 0.0, 1.0);
+}
+"
+
+/// Blurs what moves while the shutter is open, after McGuire.
+const SHUTTER_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var smooth_clamped: sampler;
+@group(0) @binding(2) var colors: texture_2d<f32>;
+@group(0) @binding(3) var motions: texture_2d<f32>;
+@group(0) @binding(4) var solid_metres: texture_2d<f32>;
+@group(0) @binding(5) var fastest: texture_2d<f32>;
+// The share of the time between pictures that the shutter is open, and how many taps.
+@group(0) @binding(6) var<uniform> how: vec4f;
+
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(colors));
+    let uv = at.xy / size;
+    let mid = textureLoad(colors, vec2i(at.xy), 0).rgb;
+    let shift = dither(at.xy) - 0.5;
+    let near = (vec2f(shift, dither(at.yx + 9.0) - 0.5)) * 0.5;
+    var most = textureLoad(fastest, vec2i(clamp(uv * vec2f(textureDimensions(fastest)) + near, vec2f(0.0), vec2f(textureDimensions(fastest)) - 1.0)), 0).xy * how.x;
+    let long = length(most * size);
+    if (long < 1.0) { return vec4f(mid, 1.0); }
+    most *= min(1.0, 0.04 * size.y / long);
+    let inner = frame.time.zw;
+    let d = textureLoad(solid_metres, vec2i(uv * inner), 0).r;
+    let own = length(motion_at(motions, vec2i(uv * inner)) * how.x * size);
+    var sum = mid;
+    var all = 1.0;
+    let taps = i32(how.y);
+    for (var i = 0; i < taps; i++) {
+        let t = (f32(i) + 0.5 + shift) / f32(taps) - 0.5;
+        let q = uv + most * t;
+        let p = vec2i(q * inner);
+        let there = textureLoad(solid_metres, clamp(p, vec2i(0), vec2i(inner) - 1), 0).r;
+        let speed = length(motion_at(motions, p) * how.x * size);
+        let far = length(most * t * size) * 2.0;
+        // What passes in front blurs over this point, and this point over what lies behind.
+        let front = saturate((d - there) / (0.05 * d) + 0.5);
+        let w = front * saturate(speed - far + 1.0) + (1.0 - front) * saturate(own - far + 1.0) + 0.02 * saturate(min(speed, own) - far * 0.5);
+        sum += textureSampleLevel(colors, smooth_clamped, q, 0.0).rgb * w;
+        all += w;
+    }
+    return vec4f(sum / all, 1.0);
+}
+"
+
+/// Turns light into the colours of a screen.
+const FILM_WGSL: str = r"
+struct Look {
+    // Gain by colour, then lift, then one over gamma. What is over in the last two is the corner of the
+    // picture on its target.
+    balance: vec4f,
+    lift: vec4f,
+    gamma: vec4f,
+    gain: vec4f,
+    // Contrast, saturation, how much glow, how much the corners darken.
+    more: vec4f,
+    // Grain, which film, the share of the table, and the time.
+    film: vec4f,
+}
+@group(0) @binding(0) var<uniform> look: Look;
+@group(0) @binding(1) var smooth_clamped: sampler;
+@group(0) @binding(2) var<storage, read> seen: array<f32>;
+@group(0) @binding(3) var light: texture_2d<f32>;
+@group(0) @binding(4) var glow: texture_2d<f32>;
+@group(0) @binding(5) var colors: texture_3d<f32>;
+
+// AgX, after Troy Sobotka, with Benjamin Wrensch's fit of its curve.
+fn agx(light: vec3f) -> vec3f {
+    let inward = mat3x3f(0.842479, 0.0423282, 0.0423757, 0.0784336, 0.8784686, 0.0784336, 0.0792237, 0.0791661, 0.879143);
+    let x = saturate((log2(max(inward * light, vec3f(1e-10))) + 12.47393) / 16.5);
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+fn from_agx(v: vec3f) -> vec3f {
+    return mat3x3f(1.196879, -0.0528969, -0.0529716, -0.0980209, 1.1519031, -0.0980435, -0.0990297, -0.0989612, 1.1510737) * v;
+}
+
+// The film look of the ACES reference, after Stephen Hill's fit.
+fn aces(light: vec3f) -> vec3f {
+    let v = mat3x3f(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777) * light;
+    let c = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081);
+    return saturate(mat3x3f(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602) * c);
+}
+
+// Keeps colours as they are until they get close to white, after Khronos.
+fn neutral(light: vec3f) -> vec3f {
+    let low = min(light.r, min(light.g, light.b));
+    let c = light - select(0.04, low - 6.25 * low * low, low < 0.08);
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < 0.76) { return c; }
+    let new_peak = 1.0 - 0.0576 / (peak - 0.52);
+    let g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
+    return mix(c * new_peak / peak, vec3f(new_peak), g);
+}
+
+fn encode(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)); }
+
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let at = pixel.xy - vec2f(look.lift.w, look.gamma.w);
+    let size = vec2f(textureDimensions(light));
+    let uv = at / size;
+    var c = textureLoad(light, vec2i(at), 0).rgb;
+    if (look.more.z > 0.0) { c = mix(c, textureSampleLevel(glow, smooth_clamped, uv, 0.0).rgb, look.more.z); }
+    c *= seen[0] * look.balance.rgb;
+    if (look.more.w > 0.0) {
+        // The corners of a lens get less light, by the fourth power of the cosine.
+        let on = (uv - 0.5) * vec2f(size.x / size.y, 1.0) * look.more.w;
+        c /= pow(1.0 + dot(on, on), 2.0);
+    }
+    var v: vec3f;
+    if (look.film.y == 0.0) { v = agx(c); }
+    else if (look.film.y == 1.0) { v = encode(aces(c)); }
+    else if (look.film.y == 2.0) { v = encode(saturate(neutral(c))); }
+    else { v = encode(saturate(c)); }
+    v = pow(max(v, vec3f(0.0)), vec3f(look.more.x));
+    let grey = dot(v, vec3f(0.2126, 0.7152, 0.0722));
+    v = grey + look.more.y * (v - grey);
+    if (look.film.y == 0.0) { v = from_agx(v); }
+    v = max(look.gain.rgb * (v + look.lift.rgb * (1.0 - v)), vec3f(0.0));
+    v = saturate(pow(v, look.gamma.rgb));
+    if (look.film.z > 0.0) {
+        let side = f32(textureDimensions(colors).x);
+        v = mix(v, textureSampleLevel(colors, smooth_clamped, (v * (side - 1.0) + 0.5) / side, 0.0).rgb, look.film.z);
+    }
+    if (look.film.x > 0.0) {
+        let n = fract(sin(dot(floor(at) + fract(look.film.w * 7.13) * 517.0, vec2f(12.9898, 78.233))) * 43758.5453);
+        let m = fract(sin(dot(floor(at) + fract(look.film.w * 3.71) * 731.0, vec2f(39.346, 11.135))) * 24634.6345);
+        let y = dot(v, vec3f(0.2126, 0.7152, 0.0722));
+        v += (n + m - 1.0) * look.film.x * sqrt(saturate(y)) * (1.0 - 0.6 * y);
+    }
+    // Less than a step of noise hides the bands an 8-bit screen would show in the sky.
+    let grain = fract(52.9829189 * fract(dot(floor(at), vec2f(0.06711056, 0.00583715))));
+    return vec4f(saturate(v) + (grain - 0.5) / 255.0, 1.0);
+}
+"

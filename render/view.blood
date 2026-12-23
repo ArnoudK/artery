@@ -1,14 +1,42 @@
-/// Where the camera looks, and the boxes of light that hold the shadows of what it sees.
+/// Where a picture is seen from, the boxes of sunlight that hold its shadows, and what shaders are
+/// told of them.
 namespace artery.render
 
+/// Floats between the starts of two `Frame`s, a multiple of the 256 bytes that offsets must keep to.
+const FRAME_STEP: u64 = 192
 /// Floats in the shaders' `Frame`.
-const FRAME_FLOATS: u64 = 16 * 5 + 4 * 13
+const FRAME_FLOATS: u64 = 16 * 6 + 4 * 23
 
-/// A box of sunlight that one layer of the shadow map covers.
-struct Cascade { matrix: math.Mat4, look: math.Mat4, x: f32, y: f32, radius: f32, texel: f32, depth: f32 }
+/// How far behind a cascade, towards the sun, things still cast shadows into it.
+const CASTER_REACH: f32 = 80.0
 
-struct View {
+/// What lies in front of six planes, whose normals are one long.
+@derive(Copy) struct Planes { it: [math.Vec4; 6] }
+
+/// The planes round what a matrix puts in its picture.
+fn Planes.new(m: math.Mat4) -> Planes {
+    let t = m.transpose()
+    let (x, y, z, w) = (t.x_axis, t.y_axis, t.z_axis, t.w_axis)
+    let out = Planes { it: [w.add(x), w.sub(x), w.add(y), w.sub(y), z, w.sub(z)] }
+    for p in mut out.it {
+        let long = p.truncate().length()
+        // A picture without an end has a last plane that holds everywhere.
+        p = if long > 0.000001 { p.scale(1.0 / long) } else { math.Vec4.new(0.0, 0.0, 0.0, 1.0) }
+    }
+    out
+}
+
+fn Planes.sees(p: Planes, center: math.Vec3, radius: f32) -> bool {
+    let at = center.extend(1.0)
+    for i in 0..6u64 { if p.it[i].dot(at) < -radius { return false } }
+    true
+}
+
+@derive(Copy) struct View {
+    /// With the picture shifted by `jitter`, and without.
     view_proj: math.Mat4
+    steady: math.Mat4
+    planes: Planes
     eye: math.Vec3
     right: math.Vec3
     up: math.Vec3
@@ -16,62 +44,147 @@ struct View {
     /// Half the width and height of the picture one metre away.
     wide: f32
     tall: f32
-    near: f32
-    cascades: Vec<Cascade>
+    /// See `Frame.depth_row`.
+    depth_row: math.Vec4
+    /// How far the picture is shifted, as -1 to 1 across it.
+    jitter: math.Vec2
 }
 
-fn View.new(camera: Camera, light: Light, aspect: f32) -> View {
+fn View.new(camera: Camera, aspect: f32, jitter: math.Vec2) -> View {
     let forward = camera.target.sub(camera.eye).normalize_or_zero()
-    let right = forward.cross(math.Vec3.Y).normalize_or_zero()
+    let right = forward.cross(camera.up).normalize_or_zero()
     assert right.length() > 0.5
-    let up = right.cross(forward)
     let tall = (camera.fov * 0.5).tan()
-    let v = View {
-        view_proj: math.Mat4.perspective_infinite_reverse_rh(camera.fov, aspect, camera.near)
-            .mul(math.Mat4.look_to_rh(camera.eye, forward, math.Vec3.Y)),
-        eye: camera.eye, right: right, up: up, forward: forward, wide: tall * aspect, tall: tall, near: camera.near, cascades: []
-    }
-    let near = camera.near
-    for i in 0..CASCADES {
-        // Halfway between slices that grow evenly and slices that grow by a factor.
-        let part: f32 = (i + 1).to_f32() / CASCADES.to_f32()
-        let first: f32 = camera.near.max(0.5)
-        let far: f32 = 0.25 * light.shadow_distance * part + 0.75 * first * (light.shadow_distance / first).pow(part)
-        v.cascades.push(Cascade.new(v, near, far, light.to_sun))
-        near = far
-    }
+    let v = View.along(camera.eye, right, right.cross(forward), forward, tall * aspect, tall, camera.near, jitter)
+    if camera.before is .Some(plane) { v.cut(plane) }
     v
+}
+
+/// One side of what is seen all round a place, a little wider than a quarter turn by `spare`. Its
+/// picture has left and right swapped against a cube's side.
+fn View.side(at: math.Vec3, side: u32, near: f32, spare: f32) -> View {
+    let (forward, up) = match side {
+        0 => (math.Vec3.X, math.Vec3.Y), 1 => (math.Vec3.X.neg(), math.Vec3.Y), 2 => (math.Vec3.Y, math.Vec3.Z.neg())
+        3 => (math.Vec3.Y.neg(), math.Vec3.Z), 4 => (math.Vec3.Z, math.Vec3.Y), _ => (math.Vec3.Z.neg(), math.Vec3.Y)
+    }
+    View.along(at, forward.cross(up), up, forward, spare, spare, near, math.Vec2.ZERO)
+}
+
+fn View.along(eye: math.Vec3, right: math.Vec3, up: math.Vec3, forward: math.Vec3, wide: f32, tall: f32, near: f32, jitter: math.Vec2) -> View {
+    let v = View {
+        view_proj: math.Mat4.IDENTITY, steady: math.Mat4.IDENTITY, planes: Planes { it: [math.Vec4.ZERO; 6] }, eye: eye, right: right, up: up
+        forward: forward, wide: wide, tall: tall, depth_row: math.Vec4.new(0.0, 0.0, 0.0, near), jitter: jitter
+    }
+    v.fill(math.Vec4.new(0.0, 0.0, 0.0, near))
+    v
+}
+
+/// Sets the matrices, with the row that depth comes from. Depth runs from 1 near the eye to 0 at the
+/// end of the world, which keeps it precise far away.
+fn View.fill(mut v: View, depth: math.Vec4) {
+    let x = v.right.scale(1.0 / v.wide).extend(-v.right.dot(v.eye) / v.wide)
+    let y = v.up.scale(1.0 / v.tall).extend(-v.up.dot(v.eye) / v.tall)
+    let w = v.forward.extend(-v.forward.dot(v.eye))
+    v.steady = math.Mat4.from_cols(x, y, depth, w).transpose()
+    v.view_proj = math.Mat4.from_cols(x.add(w.scale(v.jitter.x)), y.add(w.scale(v.jitter.y)), depth, w).transpose()
+    v.planes = Planes.new(v.steady)
+}
+
+/// Puts the near plane where `plane` is, so that nothing behind it is drawn. The eye lies behind it.
+fn View.cut(mut v: View, plane: math.Vec4) {
+    let n = plane.truncate()
+    let ahead = n.dot(v.forward) + n.dot(v.right).abs() * v.wide + n.dot(v.up).abs() * v.tall
+    if ahead <= 0.0001 { return }
+    // Depth is 1 on the plane, and 0 at the end of the corner that looks most along its normal.
+    let k: f32 = 1.0 / ahead
+    let away = n.dot(v.eye) - plane.w
+    let w = v.forward.extend(-v.forward.dot(v.eye))
+    v.fill(w.sub(n.extend(-plane.w).scale(k)))
+    v.depth_row = math.Vec4.new(-k * n.dot(v.right) * v.wide, -k * n.dot(v.up) * v.tall, 1.0 - k * n.dot(v.forward), -k * away)
+}
+
+fn View.sees(v: View, center: math.Vec3, radius: f32) -> bool { v.planes.sees(center, radius) }
+
+/// A box of sunlight that one layer of the shadow map covers.
+@derive(Copy) struct Cascade {
+    matrix: math.Mat4
+    planes: Planes
+    x: f32
+    y: f32
+    /// World metres that a texel covers, and from its front to its back.
+    texel: f32
+    deep: f32
+    size: u32
+}
+
+/// The boxes for all that `v` sees up to `distance`.
+fn cascades_of(v: View, light: Light, count: u32, size: u32, near: f32) -> Vec<Cascade> {
+    let out: Vec<Cascade> = []
+    let from = near
+    for i in 0..count {
+        // Halfway between slices that grow evenly and slices that grow by a factor.
+        let part: f32 = (i + 1).to_f32() / count.to_f32()
+        let first: f32 = near.max(0.5)
+        let far: f32 = 0.25 * light.shadow_distance * part + 0.75 * first * (light.shadow_distance / first).pow(part)
+        out.push(Cascade.slice(v, from, far, light.to_sun, size))
+        from = far
+    }
+    out
 }
 
 /// The box round everything between `near` and `far`. It wraps a ball, so it keeps its size as the
 /// camera turns, and moves by whole texels, so the edges of shadows hold still.
-fn Cascade.new(v: View, near: f32, far: f32, to_sun: math.Vec3) -> Cascade {
+fn Cascade.slice(v: View, near: f32, far: f32, to_sun: math.Vec3, size: u32) -> Cascade {
     let spread: f32 = v.wide * v.wide + v.tall * v.tall
     // The ball through the corners of both ends, or round the far end when that is wider.
     let middle: f32 = (0.5 * (near + far) * (1.0 + spread)).min(far)
     let radius: f32 = ((far - middle) * (far - middle) + far * far * spread).sqrt()
-    let texel: f32 = radius * 2.0 / SHADOW_SIZE.to_f32()
+    Cascade.round(v.eye.add(v.forward.scale(middle)), radius, to_sun, size)
+}
+
+fn Cascade.round(center: math.Vec3, radius: f32, to_sun: math.Vec3, size: u32) -> Cascade {
+    // Room for a texel's rounding and for the blur at the rim.
+    let wide = radius * (1.0 + 16.0 / size.to_f32())
+    let texel: f32 = wide * 2.0 / size.to_f32()
     let side = if to_sun.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
     let look = math.Mat4.look_to_rh(math.Vec3.ZERO, to_sun.neg(), side)
-    let at = look.transform_point3(v.eye.add(v.forward.scale(middle)))
+    let at = look.transform_point3(center)
     let (x, y): (f32, f32) = ((at.x / texel).floor() * texel, (at.y / texel).floor() * texel)
-    let box = math.Mat4.orthographic_rh_zo(x - radius, x + radius, y - radius, y + radius, -at.z - radius - CASTER_REACH, -at.z + radius)
-    Cascade { matrix: box.mul(look), look: look, x: x, y: y, radius: radius, texel: texel, depth: at.z }
+    let box = math.Mat4.orthographic_rh_zo(x - wide, x + wide, y - wide, y + wide, -at.z - wide - CASTER_REACH, -at.z + wide)
+    let matrix = box.mul(look)
+    Cascade { matrix: matrix, planes: Planes.new(matrix), x: x, y: y, texel: texel, deep: wide * 2.0 + CASTER_REACH, size: size }
 }
 
-/// Whether a ball may cast a shadow into the box.
-fn Cascade.sees(c: Cascade, center: math.Vec3, radius: f32) -> bool {
-    let p = c.look.transform_point3(center)
-    let reach: f32 = c.radius + radius
-    (p.x - c.x).abs() < reach && (p.y - c.y).abs() < reach && p.z > c.depth - reach && p.z < c.depth + reach + CASTER_REACH
+/// What a view's shaders are told besides the view itself.
+struct Told {
+    before: math.Mat4
+    before_jitter: math.Vec2
+    width: f32
+    height: f32
+    /// Seconds in all, and since the last picture.
+    time: f32
+    seconds: f32
+    /// Which cascades lie where in the array of shadows.
+    first_layer: u32
+    cascades: Vec<Cascade>
+    contact: f32
+    turn: f32
+    mip_bias: f32
+    fog_near: f32
+    fog_far: f32
+    grid: Option<Grid>
+    lists: u32
+    words: u32
+    mirrors: u32
+    mirrors_at: u32
+    flags: u32
 }
 
-fn View.sees(v: View, center: math.Vec3, radius: f32) -> bool {
-    let d = center.sub(v.eye)
-    let deep: f32 = d.dot(v.forward)
-    deep > -radius
-        && d.dot(v.right).abs() < deep * v.wide + radius * (1.0 + v.wide * v.wide).sqrt()
-        && d.dot(v.up).abs() < deep * v.tall + radius * (1.0 + v.tall * v.tall).sqrt()
+fn Told.none(width: f32, height: f32) -> Told {
+    Told {
+        before: math.Mat4.IDENTITY, before_jitter: math.Vec2.ZERO, width: width, height: height, time: 0.0, seconds: 0.0, first_layer: 0, cascades: []
+        contact: 0.0, turn: 0.0, mip_bias: 0.0, fog_near: 0.0, fog_far: 0.0, grid: .None, lists: 0, words: 0, mirrors: 0, mirrors_at: 0, flags: 0
+    }
 }
 
 fn push_matrix(mut out: Vec<f32>, m: math.Mat4) {
@@ -80,19 +193,40 @@ fn push_matrix(mut out: Vec<f32>, m: math.Mat4) {
     }
 }
 
-/// Fills `out` with the shaders' `Frame`, as seen through `view_proj`, which is a cascade's for its shadows.
-fn View.write(v: View, light: Light, view_proj: math.Mat4, before: math.Mat4, time: [f32; 4], mut out: Vec<f32>) {
-    out.clear()
-    push_matrix(mut out, view_proj)
-    push_matrix(mut out, before)
-    for c in v.cascades { push_matrix(mut out, c.matrix) }
-    for c in v.cascades { out.push(c.texel) }
-    out.push(0.0)
+fn push4(mut out: Vec<f32>, x: f32, y: f32, z: f32, w: f32) { for f in [x, y, z, w] { out.push(f) } }
+
+fn push_words(mut out: Vec<f32>, words: [u32; 4]) { for w in words { out.push(std.f32.from_bits(w)) } }
+
+/// Adds the shaders' `Frame` to `out` and gives the byte it begins at. `matrix` is the view's own, or
+/// that of a box of shadows, and `mark` is what `PICK_WGSL` and `MARK_WGSL` write.
+fn write_frame(mut out: Vec<f32>, matrix: math.Mat4, v: View, light: Light, t: Told, mark: u32) -> u32 {
+    let start = out.len()
+    push_matrix(mut out, matrix)
+    push_matrix(mut out, t.before)
+    for i in 0..4u64 { push_matrix(mut out, if i < t.cascades.len() { t.cascades[i].matrix } else { math.Mat4.IDENTITY }) }
+    for i in 0..4u64 { out.push(if i < t.cascades.len() { t.cascades[i].texel } else { 1.0 }) }
+    for i in 0..4u64 { out.push(if i < t.cascades.len() { t.cascades[i].deep } else { 1.0 }) }
     for a in [v.eye, v.right.scale(v.wide), v.up.scale(v.tall), v.forward, light.to_sun, light.sun, light.zenith, light.horizon, light.ground] {
-        for f in [a.x, a.y, a.z, 0.0] { out.push(f) }
+        push4(mut out, a.x, a.y, a.z, 0.0)
     }
-    for f in [light.haze, 0.0, 0.0, 0.0] { out.push(f) }
-    for f in time { out.push(f) }
-    for f in [0.0f32, 0.0, 0.0, v.near] { out.push(f) }
-    assert out.len() == FRAME_FLOATS
+    push4(mut out, light.haze, light.fog_fall, light.fog_base, light.fog_glow)
+    let air = if light.sky is .Air { it } { it.takes() } else { math.Vec3.ZERO }
+    push4(mut out, air.x, air.y, air.z, 0.0)
+    push4(mut out, t.time, t.seconds, t.width, t.height)
+    push4(mut out, v.depth_row.x, v.depth_row.y, v.depth_row.z, v.depth_row.w)
+    push4(mut out, v.jitter.x, v.jitter.y, t.before_jitter.x, t.before_jitter.y)
+    push4(mut out, (light.sun_size * 0.5).tan(), t.contact, t.turn, t.mip_bias)
+    push4(mut out, t.fog_near, t.fog_far, light.shafts, 0.0)
+    if t.grid is .Some(g) {
+        push4(mut out, g.low.x, g.low.y, g.low.z, 0.0)
+        push4(mut out, g.step.x, g.step.y, g.step.z, 0.0)
+        push_words(mut out, [g.count[0], g.count[1], g.count[2], 0])
+    } else {
+        for _ in 0..12u64 { out.push(0.0) }
+    }
+    push_words(mut out, [t.lists, t.words, t.mirrors, t.flags])
+    push_words(mut out, [t.first_layer, t.cascades.len().to_u32(), mark, t.mirrors_at])
+    assert out.len() == start + FRAME_FLOATS
+    while out.len() < start + FRAME_STEP { out.push(0.0) }
+    (start * 4).to_u32()
 }

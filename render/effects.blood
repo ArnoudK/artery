@@ -1,0 +1,225 @@
+/// The shaders that work on whole pictures, and what each is bound to.
+namespace artery.render
+
+@derive(Copy, Eq) enum Fx {
+    Table, AirClear, AirMany, AirView, SkyCube, SkyPass, CubeHalf, CubeFromStrip, CubeRough, SkySpread, ProbeSpread
+    Metres, MetresLevels, Openness, OpennessSmooth, Mirrored, Decal, FogLight, FogSum, Wipe
+    Smoothing, Count, Expose, Half, Glow, Focus, Lens, LensJoin, Fastest, Shutter
+    Film, Edges, Enlarge, Finish, Lines, PickRead
+}
+
+struct Recipe {
+    code: str
+    slots: Vec<artery.gpu.Kind>
+    colors: Vec<artery.gpu.ColorSpec> = []
+    compute: bool = false
+    /// Whether group 0 is the scene's and its own is group 1.
+    on_scene: bool = false
+    /// Layouts after its own.
+    more: Vec<artery.gpu.Layout> = []
+    depth: Option<artery.gpu.DepthSpec> = .None
+    samples: u32 = 1
+    strip: bool = false
+    cull: artery.gpu.Cull = .None
+    fragment: bool = true
+}
+
+@derive(Copy) struct MadeFx { fx: Fx, format: artery.gpu.Format, samples: u32, effect: Effect }
+
+/// The share of a picture's tiles that motion is gathered in, in pixels.
+const MOTION_TILE: u32 = 20
+/// The size of the texture that holds light by direction.
+const PROBES_WIDE: u32 = 1024
+
+/// Numbers that shaders share with `lamps.blood`.
+fn lamp_numbers() -> str {
+    "const TILES = vec2u(${TILES.0}u, ${TILES.1}u);\nconst SLICES = ${SLICES}u;\nconst SLICE_FROM = ${SLICE_FROM};\nconst SLICES_A_DOUBLING = ${SLICES_A_DOUBLING};\nconst MOST_SEEN = ${MOST_SEEN}u;\n"
+}
+
+const AIR_AT_WGSL: str = "@group(0) @binding(0) var<uniform> air: Air;\n"
+const PI_WGSL: str = "const PI = 3.14159265;\n"
+
+/// Makes a box of shadow map as if nothing stood there.
+const WIPE_WGSL: str = r"
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 1.0, 1.0);
+}
+"
+
+/// Puts what was found under the pointer where it can be read back.
+const PICK_READ_WGSL: str = r"
+@group(0) @binding(0) var found: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: vec4f;
+@compute @workgroup_size(1) fn cs() { out = textureLoad(found, vec2i(0), 0); }
+"
+
+/// Lines as thin boxes of pixels over the finished picture.
+const LINES_WGSL: str = r"
+struct Finish { place: vec4f, size: vec4f }
+struct Line { from_at: vec4f, to_at: vec4f, color: vec4f }
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<storage, read> lines: array<Line>;
+@group(0) @binding(2) var solid_metres: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> how: Finish;
+
+struct Between { @builtin(position) at: vec4f, @location(0) side: f32, @location(1) deep: f32, @location(2) @interpolate(flat) line: u32 }
+
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Between {
+    let line = lines[i];
+    var a = vec4f(line.from_at.xyz, 1.0) - vec4f(frame.eye.xyz, 0.0);
+    var b = vec4f(line.to_at.xyz, 1.0) - vec4f(frame.eye.xyz, 0.0);
+    var da = dot(a.xyz, frame.forward.xyz);
+    var db = dot(b.xyz, frame.forward.xyz);
+    // What lies behind the eye is cut off.
+    let near = 0.02;
+    if (da < near && db < near) { return Between(vec4f(0.0, 0.0, -1.0, 1.0), 0.0, 1.0, i); }
+    if (da < near) { a = mix(a, b, (near - da) / (db - da)); da = near; }
+    if (db < near) { b = mix(b, a, (near - db) / (da - db)); db = near; }
+    let wide = frame.right.xyz / dot(frame.right.xyz, frame.right.xyz);
+    let tall = frame.up.xyz / dot(frame.up.xyz, frame.up.xyz);
+    let half_size = how.size.xy * 0.5;
+    let pa = vec2f(dot(a.xyz, wide), dot(a.xyz, tall)) / da * half_size;
+    let pb = vec2f(dot(b.xyz, wide), dot(b.xyz, tall)) / db * half_size;
+    let long = max(length(pb - pa), 1e-4);
+    let along = (pb - pa) / long;
+    let out = vec2f(-along.y, along.x) * (line.color.w * 0.5 + 1.0);
+    let far = (v & 1u) == 1u;
+    let side = select(-1.0, 1.0, (v & 2u) == 2u);
+    let p = (select(pa, pb, far) + out * side) / half_size;
+    return Between(vec4f(p, 0.0, 1.0), side * (line.color.w * 0.5 + 1.0), select(1.0 / da, 1.0 / db, far), i);
+}
+
+@fragment fn fs(in: Between) -> @location(0) vec4f {
+    let line = lines[in.line];
+    let on = (in.at.xy - how.place.xy) / how.size.xy;
+    let deep = 1.0 / in.deep;
+    let there = textureLoad(solid_metres, vec2i(on * vec2f(textureDimensions(solid_metres))), 0).r;
+    let hidden = select(1.0, 0.18, deep > there * 1.002 + 0.01);
+    let a = saturate(line.color.w * 0.5 + 0.5 - abs(in.side)) * hidden;
+    return vec4f(line.color.rgb * a, a);
+}
+"
+
+const LIGHT_FORMAT: artery.gpu.Format = .Rgba16Float
+
+fn color(format: artery.gpu.Format) -> Vec<artery.gpu.ColorSpec> { [artery.gpu.ColorSpec { format: format }] }
+fn color_over(format: artery.gpu.Format) -> Vec<artery.gpu.ColorSpec> { [artery.gpu.ColorSpec { format: format, blend: .Over }] }
+
+/// What an effect is made of. `format` is that of the picture it draws, where that varies.
+fn Fx.recipe(it: Fx, format: artery.gpu.Format, samples: u32, more: [artery.gpu.Layout]) -> Recipe {
+    let write: artery.gpu.Kind = .WriteArray { format: .Rgba16Float }
+    let metres: artery.gpu.Kind = .Write { format: .R32Float }
+    let volume: artery.gpu.Kind = .WriteVolume { format: .Rgba16Float }
+    match it {
+        .Table => Recipe { code: "$COVER_WGSL$TABLE_WGSL", slots: [], colors: color(LIGHT_FORMAT) }
+        .AirClear => Recipe { code: "$AIR_WGSL$COVER_WGSL$AIR_CLEAR_WGSL", slots: [.Uniform], colors: color(LIGHT_FORMAT) }
+        .AirMany => Recipe {
+            code: "$AIR_WGSL$AIR_AT_WGSL$AIR_MARCH_WGSL$COVER_WGSL$AIR_MANY_WGSL", slots: [.Uniform, .Image, .Filter], colors: color(LIGHT_FORMAT)
+        }
+        .AirView => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$AIR_WGSL$AIR_AT_WGSL$AIR_MARCH_WGSL$COVER_WGSL$AIR_VIEW_WGSL", slots: [.Uniform, .Image, .Filter, .Image, .Uniform]
+            colors: color(LIGHT_FORMAT)
+        }
+        .SkyCube => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$AIR_WGSL$SKY_LIGHT_WGSL$CUBE_WGSL$SKY_CUBE_WGSL"
+            slots: [.Uniform, .Image, .Filter, .Image, .Uniform, .Image, write], compute: true
+        }
+        .SkyPass => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$AIR_WGSL$SKY_LIGHT_WGSL$SKY_PASS_WGSL", slots: [.Uniform, .Image, .Filter, .Image, .UniformAt, .Image]
+            colors: color(LIGHT_FORMAT), samples: samples, depth: .Some(artery.gpu.DepthSpec { compare: .GreaterEqual, write: false })
+        }
+        .CubeHalf => Recipe { code: CUBE_HALF_WGSL.clone(), slots: [.ImageArray, write], compute: true }
+        .CubeFromStrip => Recipe { code: CUBE_FROM_STRIP_WGSL.clone(), slots: [.Image, write], compute: true }
+        .CubeRough => Recipe { code: "$PI_WGSL$CUBE_WGSL$CUBE_ROUGH_WGSL", slots: [.ImageCube, .Filter, write, .Uniform], compute: true }
+        .SkySpread => Recipe {
+            code: "$FOLD_WGSL$CUBE_WGSL${tile_code()}$SKY_SPREAD_WGSL", slots: [.Uniform, .ImageArray], colors: color_over(LIGHT_FORMAT), strip: true
+        }
+        .ProbeSpread => Recipe {
+            code: "$FOLD_WGSL$CUBE_WGSL${tile_code()}$PROBE_SPREAD_WGSL", slots: [.Uniform, .Image, .Depth], colors: color_over(LIGHT_FORMAT), strip: true
+        }
+        .Metres => Recipe { code: "$FOLD_WGSL$FRAME_WGSL$METRES_WGSL", slots: [.Uniform, .Depth, metres], compute: true }
+        .MetresLevels => Recipe { code: METRES_LEVELS_WGSL.clone(), slots: [.Raw, metres, metres, metres, metres], compute: true }
+        .Openness => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$COVER_WGSL$OPENNESS_WGSL", slots: [.Uniform, .Raw, .Image, .Uniform], colors: color(LIGHT_FORMAT)
+        }
+        .OpennessSmooth => Recipe { code: "$COVER_WGSL$OPENNESS_SMOOTH_WGSL", slots: [.Image, .Raw], colors: color(LIGHT_FORMAT) }
+        .Mirrored => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$COVER_WGSL$MIRRORED_WGSL", slots: [.Uniform, .Raw, .Image, .Image, .Image, .Filter, .Uniform], colors: color(LIGHT_FORMAT)
+        }
+        .Decal => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$DECAL_WGSL", slots: [.Uniform, .Filter, .Raw, .Image], more: layouts_of(more)
+            colors: [artery.gpu.ColorSpec { format: LIGHT_FORMAT, blend: .Over }, artery.gpu.ColorSpec { format: LIGHT_FORMAT, blend: .Over }], cull: .Back
+        }
+        .FogLight => Recipe {
+            code: "${before_surface(false, false, false, 1, 1)}$STANDARD_LIGHT_WGSL$FOG_LIGHT_WGSL$LAMP_WALK_WGSL", slots: [.ImageVolume, volume]
+            compute: true, on_scene: true
+        }
+        .FogSum => Recipe { code: "$FOLD_WGSL$FRAME_WGSL$FOG_SUM_WGSL", slots: [.Uniform, .ImageVolume, volume], compute: true }
+        .Wipe => Recipe {
+            code: WIPE_WGSL.clone(), slots: [], depth: .Some(artery.gpu.DepthSpec { compare: .Always }), fragment: false
+        }
+        .Smoothing => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$MOTION_WGSL$COVER_WGSL$SMOOTHING_WGSL", slots: [.Uniform, .Filter, .Image, .Raw, .Image, .Image, .Storage, .Uniform]
+            colors: color(LIGHT_FORMAT)
+        }
+        .Count => Recipe { code: COUNT_WGSL.clone(), slots: [.Image, .StorageWrite], compute: true }
+        .Expose => Recipe { code: EXPOSURE_WGSL.clone(), slots: [.StorageWrite, .StorageWrite, .Uniform], compute: true }
+        .Half => Recipe { code: "$COVER_WGSL$HALF_WGSL", slots: [.Filter, .Image, .Uniform], colors: color(LIGHT_FORMAT) }
+        .Glow => Recipe { code: "$COVER_WGSL$GLOW_WGSL", slots: [.Filter, .Image, .Uniform], colors: color_over(LIGHT_FORMAT) }
+        .Focus => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$COVER_WGSL$FOCUS_WGSL", slots: [.Uniform, .Filter, .Image, .Raw, .Uniform], colors: color(LIGHT_FORMAT)
+        }
+        .Lens => Recipe { code: "$COVER_WGSL$LENS_WGSL", slots: [.Filter, .Image, .Uniform], colors: color(LIGHT_FORMAT) }
+        .LensJoin => Recipe { code: "$COVER_WGSL$LENS_JOIN_WGSL", slots: [.Filter, .Image, .Image], colors: color(LIGHT_FORMAT) }
+        .Fastest => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$MOTION_WGSL${COVER_WGSL}const TILE_SIZE = ${MOTION_TILE};\n$FASTEST_WGSL", slots: [.Uniform, .Image], colors: color(LIGHT_FORMAT)
+        }
+        .Shutter => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$MOTION_WGSL$COVER_WGSL$SHUTTER_WGSL", slots: [.Uniform, .Filter, .Image, .Image, .Raw, .Image, .Uniform]
+            colors: color(LIGHT_FORMAT)
+        }
+        .Film => Recipe { code: "$COVER_WGSL$FILM_WGSL", slots: [.Uniform, .Filter, .Storage, .Image, .Image, .ImageVolume], colors: color(format) }
+        .Edges => Recipe { code: "$COVER_WGSL$EDGES_WGSL", slots: [.Filter, .Image], colors: color(format) }
+        .Enlarge => Recipe { code: "$COVER_WGSL$ENLARGE_WGSL", slots: [.Image, .Uniform], colors: color(format) }
+        .Finish => Recipe {
+            code: "${COVER_WGSL}const DECODE = ${format is .Rgba8Srgb};\n$FINISH_WGSL", slots: [.Uniform, .Image, .Image], colors: color(format)
+        }
+        .Lines => Recipe {
+            code: "$FOLD_WGSL$FRAME_WGSL$LINES_WGSL", slots: [.Uniform, .Storage, .Raw, .Uniform], colors: color_over(format), strip: true
+        }
+        .PickRead => Recipe { code: PICK_READ_WGSL.clone(), slots: [.Raw, .StorageWrite], compute: true }
+    }
+}
+
+fn tile_code() -> str { TILE_WGSL.replace("SIZE", "vec2f($PROBES_WIDE.0, $PROBES_TALL.0)") }
+
+fn layouts_of(ls: [artery.gpu.Layout]) -> Vec<artery.gpu.Layout> {
+    let out: Vec<artery.gpu.Layout> = []
+    for l in ls { out.push(l) }
+    out
+}
+
+/// The effect, made when it is first asked for. `format` and `samples` are those of what it draws
+/// into, for the few that go into more than one kind of picture.
+fn Renderer.fx(mut r: Renderer, mut gpu: artery.gpu.Stream, it: Fx, format: artery.gpu.Format, samples: u32) -> Effect {
+    for m in r.effects { if m.fx == it && m.format == format && m.samples == samples { return m.effect } }
+    let more: Vec<artery.gpu.Layout> = if it is .Decal { [r.graph.gpu_layout(r.material_layout), r.graph.gpu_layout(r.boxes_layout)] } else { [] }
+    let recipe = it.recipe(format, samples, more)
+    let slots: Vec<artery.gpu.Slot> = []
+    let stages = if recipe.compute { artery.gpu.COMPUTE } else { BOTH }
+    for k in recipe.slots { slots.push(artery.gpu.Slot { kind: k, stages: if recipe.on_scene || recipe.compute { artery.gpu.COMPUTE } else { stages } }) }
+    let layout = r.graph.layout(mut gpu, slots)
+    let layouts: Vec<artery.gpu.Layout> = if recipe.on_scene { [r.graph.gpu_layout(r.scene_layout), r.graph.gpu_layout(layout)] } else { [r.graph.gpu_layout(layout)] }
+    for l in recipe.more { layouts.push(l) }
+    let shader = gpu.shader(recipe.code)
+    let pipeline = if recipe.compute { gpu.compute_pipeline(shader, layouts).id } else {
+        gpu.pipeline(artery.gpu.PipelineSpec {
+            shader: shader, layouts: layouts, vertices: [], colors: recipe.colors.clone(), depth: recipe.depth, fragment: recipe.fragment, cull: recipe.cull
+            topology: if recipe.strip { .Strip } else { .Triangles }, samples: recipe.samples
+        }).id
+    }
+    gpu.free_shader(shader)
+    let effect = Effect { pipeline: pipeline, layout: layout, on_scene: recipe.on_scene }
+    r.effects.push(MadeFx { fx: it, format: format, samples: samples, effect: effect })
+    effect
+}

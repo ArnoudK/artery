@@ -1,0 +1,194 @@
+/// Turns what is seen all round a place into what surfaces of every kind get from it.
+namespace artery.render
+
+/// Halves a cube's size, level after level.
+const CUBE_HALF_WGSL: str = r"
+@group(0) @binding(0) var from_cube: texture_2d_array<f32>;
+@group(0) @binding(1) var to_cube: texture_storage_2d_array<rgba16float, write>;
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= textureDimensions(to_cube))) { return; }
+    var sum = vec3f(0.0);
+    for (var i = 0u; i < 4u; i++) { sum += textureLoad(from_cube, id.xy * 2u + vec2u(i & 1u, i >> 1u), id.z, 0).rgb; }
+    textureStore(to_cube, id.xy, id.z, vec4f(sum * 0.25, 1.0));
+}
+"
+
+/// Puts six pictures side by side into a cube. A camera sees each face the other way round.
+const CUBE_FROM_STRIP_WGSL: str = r"
+@group(0) @binding(0) var strip: texture_2d<f32>;
+@group(0) @binding(1) var cube: texture_storage_2d_array<rgba16float, write>;
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(cube).x;
+    if (id.x >= size || id.y >= size) { return; }
+    textureStore(cube, id.xy, id.z, vec4f(textureLoad(strip, vec2u(size * id.z + size - 1u - id.x, id.y), 0).rgb, 1.0));
+}
+"
+
+/// What a surface of one roughness mirrors of a cube, by drawing GGX's facets.
+const CUBE_ROUGH_WGSL: str = r"
+@group(0) @binding(0) var from_cube: texture_cube<f32>;
+@group(0) @binding(1) var smooth_clamped: sampler;
+@group(0) @binding(2) var to_cube: texture_storage_2d_array<rgba16float, write>;
+// Roughness, how many taps, and the first layer to write.
+@group(0) @binding(3) var<uniform> how: vec4f;
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(to_cube).x;
+    if (id.x >= size || id.y >= size) { return; }
+    let n = cube_dir(id.z, (vec2f(id.xy) + 0.5) / f32(size) * 2.0 - 1.0);
+    let layer = i32(id.z);
+    if (how.x == 0.0) {
+        textureStore(to_cube, id.xy, layer, vec4f(textureSampleLevel(from_cube, smooth_clamped, n, 0.0).rgb, 1.0));
+        return;
+    }
+    let side = normalize(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(n.z) > 0.9), n));
+    let up = cross(n, side);
+    let a2 = pow(how.x, 4.0);
+    let texel = 4.0 * PI / (6.0 * pow(f32(textureDimensions(from_cube).x), 2.0));
+    var sum = vec3f(0.0);
+    var all = 0.0;
+    let taps = i32(how.y);
+    for (var i = 0; i < taps; i++) {
+        let u = (f32(i) + 0.5) / how.y;
+        let turn = f32(i) * 2.39996323;
+        let c2 = (1.0 - u) / (1.0 + (a2 - 1.0) * u);
+        let nh = sqrt(c2);
+        let s = sqrt(1.0 - c2);
+        let h = side * s * cos(turn) + up * s * sin(turn) + n * nh;
+        let l = 2.0 * nh * h - n;
+        let nl = dot(n, l);
+        if (nl <= 0.0) { continue; }
+        // Each tap stands for a part of the sky, and reads the level where a texel is about as large.
+        let d = c2 * (a2 - 1.0) + 1.0;
+        let chance = a2 / (PI * d * d) * 0.25;
+        let level = 0.5 * log2(1.0 / (how.y * chance * texel)) + 1.0;
+        sum += textureSampleLevel(from_cube, smooth_clamped, l, max(level, 0.0)).rgb * nl;
+        all += nl;
+    }
+    textureStore(to_cube, id.xy, layer, vec4f(sum / max(all, 1e-4), 1.0));
+}
+"
+
+/// Draws tiles of a texture that hold something by direction. `tiles` says where each goes.
+const TILE_WGSL: str = r"
+struct Tile {
+    // The corner, the texels inside the border, and the share of what was there that goes.
+    place: vec4f,
+    // Which row of pictures it comes from.
+    from_row: vec4f,
+}
+@group(0) @binding(0) var<uniform> tiles: array<Tile, 16>;
+struct Texel { @builtin(position) at: vec4f, @location(0) @interpolate(flat) tile: u32 }
+
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Texel {
+    let p = vec2f(f32(i & 1u), f32(i >> 1u));
+    let on = (tiles[n].place.xy + p * (tiles[n].place.z + 2.0)) / SIZE;
+    return Texel(vec4f(on * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), n);
+}
+
+// The direction a texel stands for. The border repeats what lies across the fold.
+fn texel_dir(at: vec2f, t: Tile) -> vec3f {
+    var e = (at - t.place.xy - 1.0) / t.place.z;
+    if (e.x < 0.0 || e.x > 1.0) { e = vec2f(select(-e.x, 2.0 - e.x, e.x > 1.0), 1.0 - e.y); }
+    if (e.y < 0.0 || e.y > 1.0) { e = vec2f(1.0 - e.x, select(-e.y, 2.0 - e.y, e.y > 1.0)); }
+    return unfold(e);
+}
+"
+
+/// The even light a surface gets by its normal, from a small level of a cube.
+const SKY_SPREAD_WGSL: str = r"
+@group(0) @binding(1) var from_cube: texture_2d_array<f32>;
+
+@fragment fn fs(in: Texel) -> @location(0) vec4f {
+    let n = texel_dir(in.at.xy, tiles[in.tile]);
+    let size = textureDimensions(from_cube).x;
+    var sum = vec3f(0.0);
+    var all = 0.0;
+    for (var face = 0u; face < 6u; face++) {
+        for (var y = 0u; y < size; y++) {
+            for (var x = 0u; x < size; x++) {
+                let p = (vec2f(f32(x), f32(y)) + 0.5) / f32(size) * 2.0 - 1.0;
+                let part = pow(1.0 + dot(p, p), -1.5);
+                let w = max(dot(n, cube_dir(face, p)), 0.0) * part;
+                sum += textureLoad(from_cube, vec2u(x, y), face, 0).rgb * w;
+                all += w;
+            }
+        }
+    }
+    return vec4f(sum / all, 1.0);
+}
+"
+
+/// The same for a probe of the grid, from six small pictures in a row, and how far its walls are.
+const PROBE_SPREAD_WGSL: str = r"
+@group(0) @binding(1) var strips: texture_2d<f32>;
+@group(0) @binding(2) var strip_depths: texture_depth_2d;
+
+@fragment fn fs(in: Texel) -> @location(0) vec4f {
+    let t = tiles[in.tile];
+    let n = texel_dir(in.at.xy, t);
+    let size = textureDimensions(strips).x / 6u;
+    let distances = t.place.z > 8.0;
+    var sum = vec3f(0.0);
+    var all = 0.0;
+    for (var face = 0u; face < 6u; face++) {
+        for (var y = 0u; y < size; y++) {
+            for (var x = 0u; x < size; x++) {
+                let p = (vec2f(f32(x), f32(y)) + 0.5) / f32(size) * 2.0 - 1.0;
+                let c = dot(n, cube_dir(face, p));
+                if (c <= 0.0) { continue; }
+                let from_at = vec2u(size * face + size - 1u - x, y + size * u32(t.from_row.x));
+                var w = c * pow(1.0 + dot(p, p), -1.5);
+                if (distances) {
+                    w = pow(c, 50.0);
+                    let d = textureLoad(strip_depths, from_at, 0);
+                    let far = min(t.from_row.y / max(d, 1e-9) * sqrt(1.0 + dot(p, p)), t.from_row.z);
+                    sum += vec3f(far, far * far, 0.0) * w;
+                } else {
+                    sum += textureLoad(strips, from_at, 0).rgb * w;
+                }
+                all += w;
+            }
+        }
+    }
+    return vec4f(sum / max(all, 1e-5), 1.0) * t.place.w;
+}
+"
+
+/// What smooth to rough surfaces reflect of even light, by the cosine of the view and roughness: a
+/// share that is tinted, one that is not, and what sheen reflects.
+const TABLE_WGSL: str = r"
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let nv = max((at.x - 0.5) / 63.0, 0.002);
+    let rough = max((at.y - 0.5) / 63.0, 0.03);
+    let a2 = pow(rough, 4.0);
+    let v = vec3f(sqrt(1.0 - nv * nv), 0.0, nv);
+    var sum = vec3f(0.0);
+    let taps = 1024;
+    for (var i = 0; i < taps; i++) {
+        let u = (f32(i) + 0.5) / f32(taps);
+        let turn = f32(i) * 2.39996323;
+        let c2 = (1.0 - u) / (1.0 + (a2 - 1.0) * u);
+        let s = sqrt(1.0 - c2);
+        let h = vec3f(s * cos(turn), s * sin(turn), sqrt(c2));
+        let vh = dot(v, h);
+        let l = 2.0 * vh * h - v;
+        if (l.z > 0.0 && vh > 0.0) {
+            let mask = 0.5 / (l.z * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(l.z * l.z * (1.0 - a2) + a2));
+            let part = mask * 4.0 * vh / h.z * l.z;
+            let grazing = pow(1.0 - vh, 5.0);
+            sum += vec3f((1.0 - grazing) * part, grazing * part, 0.0);
+        }
+        // Sheen spreads so wide that even directions do.
+        let z = u;
+        let e = vec3f(sqrt(1.0 - z * z) * cos(turn), sqrt(1.0 - z * z) * sin(turn), z);
+        let m = normalize(v + e);
+        let inv = 1.0 / max(rough * rough, 0.01);
+        let spread = (2.0 + inv) * pow(max(1.0 - m.z * m.z, 0.0001), inv * 0.5) / (2.0 * 3.14159265);
+        sum.z += spread / (4.0 * (z + nv - z * nv)) * z * 2.0 * 3.14159265;
+    }
+    return vec4f(sum / f32(taps), 1.0);
+}
+"

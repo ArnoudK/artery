@@ -1,0 +1,95 @@
+/// Fog as a volume in front of the eye, with the light in it.
+namespace artery.render
+
+/// The light that each cell of the volume scatters towards the eye, and how thick it is.
+const FOG_LIGHT_WGSL: str = r"
+@group(1) @binding(0) var before: texture_3d<f32>;
+@group(1) @binding(1) var out: texture_storage_3d<rgba16float, write>;
+
+fn far_of(slice: f32) -> f32 { return frame.fog.x + (frame.fog.y - frame.fog.x) * slice * slice; }
+
+@compute @workgroup_size(4, 4, 4) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(out);
+    if (any(id >= size)) { return; }
+    let shift = select(0.5, dither(vec2f(id.xy) + 0.5 + 5.0 * f32(id.z & 3u)), has(HAS_SMOOTHING));
+    let on = (vec2f(id.xy) + 0.5) / vec2f(size.xy);
+    let across = on * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+    let world = place_at(across, far_of((f32(id.z) + shift) / f32(size.z)));
+    let thick = frame.haze.x * exp(-max(world.y - frame.haze.z, 0.0) * frame.haze.y);
+    let v = normalize(world - frame.eye.xyz);
+
+    let c = dot(v, frame.to_sun.xyz);
+    let g = frame.haze.w;
+    let phase = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * c, 1.5));
+    var open = 1.0;
+    for (var i = 0; i < i32(frame.layers.y); i++) {
+        let p = frame.shadow[i] * vec4f(world, 1.0);
+        if (max(abs(p.x), abs(p.y)) < 0.97 && p.z < 1.0) {
+            open = textureSampleCompareLevel(shadows, shadow_test, p.xy * vec2f(0.5, -0.5) + 0.5, i32(frame.layers.x) + i, p.z);
+            break;
+        }
+    }
+    var light = frame.sun.rgb * phase * open * frame.fog.z;
+    var around = sky_diffuse(vec3f(0.0, 1.0, 0.0)) * 0.6 + sky_diffuse(vec3f(0.0, -1.0, 0.0)) * 0.4;
+    if (has(HAS_GRID)) {
+        let g = grid_diffuse(world, vec3f(0.0), -v, vec3f(0.0));
+        around = mix(around, g.rgb, g.w);
+    }
+    light += around;
+
+    var p = new_placed();
+    p.world = world;
+    p.at = vec2f(id.xy);
+    var s = new_surface(p, true);
+    s.shape_normal = vec3f(0.0);
+    light += lit_by_lamps(s, p, v, vec3f(0.0));
+    var here = vec4f(light * thick, thick);
+
+    // Most of it stays from the last picture, which takes the noise out.
+    if (has(HAS_SMOOTHING)) {
+        let still = place_at(across, far_of((f32(id.z) + 0.5) / f32(size.z)));
+        let then = frame.before * vec4f(still, 1.0);
+        let uv = then.xy / max(then.w, 1e-3) * vec2f(0.5, -0.5) + 0.5;
+        let w = sqrt(saturate((then.w - frame.fog.x) / (frame.fog.y - frame.fog.x)));
+        if (then.w > 0.0 && all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && frame.soft.z > 0.5) {
+            let old = textureSampleLevel(before, texels_clamped, vec3f(uv, w), 0.0);
+            here = mix(here, old, 0.92);
+        }
+    }
+    textureStore(out, id, min(here, vec4f(60000.0)));
+}
+
+// Fog has no side: every lamp lights it evenly.
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f { return b.color * b.open / (4.0 * PI); }
+"
+
+/// Adds the cells up from the eye outwards: the light on the way, and the share of light that gets through.
+const FOG_SUM_WGSL: str = r"
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var cells: texture_3d<f32>;
+@group(0) @binding(2) var out: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(out);
+    if (any(id.xy >= size.xy)) { return; }
+    let across = (vec2f(id.xy) + 0.5) / vec2f(size.xy) * 2.0 - 1.0;
+    let slant = length(frame.forward.xyz + frame.right.xyz * across.x - frame.up.xyz * across.y);
+    var light = vec3f(0.0);
+    var kept = 1.0;
+    var last = frame.fog.x;
+    // A texel holds what lies up to its middle, since that is where it is read.
+    for (var z = 0u; z < size.z; z++) {
+        let part = (f32(z) + 1.0) / f32(size.z);
+        let next = frame.fog.x + (frame.fog.y - frame.fog.x) * part * part;
+        let cell = textureLoad(cells, vec3u(id.xy, z), 0);
+        let half_kept = exp(-cell.a * (next - last) * slant * 0.5);
+        let add = cell.rgb * (1.0 - half_kept) / max(cell.a, 1e-7);
+        light += kept * add;
+        kept *= half_kept;
+        textureStore(out, vec3u(id.xy, z), vec4f(light, kept));
+        light += kept * add;
+        kept *= half_kept;
+        last = next;
+    }
+}
+"
