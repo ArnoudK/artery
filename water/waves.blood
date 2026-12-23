@@ -1,0 +1,274 @@
+/// Analytic Gerstner waves: what they add up to, and the same answer on the processor and the GPU.
+///
+/// A wave carries its direction, wavelength, height and steepness. Deep-water dispersion sets how
+/// fast it travels: `omega^2 = g * k`. The sum of a few waves never folds over itself, because its
+/// slopes add up to less than one.
+namespace artery.water
+
+/// Waves a set may hold.
+pub const MAX_WAVES: u64 = 8
+const TAU: f32 = std.f32.TAU
+const GRAVITY: f32 = 9.81
+
+/// One Gerstner wave. `steepness` is how much its crests sharpen, from 0 to 1, and `speed` scales
+/// the deep-water speed that its wavelength gives.
+@derive(Copy)
+pub struct Wave {
+    pub direction: math.Vec2 = math.Vec2.X
+    pub wavelength: f32 = 10.0
+    pub amplitude: f32 = 0.0
+    pub steepness: f32 = 0.0
+    pub speed: f32 = 1.0
+    pub phase: f32 = 0.0
+}
+
+/// A set of waves, in a fixed room so a frame copies none.
+@derive(Copy)
+pub struct Waves {
+    pub waves: [Wave; 8]
+    pub count: u32
+}
+
+/// An answer from the waves: height above the mean sea, the surface normal, and the velocity of the
+/// water at that point.
+@derive(Copy)
+pub struct WavePoint {
+    pub height: f32
+    pub normal: math.Vec3
+    pub velocity: math.Vec3
+}
+
+pub fn Waves.calm() -> Waves { Waves { waves: [Wave {}; 8], count: 0 } }
+
+/// The wave number of a wave, in radians per metre.
+pub fn wave_k(w: Wave) -> f32 { TAU / w.wavelength }
+/// Its angular speed, in radians per second.
+pub fn wave_omega(w: Wave) -> f32 { (GRAVITY * wave_k(w)).sqrt() * w.speed }
+
+fn valid_wave(w: Wave) -> bool {
+    if !w.wavelength.is_finite() || w.wavelength <= 0.0 || w.wavelength > 1000000.0 { return false }
+    if !w.amplitude.is_finite() || w.amplitude < 0.0 || w.amplitude > 100000.0 { return false }
+    if !w.steepness.is_finite() || w.steepness < 0.0 || w.steepness > 1.0 { return false }
+    if !w.speed.is_finite() || w.speed <= 0.0 || w.speed > 100.0 { return false }
+    if !w.phase.is_finite() { return false }
+    if w.amplitude > 0.0 && (!w.direction.is_finite() || w.direction.length_sq() < 0.0000000001) { return false }
+    true
+}
+
+/// Whether waves fit their bounds: each is sound and their slopes add to less than 0.9, so the
+/// surface never folds over itself.
+pub fn Waves.fit(ws: [Wave]) -> bool {
+    if ws.len() > MAX_WAVES { return false }
+    let slope: f32 = 0.0
+    for w in ws {
+        if !valid_wave(w) { return false }
+        if w.amplitude > 0.0 { slope += wave_k(w) * w.amplitude * w.steepness }
+    }
+    slope.is_finite() && slope <= 0.9
+}
+
+/// Waves from plain data, or nothing when the data is wrong.
+pub fn Waves.checked(ws: [Wave]) -> Option<Waves> {
+    if !Waves.fit(ws) { return .None }
+    let out = Waves.calm()
+    let n: u32 = 0
+    for w in ws {
+        if w.amplitude > 0.0 {
+            out.waves[n.to_u64()] = w
+            n += 1
+        }
+    }
+    out.count = n
+    .Some(out)
+}
+
+pub fn Waves.of(ws: [Wave]) -> Waves {
+    assert Waves.fit(ws)
+    let out = Waves.calm()
+    let n: u32 = 0
+    for w in ws {
+        if w.amplitude > 0.0 {
+            out.waves[n.to_u64()] = w
+            n += 1
+        }
+    }
+    out.count = n
+    out
+}
+
+@overflow(wrap)
+fn hash_bits(a: u32, b: u32) -> u32 {
+    let h = a * 0x9E3779B1 + b * 0x85EBCA77
+    h = (h ^ h >> 15) * 0x2C1B3C6D
+    h = (h ^ h >> 12) * 0x297A2D39
+    h ^ h >> 15
+}
+
+/// A number from 0 to 1 that a seed and a place give.
+fn seeded(seed: u64, place: u64) -> f32 {
+    let h = hash_bits(seed.to_u32() ^ (seed >> 32).to_u32(), place.to_u32())
+    h.to_f32() / 4294967296.0
+}
+
+/// A spectrum from wavelengths and their shares of a total amplitude.
+fn spectrum(seed: u64, height: f32, lengths: [f32], shares: [f32], fan: f32) -> Waves {
+    let n = std.num.min(std.num.min(lengths.len(), shares.len()), MAX_WAVES)
+    let list: Vec<Wave> = []
+    let wind: f32 = seeded(seed, 0) * TAU
+    let total_share: f32 = 0.0
+    for i in 0..n {
+        let jitter: f32 = 0.85 + 0.3 * seeded(seed, i + 1)
+        let share = shares[i] * jitter
+        total_share += share
+        let turn: f32 = (seeded(seed, i + 31) - 0.5) * fan
+        let dir = math.Vec2.new((wind + turn).cos(), (wind + turn).sin())
+        list.push(Wave {
+            direction: dir, wavelength: lengths[i], amplitude: share, speed: 0.9 + 0.2 * seeded(seed, i + 61),
+            phase: seeded(seed, i + 91) * TAU
+        })
+    }
+    // Spread steepness so that the slopes all together come to no more than 0.6.
+    let slopes: f32 = 0.0
+    for w in list { slopes += wave_k(w) * w.amplitude }
+    let chop: f32 = if slopes > 0.000001 { (0.6 / slopes).min(0.9).max(0.0) } else { 0.0 }
+    let out = Waves.calm()
+    let count: u32 = 0
+    for w in list {
+        let scaled = Wave { amplitude: w.amplitude * height / total_share.max(0.000001), steepness: chop, ..w }
+        out.waves[count.to_u64()] = scaled
+        count += 1
+    }
+    out.count = count
+    out
+}
+
+/// An ocean's swell, with `height` metres of waves all together.
+pub fn Waves.sea(seed: u64, height: f32) -> Waves {
+    assert height.is_finite() && height > 0.0 && height <= 100.0
+    let scale: f32 = (height * 0.5).sqrt().max(0.5).min(3.0)
+    let lengths: [f32; 6] = [78.0 * scale, 51.0 * scale, 33.0 * scale, 21.0 * scale, 13.5 * scale, 8.5 * scale]
+    let shares: [f32; 6] = [0.27, 0.21, 0.16, 0.12, 0.09, 0.07]
+    spectrum(seed, height, lengths, shares, 1.5)
+}
+
+/// A lake's shorter waves.
+pub fn Waves.lake(seed: u64, height: f32) -> Waves {
+    assert height.is_finite() && height > 0.0 && height <= 20.0
+    let lengths: [f32; 5] = [14.0, 9.0, 5.8, 3.8, 2.5]
+    let shares: [f32; 5] = [0.28, 0.24, 0.20, 0.16, 0.12]
+    spectrum(seed, height, lengths, shares, 2.0)
+}
+
+/// A river's ripples.
+pub fn Waves.river(seed: u64, height: f32) -> Waves {
+    assert height.is_finite() && height > 0.0 && height <= 2.0
+    let lengths: [f32; 4] = [2.2, 1.5, 1.0, 0.7]
+    let shares: [f32; 4] = [0.32, 0.28, 0.24, 0.16]
+    spectrum(seed, height, lengths, shares, 2.4)
+}
+
+/// How far up the waves reach at most.
+pub fn Waves.reach(w: Waves) -> f32 {
+    let peak: f32 = 0.0
+    for i in 0..w.count { peak += w.waves[i.to_u64()].amplitude }
+    peak
+}
+
+@inline fn wave_theta(w: Wave, rest: math.Vec2, time: f32) -> f32 {
+    wave_k(w) * w.direction.dot(rest) - wave_omega(w) * time + w.phase
+}
+
+/// The horizontal shift that the waves carry a rest point by.
+fn shift(w: Waves, rest: math.Vec2, time: f32) -> math.Vec2 {
+    let sum = math.Vec2.ZERO
+    for i in 0..w.count {
+        let wave = w.waves[i.to_u64()]
+        let theta = wave_theta(wave, rest, time)
+        sum = sum.add(wave.direction.scale(wave.steepness * wave.amplitude * theta.cos()))
+    }
+    sum
+}
+
+/// The rest place of the surface point now at `(x, z)`. Gerstner waves have no closed form for it,
+/// so this walks back a few steps; slopes under one make the walk converge.
+fn Waves.rest(w: Waves, x: f32, z: f32, time: f32) -> math.Vec2 {
+    let rest = math.Vec2.new(x, z)
+    for _ in 0..4 {
+        let moved = shift(w, rest, time)
+        rest = math.Vec2.new(x - moved.x, z - moved.y)
+    }
+    rest
+}
+
+/// The height, normal and water velocity at a world point now.
+pub fn Waves.at(w: Waves, x: f32, z: f32, time: f32) -> WavePoint {
+    assert x.is_finite() && z.is_finite() && time.is_finite()
+    let rest = w.rest(x, z, time)
+    let height: f32 = 0.0
+    let dx: f32 = 0.0
+    let dz: f32 = 0.0
+    let vx: f32 = 0.0
+    let vz: f32 = 0.0
+    let vy: f32 = 0.0
+    // The surface tangents along the two rest axes, and their heights.
+    let txx: f32 = 1.0
+    let txz: f32 = 0.0
+    let tyx: f32 = 0.0
+    let tzx: f32 = 0.0
+    let tzz: f32 = 1.0
+    let tyz: f32 = 0.0
+    for i in 0..w.count {
+        let wave = w.waves[i.to_u64()]
+        let k = wave_k(wave)
+        let omega = wave_omega(wave)
+        let theta = wave_theta(wave, rest, time)
+        let s = theta.sin()
+        let c = theta.cos()
+        let d = wave.direction
+        let a = wave.amplitude
+        let h = wave.steepness * a
+        height += a * s
+        dx += d.x * h * c
+        dz += d.y * h * c
+        vx += d.x * h * omega * s
+        vz += d.y * h * omega * s
+        vy -= a * omega * c
+        let hk = h * k * s
+        let ak = a * k * c
+        txx -= d.x * d.x * hk
+        txz -= d.x * d.y * hk
+        tyx += d.x * ak
+        tzx -= d.x * d.y * hk
+        tzz -= d.y * d.y * hk
+        tyz += d.y * ak
+    }
+    let along_x = math.Vec3.new(txx, tyx, txz)
+    let along_z = math.Vec3.new(tzx, tyz, tzz)
+    let normal = along_z.cross(along_x).normalize_or_zero()
+    if normal.length_sq() < 0.5 {
+        // Slopes under 0.9 keep this away; if rounding brings it near, show the sky.
+        return WavePoint { height: height, normal: math.Vec3.Y, velocity: math.Vec3.new(vx, vy, vz) }
+    }
+    WavePoint { height: height, normal: normal, velocity: math.Vec3.new(vx, vy, vz) }
+}
+
+/// Writes the waves into the numbers that the GPU's shader reads.
+fn Waves.write_gpu(w: Waves, mut out: Vec<f32>) {
+    // Two vectors for each slot: (dir.x, dir.z, amplitude, wave number), then (omega, phase, steepness, 0).
+    for i in 0..8u64 {
+        let wave = if i < w.count.to_u64() { w.waves[i] } else { Wave {} }
+        if i < w.count.to_u64() {
+            for f in [wave.direction.x, wave.direction.y, wave.amplitude, wave_k(wave)] { out.push(f) }
+        } else {
+            for f in [0.0f32, 0.0, 0.0, 1.0] { out.push(f) }
+        }
+    }
+    for i in 0..8u64 {
+        let wave = if i < w.count.to_u64() { w.waves[i] } else { Wave {} }
+        if i < w.count.to_u64() {
+            for f in [wave_omega(wave), wave.phase, wave.steepness, 0.0] { out.push(f) }
+        } else {
+            for f in [0.0f32, 0.0, 0.0, 0.0] { out.push(f) }
+        }
+    }
+}

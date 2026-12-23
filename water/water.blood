@@ -1,0 +1,154 @@
+/// A set of water bodies as one thing a program steps, asks and draws.
+///
+/// The bodies are plain data. The waves are analytic, so a point's height and velocity are the same
+/// on the processor and on the GPU, and a step only moves the clock the waves are read at.
+namespace artery.water
+
+/// Bodies one `Water` may hold.
+pub const MAX_BODIES: u64 = 64
+
+@derive(Copy)
+struct ItemOnGpu {
+    body_buffer: artery.gpu.Buffer
+    body_group: artery.gpu.BindGroup
+    overlay_buffer: artery.gpu.Buffer
+    overlay_group: artery.gpu.BindGroup
+    has_overlay: bool
+    mesh: GpuMesh
+    center: math.Vec3
+    radius: f32
+}
+
+/// Water in a world: its bodies, how they look, the clock that moves their waves, and what the GPU
+/// reads to draw them.
+pub struct Water {
+    priv bodies: Vec<Body>
+    priv look: Look
+    priv detail: Detail
+    priv time: f32
+    priv surface: artery.render.SurfaceId
+    priv layout: artery.gpu.Layout
+    priv look_buffer: artery.gpu.Buffer
+    priv look_group: artery.gpu.BindGroup
+    priv sheet: GpuMesh
+    priv items: Vec<ItemOnGpu>
+    priv scratch: Vec<f32>
+}
+
+fn look_ok(l: Look) -> bool {
+    l.shallow.is_finite() && l.deep.is_finite() && l.murk.is_finite() && l.foam.is_finite()
+    && l.roughness.is_finite() && l.roughness > 0.0 && l.shore_depth.is_finite() && l.shore_depth > 0.0
+    && l.distortion.is_finite() && l.distortion >= 0.0 && l.caustic.is_finite() && l.caustic >= 0.0
+    && l.ripple.is_finite() && l.ripple >= 0.0 && l.foam_amount.is_finite() && l.foam_amount >= 0.0
+    && l.crest_foam.is_finite() && l.crest_foam >= 0.0 && l.flow_foam.is_finite() && l.flow_foam >= 0.0
+    && l.deep_distance.is_finite() && l.deep_distance > 0.0
+}
+
+fn make_buffer(mut gpu: artery.gpu.Stream) -> artery.gpu.Buffer { gpu.buffer(artery.gpu.UNIFORM, 76 * 4) }
+
+/// Builds the surface, its uniforms and the meshes of every body. Do this while loading.
+pub fn Water.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, bodies: [Body], look: Look, detail: Detail) -> Water {
+    assert bodies.len() >= 1 && bodies.len() <= MAX_BODIES && look_ok(look)
+    let both = artery.gpu.VERTEX | artery.gpu.FRAGMENT
+    let layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: both }])
+    let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: WATER_WGSL.clone(), layouts: [layout, layout],
+        vertices: [artery.gpu.VertexBuffer { parts: [.Float3, .Float2, .Float4] }], see: .Through, cull: .None, lit: .Own
+    })
+    let look_buffer = gpu.buffer(artery.gpu.UNIFORM, 32 * 4)
+    let look_group = gpu.bind_group(layout, [.Buffer { it: look_buffer }])
+    let sheet = sheet_mesh(mut gpu)
+    let ocean: Option<GpuMesh> = .None
+    let list: Vec<Body> = Vec.with_capacity(bodies.len())
+    let items: Vec<ItemOnGpu> = Vec.with_capacity(bodies.len())
+    for b in bodies {
+        let kind: f32 = match b.shape {
+            .Sea { .. } => 0.0
+            .Basin { .. } => 1.0
+            .River { .. } => 2.0
+        }
+        let mesh: GpuMesh = match b.shape {
+            .Sea { .. } => {
+                if ocean is .None { ocean = .Some(ocean_mesh(mut gpu)) }
+                ocean ?? sheet
+            }
+            .Basin { center, radius, .. } => basin_mesh(mut gpu, center, radius)
+            .River { points } => river_mesh(mut gpu, points)
+        }
+        let floats: Vec<f32> = Vec.with_capacity(76)
+        b.write_gpu(kind, mut floats)
+        let body_buffer = make_buffer(mut gpu)
+        gpu.write_floats(body_buffer, 0, floats)
+        let body_group = gpu.bind_group(layout, [.Buffer { it: body_buffer }])
+        let overlay_buffer = make_buffer(mut gpu)
+        let overlay_group = gpu.bind_group(layout, [.Buffer { it: overlay_buffer }])
+        let has_overlay = kind < 1.5
+        if has_overlay {
+            let overlay: Vec<f32> = Vec.with_capacity(76)
+            b.write_gpu(kind + 3.0, mut overlay)
+            gpu.write_floats(overlay_buffer, 0, overlay)
+        }
+        let (center, radius) = b.bounds()
+        items.push(ItemOnGpu {
+            body_buffer: body_buffer, body_group: body_group, overlay_buffer: overlay_buffer, overlay_group: overlay_group,
+            has_overlay: has_overlay, mesh: mesh, center: center, radius: radius
+        })
+        list.push(b.clone())
+    }
+    Water {
+        bodies: list, look: look, detail: detail, time: 0.0, surface: surface, layout: layout, look_buffer: look_buffer,
+        look_group: look_group, sheet: sheet, items: items, scratch: Vec.with_capacity(32)
+    }
+}
+
+pub fn Water.time(w: Water) -> f32 { w.time }
+
+/// Moves the waves on by `seconds`. The same steps always give the same water.
+pub fn Water.step(mut w: Water, seconds: f32) { assert seconds.is_finite() && seconds >= 0.0; w.time += seconds }
+
+pub fn Water.set_look(mut w: Water, look: Look) { assert look_ok(look); w.look = look }
+
+pub fn Water.set_detail(mut w: Water, detail: Detail) { w.detail = detail }
+
+pub fn Water.detail(w: Water) -> Detail { w.detail }
+
+/// Where the highest water over `(x, z)` is, at the water's own time.
+pub fn Water.at(w: Water, x: f32, z: f32) -> Option<Found> { w.at_time(x, z, w.time) }
+
+/// The same at an explicit time, for comparing hosts or stepping physics ahead.
+pub fn Water.at_time(w: Water, x: f32, z: f32, time: f32) -> Option<Found> {
+    assert x.is_finite() && z.is_finite() && time.is_finite()
+    let found: Option<Found> = .None
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.at(x, z, time) is .Some(p) {
+            if found is .Some(f) && p.height <= f.height { continue }
+            found = .Some(Found { height: p.height, normal: p.normal, velocity: p.velocity, body: i.to_u32() })
+        }
+    }
+    found
+}
+
+/// Writes the look and adds a draw for every body, and for the sheet that tints an underwater eye.
+/// Call before `Renderer.paint`; the same `out` may already hold other draws.
+pub fn Water.draws(mut w: Water, mut gpu: artery.gpu.Stream, mut out: Vec<artery.render.Draw>) {
+    w.scratch.clear()
+    let (look, detail, time) = (w.look, w.detail, w.time)
+    look.write_gpu(detail, time, mut w.scratch)
+    gpu.write_floats(w.look_buffer, 0, w.scratch)
+    for i in 0..w.items.len() {
+        let item = w.items[i]
+        out.push(artery.render.Draw {
+            surface: w.surface, groups: [.Some(w.look_group), .Some(item.body_group), .None],
+            vertices: [.Some(item.mesh.vertices), .None], indices: .Some(item.mesh.indices), first: 0, count: item.mesh.count,
+            first_instance: 0, instances: 1, center: item.center, radius: item.radius, shadows: false
+        })
+        if item.has_overlay {
+            out.push(artery.render.Draw {
+                surface: w.surface, groups: [.Some(w.look_group), .Some(item.overlay_group), .None],
+                vertices: [.Some(w.sheet.vertices), .None], indices: .Some(w.sheet.indices), first: 0, count: w.sheet.count,
+                first_instance: 0, instances: 1, center: math.Vec3.ZERO, radius: 100000000.0, shadows: false
+            })
+        }
+    }
+}

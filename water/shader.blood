@@ -1,0 +1,300 @@
+/// The WGSL of water: Gerstner displacement and normals, refraction into the solid scene, depth
+/// tint and absorption, shore and crest foam, reflections, and a sheet that tints an eye under it.
+namespace artery.water
+
+/// What the water surface shader is. It reads the renderer's scene colour and depth through the
+/// `Through` contract, and gives its own light so that sky and lamps reflect as water should.
+const WATER_WGSL: str = r"
+struct WaterLook {
+    shallow: vec4f,
+    deep: vec4f,
+    murk: vec4f,
+    foam: vec4f,
+    flags: vec4f,
+    tune: vec4f,
+    spot: vec4f,
+    spare: vec4f,
+}
+struct WaterBody {
+    frame: vec4f,
+    center: vec4f,
+    wave_a: array<vec4f, 8>,
+    wave_b: array<vec4f, 8>,
+    extra: vec4f,
+}
+@group(1) @binding(0) var<uniform> look: WaterLook;
+@group(2) @binding(0) var<uniform> body: WaterBody;
+
+struct Vertex {
+    @location(0) position: vec3f,
+    @location(1) uv: vec2f,
+    @location(2) flow: vec4f,
+}
+
+struct W_Move {
+    offset: vec2f,
+    height: f32,
+}
+
+fn w_wave_count() -> u32 {
+    return min(u32(max(body.frame.z, 0.0)), 8u);
+}
+
+fn w_move(rest: vec2f, time: f32) -> W_Move {
+    var out = W_Move(vec2f(0.0), 0.0);
+    let n = w_wave_count();
+    for (var i = 0u; i < n; i++) {
+        let a = body.wave_a[i];
+        let b = body.wave_b[i];
+        let theta = a.w * dot(a.xy, rest) - b.x * time + b.y;
+        out.offset += a.xy * (b.z * a.z * cos(theta));
+        out.height += a.z * sin(theta);
+    }
+    return out;
+}
+
+fn w_normal(rest: vec2f, time: f32) -> vec3f {
+    var xx = 0.0;
+    var xz = 0.0;
+    var yx = 0.0;
+    var zz = 0.0;
+    var yz = 0.0;
+    let n = w_wave_count();
+    for (var i = 0u; i < n; i++) {
+        let a = body.wave_a[i];
+        let b = body.wave_b[i];
+        let theta = a.w * dot(a.xy, rest) - b.x * time + b.y;
+        let s = sin(theta);
+        let c = cos(theta);
+        let hk = b.z * a.z * a.w * s;
+        let ak = a.z * a.w * c;
+        xx += a.x * a.x * hk;
+        xz += a.x * a.y * hk;
+        zz += a.y * a.y * hk;
+        yx += a.x * ak;
+        yz += a.y * ak;
+    }
+    let along_x = vec3f(1.0 - xx, yx, -xz);
+    let along_z = vec3f(-xz, yz, 1.0 - zz);
+    return normalize(cross(along_z, along_x));
+}
+
+fn w_ripples(p: vec2f, time: f32, flow: vec2f, strength: f32) -> vec2f {
+    let q = p - flow * time;
+    let gust = 0.68 + 0.32 * sin(dot(q, vec2f(0.19, 0.13)) + time * 0.6);
+    var g = vec2f(0.0);
+    let d0 = vec2f(0.86, 0.51);
+    g += d0 * (0.085 * cos(dot(q, d0) * 3.1 + time * 2.4) + 0.048 * cos(dot(q, vec2f(1.7, -0.9)) * 4.6 - time * 3.0));
+    let d1 = vec2f(-0.48, 0.88);
+    g += d1 * (0.066 * cos(dot(q, d1) * 5.2 + time * 3.2) + 0.038 * cos(dot(q, vec2f(-2.6, 1.2)) * 6.4 + time * 3.8));
+    let d2 = vec2f(0.31, -0.95);
+    g += d2 * (0.046 * cos(dot(q, d2) * 8.3 - time * 4.2));
+    return g * strength * gust;
+}
+
+fn w_light_in() -> vec3f {
+    return sky(vec3f(0.0, 1.0, 0.0), 1.0) + frame.sun.rgb * max(frame.to_sun.y, 0.0) * 0.3183;
+}
+
+fn w_shade(p: Placed, below: bool) -> Surface {
+    var s = new_surface(p, true);
+    let kind = body.frame.x;
+    let time = look.spot.x;
+    // Found here, where every pixel reaches them, before any branch.
+    let across_x = dpdx(p.world.xz);
+    let across_y = dpdy(p.world.xz);
+    var n = w_normal(p.uv2, time);
+    if (kind > 0.5 && kind < 1.5) {
+        let q = (p.world.xz - body.center.xy) / max(body.center.zw, vec2f(0.001));
+        let cover = 1.0 - smoothstep(0.965, 1.0, length(q));
+        if (cover <= 0.002) { s.alpha = 0.0; return s; }
+        s.alpha = cover;
+    }
+    if (below) { n = -n; }
+    if (look.spot.w > 0.5) {
+        let foot = length(across_x) + length(across_y);
+        let fade = saturate(1.0 - foot * 0.55);
+        let g = w_ripples(p.uv2, time, p.data.xy, look.tune.z * fade);
+        n = normalize(n + vec3f(-g.x, 0.0, -g.y));
+    }
+    let eye = frame.eye.xyz;
+    let view = normalize(eye - p.world);
+    let nv = saturate(dot(n, view));
+    let fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+    let surf_depth = max(dot(p.world - eye, frame.forward.xyz), 0.02);
+    let sd = scene_depth(p.at);
+    let solid = sd < 100000.0;
+    let refract_on = look.flags.x > 0.5;
+    var thickness = look.deep.w * 2.0;
+    var vert_depth = look.deep.w * 2.0;
+    if (below) {
+        thickness = surf_depth;
+        vert_depth = surf_depth;
+    } else if (solid) {
+        thickness = max(sd - surf_depth, 0.0);
+        vert_depth = max(p.world.y - scene_place(p.at).y, 0.0);
+    }
+    var refr = vec3f(0.0);
+    if (refract_on) {
+        if (below) {
+            refr = scene_color(p.at / frame.time.zw);
+        } else if (solid) {
+            let rdir = normalize(frame.right.xyz);
+            let udir = normalize(frame.up.xyz);
+            let pix_per = frame.time.w / max(2.0 * length(frame.up.xyz), 0.0001);
+            let tilt = n - frame.forward.xyz * dot(n, frame.forward.xyz);
+            let shift = vec2f(dot(tilt, rdir), -dot(tilt, udir)) * (look.tune.x * thickness / max(surf_depth, 0.5)) * pix_per * 0.4;
+            let at = clamp(p.at + shift, vec2f(0.5), frame.time.zw - vec2f(1.5));
+            let od = scene_depth(at);
+            var sample = at;
+            if (!(od < 100000.0 && od >= surf_depth - 0.1)) { sample = p.at; }
+            refr = scene_color(sample / frame.time.zw);
+            if (look.flags.w > 0.5 && look.tune.y > 0.0) {
+                let g = scene_place(sample);
+                let ph = time;
+                let c1 = sin(g.x * 1.7 + sin(g.z * 1.3 + ph * 0.7) * 1.4 + ph * 0.9);
+                let c2 = sin(g.z * 2.1 + sin(g.x * 1.1 - ph * 0.5) * 1.2 - ph * 0.6);
+                let caust = pow(max((c1 * c2) * 0.5 + 0.5, 0.0), 5.0) * 2.2;
+                refr *= 1.0 + caust * look.tune.y * saturate(1.0 - vert_depth / 8.0);
+            }
+        }
+    }
+    let absorb = exp(-look.murk.rgb * thickness);
+    let deep_share = saturate(vert_depth / max(look.deep.w, 0.001));
+    let scatter_color = mix(look.shallow.rgb, look.deep.rgb, deep_share);
+    let scatter = scatter_color * w_light_in() * (1.0 - absorb);
+    let transmit = select(1.0, 1.0 - fres, refract_on);
+    var emission = refr * absorb * transmit + scatter * transmit * 0.8;
+
+    var foam = 0.0;
+    if (look.flags.z > 0.5) {
+        if (!below && solid) {
+            let band = max(look.foam.w, 0.01);
+            let wash = sin(p.uv2.x * 0.9 + time * 1.1) * sin(p.uv2.y * 0.7 - time * 0.8);
+            let fine = sin(p.uv2.x * 4.3 + time * 1.7) * sin(p.uv2.y * 3.7 - time * 1.3);
+            let edge = band * (0.45 + 0.55 * saturate(wash * 0.5 + 0.5));
+            let shore = 1.0 - smoothstep(0.0, edge, vert_depth + (wash * 0.6 + fine * 0.4) * band * 0.22);
+            foam = shore * saturate(0.62 + 0.38 * fine) * 0.88;
+        }
+        let reach = max(body.frame.w * 0.55, 0.001);
+        let crest = saturate((p.data.w / reach - 0.38) / 0.62);
+        foam = max(foam, pow(crest, 2.2) * look.spot.y);
+        let speed = length(p.data.xy);
+        if (speed > 0.05) {
+            let q = p.uv2 - p.data.xy * time;
+            let streak = sin(q.x * 0.75 + sin(q.y * 0.55) * 2.1) * sin(q.y * 0.95 - q.x * 0.32 + time * 0.5);
+            foam = max(foam, saturate((speed - 0.25) * 0.4) * saturate(streak * 1.6) * look.spot.z);
+        }
+        foam = saturate(foam * look.tune.w);
+    }
+    emission *= 1.0 - foam;
+    s.color = look.foam.rgb * foam;
+    s.emission = emission;
+    s.normal = n;
+    s.shape_normal = n;
+    s.roughness = clamp(look.murk.w, 0.02, 0.6);
+    s.metal = 0.0;
+    s.gleam = 0.02;
+    s.occlusion = 1.0;
+    return s;
+}
+
+fn w_under(p: Placed) -> Surface {
+    var s = new_surface(p, true);
+    let eye = frame.eye.xyz;
+    let time = look.spot.x;
+    let base_kind = body.frame.x - 3.0;
+    let is_basin = base_kind > 0.5 && base_kind < 1.5;
+    if (base_kind >= 1.5) { s.alpha = 0.0; return s; }
+    if (is_basin) {
+        let q = (eye.xz - body.center.xy) / max(body.center.zw, vec2f(0.001));
+        if (dot(q, q) > 1.0) { s.alpha = 0.0; return s; }
+    }
+    let off = w_move(eye.xz, time);
+    let top = body.frame.y + off.height;
+    if (eye.y >= top) { s.alpha = 0.0; return s; }
+    let across = across_at(p.at);
+    let dir = normalize(frame.forward.xyz + frame.right.xyz * across.x + frame.up.xyz * across.y);
+    if (dir.y > 0.0001) {
+        let to_surf = (top - eye.y) / dir.y;
+        let sd = scene_depth(p.at);
+        if (to_surf > 0.0 && to_surf < min(sd, 1e5)) {
+            s.alpha = 0.0;
+            return s;
+        }
+    }
+    let col = scene_color(p.at / frame.time.zw);
+    let sd = scene_depth(p.at);
+    let thick = min(sd, 60.0);
+    let absorb = exp(-look.murk.rgb * thick);
+    let scatter = look.deep.rgb * w_light_in() * (1.0 - absorb);
+    s.emission = col * absorb + scatter;
+    s.color = vec3f(0.0);
+    s.alpha = 1.0;
+    s.normal = normalize(eye - p.world);
+    s.shape_normal = s.normal;
+    s.roughness = 1.0;
+    s.gleam = 0.0;
+    return s;
+}
+
+fn place(v: Vertex, i: u32) -> Placed {
+    var p = new_placed();
+    let kind = body.frame.x;
+    if (kind > 2.5) {
+        let at = frame.eye.xyz + frame.forward.xyz * 0.3 + frame.right.xyz * v.position.x + frame.up.xyz * v.position.y;
+        p.world = at;
+        p.before = at;
+        p.normal = normalize(frame.eye.xyz - at);
+        p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
+        p.uv = v.uv;
+        p.uv2 = v.uv;
+        p.data = vec4f(0.0);
+        return p;
+    }
+    var rest = v.position.xz;
+    var base_y = body.frame.y;
+    if (kind < 0.5) {
+        rest = frame.eye.xz + v.position.xz;
+        p.uv = rest;
+    } else if (kind < 1.5) {
+        p.uv = rest;
+    } else {
+        base_y = v.position.y;
+        p.uv = v.uv;
+    }
+    let time = look.spot.x;
+    let off = w_move(rest, time);
+    let old = w_move(rest, time - frame.time.y);
+    p.world = vec3f(rest.x + off.offset.x, base_y + off.height, rest.y + off.offset.y);
+    p.before = vec3f(rest.x + old.offset.x, base_y + old.height, rest.y + old.offset.y);
+    p.normal = w_normal(rest, time);
+    p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
+    p.uv2 = rest;
+    p.data = vec4f(v.flow.x, v.flow.y, v.flow.z, off.height);
+    return p;
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    if (body.frame.x > 2.5) { return w_under(p); }
+    let up = w_normal(p.uv2, look.spot.x);
+    let below = dot(up, frame.eye.xyz - p.world) < 0.0;
+    return w_shade(p, below);
+}
+
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    if (body.frame.x > 2.5) { return vec3f(0.0); }
+    return standard_light(s, p, b);
+}
+
+fn ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    if (body.frame.x > 2.5) { return vec3f(0.0); }
+    var around = a;
+    if (look.flags.y > 0.5 && r_has(R_HAS_MIRRORED)) {
+        let pixel = vec2i(clamp(p.at, vec2f(0.0), frame.time.zw - vec2f(1.0)));
+        let seen = textureLoad(r_screen_light, pixel, 1, 0);
+        around.mirror = around.mirror * (1.0 - seen.a) + seen.rgb;
+    }
+    return standard_ambient(s, p, around);
+}
+"

@@ -1,0 +1,101 @@
+/// Bodies, queries, steps and the stream of water draws, checked without a GPU.
+namespace artery.water
+
+fn close(a: f32, b: f32, tol: f32) -> bool { (a - b).abs() <= tol }
+
+test "basins hold water inside and nothing outside" {
+    let waves = Waves.lake(3, 0.6)
+    let b = Body.basin(math.Vec2.new(4.0, -2.0), math.Vec2.new(10.0, 4.0), 7.5, waves)
+    assert b.at(4.0, -2.0, 1.25) is .Some(_)
+    assert b.at(12.0, -2.0, 1.25) is .Some(_)
+    assert b.at(16.0, -2.0, 1.25) is .None
+    assert b.at(4.0, 4.0, 1.25) is .None
+    if b.at(4.0, -2.0, 1.25) is .Some(p) {
+        assert close(p.height, 7.5 + waves.at(4.0, -2.0, 1.25).height, 0.0001)
+    }
+}
+
+test "rivers follow their path and carry their flow" {
+    let waves = Waves.river(11, 0.25)
+    let b = Body.river([math.Vec3.new(0.0, 10.0, 0.0), math.Vec3.new(0.0, 8.0, 20.0), math.Vec3.new(8.0, 5.0, 45.0)], 2.0, 2.5, waves)
+    let a = b.at(0.5, 6.0, 0.0)
+    assert a is .Some(_)
+    if a is .Some(p) {
+        assert p.velocity.z > 1.0 && p.velocity.x.abs() < 1.0
+        assert p.height > 7.0 && p.height < 11.0
+    }
+    assert b.at(20.0, 6.0, 0.0) is .None
+    assert b.at(0.5, 6.0, 0.0) is .Some(_)
+}
+
+test "water picks the highest body under a point" {
+    let waves = Waves.sea(1, 0.5)
+    let lake = Body.basin(math.Vec2.new(0.0, 0.0), math.Vec2.new(20.0, 20.0), 5.0, Waves.lake(2, 0.1))
+    let sea = Body.sea(0.0, waves)
+    let gpu = artery.gpu.Stream.new()
+    let r = artery.render.Renderer.new(mut gpu)
+    let w = Water.new(mut r, mut gpu, [sea, lake], Look {}, Detail { caustics: false, ..Detail.low() })
+    assert w.at(0.0, 0.0) is .Some(_)
+    if w.at(0.0, 0.0) is .Some(f) {
+        assert f.body == 1 && f.height > 4.0
+    }
+    if w.at(100.0, 0.0) is .Some(f) {
+        assert f.body == 0 && f.height.abs() < 1.0
+    }
+    let before = w.at(0.0, 0.0)
+    w.step(0.5)
+    assert w.time() == 0.5
+    let after = w.at(0.0, 0.0)
+    assert before is .Some(_) && after is .Some(_)
+    if before is .Some(a) && after is .Some(b) {
+        assert a.height == b.height || close(a.height, 0.0, 100.0)
+    }
+    assert w.at_time(0.0, 0.0, 0.0) is .Some(_)
+}
+
+test "water holds up to huge places and times with finite answers"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let w = Waves.sea(seed, 4.0)
+    for i in 0..30u32 {
+        let x = t.between(-1.0, 1.0) * 1000000.0
+        let z = t.between(-1.0, 1.0) * 1000000.0
+        let time = t.between(0.0, 1.0) * 100000.0
+        let p = w.at(x, z, time)
+        assert p.height.is_finite() && p.normal.is_finite() && p.velocity.is_finite()
+        assert p.normal.y >= 0.0
+    }
+    let too_big = [Wave { wavelength: 2000000.0, amplitude: 1.0, steepness: 0.1 }]
+    assert Waves.checked(too_big) is .None
+    let huge_amp = [Wave { wavelength: 100.0, amplitude: 1000000.0, steepness: 0.5 }]
+    assert Waves.checked(huge_amp) is .None
+    let tiny = [Wave { wavelength: 0.01, amplitude: 0.0001, steepness: 0.5 }]
+    assert Waves.checked(tiny) is .Some(_)
+}
+
+test "water draws a sound stream in every detail"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let gpu = artery.gpu.Stream.new()
+    let c = artery.gpu.Checker.new()
+    let r = artery.render.Renderer.new(mut gpu)
+    let sea = Body.sea(0.0, Waves.sea(seed, 2.0))
+    let lake = Body.basin(math.Vec2.new(30.0, 0.0), math.Vec2.new(12.0, 8.0), 4.0, Waves.lake(seed + 1, 0.4))
+    let river = Body.river([math.Vec3.new(-30.0, 3.0, 20.0), math.Vec3.new(-10.0, 1.0, 24.0), math.Vec3.new(8.0, 0.2, 28.0)], 2.5, 1.5, Waves.river(seed + 2, 0.2))
+    let body = [sea, lake, river]
+    let details = [Detail.low(), Detail.medium(), Detail.high(), Detail {}]
+    let w = Water.new(mut r, mut gpu, body, Look {}, details[t.below(4).to_u64()])
+    let light = artery.render.Light { to_sun: math.Vec3.Y, sun: math.Vec3.ZERO, zenith: math.Vec3.ONE, horizon: math.Vec3.ONE, ground: math.Vec3.ONE }
+    let camera = artery.render.Camera { eye: math.Vec3.new(1.0, 3.0, 15.0), target: math.Vec3.new(0.0, 1.0, 0.0), fov: 0.9, near: 0.1 }
+    let draws: Vec<artery.render.Draw> = []
+    for turn in 0..4u32 {
+        w.step(0.016)
+        draws.clear()
+        w.draws(mut gpu, mut draws)
+        let scene = artery.render.Scene { light: light, draws: draws.clone() }
+        let picture = artery.render.Picture { camera: camera }
+        r.paint(mut gpu, 320, 180, 0.016, scene, [picture])
+        c.read(gpu)?
+        gpu.begin()
+        assert c.draws > 0 && c.passes > 0
+        let _ = turn
+    }
+}

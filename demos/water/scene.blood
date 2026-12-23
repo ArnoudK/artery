@@ -1,0 +1,240 @@
+/// Coast, lake and river with foam, reflections and refraction. The camera walks through views by
+/// itself; drag or move with W, A, S, D, Q and E to take over, and press 1 to 4 for how much work a
+/// picture takes.
+namespace artery.demo.water
+
+const TAU: f32 = std.f32.TAU
+const DAY_SECONDS: f32 = 120.0
+const START_HOUR: f32 = 9.5
+const VIEW_SECONDS: f32 = 10.0
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn v2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+
+fn load_around(mut g: artery.terrain.Ground, c: artery.terrain.Country, mut maker: artery.terrain.Maker, eye: math.Vec3) {
+    while true {
+        g.tend([eye])
+        maker.work(c, mut g, 1000000000)
+        if g.missing.len() == 0 { break }
+    }
+}
+
+/// A point on the coast with open sea to one side and land to the other, and the way out to sea.
+fn find_shore(c: artery.terrain.Country) -> (math.Vec2, math.Vec2) {
+    let dirs: [math.Vec2; 4] = [v2(1.0, 0.0), v2(-1.0, 0.0), v2(0.0, 1.0), v2(0.0, -1.0)]
+    let step: f32 = 28.0
+    let (best, best_sea): (math.Vec2, math.Vec2) = (v2(0.0, 0.0), v2(0.0, 1.0))
+    let found = false
+    let z: f32 = 1800.0
+    while z >= -1200.0 && !found {
+        let x: f32 = -1800.0
+        while x <= 1800.0 && !found {
+            let h: f32 = c.ground(x, z).0
+            if h > -1.2 && h < 0.3 {
+                for d in dirs {
+                    let h_out: f32 = c.ground(x + d.x * step * 2.0, z + d.y * step * 2.0).0
+                    let h_in: f32 = c.ground(x - d.x * step * 2.0, z - d.y * step * 2.0).0
+                    if h_out < -3.0 && h_in > 2.0 {
+                        best = v2(x, z)
+                        best_sea = d
+                        found = true
+                        break
+                    }
+                }
+            }
+            x += step
+        }
+        z -= step
+    }
+    // Keep the sea direction pointing away from land at the chosen point.
+    if !found { best = v2(0.0, 1200.0); best_sea = v2(0.0, -1.0) }
+    (best, best_sea)
+}
+
+pub struct Demo {
+    renderer: artery.render.Renderer
+    ground: artery.terrain.Ground
+    country: artery.terrain.Country
+    maker: artery.terrain.Maker
+    terrain: artery.terrain.Terrain
+    water: artery.water.Water
+    scene: artery.render.Scene
+    buoys: Vec<(f32, f32, f32)>
+    camera: artery.render.Camera
+    views: [math.Vec3; 8]
+    looks: [math.Vec3; 8]
+    time: f32
+    hour: f32
+    auto: bool
+    yaw: f32
+    pitch: f32
+}
+
+fn land_rules() -> Vec<artery.terrain.LayerRule> {
+    [
+        artery.terrain.LayerRule { layer: artery.terrain.FOREST, height: artery.terrain.Band.within(12.0, 255.0, 3.0), slope: artery.terrain.Band.under(0.5, 0.12),
+            patches: 230.0, cover: 0.52 },
+        artery.terrain.LayerRule { layer: artery.terrain.HEATH, height: artery.terrain.Band.over(185.0, 30.0), strength: 0.9 },
+        artery.terrain.LayerRule { layer: artery.terrain.EARTH, slope: artery.terrain.Band.within(0.36, 0.72, 0.07), patches: 26.0, cover: 0.46, strength: 0.7 },
+        artery.terrain.LayerRule { layer: artery.terrain.SAND, height: artery.terrain.Band.under(2.8, 1.5), slope: artery.terrain.Band.under(0.35, 0.18) },
+        artery.terrain.LayerRule { layer: artery.terrain.ROCK, slope: artery.terrain.Band.over(0.80, 0.08), height: artery.terrain.Band.over(20.0, 15.0) }
+    ]
+}
+
+impl artery.app.Program for Demo {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
+        let seed: u64 = 7
+        let shape = artery.terrain.Shape { spacing: 1.0, levels: 4 }
+        let country = artery.terrain.Country.new(artery.terrain.CountrySpec {
+            shape: shape, seed: seed, peaks: 520.0, land: 0.84, steepest: 0.72, terraces: 0.55, nodes: 128
+        })
+        country.rules = land_rules()
+        while !country.work() {}
+        let (shore, sea) = find_shore(country)
+        let along = v2(-sea.y, sea.x)
+        let ground = artery.terrain.Ground.new(shape)
+        let maker = artery.terrain.Maker.new()
+        let eye0 = v3(shore.x + sea.x * 90.0, 34.0, shore.y + sea.y * 90.0)
+        load_around(mut ground, country, mut maker, eye0)
+
+        let views: [math.Vec3; 8] = [
+            // From the sea, looking back at the coast and hills.
+            v3(shore.x + sea.x * 95.0 + along.x * 24.0, 26.0, shore.y + sea.y * 95.0 + along.y * 24.0),
+            v3(shore.x + sea.x * 58.0 - along.x * 2.0, 12.0, shore.y + sea.y * 58.0 - along.y * 2.0),
+            // Low and close to the sea surface, along the shore.
+            v3(shore.x + sea.x * 26.0 - along.x * 42.0, 3.2, shore.y + sea.y * 26.0 - along.y * 42.0),
+            v3(shore.x + sea.x * 13.0 + along.x * 12.0, 2.0, shore.y + sea.y * 13.0 + along.y * 12.0),
+            // Looking down into the shallows.
+            v3(shore.x + sea.x * 24.0 + along.x * 18.0, 6.5, shore.y + sea.y * 24.0 + along.y * 18.0),
+            v3(shore.x + sea.x * 12.0 + along.x * 12.0, 0.4, shore.y + sea.y * 12.0 + along.y * 12.0),
+            // From high up as the light changes.
+            v3(shore.x + sea.x * 140.0 - along.x * 55.0, 58.0, shore.y + sea.y * 140.0 - along.y * 55.0),
+            v3(shore.x + sea.x * 120.0 + along.x * 50.0, 42.0, shore.y + sea.y * 120.0 + along.y * 50.0)
+        ]
+        let looks: [math.Vec3; 8] = [
+            v3(shore.x - sea.x * 25.0, 8.0, shore.y - sea.y * 25.0),
+            v3(shore.x + sea.x * 4.0, 1.5, shore.y + sea.y * 4.0),
+            v3(shore.x + sea.x * 14.0 + along.x * 18.0, 1.5, shore.y + sea.y * 14.0 + along.y * 18.0),
+            v3(shore.x + sea.x * 5.0 + along.x * 1.0, 0.6, shore.y + sea.y * 5.0 + along.y * 1.0),
+            v3(shore.x + sea.x * 20.0 + along.x * 16.0, 0.0, shore.y + sea.y * 20.0 + along.y * 16.0),
+            v3(shore.x + sea.x * 10.5 + along.x * 10.0, -0.8, shore.y + sea.y * 10.5 + along.y * 10.0),
+            v3(shore.x, 14.0, shore.y),
+            v3(shore.x, 10.0, shore.y)
+        ]
+
+        let renderer = artery.render.Renderer.new(mut out.gpu)
+        let terrain = artery.terrain.Terrain.new(mut renderer, mut out.gpu)
+        terrain.sea_level = 0.0
+        terrain.update(mut out.gpu, ground, eye0, 0.0)
+
+        let ocean = artery.water.Body.sea(0.0, artery.water.Waves.sea(seed, 2.2))
+        let water = artery.water.Water.new(mut renderer, mut out.gpu, [ocean], artery.water.Look {
+            shallow: v3(0.028, 0.105, 0.115), deep: v3(0.004, 0.020, 0.036), murk: v3(0.36, 0.095, 0.055),
+            foam: v3(0.86, 0.89, 0.90), roughness: 0.075, shore_depth: 0.10, distortion: 0.6, caustic: 0.55,
+            ripple: 1.0, foam_amount: 1.0, crest_foam: 0.32, flow_foam: 0.7, deep_distance: 11.0
+        }, artery.water.Detail.high())
+
+        let buoy_mesh = renderer.add_mesh(mut out.gpu, artery.render.Mesh.sphere(0.42, 14))
+        let buoy_mat = renderer.add_material(mut out.gpu, artery.render.Material.plain(v3(0.72, 0.16, 0.05), 0.35, 0.0))
+        let things: Vec<artery.render.Thing> = []
+        let buoys: Vec<(f32, f32, f32)> = []
+        for i in 0..7u32 {
+            let side: f32 = (i.to_f32() - 3.0) * 9.0
+            let out_from_shore: f32 = 18.0 + (i % 3).to_f32() * 9.0
+            let x = shore.x + sea.x * out_from_shore + along.x * side
+            let z = shore.y + sea.y * out_from_shore + along.y * side
+            buoys.push((x, z, 0.0))
+            things.push(artery.render.Thing { mesh: buoy_mesh, material: buoy_mat, place: math.Transform.from_translation(v3(x, 0.0, z)), id: i + 1 })
+        }
+
+        let scene = artery.render.Scene { light: artery.render.Light.at(START_HOUR, 163.0, 0.82), things: things, draws: [] }
+        Demo {
+            renderer: renderer, ground: ground, country: country, maker: maker, terrain: terrain, water: water, scene: scene,
+            buoys: buoys, camera: artery.render.Camera { eye: views[0], target: looks[0], fov: 0.85, near: 0.12 },
+            views: views, looks: looks, time: 0.0, hour: START_HOUR, auto: true, yaw: 0.0, pitch: 0.0
+        }
+    }
+
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
+        p.time += input.seconds
+        p.hour = (p.hour + input.seconds * 24.0 / DAY_SECONDS) % 24.0
+        let take_over = input.key(artery.app.KEY_W) || input.key(artery.app.KEY_A) || input.key(artery.app.KEY_S)
+            || input.key(artery.app.KEY_D) || input.key(artery.app.KEY_Q) || input.key(artery.app.KEY_E) || input.button(.Left)
+        if input.key_down(artery.app.KEY_R) { p.auto = true }
+        if p.auto && take_over {
+            let dir = p.camera.target.sub(p.camera.eye).normalize_or_zero()
+            p.yaw = dir.x.atan2(-dir.z)
+            p.pitch = dir.y.asin().max(-1.45).min(1.45)
+            p.auto = false
+        }
+        if p.auto {
+            let n = p.views.len()
+            let phase: f32 = (p.time / VIEW_SECONDS) % n.to_f32()
+            let i0 = phase.floor().to_u64() % n
+            let i1 = (i0 + 1) % n
+            let u: f32 = phase - phase.floor()
+            let s: f32 = u * u * (3.0 - 2.0 * u)
+            p.camera.eye = p.views[i0].lerp(p.views[i1], s)
+            p.camera.target = p.looks[i0].lerp(p.looks[i1], s)
+        } else {
+            if input.button(.Left) {
+                p.yaw += input.moved.x * 0.005
+                p.pitch = (p.pitch + input.moved.y * 0.005).max(-1.45).min(1.45)
+            }
+            let speed: f32 = if input.key(artery.app.KEY_LEFT_SHIFT) { 35.0 } else { 8.0 }
+            let dir = v3(p.yaw.sin() * p.pitch.cos(), p.pitch.sin(), -p.yaw.cos() * p.pitch.cos())
+            let right = dir.cross(math.Vec3.Y).normalize_or_zero()
+            let step: f32 = input.seconds * speed
+            if input.key(artery.app.KEY_W) { p.camera.eye = p.camera.eye.add(dir.scale(step)) }
+            if input.key(artery.app.KEY_S) { p.camera.eye = p.camera.eye.sub(dir.scale(step)) }
+            if input.key(artery.app.KEY_D) { p.camera.eye = p.camera.eye.add(right.scale(step)) }
+            if input.key(artery.app.KEY_A) { p.camera.eye = p.camera.eye.sub(right.scale(step)) }
+            if input.key(artery.app.KEY_E) || input.key(artery.app.KEY_SPACE) { p.camera.eye = p.camera.eye.add(v3(0.0, step, 0.0)) }
+            if input.key(artery.app.KEY_Q) || input.key(artery.app.KEY_LEFT_CONTROL) { p.camera.eye = p.camera.eye.sub(v3(0.0, step, 0.0)) }
+            p.camera.target = p.camera.eye.add(dir.scale(12.0))
+        }
+        let levels = [artery.render.Quality.low(), artery.render.Quality.medium(), artery.render.Quality.high(), artery.render.Quality.ultra()]
+        for i in 0..4u32 { if input.key_down(artery.app.KEY_1 + i) { p.renderer.set_quality(mut out.gpu, levels[i.to_u64()]) } }
+        if input.key_down(artery.app.KEY_F) { p.water.set_detail(if p.water.detail().caustics { artery.water.Detail.medium() } else { artery.water.Detail.high() }) }
+
+        p.ground.tend([p.camera.eye])
+        p.maker.work(p.country, mut p.ground, 2600)
+        p.terrain.update(mut out.gpu, p.ground, p.camera.eye, p.time)
+        p.water.step(input.seconds)
+
+        p.scene.light = artery.render.Light.at(p.hour, 163.0, 0.82)
+        if p.scene.light.sky is .Air { it } {
+            let air = it
+            air.dust = 1.5
+            air.clouds = 0.38
+            air.disc = 1.3
+            p.scene.light = artery.render.Light { sky: .Air { it: air }, ..p.scene.light }
+        }
+        p.scene.light.haze = 0.005
+        p.scene.light.contrast = 1.14
+        p.scene.light.saturation = 1.1
+        p.scene.light.fog_fall = 0.3
+        p.scene.light.shadow_distance = 110.0
+        p.scene.light.ground = v3(0.11, 0.12, 0.09)
+
+        for i in 0..p.buoys.len() {
+            let (x, z, _) = p.buoys[i]
+            let at = p.water.at(x, z)
+            let y: f32 = if at is .Some(s) { s.height + 0.16 } else { 0.0 }
+            p.buoys[i] = (x, z, y)
+            p.scene.things[i].place = math.Transform.from_rotation_translation(
+                math.Quat.from_axis_angle(math.Vec3.X, (y * 0.8).sin() * 0.25), v3(x, y, z))
+        }
+
+        p.scene.draws.clear()
+        p.terrain.draws(p.ground, mut p.scene.draws)
+        p.water.draws(mut out.gpu, mut p.scene.draws)
+        let look = artery.render.Look { exposure: .Auto { darkest: 0.0004, brightest: 30.0 }, vignette: 0.35, grain: 0.008 }
+        let camera = artery.render.Camera { eye: p.camera.eye, target: p.camera.target, fov: p.camera.fov, near: 0.12 }
+        p.renderer.paint(mut out.gpu, input.width, input.height, input.seconds, p.scene, [
+            artery.render.Picture { camera: camera, look: look }
+        ])
+    }
+
+    fn sound(mut p: Self, mut samples: [f32]) { for s in mut samples { s = 0.0 } }
+}

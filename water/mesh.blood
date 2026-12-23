@@ -1,0 +1,161 @@
+/// Meshes that water draws: a grid that follows the eye, basins, river ribbons and the sheet that
+/// tints an eye under water.
+namespace artery.water
+
+@derive(Copy)
+struct GpuMesh {
+    vertices: artery.gpu.Buffer
+    indices: artery.gpu.Buffer
+    count: u32
+}
+
+/// Grid squares from the middle to the edge of the ocean grid, and how the cells grow.
+const OCEAN_HALF: i32 = 96
+const OCEAN_STEP: f32 = 0.8
+const OCEAN_GROWTH: f32 = 1.07
+/// Grid squares along each side of a basin's box.
+const BASIN_CELLS: u64 = 64
+/// Ribbon strips across a river.
+const RIVER_ACROSS: u64 = 6
+
+fn fitted(k: i32) -> f32 {
+    if k == 0 { return 0.0 }
+    let a: f32 = k.abs().to_f32()
+    let d: f32 = OCEAN_STEP * (OCEAN_GROWTH.pow(a) - 1.0) / (OCEAN_GROWTH - 1.0)
+    if k < 0 { -d } else { d }
+}
+
+fn push_vertex(mut out: Vec<f32>, position: math.Vec3, uv: math.Vec2, flow: math.Vec4) {
+    for c in [position.x, position.y, position.z, uv.x, uv.y, flow.x, flow.y, flow.z, flow.w] { out.push(c) }
+}
+
+fn upload(mut gpu: artery.gpu.Stream, verts: [f32], index: [u32]) -> GpuMesh {
+    let vertices = gpu.buffer(artery.gpu.VERTICES, verts.len() * 4)
+    gpu.write_floats(vertices, 0, verts)
+    let indices = gpu.buffer(artery.gpu.INDICES, index.len() * 4)
+    gpu.write(indices, 0, index)
+    GpuMesh { vertices: vertices, indices: indices, count: index.len().to_u32() }
+}
+
+fn zero_flow() -> math.Vec4 { math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+
+/// A grid stretched around the eye, fine near it and reaching kilometres away.
+fn ocean_mesh(mut gpu: artery.gpu.Stream) -> GpuMesh {
+    let side = (OCEAN_HALF * 2 + 1).to_u64()
+    let verts: Vec<f32> = Vec.with_capacity(side * side * 9)
+    for j in 0..side {
+        let z = fitted(j.to_i32() - OCEAN_HALF)
+        for i in 0..side {
+            let x = fitted(i.to_i32() - OCEAN_HALF)
+            push_vertex(mut verts, math.Vec3.new(x, 0.0, z), math.Vec2.new(x, z), zero_flow())
+        }
+    }
+    let index: Vec<u32> = Vec.with_capacity((side - 1) * (side - 1) * 6)
+    for j in 0..side - 1 {
+        for i in 0..side - 1 {
+            let a = (j * side + i).to_u32()
+            let b = a + 1
+            let c = a + side.to_u32()
+            let d = c + 1
+            for k in [a, c, b, b, c, d] { index.push(k) }
+        }
+    }
+    upload(mut gpu, verts, index)
+}
+
+/// A box of grid stretched over a basin's ellipse; the shader cuts the ellipse out of it.
+fn basin_mesh(mut gpu: artery.gpu.Stream, center: math.Vec2, radius: math.Vec2) -> GpuMesh {
+    let side = BASIN_CELLS + 1
+    let verts: Vec<f32> = Vec.with_capacity(side * side * 9)
+    for j in 0..side {
+        let v: f32 = j.to_f32() / BASIN_CELLS.to_f32() * 2.0 - 1.0
+        for i in 0..side {
+            let u: f32 = i.to_f32() / BASIN_CELLS.to_f32() * 2.0 - 1.0
+            let x = center.x + u * radius.x
+            let z = center.y + v * radius.y
+            push_vertex(mut verts, math.Vec3.new(x, 0.0, z), math.Vec2.new(u, v), zero_flow())
+        }
+    }
+    let index: Vec<u32> = Vec.with_capacity(BASIN_CELLS * BASIN_CELLS * 6)
+    for j in 0..BASIN_CELLS {
+        for i in 0..BASIN_CELLS {
+            let a = (j * side + i).to_u32()
+            let b = a + 1
+            let c = a + side.to_u32()
+            let d = c + 1
+            for k in [a, c, b, b, c, d] { index.push(k) }
+        }
+    }
+    upload(mut gpu, verts, index)
+}
+
+/// A ribbon along a river's path, with the flow at each point carried in its vertices.
+fn river_mesh(mut gpu: artery.gpu.Stream, points: [RiverPoint]) -> GpuMesh {
+    let count = points.len()
+    let across = RIVER_ACROSS + 1
+    let verts: Vec<f32> = Vec.with_capacity(count * across * 9)
+    let along: f32 = 0.0
+    let last = points[0]
+    for i in 0..count {
+        let here = points[i]
+        let before = points[if i > 0 { i - 1 } else { 0 }]
+        let after = points[if i + 1 < count { i + 1 } else { count - 1 }]
+        let tangent = math.Vec2.new(after.x - before.x, after.z - before.z).normalize_or_zero()
+        let side = math.Vec2.new(-tangent.y, tangent.x)
+        if i > 0 { along += math.Vec2.new(here.x - last.x, here.z - last.z).length() }
+        let flow = math.Vec4 { x: tangent.x * here.flow, y: tangent.y * here.flow, z: here.flow, w: 0.0 }
+        for k in 0..across {
+            let u: f32 = k.to_f32() / RIVER_ACROSS.to_f32() * 2.0 - 1.0
+            let x = here.x + side.x * here.half * u
+            let z = here.z + side.y * here.half * u
+            push_vertex(mut verts, math.Vec3.new(x, here.level, z), math.Vec2.new(along, u), flow)
+        }
+    }
+    let index: Vec<u32> = Vec.with_capacity((count - 1) * RIVER_ACROSS * 6)
+    for i in 0..count - 1 {
+        for k in 0..RIVER_ACROSS {
+            let a = (i * across + k).to_u32()
+            let b = a + 1
+            let c = a + across.to_u32()
+            let d = c + 1
+            for v in [a, b, c, c, b, d] { index.push(v) }
+        }
+    }
+    upload(mut gpu, verts, index)
+}
+
+/// Four corners that the shader places over the whole picture.
+fn sheet_mesh(mut gpu: artery.gpu.Stream) -> GpuMesh {
+    let verts: Vec<f32> = []
+    for p in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        push_vertex(mut verts, math.Vec3.new(p.0, p.1, 0.0), math.Vec2.new(p.0, p.1), zero_flow())
+    }
+    upload(mut gpu, verts, [0u32, 1, 2, 0, 2, 3])
+}
+
+/// Where a body's bounding ball is and how big, for culling.
+fn Body.bounds(b: Body) -> (math.Vec3, f32) {
+    let reach = b.waves.reach() + 1.0
+    match b.shape {
+        .Sea { level } => (math.Vec3.new(0.0, level, 0.0), 100000.0)
+        .Basin { center, radius, level } => {
+            let r = radius.x.max(radius.y) + reach
+            (math.Vec3.new(center.x, level, center.y), r)
+        }
+        .River { points } => {
+            let low = math.Vec2.new(points[0].x, points[0].z)
+            let high = low
+            let most: f32 = 0.0
+            for p in points {
+                low = math.Vec2.new(low.x.min(p.x), low.y.min(p.z))
+                high = math.Vec2.new(high.x.max(p.x), high.y.max(p.z))
+                most = most.max(p.half)
+            }
+            let center = low.add(high).scale(0.5)
+            let half = high.sub(low).scale(0.5)
+            let y: f32 = mix(points[0].level, points[points.len() - 1].level, 0.5)
+            let r = (half.x * half.x + half.y * half.y + most * most).sqrt() + reach
+            (math.Vec3.new(center.x, y, center.y), r)
+        }
+    }
+}
