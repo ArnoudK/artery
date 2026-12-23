@@ -1,0 +1,296 @@
+/// The block formats of graphics cards, written from RGBA8. Each 4x4 texels become two ends of a
+/// line of colours and a step along it for every texel.
+namespace artery.texture
+
+/// Lanes of a block, two eights of its sixteen texels in rows.
+@derive(Copy)
+struct Lanes { a: simd<f32, 8>, b: simd<f32, 8> }
+
+@inline fn Lanes.dot(x: Lanes, y: Lanes) -> f32 { (x.a * y.a + x.b * y.b).reduce_add() }
+@inline fn Lanes.sum(x: Lanes) -> f32 { (x.a + x.b).reduce_add() }
+
+/// A colour as three floats out of 255.
+@derive(Copy)
+struct Rgb { r: f32, g: f32, b: f32 }
+
+@inline fn Rgb.dot(x: Rgb, y: Rgb) -> f32 { x.r * y.r + x.g * y.g + x.b * y.b }
+
+/// One byte of each texel.
+@inline
+fn channel(block: [u32; 16], shift: u32) -> Lanes {
+    Lanes { a: bytes(std.simd.u32x8.load_slice(block, 0) >> shift), b: bytes(std.simd.u32x8.load_slice(block, 8) >> shift) }
+}
+
+/// The low byte of each lane. A byte in the last bits of 2^23 is that much more than 2^23, which
+/// spares a conversion LLVM 23 cannot compile for WebAssembly.
+@inline
+fn bytes(v: simd<u32, 8>) -> simd<f32, 8> {
+    let x: [u32; 8] = ((v & std.simd.u32x8.splat(255)) | std.simd.u32x8.splat(0x4B000000)).to_array()
+    let f: simd<f32, 8> = std.simd.f32x8.from_array([std.f32.from_bits(x[0]), std.f32.from_bits(x[1]), std.f32.from_bits(x[2]),
+        std.f32.from_bits(x[3]), std.f32.from_bits(x[4]), std.f32.from_bits(x[5]), std.f32.from_bits(x[6]), std.f32.from_bits(x[7])])
+    f - std.simd.f32x8.splat(8388608.0)
+}
+
+/// Reads a block, repeating the last row and column of a level smaller than it.
+@inline
+fn read_block(level: [u8], w: u64, h: u64, bx: u64, by: u64) -> [u32; 16] {
+    let block: [u32; 16] = [0; 16]
+    if bx * 4 + 4 <= w && by * 4 + 4 <= h {
+        for y in 0..4 {
+            std.simd.u32x4.load(level, ((by * 4 + y) * w + bx * 4) * 4).store_slice(mut block, y * 4)
+        }
+    } else {
+        for y in 0..4 {
+            for x in 0..4 {
+                let at = (std.num.min(by * 4 + y, h - 1) * w + std.num.min(bx * 4 + x, w - 1)) * 4
+                block[y * 4 + x] = level[at].to_u32() | level[at + 1].to_u32() << 8
+                    | level[at + 2].to_u32() << 16 | level[at + 3].to_u32() << 24
+            }
+        }
+    }
+    block
+}
+
+@inline
+fn put(mut out: [u8], at: u64, value: u64) {
+    for i in 0..8 { out[at + i] = ((value >> (i * 8).to_u32()) & 255).to_u8() }
+}
+
+@inline
+fn step_above(v: simd<f32, 8>, edge: f32) -> simd<i32, 8> {
+    std.simd.i32x8.select(v > std.simd.f32x8.splat(edge), std.simd.i32x8.splat(1), std.simd.i32x8.splat(0))
+}
+
+/// Eight three-bit indices of values that run from 0 at the low end to 7 at the high one.
+@inline
+fn eight_indices(v: simd<f32, 8>) -> u64 {
+    let step: simd<i32, 8> = step_above(v, 0.5)
+    for i in 1..7 { step = step + step_above(v, i.to_f32() + 0.5) }
+    // BC4 lists the high end, the low end, and then the steps between from high to low.
+    let one: simd<i32, 8> = std.simd.i32x8.splat(1)
+    let index: simd<i32, 8> = std.simd.i32x8.splat(8) - step
+    index = std.simd.i32x8.select(step == std.simd.i32x8.splat(7), std.simd.i32x8.splat(0), index)
+    index = std.simd.i32x8.select(step == std.simd.i32x8.splat(0), one, index)
+    let places: simd<i32, 8> = std.simd.i32x8.from_array([1, 8, 64, 512, 4096, 32768, 262144, 2097152])
+    (index * places).reduce_add().to_u64()
+}
+
+/// One channel between its least and greatest value in eight steps.
+fn encode_channel(v: Lanes) -> u64 {
+    let low = v.a.min(v.b).reduce_min()
+    let high = v.a.max(v.b).reduce_max()
+    let ends = high.to_u64() | low.to_u64() << 8
+    if low == high { return ends }
+    let from: simd<f32, 8> = std.simd.f32x8.splat(low)
+    let scale: simd<f32, 8> = std.simd.f32x8.splat(7.0 / (high - low))
+    ends | eight_indices((v.a - from) * scale) << 16 | eight_indices((v.b - from) * scale) << 40
+}
+
+fn to_565(c: Rgb) -> u32 {
+    let r = (c.r.max(0.0).min(255.0) * (31.0 / 255.0) + 0.5).to_i32().to_u32()
+    let g = (c.g.max(0.0).min(255.0) * (63.0 / 255.0) + 0.5).to_i32().to_u32()
+    let b = (c.b.max(0.0).min(255.0) * (31.0 / 255.0) + 0.5).to_i32().to_u32()
+    r << 11 | g << 5 | b
+}
+
+fn five(v: u32) -> u32 { v << 3 | v >> 2 }
+fn six(v: u32) -> u32 { v << 2 | v >> 4 }
+
+fn from_565(c: u32) -> Rgb {
+    Rgb { r: five(c >> 11).to_f32(), g: six((c >> 5) & 63).to_f32(), b: five(c & 31).to_f32() }
+}
+
+@derive(Copy)
+struct Ends { high: u8, low: u8 }
+
+/// For each byte, the ends whose step a third of the way from `high` comes closest to it.
+struct Solid { five: Vec<Ends>, six: Vec<Ends> }
+
+fn solid_ends(levels: u32) -> Vec<Ends> {
+    let best: Vec<Ends> = Vec.filled(256, Ends { high: 0, low: 0 })
+    let error: Vec<u32> = Vec.filled(256, 1000)
+    for high in 0..levels {
+        for low in 0..levels {
+            let (h, l) = if levels == 32 { (five(high), five(low)) } else { (six(high), six(low)) }
+            let made = (2 * h + l + 1) / 3
+            // Graphics cards may round the step its own way, so among equals the closest ends win.
+            let spread = if h > l { h - l } else { l - h }
+            for v in made.saturating_sub(8)..std.num.min(made + 9, 256) {
+                let off = if v > made { v - made } else { made - v }
+                let cost = off * 256 + spread
+                if cost < error[v.to_u64()] || error[v.to_u64()] == 1000 {
+                    error[v.to_u64()] = cost
+                    best[v.to_u64()] = Ends { high: high.to_u8(), low: low.to_u8() }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn solid_block(solid: Solid, color: u32) -> u64 {
+    let r = solid.five[(color & 255).to_u64()]
+    let g = solid.six[((color >> 8) & 255).to_u64()]
+    let b = solid.five[((color >> 16) & 255).to_u64()]
+    let high = (r.high.to_u32() << 11 | g.high.to_u32() << 5 | b.high.to_u32()).to_u64()
+    let low = (r.low.to_u32() << 11 | g.low.to_u32() << 5 | b.low.to_u32()).to_u64()
+    // The ends in falling order choose four opaque colours; swapping them mirrors the steps.
+    if high > low {
+        high | low << 16 | 0xAAAAAAAA << 32
+    } else if high < low {
+        low | high << 16 | 0xFFFFFFFF << 32
+    } else {
+        high | low << 16
+    }
+}
+
+/// A block's colours with the weight of each texel: 0 where it is invisible, else 1.
+struct Colors { r: Lanes, g: Lanes, b: Lanes, weight: Lanes }
+
+/// Ends of a line and the step of each texel on it, from 0 at `low` to 3 at `high`.
+struct Fit { high: u32, low: u32, steps: Lanes, error: f32 }
+
+@inline
+fn steps_of(v: simd<f32, 8>) -> simd<f32, 8> {
+    let one: simd<f32, 8> = std.simd.f32x8.splat(1.0)
+    let zero: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    std.simd.f32x8.select(v > std.simd.f32x8.splat(0.5), one, zero)
+        + std.simd.f32x8.select(v > std.simd.f32x8.splat(1.5), one, zero)
+        + std.simd.f32x8.select(v > std.simd.f32x8.splat(2.5), one, zero)
+}
+
+@inline
+fn off(v: simd<f32, 8>, steps: simd<f32, 8>, low: f32, high: f32) -> simd<f32, 8> {
+    let d: simd<f32, 8> = v - std.simd.f32x8.splat(low) - steps * std.simd.f32x8.splat((high - low) / 3.0)
+    d * d
+}
+
+/// Gives each texel its nearest step between two ends.
+fn fit(c: Colors, one: Rgb, other: Rgb) -> Fit {
+    let (one_end, other_end) = (to_565(one), to_565(other))
+    let (high, low) = (std.num.max(one_end, other_end), std.num.min(one_end, other_end))
+    let (h, l) = (from_565(high), from_565(low))
+    let line = Rgb { r: h.r - l.r, g: h.g - l.g, b: h.b - l.b }
+    let scale: f32 = if high == low { 0.0 } else { 3.0 / line.dot(line) }
+    let (r, g, b) = (std.simd.f32x8.splat(line.r * scale), std.simd.f32x8.splat(line.g * scale), std.simd.f32x8.splat(line.b * scale))
+    let from: simd<f32, 8> = std.simd.f32x8.splat(l.dot(line) * scale)
+    let sa: simd<f32, 8> = steps_of(c.r.a * r + c.g.a * g + c.b.a * b - from)
+    let sb: simd<f32, 8> = steps_of(c.r.b * r + c.g.b * g + c.b.b * b - from)
+    let ea: simd<f32, 8> = off(c.r.a, sa, l.r, h.r) + off(c.g.a, sa, l.g, h.g) + off(c.b.a, sa, l.b, h.b)
+    let eb: simd<f32, 8> = off(c.r.b, sb, l.r, h.r) + off(c.g.b, sb, l.g, h.g) + off(c.b.b, sb, l.b, h.b)
+    Fit { high: high, low: low, steps: Lanes { a: sa, b: sb }, error: (ea * c.weight.a + eb * c.weight.b).reduce_add() }
+}
+
+@inline
+fn sixteen_bits(steps: simd<f32, 8>) -> u64 {
+    // Steps 0, 1, 2 and 3 are indices 1, 3, 2 and 0.
+    let index: simd<i32, 8> = std.simd.i32x8.splat(1) + step_above(steps, 0.5) * std.simd.i32x8.splat(2)
+        - step_above(steps, 1.5) - step_above(steps, 2.5) * std.simd.i32x8.splat(2)
+    (index * std.simd.i32x8.from_array([1, 4, 16, 64, 256, 1024, 4096, 16384])).reduce_add().to_u64()
+}
+
+/// Rounds of least squares; each one ends the search unless it lowers the error.
+const ROUNDS: u64 = 3
+
+fn encode_color(solid: Solid, block: [u32; 16], alpha: Lanes, skip_invisible: bool) -> u64 {
+    let c = Colors { r: channel(block, 0), g: channel(block, 8), b: channel(block, 16),
+        weight: Lanes { a: std.simd.f32x8.splat(1.0), b: std.simd.f32x8.splat(1.0) } }
+    let count: f32 = 16.0
+    // A block with nothing visible keeps its colour, which filtering blends into its neighbours.
+    if skip_invisible && alpha.sum() > 0.0 {
+        c.weight = Lanes { a: alpha.a.min(c.weight.a), b: alpha.b.min(c.weight.b) }
+        count = c.weight.sum()
+    }
+    let w = c.weight
+    let mean = Rgb { r: c.r.dot(w) / count, g: c.g.dot(w) / count, b: c.b.dot(w) / count }
+    let (mr, mg, mb) = (std.simd.f32x8.splat(mean.r), std.simd.f32x8.splat(mean.g), std.simd.f32x8.splat(mean.b))
+    let r = Lanes { a: (c.r.a - mr) * w.a, b: (c.r.b - mr) * w.b }
+    let g = Lanes { a: (c.g.a - mg) * w.a, b: (c.g.b - mg) * w.b }
+    let b = Lanes { a: (c.b.a - mb) * w.a, b: (c.b.b - mb) * w.b }
+    let (rr, gg, bb, rg, rb, gb) = (r.dot(r), g.dot(g), b.dot(b), r.dot(g), r.dot(b), g.dot(b))
+    if rr + gg + bb < 0.01 {
+        return solid_block(solid, (mean.r + 0.5).to_u32() | (mean.g + 0.5).to_u32() << 8 | (mean.b + 0.5).to_u32() << 16)
+    }
+    // Power iteration from the covariance row of the channel that varies most.
+    let axis = if rr >= gg && rr >= bb { Rgb { r: rr, g: rg, b: rb } }
+        else if gg >= bb { Rgb { r: rg, g: gg, b: gb } } else { Rgb { r: rb, g: gb, b: bb } }
+    for _ in 0..4 {
+        let next = Rgb {
+            r: rr * axis.r + rg * axis.g + rb * axis.b,
+            g: rg * axis.r + gg * axis.g + gb * axis.b,
+            b: rb * axis.r + gb * axis.g + bb * axis.b,
+        }
+        let scale: f32 = 1.0 / next.dot(next).sqrt()
+        axis = Rgb { r: next.r * scale, g: next.g * scale, b: next.b * scale }
+    }
+    let (ar, ag, ab) = (std.simd.f32x8.splat(axis.r), std.simd.f32x8.splat(axis.g), std.simd.f32x8.splat(axis.b))
+    let along = Lanes { a: r.a * ar + g.a * ag + b.a * ab, b: r.b * ar + g.b * ag + b.b * ab }
+    let (low, high) = (along.a.min(along.b).reduce_min(), along.a.max(along.b).reduce_max())
+    let inset = (high - low) / 16.0
+    low += inset
+    high -= inset
+    let best = fit(c,
+        Rgb { r: mean.r + axis.r * high, g: mean.g + axis.g * high, b: mean.b + axis.b * high },
+        Rgb { r: mean.r + axis.r * low, g: mean.g + axis.g * low, b: mean.b + axis.b * low })
+    for _ in 0..ROUNDS {
+        // The ends that leave the least error with these steps.
+        let s = Lanes { a: best.steps.a * w.a, b: best.steps.b * w.b }
+        let (first, second) = (s.sum(), s.dot(best.steps))
+        let det = count * second - first * first
+        if det < 0.5 { break }
+        let (sr, sg, sb) = (c.r.dot(s), c.g.dot(s), c.b.dot(s))
+        let slope = Rgb { r: (count * sr - first * mean.r * count) / det, g: (count * sg - first * mean.g * count) / det,
+            b: (count * sb - first * mean.b * count) / det }
+        let base = Rgb { r: mean.r - slope.r * first / count, g: mean.g - slope.g * first / count, b: mean.b - slope.b * first / count }
+        let next = fit(c, Rgb { r: base.r + slope.r * 3.0, g: base.g + slope.g * 3.0, b: base.b + slope.b * 3.0 }, base)
+        if next.error >= best.error { break }
+        best = next
+    }
+    let ends = best.high.to_u64() | best.low.to_u64() << 16
+    if best.high == best.low { return ends }
+    ends | sixteen_bits(best.steps.a) << 32 | sixteen_bits(best.steps.b) << 48
+}
+
+/// What a block format makes of 4x4 texels.
+@derive(Copy, Eq) pub enum Blocks {
+    /// Colour without alpha, in 8 bytes.
+    Bc1
+    /// Colour and alpha, in 16.
+    Bc3
+    /// One channel, in 8.
+    Bc4 { channel: u32 }
+    /// Two channels, in 16.
+    Bc5 { first: u32, second: u32 }
+}
+
+pub fn Blocks.bytes(b: Blocks) -> u64 { match b { .Bc1 | .Bc4 { .. } => 8, .Bc3 | .Bc5 { .. } => 16 } }
+
+/// Tables that packing needs, the same for every texture.
+pub struct Packer { priv solid: Solid }
+
+pub fn Packer.new() -> Packer { Packer { solid: Solid { five: solid_ends(32), six: solid_ends(64) } } }
+
+/// Packs row `row` of the 4x4 blocks of a level into `out`. Blocks that reach past the level
+/// repeat its last texels.
+pub fn Packer.pack_row(p: Packer, level: [u8], width: u64, height: u64, blocks: Blocks, row: u64, mut out: [u8])
+    requires width > 0 && row * 4 < height && level.len == width * height * 4 && out.len == (width + 3) / 4 * blocks.bytes()
+{
+    let at: u64 = 0
+    for x in 0..(width + 3) / 4 {
+        let block = read_block(level, width, height, x, row)
+        match blocks {
+            .Bc1 => put(mut out, at, encode_color(p.solid, block, channel(block, 24), false))
+            .Bc3 => {
+                let alpha = channel(block, 24)
+                put(mut out, at, encode_channel(alpha))
+                put(mut out, at + 8, encode_color(p.solid, block, alpha, true))
+            }
+            .Bc4 { channel: c } => put(mut out, at, encode_channel(channel(block, c * 8)))
+            .Bc5 { first, second } => {
+                put(mut out, at, encode_channel(channel(block, first * 8)))
+                put(mut out, at + 8, encode_channel(channel(block, second * 8)))
+            }
+        }
+        at += blocks.bytes()
+    }
+}

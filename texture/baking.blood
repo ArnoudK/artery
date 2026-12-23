@@ -1,0 +1,110 @@
+/// From a picture to all that a graphics card wants of it, a little at a time.
+namespace artery.texture
+
+/// How the texels are kept.
+@derive(Copy, Eq) pub enum Store {
+    /// RGBA8 as they are.
+    Plain
+    /// One or two channels at a byte each.
+    One { channel: u32 }
+    Two { first: u32, second: u32 }
+    /// Only for pictures whose sides are multiples of 4.
+    Packed { blocks: Blocks }
+}
+
+pub fn Store.level_bytes(s: Store, width: u64, height: u64) -> u64 {
+    match s {
+        .Plain => width * height * 4, .One { .. } => width * height, .Two { .. } => width * height * 2
+        .Packed { blocks } => (width + 3) / 4 * ((height + 3) / 4) * blocks.bytes()
+    }
+}
+
+/// The mips of a picture and their packing. The picture is given to each step and not changed.
+pub struct Baking {
+    priv mipping: Mipping
+    priv packer: Option<Packer>
+    priv store: Store
+    priv width: u64
+    priv height: u64
+    /// Levels of the picture that are left out for being larger than asked for.
+    priv skip: u32
+    /// Every level but the first, as RGBA8.
+    priv below: Vec<u8>
+    priv bytes: Vec<u8>
+    /// The level being stored, and which row of texels or blocks.
+    priv level: u32
+    priv row: u64
+}
+
+/// A finished chain, its levels one after another.
+pub struct Baked { pub width: u32, pub height: u32, pub levels: u32, pub bytes: Vec<u8> }
+
+/// The size of a level.
+pub fn level_side(side: u64, level: u32) -> u64 { std.num.max(side >> level.to_u64(), 1) }
+
+/// Begins on a picture. Its first level will be no larger than `largest` along either side.
+pub fn Baking.new(width: u64, height: u64, srgb: bool, texels: Texels, store: Store, largest: u64) -> Baking
+    requires width > 0 && height > 0 && largest > 0
+{
+    let skip: u32 = 0
+    while std.num.max(level_side(width, skip), level_side(height, skip)) > largest { skip += 1 }
+    Baking {
+        mipping: Mipping.new(width, height, srgb, texels), packer: if store is .Packed { .. } { .Some(Packer.new()) } else { .None }, store: store, width: width, height: height, skip: skip
+        below: Vec.filled(plain_bytes(width, height, level_count(width, height)) - width * height * 4, 0), bytes: [], level: skip, row: 0
+    }
+}
+
+pub fn Baking.is_done(b: Baking) -> bool { b.level == level_count(b.width, b.height) }
+
+/// Goes on for about `work` texels and gives how many were done.
+pub fn Baking.step(mut b: Baking, picture: [u8], work: u64) -> u64 requires picture.len == b.width * b.height * 4 {
+    let done: u64 = 0
+    while done < work && !b.is_done() {
+        done += if b.mipping.is_done() { b.store_row(picture) } else { b.mipping.step(picture, mut b.below, work - done) }
+    }
+    done
+}
+
+/// Stores one row of texels or blocks, and gives what it cost.
+fn Baking.store_row(mut b: Baking, picture: [u8]) -> u64 {
+    let (w, h) = (level_side(b.width, b.level), level_side(b.height, b.level))
+    let from: u64 = if b.level == 0 { 0 } else { plain_bytes(b.width, b.height, b.level) - picture.len }
+    let level: [u8] = if b.level == 0 { picture } else { b.below[from..from + w * h * 4] }
+    // A row of blocks takes four rows, and reads them itself.
+    let row: [u8] = if b.store is .Packed { .. } { level } else { level[b.row * w * 4..(b.row + 1) * w * 4] }
+    let (rows, cost): (u64, u64) = match b.store {
+        .Plain => {
+            for v in row { b.bytes.push(v) }
+            (h, w)
+        }
+        .One { channel } => {
+            for x in 0..w { b.bytes.push(row[x * 4 + channel.to_u64()]) }
+            (h, w)
+        }
+        .Two { first, second } => {
+            for x in 0..w {
+                b.bytes.push(row[x * 4 + first.to_u64()])
+                b.bytes.push(row[x * 4 + second.to_u64()])
+            }
+            (h, w)
+        }
+        .Packed { blocks } => {
+            let at = b.bytes.len()
+            let end = at + (w + 3) / 4 * blocks.bytes()
+            for _ in at..end { b.bytes.push(0) }
+            if b.packer is .Some(p) { p.pack_row(level, w, h, blocks, b.row, mut b.bytes[at..end]) }
+            ((h + 3) / 4, w * 8)
+        }
+    }
+    b.row += 1
+    if b.row == rows {
+        b.row = 0
+        b.level += 1
+    }
+    cost + 1
+}
+
+pub fn Baking.finish(move b: Baking) -> Baked requires b.level >= b.skip {
+    let (width, height, levels) = (level_side(b.width, b.skip), level_side(b.height, b.skip), b.level - b.skip)
+    Baked { width: width.to_u32(), height: height.to_u32(), levels: levels, bytes: move b.bytes }
+}

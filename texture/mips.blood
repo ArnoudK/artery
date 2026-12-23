@@ -95,12 +95,9 @@ fn combine(sum: simd<f32, 4>, weighted: simd<f32, 4>, direction: bool) -> simd<f
 }
 
 /// How much to scale a level's alpha so that `share` of its texels reach `target`: the target over
-/// the alpha of the last texel that has to pass.
-fn alpha_scale(level: [f32], share: f32, target: f32, mut steps: [u32]) -> f32 {
-    for count in mut steps { count = 0 }
-    let texels = level.len() / 4
+/// the alpha of the last texel that has to pass. `steps` counts the texels at each step of alpha.
+fn alpha_scale(steps: [u32], texels: u64, share: f32, target: f32) -> f32 {
     let last = (ALPHA_STEPS - 1).to_f32()
-    for i in 0..texels { steps[(level[i * 4 + 3].max(0.0).min(1.0) * last).to_u64()] += 1 }
     let needed = (share * texels.to_f32()).ceil().to_u64()
     let (passed, step) = (0u64, ALPHA_STEPS)
     while step > 1 && passed < needed {
@@ -110,6 +107,130 @@ fn alpha_scale(level: [f32], share: f32, target: f32, mut steps: [u32]) -> f32 {
     if needed == 0 { 1.0 } else { (target * last / step.to_f32()).min(8.0) }
 }
 
+@derive(Copy, Eq) enum Stage { Count, Average, Write, Done }
+
+/// Builds a chain in steps that can be spread over frames.
+pub struct Mipping {
+    priv space: Space
+    priv direction: bool
+    priv cutout: bool
+    /// The least alpha byte that passes, as a fraction, so a level still passes once it is bytes.
+    priv target: f32
+    priv passing: u64
+    priv share: f32
+    priv steps: Vec<u32>
+    /// Each level is written over the front of the one above it: a texel lands at or before the
+    /// first of the four it is made from.
+    priv level: Vec<f32>
+    priv stage: Stage
+    priv row: u64
+    /// The first level, the one being averaged, and where the next goes.
+    priv width: u64
+    priv height: u64
+    priv w: u64
+    priv h: u64
+    priv at: u64
+    priv scale: f32
+}
+
+pub fn Mipping.new(width: u64, height: u64, srgb: bool, texels: Texels) -> Mipping requires width > 0 && height > 0 {
+    let (cutout, cutoff) = match texels { .Cutout { cutoff } => (true, cutoff), _ => (false, 0.0f32) }
+    Mipping {
+        space: Space.new(srgb, texels), direction: texels is .Direction, cutout: cutout, target: (cutoff * 255.0).ceil().max(1.0) / 255.0, passing: 0, share: 1.0
+        steps: Vec.filled(if cutout { ALPHA_STEPS } else { 0 }, 0), level: Vec.filled(half(width) * half(height) * 4, 0.0)
+        stage: if width == 1 && height == 1 { .Done } else if cutout { .Count } else { .Average }
+        row: 0, width: width, height: height, w: width, h: height, at: 0, scale: 1.0
+    }
+}
+
+pub fn Mipping.is_done(m: Mipping) -> bool { m.stage is .Done }
+
+/// Goes on for about `work` texels and gives how many were done. `level0` must stay the same, and
+/// `below` is filled with every level but the first.
+pub fn Mipping.step(mut m: Mipping, level0: [u8], mut below: [u8], work: u64) -> u64 requires level0.len() == m.width * m.height * 4 {
+    let done: u64 = 0
+    while done < work && !m.is_done() {
+        match m.stage {
+            .Count => {
+                let least: u8 = byte_of(m.target)
+                for x in 0..m.width { if level0[(m.row * m.width + x) * 4 + 3] >= least { m.passing += 1 } }
+                done += m.width / 4 + 1
+                m.row += 1
+                if m.row == m.height {
+                    m.share = m.passing.to_f32() / (m.width * m.height).to_f32()
+                    m.go(.Average)
+                }
+            }
+            .Average => {
+                m.average_row(level0)
+                done += half(m.w) * 4
+                m.row += 1
+                if m.row == half(m.h) {
+                    m.w = half(m.w)
+                    m.h = half(m.h)
+                    if m.cutout { m.scale = alpha_scale(m.steps, m.w * m.h, m.share, m.target) }
+                    for count in mut m.steps { count = 0 }
+                    m.go(.Write)
+                }
+            }
+            .Write => {
+                m.write_row(mut below)
+                done += m.w
+                m.row += 1
+                if m.row == m.h { m.go(if m.w == 1 && m.h == 1 { .Done } else { .Average }) }
+            }
+            .Done => {}
+        }
+    }
+    done
+}
+
+fn Mipping.go(mut m: Mipping, stage: Stage) {
+    m.stage = stage
+    m.row = 0
+}
+
+/// One row of the next level.
+fn Mipping.average_row(mut m: Mipping, level0: [u8]) {
+    let (w, next_w, y, first) = (m.w, half(m.w), m.row, m.w == m.width && m.h == m.height)
+    let right: u64 = if w > 1 { 4 } else { 0 }
+    let down: u64 = if m.h > 1 { w * 4 } else { 0 }
+    for x in 0..next_w {
+        let corner = (y * 2 * w + x * 2) * 4
+        let sum: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+        let weighted: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+        for i in 0..4 {
+            let from = corner + (if i % 2 == 1 { right } else { 0 }) + (if i >= 2 { down } else { 0 })
+            let texel: simd<f32, 4> = if first {
+                std.simd.f32x4.from_array([
+                    m.space.decode[level0[from].to_u64()],
+                    m.space.decode[level0[from + 1].to_u64()],
+                    m.space.decode[level0[from + 2].to_u64()],
+                    level0[from + 3].to_f32() * (1.0 / 255.0),
+                ])
+            } else {
+                std.simd.f32x4.load_slice(m.level, from)
+            }
+            sum = sum + texel
+            weighted = weighted + texel * std.simd.f32x4.splat(texel.lane(3))
+        }
+        let texel: simd<f32, 4> = combine(sum, weighted, m.direction)
+        if m.cutout { m.steps[(texel.lane(3).max(0.0).min(1.0) * (ALPHA_STEPS - 1).to_f32()).to_u64()] += 1 }
+        texel.store_slice(mut m.level, (y * next_w + x) * 4)
+    }
+}
+
+fn Mipping.write_row(mut m: Mipping, mut out: [u8]) {
+    for i in m.row * m.w..(m.row + 1) * m.w {
+        for c in 0..3 {
+            let v = (m.level[i * 4 + c] * m.space.scale + m.space.offset).to_i32()
+            out[m.at + c] = if m.space.encode.len() > 0 { m.space.encode[v.to_u64()] } else { std.num.min(v, 255).to_u8() }
+        }
+        out[m.at + 3] = byte_of(m.level[i * 4 + 3] * m.scale)
+        m.at += 4
+    }
+}
+
 /// Fills `out` with the full chain below and including `level0`.
 pub fn build_mips(level0: [u8], width: u64, height: u64, srgb: bool, texels: Texels, mut out: [u8])
     requires width > 0 && height > 0
@@ -117,62 +238,7 @@ pub fn build_mips(level0: [u8], width: u64, height: u64, srgb: bool, texels: Tex
 {
     assert out.len() == plain_bytes(width, height, level_count(width, height))
     std.slice.copy_bytes(mut out[0..level0.len()], level0)
-    let space = Space.new(srgb, texels)
-    let direction = texels is .Direction
-    let (cutout, cutoff) = match texels { .Cutout { cutoff } => (true, cutoff), _ => (false, 0.0f32) }
-    // The least alpha byte that passes, as a fraction, so a level still passes once it is bytes.
-    let target: f32 = (cutoff * 255.0).ceil().max(1.0) / 255.0
-    let share: f32 = 1.0
-    let steps: Vec<u32> = []
-    if cutout {
-        for _ in 0..ALPHA_STEPS { steps.push(0) }
-        let passing: u64 = 0
-        for i in 0..width * height { if level0[i * 4 + 3].to_f32() >= cutoff * 255.0 { passing += 1 } }
-        share = passing.to_f32() / (width * height).to_f32()
-    }
-    // Each level is written over the front of the one above it: a texel lands at or before the
-    // first of the four it is made from.
-    let level: Vec<f32> = Vec.filled(half(width) * half(height) * 4, 0.0)
-    let (w, h, at, first) = (width, height, level0.len(), true)
-    while w > 1 || h > 1 {
-        let (next_w, next_h) = (half(w), half(h))
-        let right: u64 = if w > 1 { 4 } else { 0 }
-        let down: u64 = if h > 1 { w * 4 } else { 0 }
-        for y in 0..next_h {
-            for x in 0..next_w {
-                let corner = (y * 2 * w + x * 2) * 4
-                let sum: simd<f32, 4> = std.simd.f32x4.splat(0.0)
-                let weighted: simd<f32, 4> = std.simd.f32x4.splat(0.0)
-                for i in 0..4 {
-                    let from = corner + (if i % 2 == 1 { right } else { 0 }) + (if i >= 2 { down } else { 0 })
-                    let texel: simd<f32, 4> = if first {
-                        std.simd.f32x4.from_array([
-                            space.decode[level0[from].to_u64()],
-                            space.decode[level0[from + 1].to_u64()],
-                            space.decode[level0[from + 2].to_u64()],
-                            level0[from + 3].to_f32() * (1.0 / 255.0),
-                        ])
-                    } else {
-                        std.simd.f32x4.load_slice(level, from)
-                    }
-                    sum = sum + texel
-                    weighted = weighted + texel * std.simd.f32x4.splat(texel.lane(3))
-                }
-                combine(sum, weighted, direction).store_slice(mut level, (y * next_w + x) * 4)
-            }
-        }
-        w = next_w
-        h = next_h
-        first = false
-        let count = w * h
-        let scale: f32 = if cutout { alpha_scale(level[0..count * 4], share, target, mut steps) } else { 1.0 }
-        for i in 0..count {
-            for c in 0..3 {
-                let v = (level[i * 4 + c] * space.scale + space.offset).to_i32()
-                out[at + i * 4 + c] = if space.encode.len() > 0 { space.encode[v.to_u64()] } else { std.num.min(v, 255).to_u8() }
-            }
-            out[at + i * 4 + 3] = byte_of(level[i * 4 + 3] * scale)
-        }
-        at += count * 4
-    }
+    let m = Mipping.new(width, height, srgb, texels)
+    let end = out.len()
+    while !m.is_done() { m.step(level0, mut out[level0.len()..end], 1 << 40) }
 }

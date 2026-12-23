@@ -1,0 +1,100 @@
+namespace artery.texture
+
+fn get(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = v | data[at + i].to_u64() << (i * 8) }
+    v
+}
+
+/// What a graphics card reads from a block of one channel.
+fn read_channel(block: u64) -> [u8; 16] {
+    let (a, b) = (block & 255, (block >> 8) & 255)
+    let steps: [u8; 8] = [a.to_u8(), b.to_u8(), 0, 0, 0, 0, 0, 255]
+    if a > b {
+        for i in 1..7u64 { steps[i + 1] = (((7 - i) * a + i * b + 3) / 7).to_u8() }
+    } else {
+        for i in 1..5u64 { steps[i + 1] = (((5 - i) * a + i * b + 2) / 5).to_u8() }
+    }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = steps[(block >> (16 + i * 3)) & 7] }
+    out
+}
+
+/// What it reads from a block of four colours.
+fn read_color(block: u64) -> [[u8; 3]; 16] {
+    let (high, low) = ((block & 0xFFFF).to_u32(), ((block >> 16) & 0xFFFF).to_u32())
+    let ends: [[u32; 3]; 2] = [[five(high >> 11), six((high >> 5) & 63), five(high & 31)], [five(low >> 11), six((low >> 5) & 63), five(low & 31)]]
+    let out: [[u8; 3]; 16] = [[0, 0, 0]; 16]
+    for i in 0..16u64 {
+        let step = (block >> (32 + i * 2)) & 3
+        // Without falling order there would be three colours and a hole.
+        assert high > low || step == 0
+        for c in 0..3u64 {
+            let (h, l) = (ends[0][c], ends[1][c])
+            out[i][c] = (if step == 0 { h } else if step == 1 { l } else if step == 2 { (2 * h + l + 1) / 3 } else { (h + 2 * l + 1) / 3 }).to_u8()
+        }
+    }
+    out
+}
+
+/// A smooth picture with some noise.
+fn picture(mut state: u64, w: u64, h: u64, rough: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let base: [u64; 4] = [next(mut state) % 128, next(mut state) % 128, next(mut state) % 128, next(mut state) % 128]
+    for y in 0..h { for x in 0..w { for c in 0..4u64 {
+        out.push((base[c] + (x * (c + 1) + y * 2) % 64 + next(mut state) % (rough + 1)).to_u8())
+    } } }
+    out
+}
+
+fn bake(picture: [u8], w: u64, h: u64, store: Store, largest: u64) -> Baked {
+    let b = Baking.new(w, h, true, .Color, store, largest)
+    while !b.is_done() { b.step(picture, 1 << 40) }
+    (move b).finish()
+}
+
+test "blocks read back as the texels they were made from" (seed: u64) {
+    let state = seed
+    let (w, h, rough) = ((next(mut state) % 6 + 1) * 4, (next(mut state) % 6 + 1) * 4, next(mut state) % 40)
+    let from = picture(mut state, w, h, rough)
+    let (packed, ones) = (bake(from, w, h, .Packed { blocks: .Bc3 }, 4096), bake(from, w, h, .Packed { blocks: .Bc5 { first: 1, second: 2 } }, 4096))
+    let off: u64 = 0
+    for by in 0..h / 4 { for bx in 0..w / 4 {
+        let at = (by * (w / 4) + bx) * 16
+        let (alpha, colors) = (read_channel(get(packed.bytes, at)), read_color(get(packed.bytes, at + 8)))
+        let (green, blue) = (read_channel(get(ones.bytes, at)), read_channel(get(ones.bytes, at + 8)))
+        for i in 0..16u64 {
+            let to = ((by * 4 + i / 4) * w + bx * 4 + i % 4) * 4
+            // A channel is off by half a step of seven at most, and the ends are bytes.
+            for (made, c) in [(alpha[i], 3u64), (green[i], 1u64), (blue[i], 2u64)] { assert gap(made, from[to + c]) <= 9 }
+            for c in 0..3u64 { off += gap(colors[i][c], from[to + c]).to_u64() }
+        }
+    } }
+    assert off / (w * h * 3) <= 4 + rough / 2
+}
+
+test "one colour packs as close as can be" (seed: u64) {
+    let state = seed
+    let color: [u8; 4] = [(next(mut state) % 256).to_u8(), (next(mut state) % 256).to_u8(), (next(mut state) % 256).to_u8(), 255]
+    let from: Vec<u8> = []
+    for _ in 0..16u64 { for v in color { from.push(v) } }
+    let made = read_color(get(bake(from, 4, 4, .Packed { blocks: .Bc1 }, 4096).bytes, 0))
+    for texel in made { for c in 0..3u64 { assert gap(texel[c], color[c]) <= 2 } }
+}
+
+test "baking in steps of any size keeps every level" (seed: u64) {
+    let state = seed
+    let (w, h) = (next(mut state) % 20 + 1, next(mut state) % 20 + 1)
+    let from = picture(mut state, w, h, 60)
+    let plain = mips(from, w, h, true, .Color)
+    let largest = next(mut state) % 24 + 1
+    let b = Baking.new(w, h, true, .Color, .Two { first: 2, second: 0 }, largest)
+    while !b.is_done() { b.step(from, next(mut state) % 50 + 1) }
+    let baked = (move b).finish()
+    assert std.num.max(baked.width, baked.height).to_u64() <= largest
+    // The levels kept are the last of the chain.
+    let texels = baked.bytes.len() / 2
+    let skipped = plain.len() / 4 - texels
+    for i in 0..texels { assert baked.bytes[i * 2] == plain[(skipped + i) * 4 + 2] && baked.bytes[i * 2 + 1] == plain[(skipped + i) * 4] }
+    assert baked.levels == level_count(baked.width.to_u64(), baked.height.to_u64())
+}
