@@ -227,6 +227,17 @@ A body of water. `sea` is open water at `level`; `basin` is an ellipse centred o
 | `roughness`, `shore_depth`, `distortion`, `caustic`, `ripple`, `foam_amount`, `crest_foam`, `flow_foam`, `deep_distance` | number | | water look |
 | `detail` | `low`, `medium`, `high` | | how much work the water takes |
 
+## effect
+
+A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`, `explosion_smoke`, `dust`, `magic`, `rain`, `snow`, `splash` or `shockwave`. It emits at the item's place and turn.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `preset` | one of the names above | | the effect |
+| `rate` | number | | multiplier of the preset's birth rate |
+| `burst` | whole | | extra particles made at once at the start |
+| `duration` | number | s | seconds it lasts; 0 keeps the preset's own |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.
