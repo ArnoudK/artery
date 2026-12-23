@@ -56,6 +56,9 @@ pub struct Stage {
     pub lamps: artery.world.Table<artery.render.Lamp>
     /// Texels, vertices and the like to load in a frame.
     pub work: u64 = 100000
+    /// Whether changed files are watched and loaded anew, models on the GPU and shaders with them.
+    pub reload: bool = false
+    watch_on: bool
     held: artery.world.Table<Held>
     actors: artery.world.Table<Actor>
     casts: Vec<Cast>
@@ -78,12 +81,57 @@ fn Stage.new(host: artery.app.Host, mut out: artery.app.Output) -> Stage {
         pictures: [artery.render.Picture { camera: artery.render.Camera { eye: v3(0.0, 2.0, 6.0), target: v3(0.0, 1.0, 0.0) }, look: artery.render.Look { exposure: .Auto { darkest: 0.0004, brightest: 30.0 } } }]
         mixer: move mixer, controls: artery.controls.Controls.new(), walkers: artery.world.Table.new(), motions: artery.world.Table.new()
         props: artery.world.Table.new(), lamps: artery.world.Table.new(), held: artery.world.Table.new(), actors: artery.world.Table.new()
-        casts: [], voices: [], blocks: [], balls: [], poses: [], weights: [], why: ""
+        casts: [], voices: [], blocks: [], balls: [], poses: [], weights: [], why: "", watch_on: false
     }
 }
 
 /// Ends the game after this frame and shows the player why. The first reason stands.
 pub fn Stage.fail(mut s: Stage, why: str) { if s.why == "" { s.why = why.clone() } }
+
+/// Steps the files of the stage. With `reload` on, changed files load anew and changed models
+/// take their place on the GPU. What the GPU reports about checked shaders is taken here too.
+fn Stage.feed(mut s: Stage, input: artery.app.Input, mut out: artery.app.Output) {
+    if s.reload != s.watch_on {
+        s.watch_on = s.reload
+        s.assets.watch(mut out.ask, s.reload)
+    }
+    if s.reload { s.assets.changes(input.changed, mut out.ask) }
+    s.assets.step(input.files, mut out.ask, s.work)
+    for x in s.assets.failures() { s.fail("${x.0}: ${x.1}") }
+    for r in input.gpu_reports { s.renderer.shader_report(mut out.gpu, r.request, r.why) }
+    if s.reload { s.reload_models(mut out.gpu) }
+}
+
+fn Stage.reload_models(mut s: Stage, mut gpu: artery.gpu.Stream) {
+    for i in 0..s.casts.len() {
+        let (model, height, version, figure) = (s.casts[i].model, s.casts[i].height, s.casts[i].model_version, s.casts[i].figure)
+        let fresh = s.assets.model_version(model)
+        if fresh == version { continue }
+        let m = s.assets.look_model(model).to_owned()
+        try {
+            let fit = fit_of(m, height)?
+            s.figures.reload(mut gpu, figure, move m)?
+            s.casts[i].fit = fit
+            s.casts[i].model_version = fresh
+            s.casts[i].why = ""
+        } catch {
+            artery.engine.Broken { why } | artery.figure.Unfit { what: why } => {
+                s.casts[i].model_version = fresh
+                s.casts[i].why = why
+            }
+        }
+    }
+}
+
+/// What is wrong with the reloaded files, models and shaders, one line each, for `artery.tools`
+/// to show over the picture.
+pub fn Stage.reasons(s: Stage) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.assets.problems() { out.push("${x.0}: ${x.1}") }
+    for why in s.renderer.problems() { out.push(why.clone()) }
+    for c in s.casts { if c.why != "" { out.push("model: ${c.why}") } }
+    out
+}
 
 /// A new entity at a place.
 pub fn Stage.spawn(mut s: Stage, pose: artery.world.Pose) -> artery.world.Entity {
