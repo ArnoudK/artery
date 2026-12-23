@@ -1,0 +1,160 @@
+/// Dressing a body in garments: nodes follow the body's joints by name, and garment-only nodes
+/// hang where their garment parent hangs.
+namespace artery.character
+
+fn node_named(nodes: [artery.model.Node], name: str) -> Option<u32> {
+    for i in 0..nodes.len() { if nodes[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn unique_body_name(nodes: [artery.model.Node], name: str, who: str) -> Option<u32> fails { Broken } {
+    let found = node_named(nodes, name)
+    if found is .Some(i) {
+        for j in 0..i.to_u64() { if nodes[j].name == name { fail bad("$who has two nodes named $name") } }
+    }
+    found
+}
+
+fn shifted(use_: Option<artery.model.TextureUse>, add: u32, what: str, images: u64) -> Option<artery.model.TextureUse> fails { Broken } {
+    if use_ is .Some(t) {
+        if t.image.to_u64() >= images { fail bad("$what reads image ${t.image} of $images") }
+        let x = t
+        x.image += add
+        .Some(x)
+    } else { .None }
+}
+
+fn merge_model(base: artery.model.Model, garment: artery.model.Model, who: str) -> artery.model.Model fails { Broken } {
+    let out = base.clone()
+    for i in 0..garment.nodes.len() {
+        for j in 0..i { if garment.nodes[j].name == garment.nodes[i].name { fail bad("$who has two nodes named ${garment.nodes[i].name}") } }
+    }
+    let base_count = out.nodes.len()
+    // Map each garment node to a body node by name, or to a new node after the body's.
+    let map: Vec<u32> = []
+    let appended: u64 = 0
+    for g in garment.nodes {
+        let existing = unique_body_name(out.nodes.view_of(), g.name, "the body")?
+        if existing is .Some(i) {
+            if g.mesh is .Some(_) || g.skin is .Some(_) || g.lamp is .Some(_) || g.camera is .Some(_) {
+                fail bad("$who: node ${g.name} shares its name with the body and carries a mesh, skin or light")
+            }
+            map.push(i)
+        } else {
+            map.push((base_count + appended).to_u32())
+            appended += 1
+        }
+    }
+    let (mesh_off, skin_off, lamp_off, cam_off): (u32, u32, u32, u32) = (out.meshes.len().to_u32(), out.skins.len().to_u32(), out.lamps.len().to_u32(), out.cameras.len().to_u32())
+    // Validate garment mesh materials before appending.
+    for m in garment.meshes {
+        for p in m.parts {
+            if p.material is .Some(mat) {
+                if mat.to_u64() >= garment.materials.len() { fail bad("$who: mesh ${m.name} has material $mat of ${garment.materials.len()}") }
+            }
+        }
+    }
+    let img_off = out.images.len().to_u32()
+    for image in garment.images { out.images.push(image.clone()) }
+    for i in 0..garment.materials.len() {
+        let x = garment.materials[i].clone()
+        let what = "$who: material ${x.name}"
+        x.color_map = shifted(x.color_map, img_off, what, garment.images.len())?
+        x.normal_map = shifted(x.normal_map, img_off, what, garment.images.len())?
+        x.rough_metal_map = shifted(x.rough_metal_map, img_off, what, garment.images.len())?
+        x.occlusion_map = shifted(x.occlusion_map, img_off, what, garment.images.len())?
+        x.emission_map = shifted(x.emission_map, img_off, what, garment.images.len())?
+        out.materials.push(move x)
+    }
+    for m in garment.meshes {
+        let x = m.clone()
+        let what = "$who: mesh ${x.name}"
+        for p in x.parts { if p.material is .Some(mat) { if mat.to_u64() >= garment.materials.len() { fail bad(what) } } }
+        out.meshes.push(move x)
+    }
+    for i in 0..garment.skins.len() {
+        let s = garment.skins[i].clone()
+        let what = "$who: skin ${s.name}"
+        if s.joints.len() != s.inverse_rest.len() { fail bad("$what has no rest for each joint") }
+        for j in 0..s.joints.len() {
+            let node = s.joints[j].to_u64()
+            if node >= garment.nodes.len() { fail bad("$what has joint ${s.joints[j]} of ${garment.nodes.len()}") }
+            s.joints[j] = map[node]
+        }
+        if s.root is .Some(root) {
+            let node = root.to_u64()
+            if node >= garment.nodes.len() { fail bad("$what roots at node $root of ${garment.nodes.len()}") }
+            s.root = .Some(map[node])
+        }
+        out.skins.push(move s)
+    }
+    for lamp in garment.lamps { out.lamps.push(lamp.clone()) }
+    for camera in garment.cameras { out.cameras.push(camera.clone()) }
+    for other in out.clips.view_of() {
+        for clip in garment.clips { if clip.name == other.name { fail bad("$who has the clip ${clip.name}, which the body has too") } }
+    }
+    for k in 0..garment.clips.len() {
+        let c = garment.clips[k].clone()
+        for t in 0..c.tracks.len() {
+            let node = c.tracks[t].node.to_u64()
+            if node >= garment.nodes.len() { fail bad("$who: clip ${c.name} moves node ${c.tracks[t].node} of ${garment.nodes.len()}") }
+            c.tracks[t].node = map[node]
+        }
+        out.clips.push(move c)
+    }
+    // Move the garment mesh nodes into the merged model, hanging them from their mapped parents.
+    for i in 0..garment.nodes.len() {
+        if map[i].to_u64() < base_count { continue }
+        let g = garment.nodes[i]
+        let at = map[i]
+        let node = artery.model.Node {
+            name: g.name.clone()
+            parent: .None
+            children: []
+            rest: g.rest
+            mesh: if g.mesh is .Some(m) {
+                if m.to_u64() >= garment.meshes.len() { fail bad("$who: node ${g.name} has mesh $m of ${garment.meshes.len()}") }
+                .Some(m + mesh_off)
+            } else { .None }
+            skin: if g.skin is .Some(s) {
+                if s.to_u64() >= garment.skins.len() { fail bad("$who: node ${g.name} has skin $s of ${garment.skins.len()}") }
+                .Some(s + skin_off)
+            } else { .None }
+            lamp: if g.lamp is .Some(l) {
+                if l.to_u64() >= garment.lamps.len() { fail bad("$who: node ${g.name} has lamp $l of ${garment.lamps.len()}") }
+                .Some(l + lamp_off)
+            } else { .None }
+            camera: if g.camera is .Some(c) {
+                if c.to_u64() >= garment.cameras.len() { fail bad("$who: node ${g.name} has camera $c of ${garment.cameras.len()}") }
+                .Some(c + cam_off)
+            } else { .None }
+            extras: if g.extras is .Some(text) { .Some(text.clone()) } else { .None }
+        }
+        out.nodes.push(move node)
+        if g.parent is .Some(p) {
+            if p.to_u64() >= garment.nodes.len() { fail bad("$who: node ${g.name} hangs from node $p of ${garment.nodes.len()}") }
+            out.nodes[at.to_u64()].parent = .Some(map[p])
+        } else {
+            out.nodes[at.to_u64()].parent = .None
+            out.roots.push(at)
+            if out.scenes.len() > 0 { out.scenes[0].roots.push(at) }
+        }
+    }
+    // Hang every new node from its mapped parent, which may come after it in the file.
+    for i in 0..garment.nodes.len() {
+        if map[i].to_u64() < base_count { continue }
+        let at = map[i].to_u64()
+        if out.nodes[at].parent is .Some(p) { out.nodes[p.to_u64()].children.push(map[i]) }
+    }
+    out
+}
+
+/// Dresses the character in a garment and applies the template's shape keys for that choice:
+/// for example `[("TuckTorso", 1.0)]` tucks the body under a shirt.
+pub fn Character.dress(mut c: Character, garment: artery.model.Model, keys: [(str, f32)]) -> () fails { Broken } {
+    let merged = merge_model(c.model, garment, "the garment")?
+    let next = Character.new(merged)?
+    for k in c.keys { next.set_key(k.name, k.value) }
+    for i in 0..keys.len() { next.set_key(keys[i].0, keys[i].1) }
+    c = next
+}
