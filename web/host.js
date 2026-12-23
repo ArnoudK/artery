@@ -151,7 +151,8 @@ export async function run(url, canvas, { shown = () => {}, shot = null } = {}) {
     if (!adapter) throw new Error("This browser found no graphics card it can use.");
     const packed = adapter.features.has("texture-compression-bc");
     const [device, module] = await Promise.all([
-        adapter.requestDevice({ requiredFeatures: packed ? ["texture-compression-bc"] : [] }), WebAssembly.instantiateStreaming(fetch(url), {})]);
+        adapter.requestDevice({ requiredFeatures: ["texture-compression-bc", "timestamp-query"].filter(f => adapter.features.has(f)) }),
+        WebAssembly.instantiateStreaming(fetch(url), {})]);
     let broken = null;
     device.addEventListener("uncapturederror", e => { broken ??= e.error.message; });
     device.lost.then(e => { broken ??= `the graphics card was lost: ${e.message}`; });
@@ -165,6 +166,7 @@ export async function run(url, canvas, { shown = () => {}, shot = null } = {}) {
         const height = Math.max(1, Math.min(most, Math.round(canvas.clientHeight * dense)));
         if (canvas.width !== width) canvas.width = width;
         if (canvas.height !== height) canvas.height = height;
+        for (const said of player.told.splice(0)) for (const w of said) events.words.push(w);
         const [making, drawing, freeing, asked] = program.frame(events.take(width, height, seconds, dense));
         helper.ask(asked.slice());
         player.play(making, drawing, freeing);

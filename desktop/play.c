@@ -5,10 +5,10 @@
 #include <string.h>
 #include <wgpu.h>
 
-enum { VERSION = 2, NONE = 0xFFFFFFFFu, MAX_SLOTS = 24, MAX_COLORS = 8, MAX_BUFFERS = 8, MAX_PARTS = 16 };
+enum { VERSION = 3, NONE = 0xFFFFFFFFu, MAX_SLOTS = 24, MAX_COLORS = 8, MAX_BUFFERS = 8, MAX_PARTS = 16 };
 enum {
     OP_VERSION = 1, OP_BUFFER, OP_WRITE_BUFFER, OP_TEXTURE, OP_WRITE_TEXTURE, OP_VIEW, OP_SAMPLER, OP_SHADER, OP_LAYOUT,
-    OP_BIND_GROUP, OP_PIPELINE, OP_COMPUTE_PIPELINE, OP_FREE, OP_COPY_BUFFER, OP_COPY_TEXTURE,
+    OP_BIND_GROUP, OP_PIPELINE, OP_COMPUTE_PIPELINE, OP_FREE, OP_COPY_BUFFER, OP_COPY_TEXTURE, OP_READ_BUFFER, OP_TIME,
     OP_LABEL = 19, OP_BEGIN_PASS, OP_SET_PIPELINE, OP_SET_BIND_GROUP, OP_SET_VERTICES, OP_SET_INDICES, OP_DRAW, OP_DRAW_INDEXED,
     OP_END_PASS, OP_DRAW_INDIRECT, OP_DRAW_INDEXED_INDIRECT, OP_SCISSOR, OP_VIEWPORT,
     OP_BEGIN_COMPUTE = 40, OP_DISPATCH, OP_DISPATCH_INDIRECT, OP_END_COMPUTE,
@@ -39,10 +39,38 @@ static WGPUTextureFormat screen_format;
 static uint32_t screen_width, screen_height;
 // What stands in for the window when there is none, or none to be had this frame.
 static WGPUTexture picture;
-static bool windowed, packed_textures;
+static bool windowed, packed_textures, can_time;
 static Thing *things;
 static uint32_t things_len;
 static char error[2048];
+
+// Events for the program: what it asked to read, and how long passes took.
+static uint32_t *told;
+static size_t told_len, told_room;
+
+static uint32_t *tell(uint32_t kind, uint32_t words) {
+    if (told_len + words + 2 > told_room) {
+        told_room = (told_len + words + 2) * 2;
+        told = realloc(told, told_room * sizeof *told);
+        if (!told) abort();
+    }
+    uint32_t *w = told + told_len;
+    told_len += words + 2;
+    w[0] = kind;
+    w[1] = words;
+    return w + 2;
+}
+
+// Hands over the events since the last call, and answers how many words they are. With too little
+// room it hands over none, to be asked again with more.
+uint32_t artery_told(uint32_t *out, size_t n) {
+    size_t len = told_len;
+    if (len <= n) {
+        memcpy(out, told, len * sizeof *told);
+        told_len = 0;
+    }
+    return (uint32_t)len;
+}
 
 static bool fail(const char *what) {
     // The first thing to go wrong is the one that matters.
@@ -122,11 +150,13 @@ uint32_t artery_open(const uint8_t *title, size_t n, uint32_t width, uint32_t he
     wgpuInstanceProcessEvents(instance);
     if (!adapter) return fail("no graphics adapter");
 
-    static const WGPUFeatureName packed[] = {WGPUFeatureName_TextureCompressionBC};
-    packed_textures = wgpuAdapterHasFeature(adapter, packed[0]);
+    WGPUFeatureName features[2];
+    size_t features_len = 0;
+    if ((packed_textures = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionBC))) features[features_len++] = WGPUFeatureName_TextureCompressionBC;
+    if ((can_time = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery))) features[features_len++] = WGPUFeatureName_TimestampQuery;
     WGPUDeviceDescriptor d = WGPU_DEVICE_DESCRIPTOR_INIT;
-    d.requiredFeatures = packed;
-    d.requiredFeatureCount = packed_textures ? 1 : 0;
+    d.requiredFeatures = features;
+    d.requiredFeatureCount = features_len;
     d.uncapturedErrorCallbackInfo.callback = on_error;
     WGPURequestDeviceCallbackInfo got_device = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     got_device.mode = WGPUCallbackMode_AllowProcessEvents;
@@ -463,6 +493,134 @@ static struct {
     WGPUStringView label;
 } now;
 
+// Something on its way back from the GPU. Finished ones are used again for what is no longer than they are.
+typedef struct Reading {
+    struct Reading *next;
+    WGPUBuffer buffer;
+    uint32_t size, bytes, request;
+    // The labels of the timed passes, one after another, each ended by a 0, or NULL for words a program asked for.
+    char *labels;
+    bool busy;
+} Reading;
+
+static Reading *readings;
+
+static Reading *reading(uint32_t bytes) {
+    Reading *r = readings;
+    while (r && (r->busy || r->size < bytes)) r = r->next;
+    if (!r) {
+        r = calloc(1, sizeof *r);
+        if (!r) abort();
+        WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+        d.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+        d.size = r->size = bytes;
+        r->buffer = wgpuDeviceCreateBuffer(device, &d);
+        r->next = readings;
+        readings = r;
+    }
+    r->bytes = bytes;
+    r->busy = true;
+    return r;
+}
+
+static void on_read(WGPUMapAsyncStatus s, WGPUStringView message, void *it, void *b) {
+    (void)message; (void)b;
+    Reading *r = it;
+    const void *data = s == WGPUMapAsyncStatus_Success ? wgpuBufferGetConstMappedRange(r->buffer, 0, r->bytes) : NULL;
+    if (data && !r->labels) {
+        uint32_t *w = tell(16, 1 + r->bytes / 4);
+        w[0] = r->request;
+        memcpy(w + 1, data, r->bytes);
+    } else if (data) {
+        const uint64_t *ticks = data;
+        float period = wgpuQueueGetTimestampPeriod(queue);
+        uint32_t words = 0, passes = r->bytes / 16;
+        const char *label = r->labels;
+        for (uint32_t i = 0; i < passes; i++, label += strlen(label) + 1) words += 2 + ((uint32_t)strlen(label) + 3) / 4;
+        uint32_t *w = tell(17, words);
+        memset(w, 0, words * 4);
+        label = r->labels;
+        for (uint32_t i = 0; i < passes; i++, label += strlen(label) + 1) {
+            float seconds = ticks[i * 2 + 1] > ticks[i * 2] ? (float)(ticks[i * 2 + 1] - ticks[i * 2]) * period * 1e-9f : 0;
+            memcpy(w, &seconds, 4);
+            w[1] = (uint32_t)strlen(label);
+            memcpy(w + 2, label, w[1]);
+            w += 2 + (w[1] + 3) / 4;
+        }
+    }
+    if (data) wgpuBufferUnmap(r->buffer);
+    free(r->labels);
+    r->labels = NULL;
+    r->busy = false;
+}
+
+// Has what this frame copied into readings brought back.
+static void fetch_readings(void) {
+    for (Reading *r = readings; r; r = r->next) {
+        if (!r->busy || wgpuBufferGetMapState(r->buffer) != WGPUBufferMapState_Unmapped) continue;
+        WGPUBufferMapCallbackInfo mapped = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        mapped.mode = WGPUCallbackMode_AllowProcessEvents;
+        mapped.callback = on_read;
+        mapped.userdata1 = r;
+        wgpuBufferMapAsync(r->buffer, WGPUMapMode_Read, 0, r->bytes, mapped);
+    }
+}
+
+// The passes of a frame that is timed, two times each.
+enum { MOST_TIMED = 128 };
+static struct {
+    bool on;
+    WGPUQuerySet times;
+    WGPUBuffer ticks;
+    uint32_t passes;
+    char *labels;
+    size_t labels_len;
+} timing;
+
+static void start_timing(void) {
+    if (!can_time) return;
+    if (!timing.times) {
+        WGPUQuerySetDescriptor q = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+        q.type = WGPUQueryType_Timestamp;
+        q.count = MOST_TIMED * 2;
+        timing.times = wgpuDeviceCreateQuerySet(device, &q);
+        WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+        d.usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc;
+        d.size = MOST_TIMED * 16;
+        timing.ticks = wgpuDeviceCreateBuffer(device, &d);
+    }
+    timing.on = true;
+    timing.passes = 0;
+    timing.labels_len = 0;
+    timing.labels = NULL;
+}
+
+// Where the pass that begins writes its times, or NULL when nobody asked.
+static const WGPUPassTimestampWrites *time_pass(void) {
+    static WGPUPassTimestampWrites writes;
+    if (!timing.on || timing.passes == MOST_TIMED) return NULL;
+    timing.labels = realloc(timing.labels, timing.labels_len + now.label.length + 1);
+    if (!timing.labels) abort();
+    memcpy(timing.labels + timing.labels_len, now.label.data, now.label.length);
+    timing.labels_len += now.label.length + 1;
+    timing.labels[timing.labels_len - 1] = 0;
+    writes = (WGPUPassTimestampWrites)WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    writes.querySet = timing.times;
+    writes.beginningOfPassWriteIndex = timing.passes * 2;
+    writes.endOfPassWriteIndex = timing.passes++ * 2 + 1;
+    return &writes;
+}
+
+static void finish_timing(void) {
+    if (timing.on && timing.passes) {
+        Reading *r = reading(timing.passes * 16);
+        r->labels = timing.labels;
+        wgpuCommandEncoderResolveQuerySet(now.encoder, timing.times, 0, timing.passes * 2, timing.ticks, 0);
+        wgpuCommandEncoderCopyBufferToBuffer(now.encoder, timing.ticks, 0, r->buffer, 0, r->bytes);
+    }
+    timing.on = false;
+}
+
 static bool begin_pass(const uint32_t *w) {
     WGPURenderPassDescriptor d = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     WGPURenderPassColorAttachment colors[MAX_COLORS];
@@ -487,6 +645,7 @@ static bool begin_pass(const uint32_t *w) {
     }
     d.colorAttachmentCount = w[5];
     d.colorAttachments = colors;
+    d.timestampWrites = time_pass();
     return (now.pass = wgpuCommandEncoderBeginRenderPass(now.encoder, &d)) != NULL;
 }
 
@@ -565,6 +724,7 @@ static bool make_step(uint32_t op, const uint32_t *w, uint32_t n) {
     case OP_BIND_GROUP: return (n - 2) / 3 <= MAX_SLOTS ? add_bind_group(w, (n - 2) / 3) : fail("a bind group holds too much");
     case OP_PIPELINE: return add_pipeline(w, w + n);
     case OP_COMPUTE_PIPELINE: return add_compute_pipeline(w, n);
+    case OP_TIME: start_timing(); return true;
     case OP_FREE:
         if (w[0] < things_len) let_go(&things[w[0]]);
         return true;
@@ -621,10 +781,18 @@ static bool draw_step(uint32_t op, const uint32_t *w, uint32_t n) {
             wgpuCommandEncoderCopyBufferToBuffer(now.encoder, t->buffer, w[1], u->buffer, w[3], w[4]);
             return true;
         case OP_COPY_TEXTURE: return copy_texture(w);
+        case OP_READ_BUFFER: {
+            if (!(t = find(w[1], BUFFER))) return false;
+            Reading *r = reading(w[3]);
+            r->request = w[0];
+            wgpuCommandEncoderCopyBufferToBuffer(now.encoder, t->buffer, w[2], r->buffer, 0, w[3]);
+            return true;
+        }
         case OP_BEGIN_PASS: return begin_pass(w) || fail("a pass has nothing to draw into");
         case OP_BEGIN_COMPUTE: {
             WGPUComputePassDescriptor d = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
             d.label = now.label;
+            d.timestampWrites = time_pass();
             now.compute = wgpuCommandEncoderBeginComputePass(now.encoder, &d);
             return true;
         }
@@ -685,9 +853,11 @@ uint32_t artery_play(const uint32_t *making, size_t making_len, const uint32_t *
     now.pass = NULL;
     now.compute = NULL;
     if (good && !error[0]) {
+        finish_timing();
         WGPUCommandBuffer commands = wgpuCommandEncoderFinish(now.encoder, NULL);
         wgpuQueueSubmit(queue, 1, &commands);
         wgpuCommandBufferRelease(commands);
+        fetch_readings();
         good = walk(freeing, freeing_len, make_step);
     }
     wgpuCommandEncoderRelease(now.encoder);
@@ -743,6 +913,17 @@ uint32_t artery_read(uint8_t *out, size_t n) {
 void artery_close(void) {
     for (uint32_t i = 0; i < things_len; i++) let_go(&things[i]);
     free(things);
+    for (Reading *r = readings, *next; r; r = next) {
+        next = r->next;
+        wgpuBufferRelease(r->buffer);
+        free(r->labels);
+        free(r);
+    }
+    free(told);
+    if (timing.times) {
+        wgpuQuerySetRelease(timing.times);
+        wgpuBufferRelease(timing.ticks);
+    }
     if (picture) wgpuTextureRelease(picture);
     if (surface) wgpuSurfaceRelease(surface);
     if (queue) wgpuQueueRelease(queue);

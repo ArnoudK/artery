@@ -1,5 +1,5 @@
 // Plays `artery.gpu` streams with the browser's WebGPU. `gpu/stream.blood` says what the words mean.
-const VERSION = 2, NONE = 0xffffffff;
+const VERSION = 3, NONE = 0xffffffff;
 const FORMATS = [null, "r8unorm", "rg8unorm", "rgba8unorm", "rgba8unorm-srgb", "rgb10a2unorm", "r16float", "rg16float", "rgba16float", "r32float",
     "rg32float", "rgba32float", "r32uint", "rg11b10ufloat", "depth32float", "bc1-rgba-unorm-srgb", "bc3-rgba-unorm-srgb", "bc4-r-unorm",
     "bc5-rg-unorm", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb", "bc6h-rgb-ufloat"];
@@ -30,6 +30,10 @@ export class Player {
         this.context = context;
         this.format = navigator.gpu.getPreferredCanvasFormat();
         this.things = [];
+        // Events for the program: what it asked to read, and how long passes took.
+        this.told = [];
+        this.readings = [];
+        this.canTime = device.features.has("timestamp-query");
         context.configure({ device, format: this.format, alphaMode: "opaque" });
     }
 
@@ -42,16 +46,71 @@ export class Player {
 
     // Plays the parts of one frame.
     play(making, drawing, freeing) {
+        this.timed = null;
         this.walk(making, (op, words, w, n) => this.make(op, words, w, n));
         this.encoder = this.device.createCommandEncoder();
         this.pass = this.compute = null;
         this.walk(drawing, (op, words, w, n) => this.draw(op, words, w, n));
+        this.finishTiming();
         this.device.queue.submit([this.encoder.finish()]);
+        this.fetchReadings();
         this.walk(freeing, (op, words, w) => {
             const it = this.things[words[w]];
             (it?.buffer ?? it?.texture)?.destroy();
             this.things[words[w]] = undefined;
         });
+    }
+
+    // A buffer to bring words back in. `done` gets them once they are there.
+    reading(size, done) {
+        const at = this.readings.findIndex(r => !r.busy && r.buffer.size >= size);
+        const r = at >= 0 ? this.readings[at] : { buffer: this.device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) };
+        if (at < 0) this.readings.push(r);
+        Object.assign(r, { size, done, busy: true, fresh: true });
+        return r.buffer;
+    }
+
+    fetchReadings() {
+        for (const r of this.readings) {
+            if (!r.fresh) continue;
+            r.fresh = false;
+            r.buffer.mapAsync(GPUMapMode.READ, 0, r.size).then(() => {
+                r.done(r.buffer.getMappedRange(0, r.size).slice(0));
+                r.buffer.unmap();
+                r.busy = false;
+            }, () => {});
+        }
+    }
+
+    startTiming() {
+        if (!this.canTime) return;
+        this.times ??= this.device.createQuerySet({ type: "timestamp", count: 256 });
+        this.ticks ??= this.device.createBuffer({ size: 256 * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+        this.timed = [];
+    }
+
+    // Where the pass that begins writes its times.
+    timePass() {
+        if (!this.timed || this.timed.length === 128) return undefined;
+        const i = this.timed.push(this.label) - 1;
+        return { querySet: this.times, beginningOfPassWriteIndex: i * 2, endOfPassWriteIndex: i * 2 + 1 };
+    }
+
+    finishTiming() {
+        const labels = this.timed;
+        if (!labels?.length) return;
+        const size = labels.length * 16, into = this.reading(size, buffer => {
+            const ticks = new BigUint64Array(buffer), words = [];
+            labels.forEach((label, i) => {
+                const bytes = new TextEncoder().encode(label), padded = new Uint8Array(Math.ceil(bytes.length / 4) * 4);
+                padded.set(bytes);
+                const seconds = Math.max(0, Number(ticks[i * 2 + 1] - ticks[i * 2]) * 1e-9);
+                words.push(...new Uint32Array(new Float32Array([seconds]).buffer), bytes.length, ...new Uint32Array(padded.buffer));
+            });
+            this.told.push([17, words.length, ...words]);
+        });
+        this.encoder.resolveQuerySet(this.times, 0, labels.length * 2, this.ticks, 0);
+        this.encoder.copyBufferToBuffer(this.ticks, 0, into, 0, size);
     }
 
     walk(words, step) {
@@ -134,6 +193,7 @@ export class Player {
                 layout: this.pipelineLayout(words.subarray(w + 2, end)), compute: { module: things[words[w + 1]].shader, entryPoint: "cs" },
             }) };
             break;
+        case 17: this.startTiming(); break;
         default: throw new Error(`the stream makes something its player does not know: ${op}`);
         }
     }
@@ -184,9 +244,16 @@ export class Player {
             encoder.copyTextureToTexture({ texture: things[id].texture, origin: [0, 0, words[w + 1]] },
                 { texture: things[words[w + 2]].texture, origin: [0, 0, words[w + 3]] }, [words[w + 4], words[w + 5]]);
             break;
+        case 16: {
+            const request = id, size = words[w + 3];
+            encoder.copyBufferToBuffer(things[words[w + 1]].buffer, words[w + 2], this.reading(size, buffer => {
+                this.told.push([16, 1 + size / 4, request, ...new Uint32Array(buffer)]);
+            }), 0, size);
+            break;
+        }
         case 19: this.label = this.text(w + 1, id); break;
         case 20: {
-            const spec = { label: this.label, colorAttachments: [] };
+            const spec = { label: this.label, colorAttachments: [], timestampWrites: this.timePass() };
             if (id !== NONE) {
                 spec.depthStencilAttachment = {
                     view: this.view(id, 0, words[w + 1]), depthLoadOp: words[w + 2] ? "load" : "clear", depthClearValue: floats[w + 3],
@@ -213,7 +280,7 @@ export class Player {
         case 29: pass.drawIndexedIndirect(things[id].buffer, words[w + 1]); break;
         case 30: pass.setScissorRect(...words.subarray(w, w + 4)); break;
         case 31: pass.setViewport(...floats.subarray(w, w + 4), 0, 1); break;
-        case 40: this.compute = encoder.beginComputePass({ label: this.label }); break;
+        case 40: this.compute = encoder.beginComputePass({ label: this.label, timestampWrites: this.timePass() }); break;
         case 41: pass.dispatchWorkgroups(id, words[w + 1], words[w + 2]); break;
         case 42: pass.dispatchWorkgroupsIndirect(things[id].buffer, words[w + 1]); break;
         case 43: pass.end(); this.compute = null; break;
