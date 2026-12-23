@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, physics, terrain and plants, crowds and their decisions, saving, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, an interface demo, and sound. An editor is still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, physics, terrain and plants, crowds and their decisions, saving, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, an interface demo, sound, and effects. An editor is still to come.
 
 ## Building
 
@@ -57,6 +57,7 @@ In the browser the files are in `assets`, beside the page.
 | `gpu` | The streams of numbers that all GPU work is written as, and a checker that reads them without a GPU |
 | `texture` | Mip chains, and packing into the `Bc` formats |
 | `render` | Scenes in any number of pictures: materials and surfaces with shaders of one's own, sun, sky, lamps and their shadows, light that bounces, fog, decals, smoothing, lens and film |
+| `fx` | Particles, trails, ribbons, beams and arcs as seeded fixed-step data, with a procedural atlas and ready effects |
 | `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
 | `text` | Reads OpenType fonts, shapes Latin, Greek and Cyrillic text, breaks lines and lays out paragraphs |
 | `paint` | Flat drawing in one batch: boxes, shadows, gradients, paths, pictures, tiles, tile maps, text and panels in the world |
@@ -81,6 +82,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/interface` | Embergate: a game's title, settings, HUD, dialog and inventory over a 3D scene, in two art directions |
 | `demos/sound` | Three rooms and moving sources seen from above, with meters and music; `sound_demo --wav FOLDER` writes WAV files to listen to |
 | `demos/water` | A coast, lake, pond and river with foam, reflections, refraction and an underwater view |
+| `demos/fx` | A stone court at dusk with fire, smoke, sparks, lightning, rain and a timed blast |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 

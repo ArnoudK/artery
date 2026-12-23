@@ -1,0 +1,430 @@
+/// Saves a running simulation to words and restores it, for replays and saved games.
+namespace artery.fx
+
+const SAVE_MAGIC: u32 = 0xF00D5A7E
+const SAVE_VERSION: u32 = 1
+
+fn put_f32(mut out: Vec<u32>, x: f32) { out.push(x.to_bits()) }
+fn put_v3(mut out: Vec<u32>, v: math.Vec3) { put_f32(mut out, v.x); put_f32(mut out, v.y); put_f32(mut out, v.z) }
+fn put_v4(mut out: Vec<u32>, v: math.Vec4) { put_f32(mut out, v.x); put_f32(mut out, v.y); put_f32(mut out, v.z); put_f32(mut out, v.w) }
+fn put_quat(mut out: Vec<u32>, q: math.Quat) { put_f32(mut out, q.x); put_f32(mut out, q.y); put_f32(mut out, q.z); put_f32(mut out, q.w) }
+fn put_u64(mut out: Vec<u32>, x: u64) { out.push((x & 0xFFFFFFFFu64).to_u32()); out.push((x >> 32).to_u32()) }
+
+fn put_curve(mut out: Vec<u32>, c: Curve) {
+    out.push(c.n)
+    for i in 0..c.n.to_u64() { put_f32(mut out, c.t[i]); put_f32(mut out, c.v[i]) }
+}
+
+fn put_ramp(mut out: Vec<u32>, r: Ramp) {
+    out.push(r.n)
+    for i in 0..r.n.to_u64() { put_f32(mut out, r.t[i]); put_v4(mut out, r.c[i]) }
+}
+
+fn put_sprite(mut out: Vec<u32>, s: Sprite) {
+    for x in [s.tile.to_u32(), s.frames.to_u32(), s.variants.to_u32(), if s.loops { 1u32 } else { 0u32 }] { out.push(x) }
+    put_f32(mut out, s.fps)
+}
+
+fn put_shape(mut out: Vec<u32>, s: Shape) {
+    match s {
+        .Point => out.push(0)
+        .Sphere { radius } => { out.push(1); put_f32(mut out, radius) }
+        .Box { half } => { out.push(2); put_v3(mut out, half) }
+        .Cone { radius, height } => { out.push(3); put_f32(mut out, radius); put_f32(mut out, height) }
+        .Ring { inner, outer } => { out.push(4); put_f32(mut out, inner); put_f32(mut out, outer) }
+        .Mesh { it } => { out.push(5); out.push(it) }
+    }
+}
+
+fn put_forces(mut out: Vec<u32>, f: Forces) {
+    put_v3(mut out, f.gravity)
+    put_v3(mut out, f.wind)
+    for x in [f.drag, f.turbulence, f.turb_scale, f.turb_speed] { put_f32(mut out, x) }
+}
+
+fn put_spec(mut out: Vec<u32>, spec: EmitterSpec) {
+    let l = spec.look
+    put_sprite(mut out, l.sprite)
+    put_f32(mut out, l.life.0); put_f32(mut out, l.life.1)
+    put_curve(mut out, l.size)
+    put_f32(mut out, l.size_jitter.0); put_f32(mut out, l.size_jitter.1)
+    put_ramp(mut out, l.color)
+    for x in [l.speed.0, l.speed.1, l.spin.0, l.spin.1, l.turn.0, l.turn.1, l.stretch] { put_f32(mut out, x) }
+    out.push(if l.additive { 1 } else { 0 }); out.push(if l.stick { 1 } else { 0 })
+    put_f32(mut out, l.bounce)
+    put_curve(mut out, l.spin_curve)
+    put_curve(mut out, l.velocity)
+    put_shape(mut out, spec.shape)
+    put_v3(mut out, spec.direction)
+    for x in [spec.spread, spec.rate, spec.duration, spec.near, spec.far] { put_f32(mut out, x) }
+    out.push(spec.burst)
+    put_forces(mut out, spec.forces)
+}
+
+fn put_collider(mut out: Vec<u32>, c: Collider) {
+    match c {
+        .Plane { at, normal } => { out.push(0); put_f32(mut out, at); put_v3(mut out, normal) }
+        .Sphere { center, radius } => { out.push(1); put_v3(mut out, center); put_f32(mut out, radius) }
+        .Box { center, half } => { out.push(2); put_v3(mut out, center); put_v3(mut out, half) }
+    }
+}
+
+/// All state that decides the next step, as plain words. Floating values are their bits.
+pub fn Sim.snapshot(s: Sim) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in [SAVE_MAGIC, SAVE_VERSION, s.cap, s.max_alive] { out.push(w) }
+    put_u64(mut out, s.seed)
+    put_u64(mut out, s.dice.state)
+    put_u64(mut out, s.next_particle)
+    put_u64(mut out, s.dropped)
+    put_f32(mut out, s.time)
+    match s.view {
+        .None => out.push(0)
+        .Some(eye) => { out.push(1); put_v3(mut out, eye) }
+    }
+    out.push(s.meshes.len().to_u32())
+    for m in s.meshes {
+        out.push(m.tris.len().to_u32())
+        for t in m.tris { put_v3(mut out, t.a); put_v3(mut out, t.b); put_v3(mut out, t.c) }
+    }
+    out.push(s.specs.len().to_u32())
+    for spec in s.specs { put_spec(mut out, spec) }
+    out.push(s.emitters.len().to_u32())
+    for e in s.emitters {
+        for x in [if e.alive { 1u32 } else { 0 }, if e.active { 1u32 } else { 0 }] { out.push(x) }
+        put_v3(mut out, e.at)
+        put_quat(mut out, e.turn)
+        put_f32(mut out, e.rate); put_f32(mut out, e.carry); put_f32(mut out, e.age)
+        out.push(e.pending)
+    }
+    out.push(s.particles.len().to_u32())
+    for p in s.particles {
+        put_u64(mut out, p.id)
+        for x in [p.spec, p.age.to_bits(), p.life.to_bits()] { out.push(x) }
+        put_v3(mut out, p.pos); put_v3(mut out, p.vel)
+        for x in [p.rot.to_bits(), p.spin.to_bits(), p.size_jitter.to_bits(), p.seed, p.variant.to_u32(),
+            if p.stuck { 1u32 } else { 0 }] { out.push(x) }
+    }
+    out.push(s.colliders.len().to_u32())
+    for c in s.colliders { put_collider(mut out, c) }
+    out.push(s.vortices.len().to_u32())
+    for v in s.vortices { put_v3(mut out, v.at); put_v3(mut out, v.axis); put_f32(mut out, v.strength); put_f32(mut out, v.radius) }
+    out.push(s.attractors.len().to_u32())
+    for a in s.attractors { put_v3(mut out, a.at); put_f32(mut out, a.strength); put_f32(mut out, a.reach) }
+    out
+}
+
+@derive(Copy) struct FxReader { words: [u32], at: u64 }
+
+fn FxReader.u32(mut r: FxReader) -> Option<u32> {
+    if r.at >= r.words.len { return .None }
+    let v = r.words[r.at]
+    r.at += 1
+    .Some(v)
+}
+
+fn FxReader.u64(mut r: FxReader) -> Option<u64> {
+    let .Some(lo) = r.u32() else { return .None }
+    let .Some(hi) = r.u32() else { return .None }
+    .Some(lo.to_u64() | hi.to_u64() << 32)
+}
+
+fn FxReader.f32(mut r: FxReader) -> Option<f32> {
+    let .Some(v) = r.u32() else { return .None }
+    let f = std.f32.from_bits(v)
+    if !std.f32.is_finite(f) { return .None }
+    .Some(f)
+}
+
+fn FxReader.v3(mut r: FxReader) -> Option<math.Vec3> {
+    let .Some(x) = r.f32() else { return .None }
+    let .Some(y) = r.f32() else { return .None }
+    let .Some(z) = r.f32() else { return .None }
+    .Some(math.Vec3.new(x, y, z))
+}
+
+fn FxReader.v4(mut r: FxReader) -> Option<math.Vec4> {
+    let .Some(x) = r.v3() else { return .None }
+    let .Some(w) = r.f32() else { return .None }
+    .Some(math.Vec4.new(x.x, x.y, x.z, w))
+}
+
+fn FxReader.quat(mut r: FxReader) -> Option<math.Quat> {
+    let .Some(x) = r.f32() else { return .None }
+    let .Some(y) = r.f32() else { return .None }
+    let .Some(z) = r.f32() else { return .None }
+    let .Some(w) = r.f32() else { return .None }
+    .Some(math.Quat { x: x, y: y, z: z, w: w })
+}
+
+fn FxReader.count(mut r: FxReader, most: u64) -> Option<u64> {
+    let .Some(n) = r.u32() else { return .None }
+    if n.to_u64() > most { return .None }
+    .Some(n.to_u64())
+}
+
+fn FxReader.curve(mut r: FxReader) -> Option<Curve> {
+    let .Some(n) = r.u32() else { return .None }
+    if n < 2 || n > 8 || r.at + n.to_u64() * 2 > r.words.len { return .None }
+    let c = Curve.hold(0.0)
+    c.n = n
+    for i in 0..n.to_u64() {
+        let .Some(t) = r.f32() else { return .None }
+        let .Some(v) = r.f32() else { return .None }
+        c.t[i] = t
+        c.v[i] = v
+    }
+    .Some(c)
+}
+
+fn FxReader.ramp(mut r: FxReader) -> Option<Ramp> {
+    let .Some(n) = r.u32() else { return .None }
+    if n < 2 || n > 5 || r.at + n.to_u64() * 5 > r.words.len { return .None }
+    let base = Ramp.of([RampStop { at: 0.0, color: math.Vec4.ZERO }, RampStop { at: 1.0, color: math.Vec4.ZERO }])
+    base.n = n
+    for i in 0..n.to_u64() {
+        let .Some(t) = r.f32() else { return .None }
+        let .Some(c) = r.v4() else { return .None }
+        base.t[i] = t
+        base.c[i] = c
+    }
+    .Some(base)
+}
+
+fn FxReader.sprite(mut r: FxReader) -> Option<Sprite> {
+    let .Some(tile) = r.u32() else { return .None }
+    let .Some(frames) = r.u32() else { return .None }
+    let .Some(variants) = r.u32() else { return .None }
+    let .Some(loops) = r.u32() else { return .None }
+    let .Some(fps) = r.f32() else { return .None }
+    if tile > 65535 || frames < 1 || frames > 64 || variants < 1 || variants > 1024 || loops > 1 || fps < 0.0 { return .None }
+    .Some(Sprite { tile: tile.to_u16(), frames: frames.to_u16(), variants: variants.to_u16(), fps: fps, loops: loops == 1 })
+}
+
+fn FxReader.shape(mut r: FxReader, meshes: u64) -> Option<Shape> {
+    let .Some(tag) = r.u32() else { return .None }
+    match tag {
+        0 => .Some(.Point)
+        1 => { let .Some(radius) = r.f32() else { return .None }; if radius <= 0.0 { return .None }; .Some(.Sphere { radius: radius }) }
+        2 => {
+            let .Some(half) = r.v3() else { return .None }
+            if half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 { return .None }
+            .Some(.Box { half: half })
+        }
+        3 => {
+            let .Some(radius) = r.f32() else { return .None }
+            let .Some(height) = r.f32() else { return .None }
+            if radius <= 0.0 || height <= 0.0 { return .None }
+            .Some(.Cone { radius: radius, height: height })
+        }
+        4 => {
+            let .Some(inner) = r.f32() else { return .None }
+            let .Some(outer) = r.f32() else { return .None }
+            if inner < 0.0 || outer <= inner { return .None }
+            .Some(.Ring { inner: inner, outer: outer })
+        }
+        5 => {
+            let .Some(it) = r.u32() else { return .None }
+            if it.to_u64() >= meshes { return .None }
+            .Some(.Mesh { it: it })
+        }
+        _ => .None
+    }
+}
+
+fn FxReader.forces(mut r: FxReader) -> Option<Forces> {
+    let .Some(gravity) = r.v3() else { return .None }
+    let .Some(wind) = r.v3() else { return .None }
+    let .Some(drag) = r.f32() else { return .None }
+    let .Some(turbulence) = r.f32() else { return .None }
+    let .Some(turb_scale) = r.f32() else { return .None }
+    let .Some(turb_speed) = r.f32() else { return .None }
+    if drag < 0.0 || turbulence < 0.0 || turb_scale <= 0.0 { return .None }
+    .Some(Forces { gravity: gravity, wind: wind, drag: drag, turbulence: turbulence, turb_scale: turb_scale, turb_speed: turb_speed })
+}
+
+fn FxReader.spec(mut r: FxReader, meshes: u64) -> Option<EmitterSpec> {
+    let .Some(sprite) = r.sprite() else { return .None }
+    let .Some(l0) = r.f32() else { return .None }
+    let .Some(l1) = r.f32() else { return .None }
+    if l0 <= 0.0 || l1 < l0 { return .None }
+    let .Some(size) = r.curve() else { return .None }
+    let .Some(j0) = r.f32() else { return .None }
+    let .Some(j1) = r.f32() else { return .None }
+    let .Some(color) = r.ramp() else { return .None }
+    let .Some(s0) = r.f32() else { return .None }
+    let .Some(s1) = r.f32() else { return .None }
+    let .Some(p0) = r.f32() else { return .None }
+    let .Some(p1) = r.f32() else { return .None }
+    let .Some(t0) = r.f32() else { return .None }
+    let .Some(t1) = r.f32() else { return .None }
+    let .Some(stretch) = r.f32() else { return .None }
+    let .Some(additive) = r.u32() else { return .None }
+    let .Some(stick) = r.u32() else { return .None }
+    let .Some(bounce) = r.f32() else { return .None }
+    if additive > 1 || stick > 1 || bounce < 0.0 || bounce > 1.0 { return .None }
+    let .Some(spin_curve) = r.curve() else { return .None }
+    let .Some(velocity) = r.curve() else { return .None }
+    let .Some(shape) = r.shape(meshes) else { return .None }
+    let .Some(direction) = r.v3() else { return .None }
+    let .Some(spread) = r.f32() else { return .None }
+    let .Some(rate) = r.f32() else { return .None }
+    let .Some(duration) = r.f32() else { return .None }
+    let .Some(near) = r.f32() else { return .None }
+    let .Some(far) = r.f32() else { return .None }
+    let .Some(burst) = r.u32() else { return .None }
+    let .Some(forces) = r.forces() else { return .None }
+    if spread < -1.0 || spread > 1.0 || rate < 0.0 || duration < 0.0 || near < 0.0 || far < 0.0 || far > 0.0 && far <= near {
+        return .None
+    }
+    .Some(EmitterSpec {
+        look: Look {
+            sprite: sprite, life: (l0, l1), size: size, size_jitter: (j0, j1), color: color, speed: (s0, s1), spin: (p0, p1),
+            turn: (t0, t1), spin_curve: spin_curve, velocity: velocity, stretch: stretch, additive: additive == 1, bounce: bounce, stick: stick == 1
+        }
+        shape: shape, direction: direction, spread: spread, rate: rate, burst: burst, duration: duration, forces: forces, near: near, far: far
+    })
+}
+
+fn FxReader.collider(mut r: FxReader) -> Option<Collider> {
+    let .Some(tag) = r.u32() else { return .None }
+    match tag {
+        0 => {
+            let .Some(at) = r.f32() else { return .None }
+            let .Some(normal) = r.v3() else { return .None }
+            if normal.length_sq() <= 0.000001 { return .None }
+            .Some(.Plane { at: at, normal: normal })
+        }
+        1 => { let .Some(center) = r.v3() else { return .None }; let .Some(radius) = r.f32() else { return .None }
+            if radius <= 0.0 { return .None }; .Some(.Sphere { center: center, radius: radius }) }
+        2 => {
+            let .Some(center) = r.v3() else { return .None }
+            let .Some(half) = r.v3() else { return .None }
+            if half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 { return .None }
+            .Some(.Box { center: center, half: half })
+        }
+        _ => .None
+    }
+}
+
+fn build_mesh(tris: Vec<Tri>) -> Option<SurfaceMesh> {
+    let mesh = SurfaceMesh { tris: [], marks: [], total: 0.0 }
+    for t in tris {
+        let a: f32 = t.b.sub(t.a).cross(t.c.sub(t.a)).length() * 0.5
+        if a <= 0.0 || !std.f32.is_finite(a) { return .None }
+        mesh.tris.push(t)
+        mesh.total += a
+        mesh.marks.push(mesh.total)
+    }
+    if mesh.total <= 0.0 || !std.f32.is_finite(mesh.total) { return .None }
+    .Some(mesh)
+}
+
+/// Restores what `snapshot` wrote, or answers nothing when the words are not a whole snapshot.
+pub fn Sim.restore(words: [u32]) -> Option<Sim> {
+    let r = FxReader { words: words, at: 0 }
+    let .Some(magic) = r.u32() else { return .None }
+    let .Some(version) = r.u32() else { return .None }
+    if magic != SAVE_MAGIC || version != SAVE_VERSION { return .None }
+    let .Some(cap) = r.u32() else { return .None }
+    let .Some(max_alive) = r.u32() else { return .None }
+    if cap == 0 || cap > 4194304 || max_alive == 0 || max_alive > cap { return .None }
+    let .Some(seed) = r.u64() else { return .None }
+    let .Some(dice) = r.u64() else { return .None }
+    let .Some(next_particle) = r.u64() else { return .None }
+    let .Some(dropped) = r.u64() else { return .None }
+    let .Some(time) = r.f32() else { return .None }
+    let .Some(has_view) = r.u32() else { return .None }
+    if has_view > 1 { return .None }
+    let view: Option<math.Vec3> = if has_view == 1 {
+        let .Some(eye) = r.v3() else { return .None }
+        .Some(eye)
+    } else { .None }
+    let .Some(mesh_count) = r.count(4096) else { return .None }
+    let meshes: Vec<SurfaceMesh> = []
+    for _ in 0..mesh_count {
+        let .Some(tri_count) = r.count(1048576) else { return .None }
+        if r.at + tri_count * 9 > words.len { return .None }
+        let tris: Vec<Tri> = Vec.with_capacity(tri_count)
+        for _ in 0..tri_count {
+            let .Some(a) = r.v3() else { return .None }
+            let .Some(b) = r.v3() else { return .None }
+            let .Some(c) = r.v3() else { return .None }
+            tris.push(Tri { a: a, b: b, c: c })
+        }
+        let .Some(mesh) = build_mesh(tris) else { return .None }
+        meshes.push(move mesh)
+    }
+    let .Some(spec_count) = r.count(65536) else { return .None }
+    let specs: Vec<EmitterSpec> = []
+    for _ in 0..spec_count {
+        let .Some(spec) = r.spec(mesh_count) else { return .None }
+        specs.push(spec)
+    }
+    let .Some(emitter_count) = r.count(65536) else { return .None }
+    if emitter_count != spec_count { return .None }
+    let emitters: Vec<Emitter> = []
+    for _ in 0..emitter_count {
+        let .Some(alive) = r.u32() else { return .None }
+        let .Some(active) = r.u32() else { return .None }
+        if alive > 1 || active > 1 { return .None }
+        let .Some(at) = r.v3() else { return .None }
+        let .Some(turn) = r.quat() else { return .None }
+        let .Some(rate) = r.f32() else { return .None }
+        let .Some(carry) = r.f32() else { return .None }
+        let .Some(age) = r.f32() else { return .None }
+        let .Some(pending) = r.u32() else { return .None }
+        if rate < 0.0 { return .None }
+        emitters.push(Emitter { alive: alive == 1, active: active == 1, at: at, turn: turn, rate: rate, carry: carry, pending: pending, age: age })
+    }
+    let .Some(particle_count) = r.count(cap.to_u64()) else { return .None }
+    let particles: Vec<Particle> = Vec.with_capacity(particle_count)
+    for _ in 0..particle_count {
+        let .Some(id) = r.u64() else { return .None }
+        let .Some(spec) = r.u32() else { return .None }
+        let .Some(age) = r.f32() else { return .None }
+        let .Some(life) = r.f32() else { return .None }
+        let .Some(pos) = r.v3() else { return .None }
+        let .Some(vel) = r.v3() else { return .None }
+        let .Some(rot) = r.f32() else { return .None }
+        let .Some(spin) = r.f32() else { return .None }
+        let .Some(size_jitter) = r.f32() else { return .None }
+        let .Some(seed) = r.u32() else { return .None }
+        let .Some(variant) = r.u32() else { return .None }
+        let .Some(stuck) = r.u32() else { return .None }
+        if spec >= spec_count || life <= 0.0 || age < 0.0 || variant > 65535 || stuck > 1 { return .None }
+        particles.push(Particle { id: id, spec: spec, age: age, life: life, pos: pos, vel: vel, rot: rot, spin: spin, size_jitter: size_jitter,
+            seed: seed, variant: variant.to_u16(), stuck: stuck == 1 })
+    }
+    let .Some(collider_count) = r.count(65536) else { return .None }
+    let colliders: Vec<Collider> = []
+    for _ in 0..collider_count {
+        let .Some(c) = r.collider() else { return .None }
+        colliders.push(c)
+    }
+    let .Some(vortex_count) = r.count(4096) else { return .None }
+    let vortices: Vec<Vortex> = []
+    for _ in 0..vortex_count {
+        let .Some(at) = r.v3() else { return .None }
+        let .Some(axis) = r.v3() else { return .None }
+        let .Some(strength) = r.f32() else { return .None }
+        let .Some(radius) = r.f32() else { return .None }
+        if axis.length_sq() <= 0.000001 || radius <= 0.0 { return .None }
+        vortices.push(Vortex { at: at, axis: axis.normalize_or_zero(), strength: strength, radius: radius })
+    }
+    let .Some(attractor_count) = r.count(4096) else { return .None }
+    let attractors: Vec<Attractor> = []
+    for _ in 0..attractor_count {
+        let .Some(at) = r.v3() else { return .None }
+        let .Some(strength) = r.f32() else { return .None }
+        let .Some(reach) = r.f32() else { return .None }
+        if reach <= 0.0 { return .None }
+        attractors.push(Attractor { at: at, strength: strength, reach: reach })
+    }
+    if r.at != words.len { return .None }
+    .Some(Sim {
+        seed: seed, time: time, cap: cap, max_alive: max_alive, dropped: dropped, dice: artery.world.Dice { state: dice }
+        particles: move particles, specs: move specs, emitters: move emitters, events: Vec.with_capacity(64), colliders: move colliders
+        vortices: move vortices, attractors: move attractors, meshes: move meshes, next_particle: next_particle, view: view
+    })
+}

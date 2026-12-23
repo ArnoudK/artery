@@ -1,0 +1,119 @@
+/// Checks on the atlas, sprite sheets and batched drawing.
+namespace artery.fx
+
+fn dv3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+test "every atlas tile has soft alpha and the rest is empty" {
+    let px = atlas_pixels()
+    for tile in 0..18u32 {
+        let (cx, cy) = (tile % 8 * ATLAS_CELL, tile / 8 * ATLAS_CELL)
+        let sum = 0u64
+        for y in 0..ATLAS_CELL {
+            for x in 0..ATLAS_CELL {
+                let at = ((cy + y).to_u64() * ATLAS_SIDE.to_u64() + (cx + x).to_u64()) * 4
+                sum += px[at + 3].to_u64()
+            }
+        }
+        assert sum > 4000
+    }
+    let at = (ATLAS_SIDE.to_u64() - 1) * 4
+    assert px[at + 3] == 0
+}
+
+test "sprite sheets step, loop and hold their last frame" {
+    let looped = Sprite { tile: TILE_FLAME, frames: 4, variants: 1, fps: 10.0, loops: true }
+    assert sprite_cell(looped, 0, 0.0, 1.0) == 4
+    assert sprite_cell(looped, 0, 0.25, 1.0) == 6
+    assert sprite_cell(looped, 0, 0.45, 1.0) == 4
+    let once = Sprite { tile: TILE_FLAME, frames: 4, variants: 1, fps: 10.0, loops: false }
+    assert sprite_cell(once, 0, 5.0, 10.0) == 7
+    let by_life = Sprite { tile: TILE_FLAME, frames: 4, variants: 1, fps: 0.0, loops: false }
+    assert sprite_cell(by_life, 0, 0.3, 1.0) == 5
+    let varied = Sprite { tile: TILE_PUFF, frames: 1, variants: 4 }
+    assert sprite_cell(varied, 2, 0.3, 1.0) == 2
+    let wrapped = Sprite { tile: TILE_PUFF, frames: 2, variants: 2 }
+    assert sprite_cell(wrapped, 3, 0.0, 1.0) == 2
+}
+
+test "the display batches sprites and ribbons into a few draws without allocating" {
+    let gpu = artery.gpu.Stream.new()
+    let r = artery.render.Renderer.new(mut gpu)
+    let d = Display.new(mut r, mut gpu, 256)
+    let s = Sim.new(5, 512)
+    s.add_collider(Collider.Plane { at: 0.0, normal: math.Vec3.Y })
+    s.add_at(fire(), dv3(0.0, 0.5, 0.0))
+    s.add_at(smoke(), dv3(0.0, 0.5, 0.0))
+    s.add_at(sparks(), dv3(0.0, 0.5, 0.0))
+    for _ in 0..120 { s.step(1.0 / 60.0) }
+    let t = Trails.new(9)
+    let style = TrailStyle {
+        life: 1.0, width: Curve.hold(0.1)
+        color: Ramp.of([RampStop { at: 0.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.9 } },
+            RampStop { at: 1.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.0 } }])
+        spacing: 0.05, most_points: 64, additive: false
+    }
+    let id = t.add(style)
+    for i in 0..20 { t.step(0.05); t.emit(id, dv3(i.to_f32() * 0.1, 1.0, 0.0)) }
+    t.beam(dv3(0.0, 1.0, 0.0), dv3(2.0, 1.2, 0.0), 0.06, math.Vec4 { x: 0.2, y: 1.8, z: 3.0, w: 1.0 }, 4.0, true)
+    t.arc(dv3(0.0, 0.5, 0.0), dv3(2.0, 1.5, 1.0), 0.06, math.Vec4 { x: 1.0, y: 0.5, z: 0.2, w: 1.0 }, 4.0, 0.4)
+    let out: Vec<artery.render.Draw> = []
+    t.step(0.01)
+    d.show(mut gpu, s, t, mut out)
+    assert out.len() == 4
+    let instances = 0u64
+    for draw in out {
+        assert draw.instances > 0 && draw.radius > 0.0
+        instances += draw.instances.to_u64()
+    }
+    assert instances > 80
+    for _ in 0..3 {
+        gpu.begin()
+        out.clear()
+        d.show(mut gpu, s, t, mut out)
+    }
+    let before = std.perf.heap_allocs()
+    gpu.begin()
+    out.clear()
+    d.show(mut gpu, s, t, mut out)
+    assert std.perf.heap_allocs() == before
+}
+
+test "the display's GPU stream passes the checker" {
+    let gpu = artery.gpu.Stream.new()
+    let r = artery.render.Renderer.new(mut gpu)
+    let d = Display.new(mut r, mut gpu, 128)
+    let floor = r.add_mesh(mut gpu, artery.render.Mesh.plane(10.0))
+    let mat = r.add_material(mut gpu, artery.render.Material.plain(math.Vec3.ONE, 0.8, 0.0))
+    let s = Sim.new(6, 256)
+    s.add_at(fire(), dv3(0.0, 0.5, 0.0))
+    s.add_at(smoke(), dv3(0.0, 0.5, 0.0))
+    s.add_at(sparks(), dv3(0.0, 0.5, 0.0))
+    for _ in 0..30 { s.step(1.0 / 60.0) }
+    let t = Trails.new(8)
+    let style = TrailStyle {
+        life: 1.0, width: Curve.hold(0.1)
+        color: Ramp.of([RampStop { at: 0.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 } },
+            RampStop { at: 1.0, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.0 } }])
+        spacing: 0.1, most_points: 32
+    }
+    let tid = t.add(style)
+    t.emit(tid, dv3(0.0, 0.5, 0.0))
+    t.emit(tid, dv3(0.5, 0.8, 0.0))
+    t.beam(dv3(0.0, 1.0, 0.0), dv3(2.0, 1.2, 0.0), 0.06, math.Vec4 { x: 0.2, y: 1.8, z: 3.0, w: 1.0 }, 4.0, true)
+    let checker = artery.gpu.Checker.new()
+    checker.read(gpu)?
+    gpu.begin()
+    let out: Vec<artery.render.Draw> = []
+    d.show(mut gpu, s, t, mut out)
+    let light = artery.render.Light {
+        to_sun: dv3(0.4, 0.8, 0.4).normalize_or_zero(), sun: dv3(1.0, 1.0, 1.0), zenith: dv3(0.2, 0.3, 0.5),
+        horizon: dv3(0.6, 0.5, 0.4), ground: dv3(0.1, 0.1, 0.1)
+    }
+    let scene = artery.render.Scene {
+        light: light, things: [artery.render.Thing { mesh: floor, material: mat, place: math.Transform.IDENTITY }], draws: out
+    }
+    let camera = artery.render.Camera { eye: dv3(0.0, 2.0, 5.0), target: dv3(0.0, 0.8, 0.0) }
+    r.paint(mut gpu, 320, 180, 0.016, scene, [artery.render.Picture { camera: camera }])
+    checker.read(gpu)?
+    assert checker.draws > 0 && checker.instances > 0
+}

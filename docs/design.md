@@ -46,7 +46,7 @@ A game writes its own world: a structure with `Entities`, `Places` and a `Table`
 
 Everything goes through the streams of `artery.gpu`. Writes count for the whole frame, since hosts play them before any pass.
 
-What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. A see-through surface can read the depth and colours of the solid scene behind it, and a surface can sink below its shape or say itself what light does to it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. Keep to 4 groups and the other limits that every WebGPU browser has. The renderer takes 2 storage buffers, 7 textures and 3 samplers of the fragment stage, which leaves a surface 6, 9 and 13; all 8 storage buffers of the vertex stage are free.
+What is not a plain textured mesh is a surface: WGSL with `place` and `surface`, described at `SHARED_WGSL` in `render/shaders.blood`. The renderer makes the shaders for each of its passes from those two, so a surface casts shadows, is lit and gets every later effect without knowing of it. A see-through surface can read the depth and colours of the solid scene behind it, and a surface can sink below its shape or say itself what light does to it. Draw with it by giving the renderer `Draw`s. Group 0 belongs to the renderer, 1 to a surface's material, 2 to its objects, 3 to whatever else it needs. A see-through surface chooses its blend with `blend`: `Over` by default, `Add` for light. Keep to 4 groups and the other limits that every WebGPU browser has. The renderer takes 2 storage buffers, 7 textures and 3 samplers of the fragment stage, which leaves a surface 6, 9 and 13; all 8 storage buffers of the vertex stage are free.
 
 A surface starts from `new_placed` and `new_surface` and sets what it knows. One that moves sets `before` to where the point was in the last picture; without it, smoothing over time smears what moves. `light` runs once for the sun and each lamp that reaches the pixel, so it holds no loops of its own.
 
@@ -92,6 +92,35 @@ Poses are one `artery.world.Pose` for each node of the model, relative to its pa
 ## Programs
 
 A program that shows a package working lives in `demos/<name>`: the program itself, with `desktop` and `web` packages of a few lines beside it, as in `first_light`. Its files go in `demos/<name>/assets`.
+
+## Effects
+
+`artery.fx.Sim` is the whole particle state, kept apart from drawing. It is seeded once and moves only in
+fixed steps: `Sim.step(dt)` spawns from emitters, moves every particle by curves, forces and fields,
+resolves colliders and reports what happened in `events` as Born, Hit and Died. The same seed, specs
+and steps give the same bits on desktop and the browser, and `Sim.state_hash` hashes all state that
+affects the future for replay checks.
+
+An emitter is `EmitterSpec` data: a `Look` (sprite cell and sheet, life, `Curve`s for size, turning and
+velocity, colour `Ramp`, stretch, blend, bounce, stick), a `Shape` (point, sphere, box, cone, ring or a
+triangle surface added with `Sim.add_surface`), direction and spread as the cosine of its half-angle,
+rate, initial burst, duration, `Forces` (gravity, wind, drag, turbulence) and LOD near and far. `Sim.add`
+takes the spec where the emitter stands and `Sim.place`, `Sim.set_at`, `Sim.set_rate`, `Sim.burst`,
+`Sim.stop` and `Sim.remove` drive it from the game. `Sim.add_collider` takes planes, spheres and boxes;
+`add_vortex` and `add_attractor` add fields that act on every particle. `cap` is the hard array bound and
+`max_alive` the budget; `dropped` counts births refused. `Sim.look_from` turns on LOD by distance. `Sim.snapshot` writes
+all state as words and `Sim.restore` refuses anything that is not a whole, valid snapshot. A steady
+step allocates nothing. `fire`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`,
+`explosion_smoke`, `shockwave`, `dust`, `magic`, `rain`, `snow` and `splash` are ready specs.
+
+`artery.fx.Trails` holds camera-facing ribbons apart from the simulation: `add` a `TrailStyle`,
+`step(dt)` to age, `emit(id, point)` to record a point, `beam` for a straight one and `arc` for a
+seeded jagged lightning stroke. `artery.fx.Display` puts the procedural atlas and the four instanced
+surfaces on the GPU while loading, and `Display.show(gpu, sim, trails, scene.draws)` writes the buffers
+and adds at most four draws: soft and additive sprites, soft and additive ribbons. It builds every
+particle and trail segment into those few draws, and clearing and rebuilding the same frame allocates
+nothing. The display only reads `Sim`, `Trails` and `Renderer`; no particle code touches paint, UI or the
+GPU stream.
 
 ## Terrain
 
