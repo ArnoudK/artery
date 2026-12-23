@@ -1,0 +1,160 @@
+/// Views, boxes of sunlight and the balls they see.
+namespace artery.render
+
+fn some_view(mut t: artery.world.Dice) -> (View, Camera, f32) {
+    let eye = v3(t.between(-500.0, 500.0), t.between(0.0, 50.0), t.between(-500.0, 500.0))
+    let toward = v3(t.between(-1.0, 1.0), t.between(-0.6, 0.6), t.between(0.2, 1.0))
+    let camera = Camera { eye: eye, target: eye.add(toward), fov: t.between(0.3, 1.6) }
+    let aspect: f32 = t.between(0.5, 2.5)
+    (View.new(camera, aspect, math.Vec2.ZERO), camera, aspect)
+}
+
+fn midday() -> Light {
+    Light { to_sun: v3(0.5, 0.7, 0.3).normalize_or_zero(), sun: math.Vec3.ONE, zenith: math.Vec3.ONE, horizon: math.Vec3.ONE, ground: math.Vec3.ONE }
+}
+
+/// A point at a place of the picture, from -1 to 1 along its sides.
+fn View.point(v: View, x: f32, y: f32, deep: f32) -> math.Vec3 {
+    v.eye.add(v.forward.scale(deep)).add(v.right.scale(x * v.wide * deep)).add(v.up.scale(y * v.tall * deep))
+}
+
+test "shadows cover all that is seen, as far as they reach"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let light = midday()
+    let (v, camera, _) = some_view(mut t)
+    let boxes = cascades_of(v, light, 1 + t.below(4), 1024, camera.near)
+    for _ in 0..50 {
+        let p = v.point(t.between(-1.0, 1.0), t.between(-1.0, 1.0), t.between(0.05, light.shadow_distance))
+        let covered = false
+        for c in boxes {
+            let q = c.matrix.transform_point3(p)
+            if q.x.abs() <= 1.001 && q.y.abs() <= 1.001 && q.z >= 0.0 && q.z <= 1.001 { covered = true }
+        }
+        assert covered
+        assert v.sees(p, 0.01)
+        // The picture's own matrix agrees about what is in it.
+        let clip = v.view_proj.mul_vec4(p.extend(1.0))
+        assert clip.x.abs() <= clip.w * 1.001 + 0.001 && clip.y.abs() <= clip.w * 1.001 + 0.001 && clip.z >= 0.0 && clip.z <= clip.w * 1.001
+    }
+}
+
+test "shadows hold still as the camera moves"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let (v, camera, aspect) = some_view(mut t)
+    let step = v3(t.between(-2.0, 2.0), 0.0, t.between(-2.0, 2.0))
+    let moved = View.new(Camera { eye: camera.eye.add(step), target: camera.target.add(step), fov: camera.fov }, aspect, math.Vec2.ZERO)
+    let (before, after) = (cascades_of(v, midday(), 4, 2048, camera.near), cascades_of(moved, midday(), 4, 2048, camera.near))
+    for i in 0..4u64 {
+        assert (before[i].texel - after[i].texel).abs() <= before[i].texel * 0.001
+        let steps: f32 = (after[i].x - before[i].x) / before[i].texel
+        assert (steps - steps.round()).abs() < 0.1
+    }
+}
+
+test "depth tells metres again, also behind a slanted near plane"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let (_, camera, aspect) = some_view(mut t)
+    let mirror = t.below(2) == 0
+    if mirror { camera = camera.mirrored(v3(t.between(-1.0, 1.0), t.between(-1.0, 1.0), 0.3).normalize_or_zero().extend(t.between(-9.0, 9.0))) }
+    let v = View.new(camera, aspect, math.Vec2.ZERO)
+    for _ in 0..30 {
+        let (x, y, deep): (f32, f32, f32) = (t.between(-1.0, 1.0), t.between(-1.0, 1.0), t.between(0.1, 60.0))
+        let p = v.point(x, y, deep)
+        let clip = v.steady.mul_vec4(p.extend(1.0))
+        let depth: f32 = clip.z / clip.w
+        if camera.before is .Some(plane) {
+            // Only the side that the mirror faces is drawn.
+            let side: f32 = plane.truncate().dot(p) - plane.w
+            if side > 0.05 { assert depth <= 1.001 }
+            if side < -0.05 && v.forward.dot(plane.truncate()) > 0.0 { assert depth >= 0.999 }
+        }
+        let under: f32 = depth - v.depth_row.x * x - v.depth_row.y * y - v.depth_row.z
+        let found: f32 = v.depth_row.w / under
+        assert (found - deep).abs() <= deep * 0.02 + 0.01
+    }
+}
+
+test "a mirror's camera sees at 1 - u what its mirror shows at u"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let (_, camera, aspect) = some_view(mut t)
+    let n = v3(t.between(-1.0, 1.0), t.between(-1.0, 1.0), t.between(-1.0, 1.0)).normalize_or_zero()
+    let plane = n.extend(t.between(-20.0, 20.0))
+    let (v, m) = (View.new(camera, aspect, math.Vec2.ZERO), View.new(Camera { before: .None, ..camera.mirrored(plane) }, aspect, math.Vec2.ZERO))
+    for _ in 0..20 {
+        // A point on the mirror lies on both pictures.
+        let p = v.point(t.between(-1.0, 1.0), t.between(-1.0, 1.0), t.between(1.0, 50.0))
+        let on = p.sub(n.scale(n.dot(p) - plane.w))
+        let (a, b) = (v.steady.mul_vec4(on.extend(1.0)), m.steady.mul_vec4(on.extend(1.0)))
+        if a.w < 0.5 { continue }
+        // The point may lie far outside of the picture, where the same rounding counts for more.
+        let (x, y): (f32, f32) = (a.x / a.w, a.y / a.w)
+        assert (x + b.x / b.w).abs() < 0.01 * (1.0 + x.abs()) && (y - b.y / b.w).abs() < 0.01 * (1.0 + y.abs())
+    }
+}
+
+test "a pixel and the way through it agree"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let (_, camera, _) = some_view(mut t)
+    let (w, h): (f32, f32) = (t.between(10.0, 3000.0), t.between(10.0, 3000.0))
+    let at = math.Vec2.new(t.between(0.0, w), t.between(0.0, h))
+    let p = camera.eye.add(camera.through_pixel(w, h, at).scale(t.between(1.0, 40.0)))
+    let back = camera.on_picture(w, h, p)
+    assert back is .Some(_)
+    if back is .Some(q) { assert (q.x - at.x).abs() < w * 0.002 + 0.05 && (q.y - at.y).abs() < h * 0.002 + 0.05 }
+}
+
+test "what is gathered is what is in sight, and moves are known"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let gpu = artery.gpu.Stream.new()
+    let r = Renderer.new(mut gpu)
+    let meshes = [r.add_mesh(mut gpu, Mesh.sphere(0.5, 5)), r.add_mesh(mut gpu, Mesh.sphere(0.5, 3)), r.add_mesh(mut gpu, Mesh.plane(3.0))]
+    r.set_coarser(meshes[0], meshes[1], 0.05)
+    let materials = [r.add_material(mut gpu, Material.plain(math.Vec3.ONE, 0.5, 0.0))
+        r.add_material(mut gpu, Material { see: .Through, ..Material.plain(math.Vec3.ONE, 0.5, 0.0) })]
+    let things: Vec<Thing> = []
+    let before: Vec<Thing> = []
+    for _ in 0..4 {
+        match t.below(3) {
+            // The same ones, some of them elsewhere.
+            0 => { for thing in mut things { if t.below(5) == 0 { thing.place = math.Transform.from_translation(within(mut t, 40.0)) } } }
+            _ => {
+                things.clear()
+                let first = t.below(9)
+                for i in 0..t.below(300) {
+                    let place = math.Transform.from_scale_rotation_translation(math.Vec3.splat(t.between(0.1, 3.0)), math.Quat.from_rotation_x(t.between(0.0, 6.0)), within(mut t, 40.0))
+                    things.push(Thing { mesh: meshes[t.below(3).to_u64()], material: materials[t.below(2).to_u64()], place: place, id: first + i + 1 })
+                }
+            }
+        }
+        gpu.begin()
+        r.graph.begin(mut gpu)
+        r.things.update(mut r.graph, mut gpu, things, r.meshes)
+        let eye = within(mut t, 20.0)
+        let v = View.new(Camera { eye: eye, target: eye.add(v3(t.between(-1.0, 1.0), 0.1, 1.0)) }, 1.5, math.Vec2.ZERO)
+        let s = Sight { least: if t.below(2) == 0 { 0.0 } else { 0.8 }, ..v.sight() }
+        let items: Vec<Item> = []
+        r.things.gather(s, r.meshes, r.materials, mut items)
+        let drawn: Vec<u32> = Vec.filled(things.len(), 0)
+        for it in items {
+            for k in it.first..it.first + it.instances {
+                let pick = r.things.picks[k.to_u64()]
+                let i = (pick & ~MOVES).to_u64()
+                drawn[i] += 1
+                assert things[i].material.at == it.material
+                assert things[i].mesh.at == it.mesh || things[i].mesh == meshes[0] && it.mesh == meshes[1].at
+                // What had the same id and mesh and stood elsewhere has moved, and nothing else has.
+                let moved = false
+                for b in before { if b.id == things[i].id && b.mesh == things[i].mesh && b.place != things[i].place { moved = true } }
+                assert moved == (pick & MOVES != 0)
+            }
+        }
+        for i in 0..things.len() {
+            let b = ball_of(things[i].place, r.meshes[things[i].mesh.at.to_u64()])
+            // At the very edge either answer is right.
+            if s.planes.sees(b.center, b.radius - 0.001) && b.radius >= s.least + 0.001 { assert drawn[i] == 1 }
+            if !s.planes.sees(b.center, b.radius + 0.001) || b.radius < s.least - 0.001 { assert drawn[i] == 0 }
+        }
+        before.clear()
+        for thing in things { before.push(thing) }
+    }
+}

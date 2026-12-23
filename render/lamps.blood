@@ -153,6 +153,35 @@ fn Lamps.take(mut s: Lamps, count: u32, cells: u32) -> Option<[Face; 6]> {
     .None
 }
 
+fn LampMap.worth(m: LampMap, now: u64) -> f32 { if m.used < now { 0.0 } else { m.share } }
+
+/// Whether `count` faces would find room if all maps worth less than `most` gave theirs up.
+fn Lamps.could_take(s: Lamps, count: u32, cells: u32, most: f32, now: u64) -> bool {
+    let taken = s.taken.clone()
+    for m in s.maps {
+        if m.worth(now) >= most { continue }
+        for n in 0..m.count {
+            let f = m.faces[n.to_u64()]
+            for y in f.y..f.y + m.cells { for x in f.x..f.x + m.cells { taken[((f.layer * CELLS + y) * CELLS + x).to_u64()] = false } }
+        }
+    }
+    let found = 0u32
+    for layer in 0..s.layers {
+        for gy in 0..CELLS / cells {
+            for gx in 0..CELLS / cells {
+                let free = true
+                for y in gy * cells..(gy + 1) * cells { for x in gx * cells..(gx + 1) * cells { if taken[((layer * CELLS + y) * CELLS + x).to_u64()] { free = false } } }
+                if free { found += 1 }
+                if found == count { return true }
+            }
+        }
+    }
+    false
+}
+
+/// What a lamp's map is known by from picture to picture.
+fn Lamp.key(l: Lamp, at: u32) -> u32 { if l.id > 0 { l.id | 0x80000000 } else { at } }
+
 /// Decides where each lamp's shadows go and which must be drawn, at most `budget` views of lamps
 /// besides those that have none yet, but always one lamp that waits. `stirs` tells whether something in a ball has moved.
 fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32, stirs: (math.Vec3, f32) -> bool) {
@@ -167,9 +196,19 @@ fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32,
         }
     }
     wanted.sort_by_key { w => -(w.1 * 65536.0).min(1000000000.0).to_i64() }
+    // Which maps are in use is known before any lamp looks for room.
+    for w in wanted {
+        let key = lamps[w.0.to_u64()].key(w.0)
+        for m in mut s.maps {
+            if m.key == key {
+                m.used = now
+                m.share = w.1
+            }
+        }
+    }
     for w in wanted {
         let lamp = lamps[w.0.to_u64()]
-        let key = if lamp.id > 0 { lamp.id | 0x80000000 } else { w.0 }
+        let key = lamp.key(w.0)
         // Half a map for a lamp that fills the picture, and less for others.
         let cells = CELLS / 2
         let fills: f32 = w.1
@@ -183,8 +222,6 @@ fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32,
             let m = s.maps[i]
             // Its size changes only when it is quite wrong, so that shadows do not flicker between two.
             if m.count == lamp.faces() && cells <= m.cells && cells * 4 > m.cells {
-                s.maps[i].used = now
-                s.maps[i].share = w.1
                 if !m.lamp.same_shape(lamp) || stirs(lamp.ball().center, lamp.ball().radius) { s.maps[i].due = true }
                 s.maps[i].lamp = lamp
                 continue
@@ -195,8 +232,6 @@ fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32,
                     s.maps.push(LampMap { key: key, lamp: lamp, cells: cells, count: lamp.faces(), faces: faces, used: now, drawn: false, drawn_at: 0, due: true, share: w.1 })
                     continue
                 }
-                s.maps[i].used = now
-                s.maps[i].share = w.1
                 if !m.lamp.same_shape(lamp) || stirs(lamp.ball().center, lamp.ball().radius) { s.maps[i].due = true }
                 s.maps[i].lamp = lamp
                 continue
@@ -208,34 +243,42 @@ fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32,
                 s.maps.push(LampMap { key: key, lamp: lamp, cells: cells, count: lamp.faces(), faces: faces, used: now, drawn: false, drawn_at: 0, due: true, share: w.1 })
                 break
             }
-            // Room is made by lamps that are out of sight, then by those that matter less.
+            // Room is made by lamps that are out of sight, then by those that matter less, but only when
+            // it does make enough. Else they would lose their maps in every picture for nothing.
+            if !s.could_take(lamp.faces(), cells, w.1 * 0.5, now) {
+                if cells == 1 { break }
+                cells = cells / 2
+                continue
+            }
             let (least, which): (f32, Option<u64>) = (w.1 * 0.5, .None)
             for i in 0..s.maps.len() {
-                let m = s.maps[i]
-                let worth: f32 = if m.used < now { 0.0 } else { m.share }
+                let worth = s.maps[i].worth(now)
                 if worth < least {
                     least = worth
                     which = .Some(i)
                 }
             }
-            if which is .Some(i) { s.free_map(i) } else if cells > 1 { cells = cells / 2 } else { break }
+            if which is .Some(i) { s.free_map(i) } else { break }
         }
     }
     // Those that light much and have waited long go first, and one that was never drawn cannot wait.
+    // What lights little still counts for a tenth, so that it gets its turn.
     let left = budget
+    let any = false
     loop {
         let (best, which): (f32, Option<u64>) = (0.0, .None)
         for i in 0..s.maps.len() {
             let m = s.maps[i]
             if m.used != now || !m.due { continue }
-            let worth: f32 = if m.drawn { m.share * (now - m.drawn_at).to_f32() } else { 1000000000.0 }
+            let worth: f32 = if m.drawn { m.share.max(0.1).min(1.0) * (now - m.drawn_at).to_f32() } else { 1000000000.0 }
             if worth > best {
                 best = worth
                 which = .Some(i)
             }
         }
         let .Some(i) = which else { break }
-        if s.maps[i].drawn && left < s.maps[i].count && left < budget { break }
+        if s.maps[i].drawn && left < s.maps[i].count && any { break }
+        if s.maps[i].drawn { any = true }
         left -= std.num.min(left, s.maps[i].count)
         s.maps[i].due = false
         s.maps[i].drawn_at = now
@@ -263,7 +306,7 @@ fn Lamps.write(mut s: Lamps, lamps: [Lamp], now: u64, map_size: u32, mirrors: [M
             .Tube { half } => (2.0, half, 0.0, 0.0)
         }
         let (first, texel): (f32, f32) = (-1.0, 0.0)
-        let key = if l.id > 0 { l.id | 0x80000000 } else { i.to_u32() }
+        let key = l.key(i.to_u32())
         for m in s.maps {
             if m.key != key || m.used != now || !m.drawn || !l.shadows { continue }
             first = (lamps.len * 4 + faces.len() / 4).to_f32()

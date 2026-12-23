@@ -1,0 +1,87 @@
+/// Lamps: which reach a point, and where their shadows go.
+namespace artery.render
+
+fn some_lamp(mut t: artery.world.Dice, size: f32) -> Lamp {
+    let kind: LampKind = match t.below(3) { 0 => .Ball, 1 => .Spot { inner: 0.1, outer: t.between(0.2, 3.1) }, _ => .Tube { half: v3(0.2, 0.0, 0.0) } }
+    Lamp { at: within(mut t, size), lumens: 100.0, kind: kind, toward: within(mut t, 1.0).normalize_or_zero(), reach: t.between(0.2, 12.0), shadows: true }
+}
+
+test "no point misses a lamp that reaches it"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let gpu = artery.gpu.Stream.new()
+    let r = Renderer.new(mut gpu)
+    let lamps: Vec<Lamp> = []
+    for _ in 0..t.below(MOST_SEEN.to_u32()) { lamps.push(some_lamp(mut t, 25.0)) }
+    let eye = within(mut t, 15.0)
+    let v = View.new(Camera { eye: eye, target: eye.add(v3(t.between(-1.0, 1.0), t.between(-0.9, 0.9), 1.0)), fov: t.between(0.2, 2.2) }, t.between(0.4, 3.0), math.Vec2.new(0.001, -0.001))
+    let (first, words) = r.lamps.list(lamps, v)
+    for _ in 0..200 {
+        let (x, y): (f32, f32) = (t.between(-1.0, 1.0), t.between(-1.0, 1.0))
+        let deep: f32 = 0.06 * (t.between(0.0, 7.0)).exp()
+        // Where the shifted picture shows the point at x, y.
+        let p = v.point(x - v.jitter.x, y - v.jitter.y, deep)
+        let tile = tile_of(0.5 - y * 0.5, TILES.1) * TILES.0 + tile_of(x * 0.5 + 0.5, TILES.0)
+        for i in 0..lamps.len() {
+            if lamps[i].at.distance(p) > lamps[i].reach * 0.999 { continue }
+            let b = lamps[i].ball()
+            let d = p.sub(lamps[i].at).normalize_or_zero()
+            if lamps[i].kind is .Spot { outer, .. } && d.dot(lamps[i].toward) < (outer * 0.5).cos() + 0.001 { continue }
+            assert b.center.distance(p) <= b.radius * 1.001 + 0.001
+            let found = false
+            for w in 0..words {
+                let mask = r.lamps.lists[(first + MOST_SEEN.to_u32() + tile * words + w).to_u64()]
+                    & r.lamps.lists[(first + MOST_SEEN.to_u32() + (TILES.0 * TILES.1 + slice_of(deep)) * words + w).to_u64()]
+                for bit in 0..32u32 { if mask >> bit & 1 == 1 && r.lamps.lists[(first + w * 32 + bit).to_u64()] == i.to_u32() { found = true } }
+            }
+            assert found
+        }
+    }
+}
+
+test "shadows of lamps never share a cell, and none waits for ever"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let gpu = artery.gpu.Stream.new()
+    let r = Renderer.new(mut gpu)
+    let layers = 1 + t.below(3)
+    r.lamps.set_layers(layers)
+    let lamps: Vec<Lamp> = []
+    for _ in 0..1 + t.below(60) { lamps.push(some_lamp(mut t, 10.0)) }
+    let budget = t.below(8)
+    for turn in 1..40u64 {
+        let eye = within(mut t, 3.0)
+        let v = View.new(Camera { eye: eye, target: eye.add(v3(0.3, 0.1, 1.0)), fov: 1.4 }, 1.5, math.Vec2.ZERO)
+        // Everything stirs, so that every lamp in sight asks to be drawn.
+        r.lamps.plan(lamps, [v], turn, budget) { (center: math.Vec3, radius: f32) -> bool => true }
+        let taken: Vec<bool> = Vec.filled((layers * CELLS * CELLS).to_u64(), false)
+        for m in r.lamps.maps {
+            for n in 0..m.count {
+                let f = m.faces[n.to_u64()]
+                assert f.layer < layers && f.x + m.cells <= CELLS && f.y + m.cells <= CELLS
+                for y in f.y..f.y + m.cells {
+                    for x in f.x..f.x + m.cells {
+                        let at = ((f.layer * CELLS + y) * CELLS + x).to_u64()
+                        assert !taken[at]
+                        taken[at] = true
+                    }
+                }
+            }
+        }
+        // The notes on what is taken say the same.
+        for i in 0..taken.len() { assert taken[i] == r.lamps.taken[i] }
+        for m in r.lamps.maps { if m.used == turn { assert m.drawn } }
+    }
+    // From one place, each lamp gets its turn.
+    let eye = within(mut t, 3.0)
+    let v = View.new(Camera { eye: eye, target: eye.add(v3(0.3, 0.1, 1.0)), fov: 1.4 }, 1.5, math.Vec2.ZERO)
+    for turn in 40..1000u64 { r.lamps.plan(lamps, [v], turn, budget) { (center: math.Vec3, radius: f32) -> bool => true } }
+    for m in r.lamps.maps { if m.used == 999 { assert 999 - m.drawn_at < 900 } }
+    // Nor do they push one another about while nothing changes: no map is new.
+    let places: Vec<(u32, u32, u32)> = []
+    for m in r.lamps.maps { places.push((m.key, m.cells, m.faces[0].layer * 65536 + m.faces[0].y * 256 + m.faces[0].x)) }
+    r.lamps.plan(lamps, [v], 1000, budget) { (center: math.Vec3, radius: f32) -> bool => true }
+    assert r.lamps.maps.len() == places.len()
+    for i in 0..places.len() {
+        let m = r.lamps.maps[i]
+        assert places[i] == (m.key, m.cells, m.faces[0].layer * 65536 + m.faces[0].y * 256 + m.faces[0].x)
+    }
+}
