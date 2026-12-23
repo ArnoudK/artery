@@ -2,6 +2,7 @@
 namespace artery.character
 
 struct ActiveShape {
+    tuck: bool
     weight: f32
     vertices: Vec<u32>
     positions: Vec<math.Vec3>
@@ -15,6 +16,7 @@ enum Phase { Shapes, Finish }
 struct BakingPart {
     plan: BakePlan
     part: artery.model.Part
+    tucked: Vec<bool>
     touched: Vec<bool>
     sums: Vec<Vec<math.Vec3>>
     largest: Vec<Vec<f32>>
@@ -33,9 +35,7 @@ pub struct Baking {
     priv next: u64
     priv stack_count: u64
     priv current: Option<BakingPart>
-    priv mesh_groups: Vec<u32>
-    priv shape_sets: Vec<ShapeSet>
-    priv keys: Vec<ShapeKey>
+    priv tucks: Vec<Tucked>
     priv rest_world: Vec<math.Transform>
     priv coverage: Option<Coverage>
     priv cover_done: bool
@@ -84,21 +84,19 @@ pub fn Character.bake(c: Character) -> Baking fails { Broken } {
                     }
                 }
                 if vertices.len() == 0 { continue }
-                active.push(ActiveShape { weight: weight, vertices: move vertices, positions: move positions, normals: move normals, stack: stack })
+                active.push(ActiveShape { tuck: sh.name.starts_with("Tuck") && weight > 0.0, weight: weight, vertices: move vertices, positions: move positions, normals: move normals, stack: stack })
             }
             if active.len() > 0 {
                 queue.push(.Some(BakePlan { mesh: mesh.to_u32(), primitive: sm.primitive, active: move active }))
             }
         }
     }
-    let shape_sets: Vec<ShapeSet> = []
-    for set in c.shapes { shape_sets.push(ShapeSet { mesh_base: set.mesh_base, shapes: set.shapes.clone() }) }
-    let any_garment = false
-    for g in c.mesh_groups { if g != 0 { any_garment = true } }
+    let coverage = coverage_begin(c.model, c.mesh_groups.view_of())?
+    let cover_done = coverage is .None
     Baking {
         model: c.model.clone(), queue: move queue, next: 0, stack_count: c.stacks.len(), current: .None
-        mesh_groups: c.mesh_groups.clone(), shape_sets: move shape_sets, keys: c.keys.clone(), rest_world: cover_rest_world(c.skeleton)
-        coverage: .None, cover_done: !any_garment
+        tucks: [], rest_world: cover_rest_world(c.skeleton)
+        coverage: move coverage, cover_done: cover_done
     }
 }
 
@@ -117,7 +115,7 @@ fn open_part(m: artery.model.Model, move plan: BakePlan, stack_count: u64) -> Ba
             largest.push(Vec.filled(n, 0.0f32))
         }
     }
-    BakingPart { plan: move plan, part: part, touched: move touched, sums: move sums, largest: move largest, phase: .Shapes, item: 0, at: 0, finish_at: 0, done: false }
+    BakingPart { tucked: Vec.filled(n, false), plan: move plan, part: part, touched: move touched, sums: move sums, largest: move largest, phase: .Shapes, item: 0, at: 0, finish_at: 0, done: false }
 }
 
 /// One step of a part's bake, up to `budget` vertices or sparse moves.
@@ -135,6 +133,7 @@ fn step_part(mut cur: BakingPart, budget: u64) -> u64 {
             for j in cur.at..cur.at + take {
                 let vert = shape.vertices[j].to_u64()
                 let delta = shape.positions[j].scale(w)
+                if shape.tuck && delta.length() > 0.001 { cur.tucked[vert] = true }
                 match stack {
                     .Some(st) => {
                         let s = st
@@ -207,13 +206,8 @@ pub fn Baking.step(mut b: Baking, work: u64) -> u64 {
             while b.next < b.queue.len() && b.queue[b.next] is .None { b.next += 1 }
         }
         if b.current is .None && b.next >= b.queue.len() && !b.cover_done {
-            if b.coverage is .None {
-                let began = coverage_begin(b.model, b.mesh_groups.view_of(), b.shape_sets.view_of(), b.keys.view_of())
-                if began is .None { b.cover_done = true } else { b.coverage = began }
-                continue
-            }
             let cov = std.mem.replace(mut b.coverage, .None) ?? break
-            let cost = cov.step(mut b.model, b.shape_sets.view_of(), b.keys.view_of(), b.rest_world.view_of(), work - spent)
+            let cost = cov.step(mut b.model, b.tucks.view_of(), b.rest_world.view_of(), work - spent)
             spent += cost
             if cov.done() { b.cover_done = true } else { b.coverage = .Some(move cov) }
             if cost == 0 && !b.cover_done { break }
@@ -231,6 +225,7 @@ pub fn Baking.step(mut b: Baking, work: u64) -> u64 {
         if cur.done {
             let mesh = cur.plan.mesh.to_u64()
             let primitive = cur.plan.primitive.to_u64()
+            b.tucks.push(Tucked { mesh: cur.plan.mesh, part: cur.plan.primitive, vertices: std.mem.take(mut cur.tucked) })
             b.model.meshes[mesh].parts[primitive] = std.mem.replace(mut cur.part, empty_part())
         } else {
             b.current = .Some(move cur)
