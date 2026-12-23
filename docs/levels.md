@@ -176,6 +176,39 @@ A walker that walks to world points in order. It needs a `walker` part on the sa
 | `loop` | true/false | | start again at the first point after the last |
 | `reach` | number | m | how close it must come to pass a point |
 
+## terrain
+
+Ground around the world origin, drawn with `artery.terrain.Terrain`. The item's own place does not move it. `source` is `country` (a seeded island made in pieces over frames) or `files` (tiles of `folder/<level>/<x>_<z>.ground`). A tile file begins with `AGT1` and holds zlib-compressed heights as 16-bit deviations from a predictor in steps of 0.03125 m from -512 m, a bit per sample for holes, and eight bytes a sample for layers 1 to 7 and wetness; `artery.terrain.Tile.write` makes one.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `source` | `country` or `files` | | where the ground comes from |
+| `spacing` | number | m | metres between level 0 samples |
+| `levels` | 0 to 12 | | levels of tiles; the world is `256 * 2^levels * spacing` metres wide |
+| `seed` | whole | | seed of a country |
+| `nodes` | whole | nodes | grid nodes of the country's first stage, a power of two 32 to 4096 |
+| `peaks`, `land`, `steepest`, `gullies`, `terraces`, `spring` | number | m, share, rise, share, share, m2 | country shape |
+| `folder` | text | | folder of `.ground` tiles for `files` |
+| `files_at_once` | whole | | tile files asked for at once |
+| `budget` | whole | rows | rows of ground made in a picture |
+| `snow`, `wetness`, `sea_level` | number | share, share, m | look of the ground |
+| `rules` | list of layer rules | | how the eight ground layers paint; each has `layer`, bands `height`, `slope`, `flow`, `curve` (`low`, `high`, `soft`), `patches`, `cover`, `strength` |
+
+## plants
+
+Grass, flowers, bushes, trees and rocks planted by rules on a terrain. It needs a terrain part; `ground` names its item or `null` takes the first terrain.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `ground` | item id or `null` | | the terrain to plant on |
+| `seed` | whole | | seed that changes every plant's place |
+| `grass_reach`, `grass_chunk` | number | m | distance grass grows from the eye and chunk size |
+| `grass_budget` | whole | | grass chunks grown in a picture |
+| `plant_reach`, `plant_chunk` | number | m | distance plants grow from the eye and chunk size |
+| `plant_budget` | whole | | plant chunks grown in a picture |
+| `wind` | number | | how strongly grass bends in wind |
+| `rules` | list of rules | | what grows where: `kind` (`grass`, `flower`, `bush`, `tree`, `rock`), `variant`, `layer` (255 any), bands `height`, `slope`, `flow`, `curve`, `density`, `spacing`, `cluster_scale`, `cluster_cover`, `low_size`, `high_size` |
+
 ## lamp
 
 A light at the item. `ball` shines to all sides; `spot` shines along `toward` in a cone of half-angles `inner` to `outer`. A spot's cone narrows its light without gathering it, so turning it does not change how bright it is.

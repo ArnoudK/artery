@@ -1,0 +1,235 @@
+/// Ground, its layers by rules, and the grass, flowers, bushes, trees and rocks planted on it.
+namespace artery.play
+
+struct TerrainState {
+    item_id: u64
+    source: str
+    folder: str
+    at_once: u64
+    budget: u64
+    ground: artery.terrain.Ground
+    terrain: artery.terrain.Terrain
+    country: Option<artery.terrain.Country>
+    maker: artery.terrain.Maker
+    asked: Vec<(artery.terrain.Key, artery.assets.FileId)>
+    failed: Vec<artery.terrain.Key>
+    snow: f32
+    wetness: f32
+    sea_level: f32
+}
+
+struct PlantsState {
+    item_id: u64
+    ground_item: Option<u64>
+    grass: artery.scatter.Grass
+    plants: artery.scatter.Plants
+    rules: Vec<artery.scatter.Rule>
+    seed: u32
+}
+
+fn band_of(p: BandPart) -> artery.terrain.Band {
+    artery.terrain.Band { low: p.low, high: p.high, soft: p.soft }
+}
+
+fn layer_rule_of(p: LayerRulePart) -> artery.terrain.LayerRule {
+    artery.terrain.LayerRule {
+        layer: p.layer.to_u32(), height: band_of(p.height), slope: band_of(p.slope), flow: band_of(p.flow), curve: band_of(p.curve)
+        patches: p.patches, cover: p.cover, strength: p.strength
+    }
+}
+
+fn scatter_kind(name: str) -> u32 {
+    match name {
+        "flower" => artery.scatter.FLOWER
+        "bush" => artery.scatter.BUSH
+        "tree" => artery.scatter.TREE
+        "rock" => artery.scatter.ROCK
+        _ => artery.scatter.GRASS
+    }
+}
+
+fn plant_rule_of(p: PlantRulePart) -> artery.scatter.Rule {
+    artery.scatter.Rule {
+        kind: scatter_kind(p.kind), variant: p.variant.to_u32(), layer: p.layer.to_u32(), height: band_of(p.height), slope: band_of(p.slope)
+        flow: band_of(p.flow), curve: band_of(p.curve), density: p.density, spacing: p.spacing, cluster_scale: p.cluster_scale
+        cluster_cover: p.cluster_cover, low_size: p.low_size, high_size: p.high_size
+    }
+}
+
+fn drop_terrain(mut s: Set, row: u64) {
+    s.records[row].terrain = .None
+}
+
+fn make_terrain(mut s: Set, row: u64, t: TerrainPart, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let id = s.records[row].id
+    if t.spacing <= 0.0 || t.levels < 0 || t.levels > 12 {
+        s.add_fault(id, "terrain", "needs a positive spacing and 0 to 12 levels")
+        return
+    }
+    let shape = artery.terrain.Shape { spacing: t.spacing, levels: t.levels.to_u32() }
+    let ground = artery.terrain.Ground.new(shape)
+    let rules: Vec<artery.terrain.LayerRule> = []
+    for r in t.rules { rules.push(layer_rule_of(r)) }
+    let country: Option<artery.terrain.Country> = .None
+    if t.source == "country" {
+        let nodes = t.nodes
+        if nodes < 32 || nodes > 4096 || nodes & (nodes - 1) != 0 {
+            s.add_fault(id, "terrain", "country nodes must be a power of two from 32 to 4096")
+            return
+        }
+        let spec = artery.terrain.CountrySpec {
+            shape: shape, seed: t.seed.to_u64(), peaks: t.peaks, land: t.land, steepest: t.steepest, gullies: t.gullies
+            terraces: t.terraces, spring: t.spring, nodes: nodes.to_u32()
+        }
+        let c = artery.terrain.Country.new(spec)
+        if rules.len() > 0 { c.rules = move rules }
+        country = .Some(move c)
+    } else if t.source != "files" {
+        s.add_fault(id, "terrain", "source must be country or files")
+        return
+    } else if !is_folder(t.folder) {
+        s.add_fault(id, "terrain", "tile folder must be a path within the project")
+        return
+    }
+    let terrain = artery.terrain.Terrain.new(mut stage.renderer, mut out.gpu)
+    s.records[row].terrain = .Some(TerrainState {
+        item_id: id, source: t.source.clone(), folder: t.folder.clone(), at_once: std.num.max(t.files_at_once, 1).to_u64(), budget: std.num.max(t.budget, 1).to_u64()
+        ground: ground, terrain: terrain, country: move country, maker: artery.terrain.Maker.new(), asked: [], failed: []
+        snow: t.snow, wetness: t.wetness, sea_level: t.sea_level
+    })
+}
+
+fn is_folder(p: str) -> bool {
+    if p == "" { return false }
+    if p.contains("\\") || p.contains(":") { return false }
+    for name in p.split("/") { if name == "" || name == "." || name == ".." { return false } }
+    true
+}
+
+fn sync_terrain(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if !part_changed(old, new, "terrain") { return }
+    drop_terrain(mut s, row)
+    let tp: Option<TerrainPart> = read_part(new, "terrain")
+    if tp is .Some(t) { make_terrain(mut s, row, t, mut stage, mut out) }
+}
+
+fn draw_terrains(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render.Camera, seconds: f32, mut out: artery.app.Output) {
+    for row in 0..s.records.len() {
+        let .Some(ts0) = std.mem.replace(mut s.records[row].terrain, .None) else { continue }
+        let ts = ts0
+        let id = ts.item_id
+        let eyes: Vec<math.Vec3> = [camera.eye]
+        ts.ground.tend(eyes)
+        if ts.source == "country" {
+            let co = std.mem.replace(mut ts.country, .None)
+            if co is .Some(c0) {
+                let c = c0
+                if !artery.terrain.Country.is_ready(c) { let _ = c.work() }
+                else { ts.maker.work(c, mut ts.ground, ts.budget) }
+                ts.country = .Some(c)
+            }
+        } else {
+            // Ask for missing tile files.
+            for key in ts.ground.missing {
+                if ts.asked.len() >= ts.at_once { break }
+                if (ts.asked.any { x => x.0 == key }) || ts.failed.contains(key) { continue }
+                let path = "${ts.folder}/${artery.terrain.Key.file(key)}"
+                let fid = stage.assets.file(mut out.ask, path)
+                ts.asked.push((key, fid))
+            }
+            // Take in what has come.
+            let kept: Vec<(artery.terrain.Key, artery.assets.FileId)> = []
+            for pair in ts.asked {
+                let (key, fid) = (pair.0, pair.1)
+                match stage.assets.file_state(fid) {
+                    .Waiting => kept.push(pair)
+                    .Ready => {
+                        let bytes = stage.assets.look_file(fid).to_owned()
+                        let tile: Option<artery.terrain.Tile> = try { .Some(artery.terrain.read_tile(bytes)?) } catch {
+                            artery.terrain.BadGround { what } => {
+                                s.add_fault(id, "terrain", "${ts.folder}/${artery.terrain.Key.file(key)}: $what")
+                                ts.failed.push(key)
+                                .None
+                            }
+                        }
+                        if tile is .Some(t) { ts.ground.give(key, t) }
+                    }
+                    .Failed { why } => {
+                        s.add_fault(id, "terrain", "${ts.folder}/${artery.terrain.Key.file(key)}: $why")
+                        ts.failed.push(key)
+                    }
+                }
+            }
+            ts.asked = move kept
+        }
+        ts.terrain.snow = ts.snow
+        ts.terrain.wetness = ts.wetness
+        ts.terrain.sea_level = ts.sea_level
+        ts.terrain.update(mut out.gpu, ts.ground, camera.eye, seconds)
+        ts.terrain.draws(ts.ground, mut stage.scene.draws)
+        s.records[row].terrain = .Some(move ts)
+    }
+}
+
+fn sync_plants(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if !part_changed(old, new, "plants") { return }
+    s.records[row].plants = .None
+    let pp: Option<PlantsPart> = read_part(new, "plants")
+    let .Some(p) = pp else { return }
+    let id = s.records[row].id
+    let rules: Vec<artery.scatter.Rule> = []
+    for r in p.rules { rules.push(plant_rule_of(r)) }
+    let grass = artery.scatter.Grass.new(mut stage.renderer, mut out.gpu)
+    grass.reach = p.grass_reach
+    grass.chunk = p.grass_chunk
+    grass.budget = std.num.max(p.grass_budget, 0).to_u64()
+    grass.wind = p.wind
+    let plants = artery.scatter.Plants.new(mut stage.renderer, mut out.gpu)
+    plants.reach = p.plant_reach
+    plants.chunk = p.plant_chunk
+    plants.budget = std.num.max(p.plant_budget, 0).to_u64()
+    let ground_item: Option<u64> = if p.ground is .Some(g) { artery.level.read_id(g) } else { .None }
+    s.records[row].plants = .Some(PlantsState {
+        item_id: id, ground_item: ground_item, grass: move grass, plants: move plants, rules: move rules, seed: p.seed.to_u32()
+    })
+}
+
+fn draw_plants(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render.Camera, mut out: artery.app.Output) {
+    // Find the first terrain for plants that do not name one.
+    let first_terrain: Option<u64> = .None
+    for r in 0..s.records.len() {
+        if first_terrain is .None && s.records[r].terrain is .Some(_) { first_terrain = .Some(s.records[r].id) }
+    }
+    let rows: Vec<u64> = []
+    for r in 0..s.records.len() { if s.records[r].plants is .Some(_) { rows.push(r) } }
+    let spheres: Vec<artery.scatter.Sphere> = []
+    for i in 0..stage.walkers.len() {
+        if spheres.len() >= 8 { break }
+        let feet = stage.walkers.rows[i].it.feet
+        spheres.push(artery.scatter.Sphere { center: feet.add(v3(0.0, 0.35, 0.0)), radius: 0.7 })
+    }
+    for row in rows {
+        let .Some(ps0) = std.mem.replace(mut s.records[row].plants, .None) else { continue }
+        let ps = ps0
+        let gid: Option<u64> = if ps.ground_item is .Some(g) { .Some(g) } else { first_terrain }
+        let grow: Option<u64> = .None
+        if gid is .Some(g) { if s.by_item.lookup(g) is .Some(at) { if s.records[at].terrain is .Some(_) { grow = .Some(at) } } }
+        if grow is .Some(tr) {
+            let .Some(ts0) = std.mem.replace(mut s.records[tr].terrain, .None) else {
+                s.records[row].plants = .Some(move ps); continue
+            }
+            let ts = ts0
+            // A chunk made before its ground arrived would stay empty, so wait until the ground
+            // round the eye is whole.
+            if ts.ground.missing.len() == 0 {
+                let _ = ps.grass.update(mut out.gpu, ts.ground, ps.rules, [], ps.seed, camera.eye, spheres)
+                let _ = ps.plants.update(mut out.gpu, ts.ground, ps.rules, [], ps.seed, camera.eye)
+            }
+            ps.grass.draws(mut stage.scene.draws)
+            ps.plants.draws(camera.eye, mut stage.scene.draws)
+            s.records[tr].terrain = .Some(move ts)
+        }
+        s.records[row].plants = .Some(move ps)
+    }
+}
+
