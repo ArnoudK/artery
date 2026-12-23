@@ -2,7 +2,7 @@
 
 A 3D game engine in [Blood](https://github.com/anomalyco/blood) for the desktop and the browser. Both run the same engine code and draw the same picture.
 
-So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, physics, terrain and plants, crowds and their decisions, saving, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, an interface demo, sound, and effects. An editor is still to come.
+So far it has the base: a renderer, a desktop host, a browser host, First Light, glTF models and the loading and drawing of them, animation of figures, physics, terrain and plants, crowds and their decisions, saving, text shaping and layout, flat 2D drawing, immediate interfaces, developer tools, an interface demo, sound, effects, levels on a stage and a studio editor.
 
 ## Building
 
@@ -42,7 +42,7 @@ In the browser the files are in `assets`, beside the page.
 | --- | --- |
 | `engine` | The standard parts joined into a stage, so that a small game is a short program |
 | `level` | Levels as plain files: items with places, parents and parts, what each kind of part holds, checks, and edits that can be undone |
-| `play` | Turns a level file into a living world on a stage: follows edits, loads what parts need, draws the rest, and picks by real shape |
+| `play` | Turns a level file into a living world on a stage: shapes, paint, models, figures, lights, physics, terrain, plants, water, effects, sounds, springs and nested levels, followed as it is edited and picked by real shape |
 | `terrain` | Ground as tiles of heights and layers: files, a country generator, brushes, paths, queries and drawing |
 | `scatter` | Rules for planting, grass blades, instanced trees, bushes and rocks with levels of detail and impostors |
 | `water` | Waves, seas, lakes, ponds and rivers: how they look, move, and their surface for buoyancy |
@@ -74,6 +74,7 @@ In the browser the files are in `assets`, beside the page.
 | `controls` | Named actions and axes players bind to keys, buttons and sticks, with contexts, buffering and rebinding |
 | `desktop` | Plays streams with wgpu, and owns its Wayland or X11 window, input, gamepads, sound and files |
 | `web` | Plays streams with the browser's WebGPU in `play.js`, and does the rest of a page in `host.js`, `input.js`, `sound.js` and `helper.js` |
+| `editor` | The studio editor: view, selection, handles, tree, parts from kinds, history, files, play and project files; a program for one game's `Game` |
 | `first_light` | The scene, and its two thin programs |
 | `demos/fox` | A small game on `artery.engine`: a fox gathers lights at dusk and knocks down crates (`fox.main`, `fox_web`) |
 | `demos/gallery` | Models on show, as `gallery.txt` in its assets lists them |
@@ -89,6 +90,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/water` | A coast, lake, pond and river with foam, reflections, refraction and an underwater view |
 | `demos/fx` | A stone court at dusk with fire, smoke, sparks, lightning, rain and a timed blast |
 | `demos/levels` | One level file with every kind of part on a stage, on both hosts (`levels.main`, `levels_web`) |
+| `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 

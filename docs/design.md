@@ -48,6 +48,20 @@ All changes to an open level go through `Editing.change`, which refuses to leave
 
 `artery.play` puts a level on a stage. `Set.want` asks for the files items need, `Set.ready` says when no ask waits, `Set.problems` gives faults by item, and `Set.follow` makes the stage match the level for the ids it is given (none for all), leaving other items alone. An item whose file is missing or broken keeps its place with a marker. `Set.draw` adds what is not entities, such as terrain, plants, water and effects. `Set.step` moves path walkers in a fixed step. `OnLevel<G>` wraps a `LevelGame` as an engine `Game`, opening a big level in counted chunks of items so no frame stalls.  `Set.entity` and `Set.item` join items to entities, `Set.bounds` gives an item's box in its own space, and `Set.pick` finds what a ray meets first by the real shape of what an item shows. `kinds()` describes every kind the engine knows, and a game adds its own to the same `Kinds`.
 
+## The editor
+
+`artery.editor.Editor<G>` is a program for one game whose kind is `G: artery.engine.Game + std.Storable`.
+Its kinds are `artery.play.kinds()`, and a level opens from the project's `project.json` list. It draws
+through its own `Stage`, holds the level in `artery.level.Editing`, and offers the parts, tree, history,
+files and commands that use it. Play copies the level file onto a second `Stage` of its own, runs `G`
+with `Game.want`, `begin`, `step`, `draw` and `over`, and gives back the edited level, camera and
+selection untouched on Stop. `Stage.reset` takes back everything a game put on a stage so that another
+game can begin on it as on a new one; `Stage.new`, `gather`, `paint`, `move_all`, `sweep` and `pose_all`
+let a program drive a stage without `Engine`.
+
+Files sit behind `editor`'s own `Files` part, reading by path and storing saves, recovery copies, the
+project listing and the layout through `Requests` until hosts can list and write project files.
+
 ## The world
 
 A game writes its own world: a structure with `Entities`, `Places` and a `Table` for each kind of data. Systems are functions over the tables they need. After despawning, give every table `sweep(entities.gone())`, then call `forget`.
