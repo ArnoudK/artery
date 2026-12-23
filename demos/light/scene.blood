@@ -1,63 +1,176 @@
+/// A house and its yard through a day and a night, with every kind of light and material. By itself it
+/// walks from view to view. Drag to look round, move with W, A, S, D, Q and E, and press Space to
+/// go back to the walk. 1 to 4 choose how much work goes into a picture, T runs through the day
+/// faster, L shows lines round lamps and probes, and a click outlines what is under the pointer.
 namespace artery.demo.light
-pub struct Scene { r: artery.render.Renderer, things: Vec<artery.render.Thing>, draws: Vec<artery.render.Draw>, t: f32 }
-fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
-const PLACE: str = r"
-struct Vertex { @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) tangent: vec4f, @location(3) uv: vec2f }
-fn place(v: Vertex, i: u32) -> Placed { var p = new_placed(); p.world = v.position + vec3f(f32(i) * 1.5 - 3.0, WHERE); p.normal = v.normal; p.uv = v.uv; return p; }
-"
-const TOON: str = r"
-fn surface(p: Placed, front: bool) -> Surface { var s = new_surface(p, front); s.color = vec3f(0.9, 0.3, 0.1); return s; }
-fn light(s: Surface, p: Placed, b: Beam) -> vec3f { return s.color * b.color * 0.3 * min(b.open, 1.0) * step(0.3, dot(s.normal, b.to)); }
-fn ambient(s: Surface, p: Placed, a: Around) -> vec3f { return s.color * a.diffuse; }
-"
-const HOLED: str = r"
-fn surface(p: Placed, front: bool) -> Surface { var s = new_surface(p, front); s.color = vec3f(0.2, 0.5, 0.9); s.alpha = step(0.3, fract(p.uv.x * 6.0)); s.sink = 0.3 * step(0.5, fract(p.uv.y * 4.0)); return s; }
-"
-const WATER: str = r"
-fn surface(p: Placed, front: bool) -> Surface {
-    var s = new_surface(p, front);
-    let deep = scene_depth(p.at) - dot(p.world - frame.eye.xyz, frame.forward.xyz);
-    s.color = vec3f(0.0); s.roughness = 0.1;
-    let uv = p.at / frame.time.zw + vec2f(0.01 * sin(p.world.x * 9.0), 0.0);
-    s.emission = scene_color(uv) * exp(-deep * vec3f(2.0, 0.6, 0.4)) + vec3f(0.6) * step(deep, 0.08);
-    return s;
+
+const TAU: f32 = std.f32.TAU
+/// Seconds a view is shown for, and in which a day passes.
+const VIEW_SECONDS: f32 = 5.0
+const DAY_SECONDS: f32 = 96.0
+const START_HOUR: f32 = 8.0
+const PICK: u32 = 7
+
+pub struct Demo {
+    renderer: artery.render.Renderer
+    scene: artery.render.Scene
+    mirror: artery.render.CanvasId
+    screen: artery.render.CanvasId
+    /// Things and lamps that move, by their place in the scene's lists.
+    knot: u64
+    swinging: u64
+    circling: u64
+    time: f32
+    hour: f32
+    free: bool
+    eye: math.Vec3
+    turn: f32
+    rise: f32
+    marked: Option<u64>
+    show_lines: bool
 }
-"
-impl artery.app.Program for Scene {
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Where the walk stands and looks: from, to, and what is looked at.
+const VIEWS: [(math.Vec3, math.Vec3, math.Vec3); 8] = [
+    (math.Vec3 { x: 11.0, y: 2.4, z: 13.0 }, math.Vec3 { x: 9.0, y: 2.2, z: 14.0 }, math.Vec3 { x: 0.0, y: 1.6, z: 0.0 })
+    (math.Vec3 { x: 4.0, y: 1.7, z: 3.2 }, math.Vec3 { x: 2.6, y: 1.6, z: 3.2 }, math.Vec3 { x: -2.5, y: 1.2, z: -2.6 })
+    (math.Vec3 { x: -1.2, y: 1.45, z: 0.6 }, math.Vec3 { x: 0.6, y: 1.45, z: 0.6 }, math.Vec3 { x: -0.2, y: 1.15, z: -3.2 })
+    (math.Vec3 { x: -3.6, y: 1.6, z: -2.2 }, math.Vec3 { x: -3.6, y: 1.5, z: -1.2 }, math.Vec3 { x: 3.0, y: 1.2, z: 2.6 })
+    (math.Vec3 { x: -7.0, y: 1.7, z: 11.0 }, math.Vec3 { x: -6.0, y: 1.6, z: 10.0 }, math.Vec3 { x: 2.0, y: 1.4, z: 3.0 })
+    (math.Vec3 { x: 5.5, y: 1.2, z: 9.0 }, math.Vec3 { x: 4.6, y: 1.1, z: 9.0 }, math.Vec3 { x: 1.0, y: 0.7, z: 7.0 })
+    (math.Vec3 { x: 26.0, y: 9.0, z: 30.0 }, math.Vec3 { x: 24.0, y: 10.0, z: 32.0 }, math.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    (math.Vec3 { x: 3.9, y: 1.5, z: 0.4 }, math.Vec3 { x: 3.4, y: 1.5, z: 1.2 }, math.Vec3 { x: -4.8, y: 1.5, z: -0.6 })
+]
+
+const ROOM_GRID: artery.render.Grid = artery.render.Grid {
+    low: math.Vec3 { x: -4.6, y: 0.35, z: -3.6 }, step: math.Vec3 { x: 1.0222, y: 0.95, z: 1.0286 }, count: [10, 4, 8]
+}
+
+/// The plane of the mirror on the west wall.
+const GLASS: math.Vec4 = math.Vec4 { x: 1.0, y: 0.0, z: 0.0, w: -4.96 }
+
+impl artery.app.Program for Demo {
     fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
         let r = artery.render.Renderer.new(mut out.gpu)
-        let mesh = artery.render.Mesh.sphere(0.6, 32)
-        let floats: Vec<f32> = []
-        for v in mesh.vertices { for f in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.tangent.x, v.tangent.y, v.tangent.z, v.tangent.w, v.uv.x, v.uv.y] { floats.push(f) } }
-        let vb = out.gpu.buffer(artery.gpu.VERTICES, floats.len() * 4)
-        out.gpu.write_floats(vb, 0, floats)
-        let ib = out.gpu.buffer(artery.gpu.INDICES, mesh.indices.len() * 4)
-        out.gpu.write(ib, 0, mesh.indices)
-        let four: Vec<u8> = Vec.filled(4 * 4 * 4, 160)
-        let normal: Vec<u8> = []
-        for _ in 0..16 { for b in [128u8, 128, 255, 255] { normal.push(b) } }
-        let stone = r.add_material(mut out.gpu, artery.render.Material { width: 4, height: 4, color: four.clone(), normal: normal, surface: four, size: math.Vec2.ONE })
-        let floor = r.add_mesh(mut out.gpu, artery.render.Mesh.plane(20.0))
-        let draws: Vec<artery.render.Draw> = []
-        for i in 0..3u64 {
-            let place = PLACE.replace("WHERE", if i == 2 { "0.0, 1.0" } else { "0.6, 0.0" })
-            let code = if i == 0 { TOON } else if i == 1 { HOLED } else { WATER }
-            let id = r.add_surface(mut out.gpu, artery.render.SurfaceSpec {
-                code: "$place$code", layouts: [], vertices: [artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float4, .Float2] }]
-                see: if i == 1 { .Holes } else if i == 2 { .Through } else { .Solid }, lit: if i == 0 { .Own } else { .Standard }, sinks: i == 1
-                cull: if i == 1 { .None } else { .Back }
-            })
-            draws.push(artery.render.Draw { surface: id, vertices: [.Some(vb), .None], indices: .Some(ib), count: mesh.indices.len().to_u32(), first_instance: i.to_u32() * 2
-                center: math.Vec3.ZERO, radius: 9.0 })
+        let scene = artery.render.Scene { light: artery.render.Light.at(START_HOUR, 172.0, 0.82) }
+        let (mirror, screen) = (r.add_canvas(mut out.gpu, 512, 512, true), r.add_canvas(mut out.gpu, 512, 288, false))
+        let marks = build(mut r, mut out.gpu, mut scene, mirror, screen)
+        Demo {
+            renderer: r, scene: scene, mirror: mirror, screen: screen, knot: marks.0, swinging: marks.1, circling: marks.2, time: 0.0, hour: START_HOUR
+            free: false, eye: VIEWS[0].0, turn: 0.0, rise: 0.0, marked: .None, show_lines: false
         }
-        Scene { r: r, things: [artery.render.Thing { mesh: floor, material: stone, place: math.Transform.IDENTITY }], draws: draws, t: 0.0 }
     }
+
     fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
-        let light = artery.render.Light {
-                to_sun: v3(0.62, 0.52, 0.45).normalize_or_zero(), sun: v3(11.0, 8.6, 6.0), zenith: v3(0.22, 0.42, 0.95),
-                horizon: v3(1.05, 1.0, 0.95), ground: v3(0.30, 0.26, 0.22), haze: 0.006, exposure: 0.55, contrast: 1.12, saturation: 1.15
+        p.time += input.seconds
+        p.hour = (p.hour + input.seconds * 24.0 / DAY_SECONDS * (if input.key(artery.app.KEY_T) { 12.0 } else { 1.0 })) % 24.0
+        let camera = p.steer(input)
+
+        let light = artery.render.Light.at(p.hour, 172.0, 0.82)
+        if light.sky is .Air { it } {
+            let air = it
+            air.dust = 1.6
+            air.clouds = 0.42
+            air.disc = 1.4
+            light = artery.render.Light { sky: .Air { it: air }, ..light }
+        }
+        // Mist that the evening thickens.
+        light.haze = 0.006
+        light.fog_fall = 0.35
+        light.shadow_distance = 45.0
+        light.ground = v3(0.12, 0.13, 0.08)
+        p.scene.light = light
+        let dark = light.sun.y < 4.0
+
+        p.scene.things[p.knot].place = math.Transform.from_rotation_translation(
+            math.Quat.from_axis_angle(math.Vec3.Y, p.time * 0.6).mul(math.Quat.from_axis_angle(math.Vec3.X, 1.2)), v3(2.6, 1.32, -0.4))
+        let swing: f32 = 0.35 * (p.time * 1.7).sin()
+        p.scene.lamps[p.swinging].at = v3(-2.4 + swing.sin() * 1.1, 3.55 - swing.cos() * 1.1, -0.6)
+        p.scene.things[p.swinging].place = math.Transform.from_translation(p.scene.lamps[p.swinging].at.add(v3(0.0, 0.13, 0.0)))
+        for i in 0..6u64 {
+            let a: f32 = TAU * i.to_f32() / 6.0 + p.time * 0.35
+            p.scene.lamps[p.circling + i].at = v3(1.0 + a.sin() * 3.6, 0.45 + 0.25 * (a * 3.0).sin(), 9.0 + a.cos() * 2.2)
+        }
+        // The lamps outside wait for the evening.
+        for i in OUTDOORS..p.scene.lamps.len() { p.scene.lamps[i].lumens = if dark { OUTDOOR_LUMENS[(i - OUTDOORS) % 2] } else { 0.0 } }
+
+        if input.button_down(.Left) { p.renderer.pick(PICK, input.pointer) }
+        for w in input.gpu_words {
+            if w.request != PICK { continue }
+            if p.marked is .Some(i) { p.scene.things[i].mark = 0 }
+            p.marked = .None
+            if p.renderer.picked(PICK, w.words) is .Some(found) && found is .Thing { at, .. } {
+                p.scene.things[at.to_u64()].mark = 1
+                p.marked = .Some(at.to_u64())
             }
-        p.r.draw(mut out.gpu, input.width, input.height, input.seconds, artery.render.Camera { eye: v3(1.0, 2.5, 5.0), target: v3(0.0, 0.4, 0.0) }, light, p.things, p.draws)
+        }
+        if input.key_down(artery.app.KEY_L) { p.show_lines = !p.show_lines }
+        p.scene.lines.clear()
+        if p.show_lines { p.draw_lines() }
+        let levels = [artery.render.Quality.low(), artery.render.Quality.medium(), artery.render.Quality.high(), artery.render.Quality.ultra()]
+        for i in 0..4u32 { if input.key_down(artery.app.KEY_1 + i) { p.renderer.set_quality(mut out.gpu, levels[i.to_u64()]) } }
+
+        let look = artery.render.Look { exposure: .Auto { darkest: 0.0004, brightest: 30.0 }, vignette: 0.5, grain: 0.012 }
+        let above = artery.render.Camera { eye: v3(0.0, 34.0, 6.0), target: v3(0.0, 0.0, 5.0), fov: 0.9 }
+        p.renderer.paint(mut out.gpu, input.width, input.height, input.seconds, p.scene, [
+            // What the mirror and the screen show comes before the picture that they are seen in.
+            artery.render.Picture { camera: camera.mirrored(GLASS), into: .Canvas { it: p.mirror } }
+            artery.render.Picture { camera: above, into: .Canvas { it: p.screen }, look: look }
+            artery.render.Picture { camera: camera, look: look }
+        ])
+        out.gpu.time_passes()
     }
+
     fn sound(mut p: Self, mut samples: [f32]) { for s in mut samples { s = 0.0 } }
+}
+
+fn Demo.steer(mut p: Demo, input: artery.app.Input) -> artery.render.Camera {
+    let n = (p.time / VIEW_SECONDS).to_u64() % VIEWS.len
+    let view = VIEWS[n]
+    let along: f32 = p.time / VIEW_SECONDS - (p.time / VIEW_SECONDS).floor()
+    let (eye, target) = (view.0.lerp(view.1, along), view.2)
+    if input.key_down(artery.app.KEY_SPACE) { p.free = false }
+    let ahead = target.sub(eye).normalize_or_zero()
+    if !p.free {
+        p.eye = eye
+        p.turn = ahead.x.atan2(-ahead.z)
+        p.rise = ahead.y.asin()
+    }
+    if input.button(.Left) && input.moved.length() > 0.5 || moves(input, artery.app.KEY_W, artery.app.KEY_S) != 0.0
+        || moves(input, artery.app.KEY_D, artery.app.KEY_A) != 0.0 || moves(input, artery.app.KEY_E, artery.app.KEY_Q) != 0.0 { p.free = true }
+    if p.free {
+        if input.button(.Left) {
+            p.turn += input.moved.x * 0.004
+            p.rise = (p.rise - input.moved.y * 0.004).max(-1.4).min(1.4)
+        }
+        let forward = v3(p.turn.sin() * p.rise.cos(), p.rise.sin(), -p.turn.cos() * p.rise.cos())
+        let side = v3(p.turn.cos(), 0.0, p.turn.sin())
+        let fast: f32 = input.seconds * (if input.key(artery.app.KEY_LEFT_SHIFT) { 12.0 } else { 3.0 })
+        p.eye = p.eye.add(forward.scale(moves(input, artery.app.KEY_W, artery.app.KEY_S) * fast)).add(side.scale(moves(input, artery.app.KEY_D, artery.app.KEY_A) * fast))
+            .add(math.Vec3.Y.scale(moves(input, artery.app.KEY_E, artery.app.KEY_Q) * fast))
+        eye = p.eye
+        target = p.eye.add(forward)
+    }
+    artery.render.Camera { eye: eye, target: target, fov: 0.95 }
+}
+
+/// 1 while the first key is down, -1 while the second is.
+fn moves(input: artery.app.Input, more: u32, less: u32) -> f32 {
+    (if input.key(more) { 1.0f32 } else { 0.0 }) - (if input.key(less) { 1.0f32 } else { 0.0 })
+}
+
+/// Balls round lamps, and a cross at each probe.
+fn Demo.draw_lines(mut p: Demo) {
+    for l in p.scene.lamps { if l.lumens > 0.0 { artery.render.ball_lines(l.at, l.radius.max(0.05), l.color, mut p.scene.lines) } }
+    for z in 0..ROOM_GRID.count[2] {
+        for y in 0..ROOM_GRID.count[1] {
+            for x in 0..ROOM_GRID.count[0] {
+                let at = ROOM_GRID.low.add(v3(x.to_f32(), y.to_f32(), z.to_f32()).mul(ROOM_GRID.step))
+                let place = math.Transform.from_scale_rotation_translation(math.Vec3.splat(0.06), math.Quat.IDENTITY, at)
+                artery.render.box_lines(place, v3(0.2, 0.8, 1.0), mut p.scene.lines)
+            }
+        }
+    }
 }

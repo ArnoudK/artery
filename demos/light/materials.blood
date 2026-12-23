@@ -1,0 +1,172 @@
+/// Materials that are worked out: from Blood's recipes, and a few of the demo's own.
+namespace artery.demo.light
+
+/// Texels along a baked material's sides.
+const SIDE: u64 = 256
+
+/// Turns one of Blood's material recipes into images, with its relief as directions.
+fn bake(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, slug: str) -> artery.render.MaterialId {
+    let found = materials.find(slug)
+    assert found is .Some(_)
+    let spec = found ?? materials.MatSpec { slug: "", label: "", family: "" }
+    let (dx, dy): (f32, f32) = (spec.tile_x_m / SIDE.to_f32(), spec.tile_y_m / SIDE.to_f32())
+    let color: Vec<u8> = Vec.with_capacity(SIDE * SIDE * 4)
+    let surface: Vec<u8> = Vec.with_capacity(SIDE * SIDE * 4)
+    let heights: Vec<f32> = Vec.with_capacity(SIDE * SIDE)
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let s = materials.eval_recipe(spec.recipe, (x.to_f32() + 0.5) * dx, (y.to_f32() + 0.5) * dy, 1)
+            for c in [srgb(s.color.r), srgb(s.color.g), srgb(s.color.b), 1.0] { color.push(byte(c)) }
+            for c in [s.ao, s.roughness, s.metallic, 1.0] { surface.push(byte(c)) }
+            heights.push(s.height_m)
+        }
+    }
+    r.add_material(mut gpu, artery.render.Material {
+        width: SIDE.to_u32(), height: SIDE.to_u32(), color: color, normal: reliefs(heights, dx, dy), surface: surface
+        size: math.Vec2.new(spec.tile_x_m, spec.tile_y_m)
+    })
+}
+
+/// The directions of a surface whose heights repeat, `SIDE` to a side.
+fn reliefs(heights: [f32], dx: f32, dy: f32) -> Vec<u8> {
+    let normal: Vec<u8> = Vec.with_capacity(SIDE * SIDE * 4)
+    for y in 0..SIDE {
+        let (up, down, row) = ((y + SIDE - 1) % SIDE * SIDE, (y + 1) % SIDE * SIDE, y * SIDE)
+        for x in 0..SIDE {
+            let (left, right) = ((x + SIDE - 1) % SIDE, (x + 1) % SIDE)
+            let n = v3((heights[row + left] - heights[row + right]) / (2.0 * dx), (heights[up + x] - heights[down + x]) / (2.0 * dy), 1.0)
+                .normalize_or_zero()
+            for c in [n.x, n.y, n.z, 1.0] { normal.push(byte(c * 0.5 + 0.5)) }
+        }
+    }
+    normal
+}
+
+fn srgb(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 } }
+fn byte(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_i32().to_u8() }
+
+/// A number from 0 to 1 that looks like chance.
+fn chance(x: u32, y: u32) -> f32 {
+    let h = x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)
+    h = (h ^ h >> 13).wrapping_mul(1274126177)
+    h = h ^ h >> 16
+    (h & 0xFFFF).to_f32() / 65535.0
+}
+
+/// Smooth noise from 0 to 1 that repeats after `every` cells.
+fn noise(x: f32, y: f32, every: u32) -> f32 {
+    let (cx, cy): (f32, f32) = (x.floor(), y.floor())
+    let (u, v): (f32, f32) = (ease(x - cx), ease(y - cy))
+    let top: f32 = dot(cx, cy, every) * (1.0 - u) + dot(cx + 1.0, cy, every) * u
+    let low: f32 = dot(cx, cy + 1.0, every) * (1.0 - u) + dot(cx + 1.0, cy + 1.0, every) * u
+    top * (1.0 - v) + low * v
+}
+
+fn dot(x: f32, y: f32, every: u32) -> f32 { chance(wrap(x, every), wrap(y, every) + 977) }
+fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+fn wrap(a: f32, every: u32) -> u32 { (a - (a / every.to_f32()).floor() * every.to_f32()).to_i32().to_u32() % every }
+
+/// Several sizes of noise at once, that repeat after `every` cells of the largest.
+fn rough(x: f32, y: f32, every: u32) -> f32 {
+    let (sum, share, scale, n): (f32, f32, f32, u32) = (0.0, 0.5, 1.0, every)
+    for _ in 0..5 {
+        sum += noise(x * scale, y * scale, n) * share
+        share *= 0.5
+        scale *= 2.0
+        n *= 2
+    }
+    sum
+}
+
+/// Short grass with bare earth between, four metres to a side.
+fn lawn() -> artery.render.Material {
+    let (color, surface, heights): (Vec<u8>, Vec<u8>, Vec<f32>) = ([], [], [])
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let (u, v): (f32, f32) = (x.to_f32() / SIDE.to_f32(), y.to_f32() / SIDE.to_f32())
+            let bare: f32 = ((rough(u * 6.0, v * 6.0, 6) - 0.56) * 9.0).max(0.0).min(1.0)
+            let blades: f32 = noise(u * 128.0, v * 64.0, 64)
+            let green = v3(0.045, 0.085, 0.018).lerp(v3(0.12, 0.17, 0.045), blades)
+            let c = green.lerp(v3(0.13, 0.095, 0.06).scale(0.7 + blades * 0.5), bare)
+            for part in [srgb(c.x), srgb(c.y), srgb(c.z), 1.0] { color.push(byte(part)) }
+            for part in [0.7 + blades * 0.3, 0.92, 0.0, 1.0] { surface.push(byte(part)) }
+            heights.push(blades * 0.03 * (1.0 - bare * 0.7) + bare * -0.01)
+        }
+    }
+    let step: f32 = 4.0 / SIDE.to_f32()
+    artery.render.Material {
+        width: SIDE.to_u32(), height: SIDE.to_u32(), color: color, normal: reliefs(heights, step, step), surface: surface, size: math.Vec2.splat(4.0)
+    }
+}
+
+/// Still water, rippled a little.
+fn water() -> artery.render.Material {
+    let (color, surface, heights): (Vec<u8>, Vec<u8>, Vec<f32>) = ([], [], [])
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            for part in [255u8, 255, 255, 255] { color.push(part) }
+            for part in [255u8, 8, 0, 255] { surface.push(part) }
+            heights.push(rough(x.to_f32() * 8.0 / SIDE.to_f32(), y.to_f32() * 8.0 / SIDE.to_f32(), 8) * 0.012)
+        }
+    }
+    let step: f32 = 3.0 / SIDE.to_f32()
+    artery.render.Material {
+        width: SIDE.to_u32(), height: SIDE.to_u32(), color: color, normal: reliefs(heights, step, step), surface: surface, size: math.Vec2.splat(3.0)
+        see: .Through, clear: 1.0, bending: 1.33, thickness: 0.3, gleam: 0.02, murk: v3(1.6, 0.5, 0.35)
+    }
+}
+
+/// Paint on nothing: a blot whose edge wanders.
+fn spilled() -> artery.render.Material {
+    let color: Vec<u8> = []
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let (u, v): (f32, f32) = (x.to_f32() / 64.0 - 1.0, y.to_f32() / 64.0 - 1.0)
+            let a: f32 = u.atan2(v)
+            let edge: f32 = 0.55 + 0.12 * (a * 3.0).sin() + 0.09 * (a * 7.0 + 1.0).sin() + 0.05 * (a * 13.0).cos()
+            let inside: f32 = ((edge - (u * u + v * v).sqrt()) * 24.0).max(0.0).min(1.0)
+            for c in [28u8, 90, 200, (inside * 255.0).to_i32().to_u8()] { color.push(c) }
+        }
+    }
+    let (normal, surface): (Vec<u8>, Vec<u8>) = ([], [])
+    for _ in 0..16384u32 {
+        for c in [128u8, 128, 255, 255] { normal.push(c) }
+        for c in [255u8, 40, 0, 255] { surface.push(c) }
+    }
+    artery.render.Material { width: 128, height: 128, color: color, normal: normal, surface: surface, size: math.Vec2.ONE }
+}
+
+/// A leaf that fills its image, thin enough for the sun to shine through, or a tuft of grass.
+fn leaf(tuft: bool) -> artery.render.Material {
+    let (color, normal, surface): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let (u, v): (f32, f32) = ((x.to_f32() + 0.5) / 64.0 - 1.0, 1.0 - (y.to_f32() + 0.5) / 128.0)
+            let solid: f32 = 0.0
+            let shade: f32 = 1.0
+            if tuft {
+                for i in 0..13u32 {
+                    let (foot, lean, tall): (f32, f32, f32) = (chance(i, 1) * 1.3 - 0.65, chance(i, 2) * 0.9 - 0.45, 0.5 + chance(i, 3) * 0.48)
+                    let up: f32 = v / tall
+                    let middle: f32 = foot + lean * up * up
+                    if up < 1.0 && (u - middle).abs() < 0.05 * (1.0 - up * up) {
+                        solid = 1.0
+                        shade = 0.45 + 0.6 * up
+                    }
+                }
+            } else {
+                let half: f32 = 0.62 * (std.f32.PI * v.pow(0.8)).sin().max(0.0).pow(0.8)
+                if u.abs() < half { solid = 1.0 }
+                let vein: f32 = ((v * 9.0 - u.abs() * 5.0).fract() - 0.5).abs()
+                shade = if u.abs() < 0.03 { 1.35 } else if vein < 0.06 { 1.15 } else { 0.95 }
+            }
+            let c = (if tuft { v3(0.16, 0.24, 0.06) } else { v3(0.10, 0.20, 0.035) }).scale(shade)
+            for part in [srgb(c.x), srgb(c.y), srgb(c.z), solid] { color.push(byte(part)) }
+            for part in [128u8, 128, 255, 255] { normal.push(part) }
+            for part in [1.0f32, 0.55, 0.0, 1.0] { surface.push(byte(part)) }
+        }
+    }
+    artery.render.Material {
+        width: 128, height: 128, color: color, normal: normal, surface: surface, size: math.Vec2.ONE, see: .Holes, both_sides: true, thin: v3(0.22, 0.32, 0.05)
+    }
+}
