@@ -1,0 +1,114 @@
+namespace studio_demo
+
+const FROM: str = "demos/studio/assets"
+const ROOT: str = "/tmp/opencode/artery-editor-proof"
+
+fn read_from(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path == "level.json" {
+        let p: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("$ROOT/$path")?) } catch { std.sys.IoError { .. } => .None }
+        if p is .Some(_) { return p }
+    }
+    try { .Some(std.sys.Fs.read("$FROM/$path")?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn frame_words(extra: [u32]) -> Vec<u32> {
+    let ev: Vec<u32> = [1u32, 4, 1280, 720, 0.016f32.to_bits(), 1.0f32.to_bits()]
+    for w in extra { ev.push(w) }
+    ev
+}
+
+fn key_event(mut ev: Vec<u32>, usage: u32, down: bool) {
+    ev.push(2u32); ev.push(2u32); ev.push(usage); ev.push(if down { 1u32 } else { 0u32 })
+}
+
+fn count_tag(text: str, tag: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + tag.len <= text.len {
+        let same = true
+        for k in 0..tag.len { if text.byte(i + k) != tag.byte(k) { same = false; break } }
+        if same { n += 1; i += tag.len } else { i += 1 }
+    }
+    n
+}
+
+test "a change saved in the editor is in the file, and a change to the file shows in the editor" {
+    provide { std.sys.SystemFs } {
+        let _ = try { std.sys.Fs.remove_tree(ROOT)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(ROOT)?
+        let initial = try { std.sys.Fs.read("$FROM/level.json")? } catch { std.sys.IoError { .. } => [] }
+        assert initial.len() > 0
+        std.sys.Fs.write_durable("$ROOT/level.json", initial, .Stable)?
+        let initial_text = std.text.from_utf8_lossy(initial)
+        let out = artery.app.Output.new()
+        let program = artery.app.Program.start<artery.editor.Editor<artery.demo.studio.Valley>>(artery.app.Host.read(0, 48000), mut out)
+        let input = artery.app.Input.new()
+        let next_files: Vec<artery.app.Arrival> = []
+        let watch_id: u32 = 0
+        for frame in 0..22 {
+            let extra: Vec<u32> = []
+            // After fonts and level have come, select all, duplicate, then save.
+            if frame == 6 { key_event(mut extra, artery.app.KEY_LEFT_CONTROL, true); key_event(mut extra, artery.app.KEY_A, true) }
+            if frame == 7 { key_event(mut extra, artery.app.KEY_A, false); key_event(mut extra, artery.app.KEY_LEFT_CONTROL, false) }
+            if frame == 8 { key_event(mut extra, artery.app.KEY_LEFT_CONTROL, true); key_event(mut extra, artery.app.KEY_D, true) }
+            if frame == 9 { key_event(mut extra, artery.app.KEY_D, false); key_event(mut extra, artery.app.KEY_LEFT_CONTROL, false) }
+            if frame == 11 { key_event(mut extra, artery.app.KEY_LEFT_CONTROL, true); key_event(mut extra, artery.app.KEY_S, true) }
+            if frame == 12 { key_event(mut extra, artery.app.KEY_S, false); key_event(mut extra, artery.app.KEY_LEFT_CONTROL, false) }
+            let ev = frame_words(extra)
+            input.read(ev)
+            for f in next_files { input.files.push(artery.app.Arrival { request: f.request, bytes: f.bytes.clone() }) }
+            next_files.clear()
+            if frame == 17 {
+                // Another program renames the first item on disk.
+                let disk_text = std.text.from_utf8_lossy(std.sys.Fs.read("$ROOT/level.json")?)
+                let changed = disk_text.replace("Pillar", "Pillar From Disk")
+                let bytes: Vec<u8> = []
+                for i in 0..changed.len { bytes.push(changed.byte(i)) }
+                std.sys.Fs.write_durable("$ROOT/level.json", bytes, .Stable)?
+                input.changed.push(watch_id)
+            }
+            artery.app.Program.frame(mut program, input, mut out)
+            // Do what the host does with each request.
+            let at = 0u64
+            while at < out.ask.words.len() {
+                let kind = out.ask.words[at]
+                let count = out.ask.words[at + 1].to_u64()
+                let w = out.ask.words[at + 2..at + 2 + count]
+                at += 2 + count
+                if kind == artery.app.ASK_READ {
+                    let id = w[0]
+                    let path = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[2..w.len], w[1].to_u64()))
+                    next_files.push(artery.app.Arrival { request: id, bytes: read_from(path) })
+                } else if kind == artery.app.ASK_WATCH {
+                    watch_id = w[0]
+                } else if kind == artery.app.ASK_LIST {
+                    let path = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[1..w.len], w[0].to_u64()))
+                    let listed = artery.desktop.project_list(ROOT, path) ?? "[{\"mode\":\"folder\",\"entries\":[]}]"
+                    next_files.push(artery.app.Arrival { request: w[0], bytes: .Some(artery.app.result_ok(listed)) })
+                } else if kind == artery.app.ASK_WRITE {
+                    let id = w[0]
+                    let force = w[1] != 0
+                    let has = w[2] != 0
+                    let expected = w[3].to_u64() | w[4].to_u64() << 32
+                    let plen = w[5].to_u64()
+                    let pstart = 6 + (plen + 3) / 4
+                    let path = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[6..pstart], plen))
+                    let blen = w[pstart].to_u64()
+                    let bytes = artery.app.unpack_bytes(w[pstart + 1..w.len], blen)
+                    let refused = artery.desktop.write_project(ROOT, path, bytes, force, has, expected)
+                    let answer = match refused { .Some(why) => artery.app.result_bad(why), .None => artery.app.result_ok("") }
+                    next_files.push(artery.app.Arrival { request: id, bytes: .Some(answer) })
+                }
+            }
+            out.begin()
+        }
+        // The save reached the file.
+        let now_bytes = try { std.sys.Fs.read("$ROOT/level.json")? } catch { std.sys.IoError { .. } => [] }
+        let now_text = std.text.from_utf8_lossy(now_bytes)
+        assert count_tag(initial_text, "\"id\":") > 0
+        assert count_tag(now_text, "\"id\":") == count_tag(initial_text, "\"id\":") * 2
+        // A change to the file on disk showed in the editor.
+        assert program.s.core.editing.look().text().contains("Pillar From Disk")
+        let _ = try { std.sys.Fs.remove_tree(ROOT)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

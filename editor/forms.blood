@@ -8,6 +8,60 @@ struct Edit { path: Vec<PathStep>, value: Option<std.json.Value>, join: u64 }
 
 struct PickRequest { active: bool = false, kind: str = "", path: Vec<PathStep> = [] }
 
+struct NumEdit { id: u64, text: str = "", focused: bool = false }
+
+struct ColorPick { active: bool = false, kind: str = "", path: Vec<PathStep> = [], anchor: artery.paint.Rect = artery.paint.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } , color: [f32; 3] = [0.0, 0.0, 0.0] }
+
+fn fmt_num(v: f32) -> str {
+    let r = (v.to_f64() * 1000.0).round() / 1000.0
+    if r == 0.0 { return "0" }
+    "${r}"
+}
+
+/// A small field that can be typed in exactly. Answers whether it changed and its new value.
+fn draw_num(mut ui: artery.ui.Ui, id: u64, r: artery.paint.Rect, value: f32, low: f32, high: f32, mixed: bool, mut nums: Vec<NumEdit>) -> (bool, f32) {
+    let at = nums.len()
+    let found = false
+    for i in 0..nums.len() { if nums[i].id == id { at = i; found = true; break } }
+    if !found { nums.push(NumEdit { id: id, text: fmt_num(value), focused: false }) }
+    let focused = ui.focus[0] == id
+    if !focused { nums[at].text = fmt_num(value) }
+    let mut_text = if focused { nums[at].text.clone() } else if mixed { "—" } else { nums[at].text.clone() }
+    let resp = ui.text_field(id, r, mut mut_text, "")
+    if focused { nums[at].text = mut_text.clone() }
+    nums[at].focused = focused
+    if resp.changed && focused {
+        let parsed: Option<f64> = try { .Some(std.num.parse_f64(mut_text.trim())?) } catch { std.Malformed { .. } => .None }
+        if parsed is .Some(p) {
+            if p.is_finite() {
+                let n = p.to_f32().max(low).min(high)
+                return (true, n)
+            }
+        }
+        return (false, value)
+    }
+    (false, value)
+}
+
+/// Three typed fields side by side, X, Y and Z.
+fn draw_vec3_row(mut ui: artery.ui.Ui, base: u64, r: artery.paint.Rect, label: str, xs: [f32; 3], lows: [f32; 3], highs: [f32; 3], mixed: [bool; 3], mut nums: Vec<NumEdit>) -> (bool, [f32; 3]) {
+    let t = ui.theme.clone()
+    let _ = ui.label(base, artery.paint.Rect.new(r.x, r.y, r.w, 15.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+    let gap = 6.0
+    let w = ((r.w - gap * 2.0) / 3.0).max(30.0)
+    let names: [str; 3] = ["X", "Y", "Z"]
+    let out = xs
+    let changed = false
+    for i in 0..3u64 {
+        let fx = r.x + i.to_f32() * (w + gap)
+        let _ = ui.label(base + 10 + i, artery.paint.Rect.new(fx + 3.0, r.y + 17.0, 18.0, 12.0), names[i], artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+        let fid = base + 20 + i
+        let (c, nv) = draw_num(mut ui, fid, artery.paint.Rect.new(fx, r.y + 29.0, w, 25.0), xs[i], lows[i], highs[i], mixed[i], mut nums)
+        if c { out[i] = nv; changed = true }
+    }
+    (changed, out)
+}
+
 @overflow(wrap) fn fnv_str(s: str) -> u64 {
     let h: u64 = 0xcbf29ce484222325
     for i in 0..s.len { h = (h ^ s.byte(i).to_u64()) * 0x100000001b3 }
@@ -82,12 +136,12 @@ fn gap_h() -> f32 { 10.0 }
 fn field_height(field: artery.level.Field, value: std.json.Value) -> f32 {
     let body: f32 = match field.form {
         .Flag => 28.0
-        .Number { .. } => 44.0
+        .Number { low, high, .. } => if high - low <= 10.0 && high > low { 42.0 } else { 30.0 }
         .Whole { .. } => 30.0
         .Text => 44.0
         .Choice { .. } => 46.0
-        .Numbers { count, .. } => 20.0 + count.to_f32() * 38.0
-        .Color => 164.0
+        .Numbers { .. } => 58.0
+        .Color => 30.0
         .File { .. } => 46.0
         .Item => 46.0
         .Maybe { of } => 28.0 + if value.is_null() { 0.0 } else { form_height(of[0], value.clone()) }
@@ -155,7 +209,7 @@ fn fault_here(faults: [artery.level.Fault], kind: str, path: [PathStep]) -> Opti
 }
 
 /// Draws a field and adds edits. `all` holds this node's value in each selected item that has it.
-fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, field: artery.level.Field, value: std.json.Value, all: [std.json.Value], path: Vec<PathStep>, mut edits: Vec<Edit>, files: [str], items: [(u64, str)], faults: [artery.level.Fault], mut pick: PickRequest) {
+fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, field: artery.level.Field, value: std.json.Value, all: [std.json.Value], path: Vec<PathStep>, mut edits: Vec<Edit>, files: [str], items: [(u64, str)], faults: [artery.level.Fault], mut pick: PickRequest, mut nums: Vec<NumEdit>, mut color_pick: ColorPick) {
     let t = ui.theme.clone()
     let mixed = any_differs(value, all)
     let help = field.help
@@ -176,41 +230,39 @@ fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, f
             y += 28.0
         }
         .Number { low, high, unit } => {
-            let rr = artery.paint.Rect.new(row.x, y, row.w, 44.0)
-            let n = if value.is_number() { (value.as_f64() ?? low).to_f32() } else { low.to_f32() }
+            let near = high - low <= 10.0 && high > low
+            let body = if near { 42.0 } else { 30.0 }
             let label = if mixed { "${field.name} · mixed" } else if unit.len > 0 { "${field.name} (${unit})" } else { field.name.clone() }
-            let resp = ui.slider(id, rr, label, mut n, low.to_f32(), high.to_f32())
-            if resp.changed {
-                let edit = Edit { path: path.clone(), value: .Some(artery.store.number_f(n.to_f64())), join: if resp.held || resp.focused { id | 1 } else { 0 } }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w - 94.0, 24.0), label, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
+            let n = if value.is_number() { (value.as_f64() ?? low).to_f32() } else { low.to_f32() }
+            let fid = id_of(base, path, 0x11)
+            let (changed, nv) = draw_num(mut ui, fid, artery.paint.Rect.new(row.x + row.w - 88.0, y, 88.0, 26.0), n, low.to_f32().max(-3.4e38), high.to_f32().min(3.4e38), mixed, mut nums)
+            if changed {
+                let edit = Edit { path: path.clone(), value: .Some(artery.store.number_f(nv.to_f64())), join: if ui.focus[0] == fid { fid | 1 } else { 0 } }
                 edits.push(edit)
             }
-            y += 44.0
+            if near {
+                let sv = if changed { nv } else { n }
+                let sr = artery.paint.Rect.new(row.x, y + 23.0, row.w, 20.0)
+                let rid = id_of(base, path, 0x12)
+                let resp = ui.slider(rid, sr, "", mut sv, low.to_f32(), high.to_f32())
+                if resp.changed {
+                    let nv2 = sv.max(low.to_f32()).min(high.to_f32())
+                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.number_f(nv2.to_f64())), join: if resp.held || resp.focused { rid | 1 } else { 0 } })
+                }
+            }
+            y += body
         }
         .Whole { low, high } => {
-            let rr = artery.paint.Rect.new(row.x, y, row.w, 30.0)
+            let label = if mixed { "${field.name} · mixed" } else if low != 0 || high != 1 { "${field.name} (${low}…${high})" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w - 94.0, 24.0), label, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
             let cur = if value.as_i64() is .Some(v) { v } else { low }
-            let label = if mixed { "${field.name} · mixed" } else { "${field.name} (${low}…${high})" }
-            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(rr.x, rr.y + 4.0, rr.w - 120.0, 22.0), label, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
-            let count_raw = high - low + 1
-            let count = if count_raw < 1 { 1 } else if count_raw > 1000000 { 1000000 } else { count_raw }
-            if count <= 2048 {
-                let raw_idx = cur - low
-                let clamped = if raw_idx < 0 { 0 } else if raw_idx > count - 1 { count - 1 } else { raw_idx }
-                let idx = clamped.to_u32()
-                let shown = "${cur}"
-                let resp2 = ui.stepper(id, artery.paint.Rect.new(rr.x + rr.w - 128.0, rr.y, 128.0, 28.0), "", mut idx, count.to_u32(), shown)
-                if resp2.changed {
-                    let next = low + idx.to_i64()
-                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.number_i(next)), join: 0 })
-                }
-            } else {
-                let n = cur.to_f32()
-                let resp2 = ui.slider(id, artery.paint.Rect.new(rr.x, rr.y, rr.w, 30.0), "", mut n, low.to_f32(), high.to_f32())
-                if resp2.changed {
-                    let raw = (n + 0.5).floor().to_i64()
-                    let next = if raw < low { low } else if raw > high { high } else { raw }
-                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.number_i(next)), join: if resp2.held { id | 1 } else { 0 } })
-                }
+            let fid = id_of(base, path, 0x13)
+            let (changed, nv) = draw_num(mut ui, fid, artery.paint.Rect.new(row.x + row.w - 88.0, y, 88.0, 26.0), cur.to_f32(), low.to_f32(), high.to_f32(), mixed, mut nums)
+            if changed {
+                let raw = (nv + 0.5).floor().to_i64()
+                let next = if raw < low { low } else if raw > high { high } else { raw }
+                edits.push(Edit { path: path.clone(), value: .Some(artery.store.number_i(next)), join: if ui.focus[0] == fid { fid | 1 } else { 0 } })
             }
             y += 30.0
         }
@@ -242,54 +294,55 @@ fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, f
         }
         .Numbers { count, unit } => {
             let label = if mixed { "${field.name} · mixed" } else if unit.len > 0 { "${field.name} (${unit})" } else { field.name.clone() }
-            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 18.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
-            y += 20.0
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 16.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
             let names: [str; 4] = ["X", "Y", "Z", "W"]
-            let vals: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
-            for i in 0..4u64 { vals[i] = nums_at(value, i) }
-            let span: f32 = 8.0
-            for i in 0..4u64 { span = span.max(vals[i].abs() * 2.0) }
+            let gap = 5.0
+            let w = ((row.w - gap * (count.to_f32() - 1.0)) / count.to_f32()).max(24.0)
             for i in 0..count {
-                let rr = artery.paint.Rect.new(row.x, y, row.w, 38.0)
-                let v = vals[i]
-                let resp = ui.slider(id_of(base, path, 10 + i), rr, names[i], mut v, -span, span)
-                if resp.changed {
-                    let next: Vec<std.json.Value> = []
-                    for k in 0..count {
-                        let nv = if k == i { v } else { vals[k] }
-                        next.push(artery.store.number_f(nv.to_f64()))
-                    }
-                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.list(next)), join: if resp.held || resp.focused { id_of(base, path, 10 + i) | 1 } else { 0 } })
+                let all_i: Vec<std.json.Value> = []
+                for x in all {
+                    if x.at_view(i) is .Some(v) { all_i.push(v.to_owned()) } else { all_i.push(artery.store.number_f(0.0)) }
                 }
-                y += 38.0
+                let first = if value.at_view(i) is .Some(v) { (v.as_f64() ?? 0.0).to_f32() } else { 0.0 }
+                let m_i = any_differs(all_i[0], all_i)
+                let fx = row.x + i.to_f32() * (w + gap)
+                let _ = ui.label(id_of(base, path, 20 + i), artery.paint.Rect.new(fx + 3.0, y + 18.0, 18.0, 14.0), names[i], artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+                let fid = id_of(base, path, 30 + i)
+                let (changed, nv) = draw_num(mut ui, fid, artery.paint.Rect.new(fx, y + 31.0, w, 26.0), first, -100000.0, 100000.0, m_i, mut nums)
+                if changed {
+                    let mut_p = path.clone()
+                    mut_p.push(.Index { at: i })
+                    edits.push(Edit { path: mut_p, value: .Some(artery.store.number_f(nv.to_f64())), join: if ui.focus[0] == fid { fid | 1 } else { 0 } })
+                }
             }
+            y += 58.0
         }
         .Color => {
             let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
-            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 18.0), label, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
-            y += 20.0
-            let c = [0.0f32, 0.0, 0.0]
-            for i in 0..3u64 { c[i] = color_at(value, i) }
-            let sw = artery.paint.Rect.new(row.x, y, 42.0, 26.0)
-            ui.painter.round(sw, 5.0, artery.paint.Ink.rgb(linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2])))
-            ui.painter.border(sw, [5.0, 5.0, 5.0, 5.0], artery.paint.CLEAR, t.line, 1.0)
-            let names: [str; 3] = ["R", "G", "B"]
-            let hi: f32 = 4.0
-            for i in 0..3u64 { hi = hi.max(c[i] * 1.5) }
-            let changed = false
-            for i in 0..3u64 {
-                let rr = artery.paint.Rect.new(row.x, y + 30.0 + i.to_f32() * 38.0, row.w, 38.0)
-                let v = c[i]
-                let resp = ui.slider(id_of(base, path, 20 + i), rr, names[i], mut v, 0.0, hi)
-                if resp.changed {
-                    c[i] = v
-                    changed = true
-                    let next = [artery.store.number_f(c[0].to_f64()), artery.store.number_f(c[1].to_f64()), artery.store.number_f(c[2].to_f64())]
-                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.list(next.to_vec())), join: if resp.held || resp.focused { id_of(base, path, 20 + i) | 1 } else { 0 } })
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w - 104.0, 26.0), label, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
+            let c = [color_at(value, 0), color_at(value, 1), color_at(value, 2)]
+            let sw = artery.paint.Rect.new(row.x + row.w - 96.0, y + 1.0, 60.0, 24.0)
+            let active = color_pick.active && color_pick.kind == kind && path_text(color_pick.path) == path_text(path)
+            let resp = ui.button_at(id_of(base, path, 0x33), sw, "", if active { .Normal } else { .Ghost })
+            if resp.changed {
+                if active {
+                    color_pick.active = false
+                } else {
+                    color_pick.active = true
+                    color_pick.kind = kind.clone()
+                    color_pick.path = path.clone()
+                    color_pick.anchor = sw
+                    color_pick.color = [c[0], c[1], c[2]]
                 }
             }
-            let _ = changed
-            y += 144.0
+            ui.painter.round(artery.paint.Rect.new(sw.x + 3.0, sw.y + 3.0, 54.0, 18.0), 4.0, artery.paint.Ink.rgb(linear_to_srgb(c[0].min(1.0)), linear_to_srgb(c[1].min(1.0)), linear_to_srgb(c[2].min(1.0))))
+            ui.painter.border(sw, [5.0, 5.0, 5.0, 5.0], artery.paint.CLEAR, t.line, 1.0)
+            let hdr = c[0].max(c[1]).max(c[2]) > 1.0
+            let summary = if hdr { "HDR ${fmt_num(c[0])} ${fmt_num(c[1])} ${fmt_num(c[2])}" } else { "${fmt_num(c[0])} ${fmt_num(c[1])} ${fmt_num(c[2])}" }
+            let sstyle = artery.ui.Theme.small(t, if hdr { t.warn } else { t.faint })
+            let sfit = ui.fit(summary, sstyle, 96.0)
+            let _ = ui.label(id_of(base, path, 0x34), artery.paint.Rect.new(sw.x - 100.0, y, 96.0, 26.0), sfit, sstyle, .End, 1, false, 1)
+            y += 30.0
         }
         .File { ends } => {
             let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
@@ -364,7 +417,7 @@ fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, f
                 let h = form_height(of[0], value.clone())
                 let sub = artery.paint.Rect.new(row.x + 10.0, y, row.w - 10.0, h)
                 let _ = ui.painter.round(sub.inset(-4.0), 5.0, t.field)
-                draw_form(mut ui, base, kind, sub, artery.level.Field { name: "", help: "", form: of[0].clone(), first: .Null }, value, inner_all, path.clone(), mut edits, files, items, faults, mut pick)
+                draw_form(mut ui, base, kind, sub, artery.level.Field { name: "", help: "", form: of[0].clone(), first: .Null }, value, inner_all, path.clone(), mut edits, files, items, faults, mut pick, mut nums, mut color_pick)
                 y += h
             }
         }
@@ -386,7 +439,7 @@ fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, f
                 }
                 let sub_path = path.clone()
                 sub_path.push(.Index { at: i })
-                draw_form(mut ui, base, kind, sub, artery.level.Field { name: "", help: "", form: of[0].clone(), first: .Null }, item_val, all_i, sub_path, mut edits, files, items, faults, mut pick)
+                draw_form(mut ui, base, kind, sub, artery.level.Field { name: "", help: "", form: of[0].clone(), first: .Null }, item_val, all_i, sub_path, mut edits, files, items, faults, mut pick, mut nums, mut color_pick)
                 let del = artery.paint.Rect.new(row.x + row.w - 24.0, y, 22.0, 22.0)
                 let del_id = id_of(base, sub_path, 0x91)
                 let resp = ui.button_at(del_id, del, "×", .Quiet)
@@ -421,7 +474,7 @@ fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, f
                 let p = path.clone()
                 p.push(.Key { name: sub.name.clone() })
                 let fh = field_height(sub, fv.clone())
-                draw_form(mut ui, base, kind, artery.paint.Rect.new(row.x + 6.0, y, row.w - 12.0, fh), sub, fv, all_f, p, mut edits, files, items, faults, mut pick)
+                draw_form(mut ui, base, kind, artery.paint.Rect.new(row.x + 6.0, y, row.w - 12.0, fh), sub, fv, all_f, p, mut edits, files, items, faults, mut pick, mut nums, mut color_pick)
                 y += fh
             }
             y += 4.0

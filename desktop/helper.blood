@@ -2,7 +2,16 @@
 namespace artery.desktop
 
 /// Something for the thread that reads files, or the one that keeps saves.
-enum Job { Read { id: u32, path: str }, Recall { id: u32, name: str }, Store { name: str, bytes: Vec<u8> }, Forget { name: str } }
+enum Job {
+    Read { id: u32, path: str }
+    Recall { id: u32, name: str }
+    Store { name: str, bytes: Vec<u8> }
+    Forget { name: str }
+    List { id: u32, path: str }
+    Write { id: u32, path: str, bytes: Vec<u8>, force: bool, has_expected: bool, expected: u64 }
+    Move { id: u32, from: str, to: str, force: bool }
+    Remove { id: u32, path: str }
+}
 
 /// A connection as the frames see it: what is still to be sent, and whether to end it.
 struct Line { id: u32, url: str, sending: Vec<Vec<u8>>, over: bool = false }
@@ -19,8 +28,149 @@ fn arrival(id: u32, found: Option<Vec<u8>>) -> Vec<u32> {
 
 fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
 
+/// Whether a path is a relative path of names inside the project, with no links or `..`.
+fn safe_rel(path: str, allow_empty: bool) -> bool {
+    if path.len == 0 { return allow_empty }
+    if path.starts_with("/") || path.ends_with("/") || path.contains("\\") || path.contains(":") { return false }
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// Whether no existing part of `path` under `assets` is a symbolic link.
+fn no_links(assets: str, path: str) -> bool needs { std.sys.Fs } {
+    if path.len == 0 { return true }
+    let prefix = assets.clone()
+    for part in path.split("/") {
+        prefix = "$prefix/$part"
+        let ok = try {
+            let st = std.sys.Fs.lstat(prefix)?
+            !(st.kind is .Symlink)
+        } catch { std.sys.IoError { .. } => true }
+        if !ok { return false }
+    }
+    true
+}
+
+fn full_path(assets: str, path: str, allow_empty: bool) -> Option<str> needs { std.sys.Fs } {
+    if !safe_rel(path, allow_empty) || !no_links(assets, path) { return .None }
+    if path.len == 0 { .Some(assets.clone()) } else { .Some("$assets/$path") }
+}
+
+fn result_send(done: std.sync.Channel<Vec<u32>>, id: u32, ok: bool, text: str) {
+    let bytes = if ok { artery.app.result_ok(text) } else { artery.app.result_bad(text) }
+    let _ = done.send(arrival(id, .Some(bytes)))
+}
+
+fn quoted(s: str) -> str {
+    let v = std.json.Value.Str { value: s.clone() }
+    v.encode()
+}
+
+fn list_walk(assets: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.len == 0 { assets.clone() } else { "$assets/$rel" }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(list) = entries else { return }
+    for e in list {
+        if e.hidden || e.kind is .Symlink { continue }
+        if !(e.kind is .Dir) && !(e.kind is .File) { continue }
+        let p = if rel.len == 0 { e.name.clone() } else { "$rel/${e.name}" }
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat("$assets/$p")?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(info) = st else { continue }
+        if e.kind is .Dir {
+            out.push("{\"name\":${quoted(e.name)},\"path\":${quoted(p)},\"folder\":true,\"size\":0,\"changed\":${info.modified.ns}}")
+            list_walk(assets, p, mut out)
+        } else {
+            out.push("{\"name\":${quoted(e.name)},\"path\":${quoted(p)},\"folder\":false,\"size\":${info.len},\"changed\":${info.modified.ns}}")
+        }
+    }
+}
+
+fn project_list(assets: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.len > 0 {
+        if !positive_dir(assets, path) { return .None }
+    }
+    let parts: Vec<str> = []
+    list_walk(assets, path, mut parts)
+    let out = std.text.Builder.new()
+    out.push_str("{\"mode\":\"folder\",\"entries\":[")
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(parts[i])
+    }
+    out.push_str("]}")
+    .Some(out.finish())
+}
+
+fn positive_dir(assets: str, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(full) = full_path(assets, path, false) else { return false }
+    try {
+        let st = std.sys.Fs.lstat(full)?
+        st.kind is .Dir
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn parent_of(full: str) -> str {
+    let i = full.len
+    while i > 0 {
+        i -= 1
+        if full.byte(i) == '/' { return full[0..i] }
+    }
+    ""
+}
+
+fn write_project(assets: str, path: str, bytes: [u8], force: bool, has_expected: bool, expected: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(full) = full_path(assets, path, false) else { return .Some("only paths within the project, with no links, may be written") }
+    let existed: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => .None }
+    if existed is .Some(st) {
+        if !(st.kind is .File) { return .Some("that path is not a regular file") }
+        if !force {
+            if has_expected {
+                let cur = read_file(full) ?? []
+                if artery.app.content_mark(cur) != expected { return .Some("the file changed since it was read") }
+            } else {
+                return .Some("the file is already there")
+            }
+        }
+    }
+    let parent = parent_of(full)
+    if parent.len > 0 {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return .Some("its folder could not be made") }
+    }
+    try { std.sys.Fs.write_durable(full, bytes, .Stable)? } catch { std.sys.IoError { .. } => return .Some("the file could not be written") }
+    .None
+}
+
+fn move_project(assets: str, from: str, to: str, force: bool) -> Option<str> needs { std.sys.Fs } {
+    let .Some(src) = full_path(assets, from, false) else { return .Some("only paths within the project, with no links, may be moved") }
+    let .Some(dst) = full_path(assets, to, false) else { return .Some("only paths within the project, with no links, may be moved to") }
+    let src_ok = try {
+        std.sys.Fs.lstat(src)?.kind is .File
+    } catch { std.sys.IoError { .. } => false }
+    if !src_ok { return .Some("the file to move is not there") }
+    let there: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dst)?) } catch { std.sys.IoError { .. } => .None }
+    if there is .Some(_) && !force { return .Some("the destination is already there") }
+    let parent = parent_of(dst)
+    if parent.len > 0 {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return .Some("the destination folder could not be made") }
+    }
+    try { std.sys.Fs.rename(src, dst)? } catch { std.sys.IoError { .. } => return .Some("the file could not be moved") }
+    .None
+}
+
+fn remove_project(assets: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(full) = full_path(assets, path, false) else { return .Some("only paths within the project, with no links, may be removed") }
+    let file_ok = try {
+        std.sys.Fs.lstat(full)?.kind is .File
+    } catch { std.sys.IoError { .. } => false }
+    if !file_ok { return .Some("the file to remove is not there") }
+    try { std.sys.Fs.remove(full)? } catch { std.sys.IoError { .. } => return .Some("the file could not be removed") }
+    .None
+}
+
 /// Does jobs until there will be no more, and puts what they bring in `done`.
-fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: str, saves: str) needs { std.sys.Fs } {
+fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: str, saves: str, edit: bool) needs { std.sys.Fs } {
     loop {
         let job = jobs.recv() ?? return
         match move job {
@@ -43,6 +193,26 @@ fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: s
                 let gone: bool = try { std.sys.Fs.remove("$saves/$name")?
                     true } catch { std.sys.IoError { .. } => false }
                 let _ = gone
+            }
+            .List { id, path } => {
+                if !edit { result_send(done, id, false, "start the program with --edit to list and change project files") }
+                else if project_list(assets, path) is .Some(text) { result_send(done, id, true, text) }
+                else { result_send(done, id, false, "no such folder within the project, or a link is in the way") }
+            }
+            .Write { id, path, bytes, force, has_expected, expected } => {
+                if !edit { result_send(done, id, false, "start the program with --edit to list and change project files") }
+                else if write_project(assets, path, bytes, force, has_expected, expected) is .Some(why) { result_send(done, id, false, why) }
+                else { result_send(done, id, true, "") }
+            }
+            .Move { id, from, to, force } => {
+                if !edit { result_send(done, id, false, "start the program with --edit to list and change project files") }
+                else if move_project(assets, from, to, force) is .Some(why) { result_send(done, id, false, why) }
+                else { result_send(done, id, true, "") }
+            }
+            .Remove { id, path } => {
+                if !edit { result_send(done, id, false, "start the program with --edit to list and change project files") }
+                else if remove_project(assets, path) is .Some(why) { result_send(done, id, false, why) }
+                else { result_send(done, id, true, "") }
             }
         }
     }

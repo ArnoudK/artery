@@ -90,7 +90,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/water` | A coast, lake, pond and river with foam, reflections, refraction and an underwater view |
 | `demos/fx` | A stone court at dusk with fire, smoke, sparks, lightning, rain and a timed blast |
 | `demos/levels` | One level file with every kind of part on a stage, on both hosts (`levels.main`, `levels_web`) |
-| `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour |
+| `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour, `--edit` lets it change project files |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 

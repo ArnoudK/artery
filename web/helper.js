@@ -6,7 +6,263 @@ import { real } from "./input.js";
 export class Trouble extends Error {}
 
 const ASK = { READ: 1, STORE: 2, RECALL: 3, CAPTURE: 4, FULLSCREEN: 5, QUIT: 6, RUMBLE: 7, COPY: 8, CURSOR: 9, TYPING: 10, CONNECT: 11, SEND: 12,
-    HANG_UP: 13, FORGET: 14, VSYNC: 15, FRAME_LIMIT: 16, WINDOW_SIZE: 17, FAIL: 18, WATCH: 19 };
+    HANG_UP: 13, FORGET: 14, VSYNC: 15, FRAME_LIMIT: 16, WINDOW_SIZE: 17, FAIL: 18, WATCH: 19, LIST: 20, WRITE: 21, MOVE: 22, REMOVE: 23,
+    PICK_FOLDER: 24, IMPORT_ZIP: 25, EXPORT_ZIP: 26 };
+
+const UTF8 = new TextEncoder(), FROM_UTF8 = new TextDecoder();
+const resultBytes = (ok, text) => new Uint8Array([ok ? 0 : 1, ...UTF8.encode(text)]);
+function markOf(bytes) {
+    let h = 0xcbf29ce484222325n;
+    for (const b of bytes) h = BigInt.asUintN(64, (h ^ BigInt(b)) * 0x100000001b3n);
+    return h;
+}
+function validRel(path, allowEmpty) {
+    if (!path.length) return allowEmpty;
+    if (path.startsWith("/") || path.endsWith("/") || path.includes("\\") || path.includes(":")) return false;
+    return path.split("/").every(p => p.length && p !== "." && p !== "..");
+}
+function crc32(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) {
+        c ^= bytes[i];
+        for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1));
+    }
+    return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function zipWrite(entries) {
+    const chunks = [], central = [];
+    let at = 0;
+    for (const { path, bytes } of entries) {
+        const name = UTF8.encode(path), crc = crc32(bytes), len = bytes.length;
+        const lh = new Uint8Array(30 + name.length), dv = new DataView(lh.buffer);
+        dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0, true);
+        dv.setUint32(14, crc, true); dv.setUint32(18, len, true); dv.setUint32(22, len, true); dv.setUint16(26, name.length, true);
+        lh.set(name, 30);
+        chunks.push(lh, bytes);
+        const ch = new Uint8Array(46 + name.length), cv = new DataView(ch.buffer);
+        cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint32(16, crc, true);
+        cv.setUint32(20, len, true); cv.setUint32(24, len, true); cv.setUint16(28, name.length, true); cv.setUint32(42, at, true);
+        ch.set(name, 46);
+        central.push(ch);
+        at += lh.length + len;
+    }
+    const cd = central.reduce((n, c) => n + c.length, 0);
+    const end = new Uint8Array(22), ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, entries.length, true); ev.setUint16(10, entries.length, true);
+    ev.setUint32(12, cd, true); ev.setUint32(16, at, true);
+    const total = at + cd + 22, out = new Uint8Array(total);
+    let pos = 0;
+    for (const c of chunks) { out.set(c, pos); pos += c.length; }
+    for (const c of central) { out.set(c, pos); pos += c.length; }
+    out.set(end, pos);
+    return out;
+}
+function zipRead(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let eocd = bytes.length - 22;
+    while (eocd >= 0 && dv.getUint32(eocd, true) !== 0x06054b50) eocd--;
+    if (eocd < 0) return null;
+    const count = dv.getUint16(eocd + 10, true), dir = dv.getUint32(eocd + 16, true);
+    const out = [];
+    let at = dir;
+    for (let i = 0; i < count; i++) {
+        if (dv.getUint32(at, true) !== 0x02014b50) return null;
+        const method = dv.getUint16(at + 10, true), comp = dv.getUint32(at + 20, true), nameLen = dv.getUint16(at + 28, true);
+        const extra = dv.getUint16(at + 30, true), comment = dv.getUint16(at + 32, true), head = dv.getUint32(at + 42, true);
+        const path = FROM_UTF8.decode(bytes.slice(at + 46, at + 46 + nameLen));
+        if (!path.endsWith("/")) {
+            if (method !== 0) return null;
+            const nl = dv.getUint16(head + 26, true), ex = dv.getUint16(head + 28, true);
+            const start = head + 30 + nl + ex;
+            out.push({ path, bytes: bytes.slice(start, start + comp) });
+        }
+        at += 46 + nameLen + extra + comment;
+    }
+    return out;
+}
+
+class Project {
+    constructor(helper) {
+        this.h = helper; this.dir = null; this.mode = "private store";
+        this.ready = this.init();
+    }
+    async init() {
+        try {
+            const h = await this.h.saves.get("project-handle");
+            if (h && await h.queryPermission({ mode: "readwrite" }) === "granted") { this.dir = h; this.mode = "folder"; }
+        } catch {}
+        if (!this.dir) {
+            try {
+                if (!await this.h.saves.get("project-seeded")) {
+                    const r = await fetch("assets/project.zip");
+                    if (r.ok) {
+                        const entries = zipRead(new Uint8Array(await r.arrayBuffer()));
+                        if (entries) for (const e of entries) await this.privatePut(e.path, e.bytes, true);
+                    }
+                    await this.h.saves.put("project-seeded", true);
+                }
+            } catch {}
+        }
+    }
+    async privatePut(path, bytes, force) {
+        await this.h.saves.put("project:" + path, { bytes, changed: Date.now() });
+    }
+    async privateGet(path) { const v = await this.h.saves.get("project:" + path); return v ? new Uint8Array(v.bytes) : null; }
+    async fileHandle(path, create) {
+        if (!validRel(path, false)) return null;
+        const parts = path.split("/");
+        let dir = this.dir;
+        for (let i = 0; i < parts.length - 1; i++) dir = await dir.getDirectoryHandle(parts[i], { create });
+        return dir.getFileHandle(parts[parts.length - 1], { create });
+    }
+    async read(path) {
+        await this.ready;
+        if (!validRel(path, false)) return null;
+        try {
+            if (this.dir) {
+                const fh = await this.fileHandle(path, false);
+                if (!fh) return null;
+                return new Uint8Array(await (await fh.getFile()).arrayBuffer());
+            }
+            return await this.privateGet(path);
+        } catch { return null; }
+    }
+    async list(path) {
+        await this.ready;
+        if (!validRel(path, true)) return [false, "only paths within the project, with no links, may be listed"];
+        const entries = [];
+        if (this.dir) {
+            try {
+                let start = this.dir;
+                if (path) for (const p of path.split("/")) start = await start.getDirectoryHandle(p);
+                const walk = async (dir, rel) => {
+                    for await (const h of dir.values()) {
+                        const p = rel ? rel + "/" + h.name : h.name;
+                        if (h.kind === "directory") {
+                            entries.push({ name: h.name, path: p, folder: true, size: 0, changed: 0 });
+                            await walk(h, p);
+                        } else {
+                            const f = await h.getFile();
+                            entries.push({ name: h.name, path: p, folder: false, size: f.size, changed: f.lastModified });
+                        }
+                    }
+                };
+                await walk(start, path);
+            } catch (e) { return [false, "that folder could not be listed"]; }
+            return [true, JSON.stringify({ mode: "folder", entries })];
+        }
+        const keys = await this.h.saves.allKeys();
+        for (const k of keys) {
+            if (typeof k !== "string" || !k.startsWith("project:")) continue;
+            const p = k.slice(8);
+            if (path && !p.startsWith(path + "/")) continue;
+            const v = await this.h.saves.get(k);
+            const name = p.split("/").pop();
+            entries.push({ name, path: p, folder: false, size: v.bytes.length, changed: v.changed });
+        }
+        return [true, JSON.stringify({ mode: "private store", entries })];
+    }
+    async write(path, bytes, force, hasExpected, expected) {
+        await this.ready;
+        if (!validRel(path, false)) return [false, "only paths within the project, with no links, may be written"];
+        let cur = null;
+        try { cur = await this.read(path); } catch {}
+        if (cur) {
+            if (!force) {
+                if (hasExpected) {
+                    if (markOf(cur) !== expected) return [false, "the file changed since it was read"];
+                } else return [false, "the file is already there"];
+            }
+        }
+        try {
+            if (this.dir) {
+                const fh = await this.fileHandle(path, true);
+                if (!fh) return [false, "only paths within the project, with no links, may be written"];
+                const w = await fh.createWritable();
+                await w.write(bytes); await w.close();
+            } else await this.privatePut(path, bytes, force);
+            return [true, ""];
+        } catch { return [false, "the file could not be written"]; }
+    }
+    async move(from, to, force) {
+        await this.ready;
+        if (!validRel(from, false) || !validRel(to, false)) return [false, "only paths within the project may be moved"];
+        const src = await this.read(from);
+        if (!src) return [false, "the file to move is not there"];
+        const dst = await this.read(to);
+        if (dst && !force) return [false, "the destination is already there"];
+        try {
+            if (this.dir) {
+                let parent = this.dir;
+                const parts = from.split("/");
+                for (let i = 0; i < parts.length - 1; i++) parent = await parent.getDirectoryHandle(parts[i]);
+                const dest = await this.fileHandle(to, true);
+                const w = await dest.createWritable(); await w.write(src); await w.close();
+                await parent.removeEntry(parts[parts.length - 1]);
+            } else {
+                await this.privatePut(to, src, true);
+                await this.h.saves.del("project:" + from);
+            }
+            return [true, ""];
+        } catch { return [false, "the file could not be moved"]; }
+    }
+    async remove(path) {
+        await this.ready;
+        if (!validRel(path, false)) return [false, "only paths within the project may be removed"];
+        try {
+            if (this.dir) {
+                let parent = this.dir; const parts = path.split("/");
+                for (let i = 0; i < parts.length - 1; i++) parent = await parent.getDirectoryHandle(parts[i]);
+                await parent.removeEntry(parts[parts.length - 1]);
+            } else {
+                if (!await this.privateGet(path)) return [false, "the file to remove is not there"];
+                await this.h.saves.del("project:" + path);
+            }
+            return [true, ""];
+        } catch { return [false, "the file could not be removed"]; }
+    }
+    async pickFolder() {
+        try {
+            if (!window.showDirectoryPicker) return;
+            const h = await window.showDirectoryPicker({ mode: "readwrite" });
+            this.dir = h; this.mode = "folder";
+            await this.h.saves.put("project-handle", h);
+        } catch {}
+    }
+    async importZip() {
+        try {
+            const input = document.createElement("input");
+            input.type = "file"; input.accept = ".zip";
+            input.onchange = async () => {
+                const f = input.files?.[0]; if (!f) return;
+                const entries = zipRead(new Uint8Array(await f.arrayBuffer()));
+                if (!entries) return;
+                await this.ready;
+                for (const e of entries) if (validRel(e.path, false)) {
+                    if (this.dir) {
+                        const fh = await this.fileHandle(e.path, true);
+                        if (fh) { const w = await fh.createWritable(); await w.write(e.bytes); await w.close(); }
+                    } else await this.privatePut(e.path, e.bytes, true);
+                }
+            };
+            input.click();
+        } catch {}
+    }
+    async exportZip() {
+        const [ok, text] = await this.list("");
+        if (!ok) return;
+        const { entries } = JSON.parse(text);
+        const out = [];
+        for (const e of entries) if (!e.folder) {
+            const bytes = await this.read(e.path);
+            if (bytes) out.push({ path: e.path, bytes });
+        }
+        const zip = zipWrite(out);
+        const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([zip], { type: "application/zip" })), download: "project.zip" });
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+}
 const CURSORS = ["default", "none", "pointer", "text", "crosshair", "move", "ew-resize", "ns-resize", "wait", "not-allowed"];
 
 const settled = request => new Promise((done, failed) => {
@@ -23,6 +279,11 @@ class Saves {
         ask.onupgradeneeded = () => ask.result.createObjectStore("saves");
         return settled(ask);
     }
+
+    async get(name) { return await this.do("readonly", s => s.get(name)); }
+    async put(name, value) { return await this.do("readwrite", s => s.put(value, name)); }
+    async del(name) { return await this.do("readwrite", s => s.delete(name)); }
+    async allKeys() { return await this.do("readonly", s => s.getAllKeys()); }
 
     // Runs `work` on the store after all that was asked for before, and gives its answer once it is kept.
     do(mode, work) {
@@ -48,6 +309,7 @@ export class Helper {
         Object.assign(this, { events, live, canWatch: watch, waiting: 0, quit: false, limit: 0, own: new Set(), files: new Map(), saves: new Saves(), lines: new Map(), wanted: {},
             watched: new Map(), poll: 0, polling: false });
         // What browsers grant only on a click or a key is asked for again with the next.
+        this.project = new Project(this);
         this.touched = () => { for (const again of Object.values(this.wanted)) again?.(); };
         if (live) for (const e of ["pointerup", "keyup"]) addEventListener(e, this.touched);
         // What was granted once is not asked for again when the player ends it.
@@ -70,6 +332,23 @@ export class Helper {
                 case ASK.FAIL: throw new Trouble(text(w));
                 case ASK.RECALL: this.recall(first, text(w + 1)); continue;
                 case ASK.WATCH: if (this.canWatch) this.watch(first, text(w + 1)); continue;
+                case ASK.LIST: this.projectAsk(first, "list", [text(w + 1)]); continue;
+                case ASK.WRITE: {
+                    const force = words[w + 1] !== 0, has = words[w + 2] !== 0;
+                    const expected = BigInt(words[w + 3]) | (BigInt(words[w + 4]) << 32n);
+                    const plen = words[w + 5], at2 = w + 6 + Math.ceil(plen / 4);
+                    const path = text(w + 5);
+                    const bytes = part(at2)[0];
+                    this.projectAsk(first, "write", [path, bytes, force, has, expected]); continue;
+                }
+                case ASK.MOVE: {
+                    const plen = words[w + 2], at2 = w + 3 + Math.ceil(plen / 4);
+                    this.projectAsk(first, "move", [text(w + 2), text(at2), words[w + 1] !== 0]); continue;
+                }
+                case ASK.REMOVE: this.projectAsk(first, "remove", [text(w + 1)]); continue;
+                case ASK.PICK_FOLDER: this.project.pickFolder(); continue;
+                case ASK.IMPORT_ZIP: this.project.importZip(); continue;
+                case ASK.EXPORT_ZIP: this.project.exportZip(); continue;
             }
             if (!this.live) continue;
             switch (words[at]) {
@@ -139,13 +418,53 @@ export class Helper {
         }
     }
 
+    projectAsk(request, op, args) {
+        if (this.events.replaying) return;
+        if (!this.live) {
+            if (op === "list") {
+                this.waiting++;
+                (async () => {
+                    try { await this.project.ready; const r = await this.project.list(...args); this.bring(request, resultBytes(r[0], r[1])); }
+                    catch (e) { this.bring(request, resultBytes(false, "project list failed")); }
+                    this.waiting--;
+                })();
+                return;
+            }
+            const text = "the browser preview cannot change project files";
+            this.bring(request, resultBytes(false, text));
+            return;
+        }
+        this.waiting++;
+        (async () => {
+            try {
+                await this.project.ready;
+                let r;
+                if (op === "list") r = await this.project.list(...args);
+                else if (op === "write") r = await this.project.write(...args);
+                else if (op === "move") r = await this.project.move(...args);
+                else r = await this.project.remove(...args);
+                this.bring(request, resultBytes(r[0], r[1]));
+            } catch (e) {
+                this.bring(request, resultBytes(false, `${op} failed: ${e?.message ?? e}`));
+            }
+            this.waiting--;
+        })();
+    }
+
     async read(request, path) {
         this.waiting++;
         try {
-            const answer = await fetch(this.url(path), { cache: this.watched.has(request) ? "no-store" : "default" });
-            const it = this.watched.get(request);
-            if (it && it.mark === undefined) it.mark = this.markOf(answer);
-            this.bring(request, answer.ok ? new Uint8Array(await answer.arrayBuffer()) : null);
+            let bytes = null;
+            if (this.live) {
+                try { bytes = await this.project.read(path); } catch {}
+            }
+            if (!bytes) {
+                const answer = await fetch(this.url(path), { cache: this.watched.has(request) ? "no-store" : "default" });
+                const it = this.watched.get(request);
+                if (it && it.mark === undefined) it.mark = this.markOf(answer);
+                if (answer.ok) bytes = new Uint8Array(await answer.arrayBuffer());
+            }
+            this.bring(request, bytes);
         } catch (e) {
             console.warn(`${path} did not come: ${e.message}`);
             const it = this.watched.get(request);

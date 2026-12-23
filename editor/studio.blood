@@ -1,7 +1,7 @@
 /// What the editor holds between frames, and what a frame does before it draws.
 namespace artery.editor
 
-@derive(Copy, Eq) enum DialogKind { None, Confirm, SaveAs, Open, Recover }
+@derive(Copy, Eq) enum DialogKind { None, Confirm, SaveAs, Open, Recover, Overwrite, Disk }
 
 @derive(Copy)
 struct Layout {
@@ -160,6 +160,12 @@ struct Studio {
     pick: PickRequest = PickRequest {},
     layout_save: bool = false,
     font_missing: bool = false,
+    disk_change: Option<Opened> = .None,
+    write_why: str = "",
+    save_target: str = "level.json",
+    list_retry: u32 = 0,
+    nums: Vec<NumEdit> = [],
+    color_pick: ColorPick = ColorPick {},
 }
 
 fn studio_theme(a: artery.text.FontId, b: artery.text.FontId, d: artery.text.FontId) -> artery.ui.Theme {
@@ -173,7 +179,8 @@ fn studio_theme(a: artery.text.FontId, b: artery.text.FontId, d: artery.text.Fon
     t.field = artery.paint.Ink.rgba(0.0, 0.0, 0.0, 0.24)
     t.line = artery.paint.Ink.rgba(0.72, 0.82, 0.95, 0.14)
     t.selected = artery.paint.Ink.rgba(0.49, 0.72, 0.91, 0.18)
-    t.shadow_alpha = 0.28
+    t.shadow_alpha = 0.0
+    t.focus_inside = true
     t.radius = 6.0
     t.radius_small = 4.0
     t.panel_radius = 8.0
@@ -209,7 +216,7 @@ fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
         notes: [], status: "", pending_all: true, pending_sync: [], never_saved: false, autosave_wait: 0.0, view_rect: artery.paint.Rect.empty()
         playing: 0, play_request: false, play_step: false, play_problems: [], problems_open: true, file_drag: "", file_dragging: false
         tour: host.shot, tour_time: 0.0, host: host, shot: host.shot, left_down: false, history_show_all: false, tour_seg: 999,
-        gizmo: Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false }, gizmo_hover: 0, pick: PickRequest {}, layout_save: false, font_missing: false
+        gizmo: Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false }, gizmo_hover: 0, pick: PickRequest {}, layout_save: false, font_missing: false, disk_change: .None, write_why: "", save_target: "level.json", list_retry: 0, nums: [], color_pick: ColorPick {}
     }
 }
 
@@ -242,6 +249,8 @@ fn request_open(mut s: Studio, mut out: artery.app.Output, path: str) {
 fn do_new_level(mut s: Studio) {
     s.core.load(artery.level.Level.new())
     s.files.path = "level.json"
+    s.files.has_mark = false
+    s.files.mark = 0
     s.never_saved = true
     s.pending_all = true
     s.tree.dirty = true
@@ -249,13 +258,15 @@ fn do_new_level(mut s: Studio) {
     s.status = "New level"
 }
 
-fn save_now(mut s: Studio, mut out: artery.app.Output) {
+fn save_now(mut s: Studio, mut out: artery.app.Output) { request_save_to(mut s, mut out, s.files.path.clone(), false) }
+
+fn request_save(mut s: Studio, mut out: artery.app.Output, force: bool) { request_save_to(mut s, mut out, s.files.path.clone(), force) }
+
+fn request_save_to(mut s: Studio, mut out: artery.app.Output, path: str, force: bool) {
     let text = s.core.editing.look().text()
-    s.files.save(mut out, s.files.path.clone(), text)
-    s.core.editing.mark_saved()
-    s.never_saved = false
-    s.autosave_wait = 0.0
-    note(mut s, "Saved ${s.files.path}")
+    s.save_target = path.clone()
+    s.files.save(mut out, path.clone(), text, force)
+    s.status = "Saving ${path}…"
 }
 
 fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
@@ -323,12 +334,59 @@ fn execute_palette(mut s: Studio, mut out: artery.app.Output) {
     }
 }
 
+fn bounds_of(s: Studio, id: u64) -> Option<(math.Vec3, math.Vec3)> {
+    if s.view_set.bounds(id) is .Some(b) { return .Some(b) }
+    if s.core.editing.look().has(id) {
+        let q = v3(0.25, 0.25, 0.25)
+        return .Some((q.neg(), q))
+    }
+    .None
+}
+
 fn selected_boxes(s: Studio) -> Vec<(u64, math.Vec3, math.Vec3)> {
     let out: Vec<(u64, math.Vec3, math.Vec3)> = []
     for id in s.core.selected {
-        if s.view_set.bounds(id) is .Some(b) { out.push((id, b.0, b.1)) }
+        if bounds_of(s, id) is .Some(b) { out.push((id, b.0, b.1)) }
     }
     out
+}
+
+fn ray_box(o: math.Vec3, d: math.Vec3, lo: math.Vec3, hi: math.Vec3) -> Option<f32> {
+    let near = -std.f32.INFINITY
+    let far = std.f32.INFINITY
+    for axis in 0..3u32 {
+        let (oo, dd) = if axis == 0 { (o.x, d.x) } else if axis == 1 { (o.y, d.y) } else { (o.z, d.z) }
+        let (a, b) = if axis == 0 { (lo.x, hi.x) } else if axis == 1 { (lo.y, hi.y) } else { (lo.z, hi.z) }
+        if dd.abs() < 1e-7 {
+            if oo < a || oo > b { return .None }
+        } else {
+            let t0 = (a - oo) / dd
+            let t1 = (b - oo) / dd
+            near = near.max(t0.min(t1))
+            far = far.min(t0.max(t1))
+            if near > far { return .None }
+        }
+    }
+    if far < 0.0 { return .None }
+    if near < 0.0 { .Some(far) } else { .Some(near) }
+}
+
+fn editor_pick(s: Studio, from: math.Vec3, dir: math.Vec3) -> Option<(u64, f32, math.Vec3)> {
+    let l = s.core.editing.look()
+    let best_id: u64 = 0
+    let best_t = std.f32.INFINITY
+    for x in l.items() {
+        if s.core.is_hidden(x.id) || s.core.is_locked(x.id) { continue }
+        if s.view_set.bounds(x.id) is .Some(_) { continue }
+        let world = l.placed(x.id)
+        let inv = world.inverse()
+        let o = inv.transform_point3(from)
+        let d = inv.transform_vector3(dir)
+        let q = v3(0.25, 0.25, 0.25)
+        let .Some(t) = ray_box(o, d, q.neg(), q) else { continue }
+        if t < best_t { best_t = t; best_id = x.id }
+    }
+    if best_id == 0 { .None } else { .Some((best_id, best_t, math.Vec3.Y)) }
 }
 
 fn frame_selection(mut s: Studio) {
@@ -362,7 +420,7 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
         .Save => save_now(mut s, mut out)
         .SaveAs => { s.dialog = .SaveAs; s.dialog_buf = s.files.path.clone() }
         .New => { if is_dirty(s) { s.pending_action = 1; s.dialog = .Confirm } else { do_new_level(mut s) } }
-        .Open => { s.dialog = .Open }
+        .Open => { s.files.refresh_list(mut out); s.dialog = .Open }
         .Quit => { if is_dirty(s) { s.pending_action = 3; s.dialog = .Confirm } else { out.ask.quit() } }
         .Play => {
             if s.playing == 0 { s.play_request = true }
@@ -447,17 +505,67 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     s.files.arrive(input, mut out)
     for n in s.files.take_notes() { note(mut s, n) }
     if s.files.take_opened() is .Some(op) {
-        if op.level is .Some(level) {
-            s.core.load(level)
+        let opened_level = std.mem.take(mut op.level)
+        if opened_level is .Some(level) {
+            s.core.load(level.clone())
             s.files.path = op.path.clone()
+            s.files.mark = op.mark
+            s.files.has_mark = true
             s.never_saved = false
             s.pending_all = true
             s.tree.dirty = true
             s.autosave_wait = 0.0
+            if s.files.watched_req != op.request {
+                out.ask.watch(op.request, op.path.clone())
+                s.files.watched_req = op.request
+                s.files.watch_req = op.request
+                s.files.watch_path = op.path.clone()
+                s.files.watched = true
+            }
             if s.tour { s.tour_seg = 999 }
             note(mut s, "Opened ${op.path}")
         } else {
             note(mut s, op.why)
+        }
+    }
+    if s.files.take_external() is .Some(op) {
+        let ext_level = std.mem.take(mut op.level)
+        if ext_level is .Some(level) {
+            if !is_dirty(s) {
+                s.core.load(level.clone())
+                s.files.path = op.path.clone()
+                s.files.mark = op.mark
+                s.files.has_mark = true
+                s.never_saved = false
+                s.pending_all = true
+                s.tree.dirty = true
+                s.autosave_wait = 0.0
+                note(mut s, "Reloaded ${op.path} from disk")
+            } else {
+                op.level = move ext_level
+                s.disk_change = .Some(op)
+                s.dialog = .Disk
+            }
+        } else {
+            note(mut s, "On disk: ${op.why}")
+        }
+    }
+    if s.files.take_wrote() is .Some(w) {
+        let (path, ok, why) = w
+        if ok {
+            s.core.editing.mark_saved()
+            s.never_saved = false
+            s.autosave_wait = 0.0
+            s.files.forget_autosave(mut out)
+            if s.dialog == .Overwrite { s.dialog = .None }
+            note(mut s, "Saved ${path}")
+            if s.pending_action != 0 { perform_pending(mut s, mut out) }
+        } else if why == "the file changed since it was read" || why == "the file is already there" {
+            s.write_why = why.clone()
+            s.dialog = .Overwrite
+            s.status = "Save refused: ${why}"
+        } else {
+            note(mut s, "Could not save ${path}: ${why}")
         }
     }
     if s.files.layout_ready && !s.layout_loaded {
@@ -467,6 +575,10 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     if s.layout_save {
         s.layout_save = false
         s.files.save_layout(mut out, layout_text(s.layout))
+    }
+    if s.list_retry > 0 {
+        s.list_retry -= 1
+        if s.list_retry == 0 { s.files.refresh_list(mut out) }
     }
     if !s.fonts_ready {
         for f in input.files {
@@ -572,6 +684,8 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
     if s.dialog != .None {
         if input.key_down(artery.app.KEY_ESCAPE) {
             if s.dialog == .Recover { return }
+            if s.dialog == .Overwrite { s.write_why = "" }
+            if s.dialog == .Disk { s.disk_change = .None }
             s.dialog = .None
             s.pending_action = 0
             s.pending_path = ""
@@ -579,8 +693,8 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
         }
         if s.dialog == .Confirm {
             if input.key_down(artery.app.KEY_ENTER) {
-                save_now(mut s, mut out)
-                perform_pending(mut s, mut out)
+                s.dialog = .None
+                request_save(mut s, mut out, false)
             }
         } else if s.dialog == .SaveAs {
             if input.key_down(artery.app.KEY_ENTER) { confirm_save_as(mut s, mut out) }
@@ -593,6 +707,10 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
     }
     if s.pick.active && input.key_down(artery.app.KEY_ESCAPE) {
         s.pick.active = false
+        return
+    }
+    if s.color_pick.active && input.key_down(artery.app.KEY_ESCAPE) {
+        s.color_pick.active = false
         return
     }
     if s.core.drag.active && input.key_down(artery.app.KEY_ESCAPE) {
@@ -611,9 +729,8 @@ fn confirm_save_as(mut s: Studio, mut out: artery.app.Output) {
         s.status = "That is not a path within the project"
         return
     }
-    s.files.path = path.clone()
     s.dialog = .None
-    save_now(mut s, mut out)
+    request_save_to(mut s, mut out, path, false)
 }
 
 fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, rects: Rects) {
@@ -674,11 +791,14 @@ fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.ap
         } else {
             let dir = ray_at(s.core.camera, vw, vh, local)
             let hit = s.view_set.pick(s.stage, s.core.camera.eye, dir)
-            if hit is .Some(h) {
-                if !s.core.is_hidden(h.0) && !s.core.is_locked(h.0) {
-                    if shift_down(input) { s.core.select_add(h.0) }
-                    else if ctrl_down(input) { s.core.select_toggle(h.0) }
-                    else { s.core.select_only(h.0) }
+            let picked: Option<u64> = if hit is .Some(h) { .Some(h.0) } else {
+                match editor_pick(s, s.core.camera.eye, dir) { .Some(e) => .Some(e.0), .None => .None }
+            }
+            if picked is .Some(id) {
+                if !s.core.is_hidden(id) && !s.core.is_locked(id) {
+                    if shift_down(input) { s.core.select_add(id) }
+                    else if ctrl_down(input) { s.core.select_toggle(id) }
+                    else { s.core.select_only(id) }
                 } else {
                     if !shift_down(input) && !ctrl_down(input) { s.core.clear_selection() }
                 }
@@ -717,7 +837,7 @@ fn Studio.finish_box_select(mut s: Studio, input: artery.app.Input, vw: f32, vh:
     let l = s.core.editing.look()
     for x in l.items() {
         if s.core.is_hidden(x.id) || s.core.is_locked(x.id) { continue }
-        let .Some((lo, hi)) = s.view_set.bounds(x.id) else { continue }
+        let .Some((lo, hi)) = bounds_of(s, x.id) else { continue }
         let at = l.placed(x.id)
         let corners: [math.Vec3; 8] = [
             v3(lo.x, lo.y, lo.z), v3(lo.x, lo.y, hi.z), v3(lo.x, hi.y, lo.z), v3(lo.x, hi.y, hi.z),
@@ -818,7 +938,7 @@ fn kind_for_file(kinds: artery.level.Kinds, path: str) -> str {
     if path.ends_with(".glb") || path.ends_with(".gltf") {
         if kinds.find("model") is .Some(_) { return "model" }
     }
-    if path.ends_with(".level.json") || path.ends_with(".json") {
+    if path.ends_with(".level.json") {
         if kinds.find("level") is .Some(_) { return "level" }
     }
     if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") || path.ends_with(".webp") || path.ends_with(".ktx2") {

@@ -152,6 +152,17 @@ GPU stream.
 
 ## Changing files while a program runs
 
+The host can list, write, move and remove a program's project files through `Requests.list`,
+`Requests.write_file`, `Requests.move_file` and `Requests.remove_file`; each answer comes in
+`Input.files` under its request number as a status byte (0 good, 1 refused) and UTF-8 text, with
+listings as JSON entries (`mode`, then `name`, `path`, `folder`, `size`, `changed` per entry).
+Paths stay inside the project folder, links and `..` are refused, and a write is whole or not at
+all: a file beside it, synced, then renamed. Overwriting a file that changed since it was read is
+refused unless forced; its fingerprint is `artery.app.content_mark`. Desktop allows these requests
+only with `--edit` beside `--assets`. A browser with File System Access uses a folder the player
+picked, kept for the next visit; otherwise the project lives in the page's private store, with a
+zip taken in or given out, and says so in the editor.
+
 A live program asks its host to watch files with `Requests.watch(request, path)`, using the number `Requests.read` gave for a file. When one changes, disappears or comes back, the host puts `request` in `Input.changed`. Watching is off unless asked for, and hosts ignore it while recording, replaying or taking a `--shot`. On the desktop it uses inotify; in the browser `helper.js` asks with `HEAD` about each watched path, which any static file server answers.
 
 `Assets.watch(ask, on)` turns watching on for all its files, and `Assets.changes(input.changed, ask)` starts loading each changed wanted file again. The old value stays in place and its id does not change while the new one loads; `Assets.look_*` still gives the old one and its state stays `Ready`. When the new one is whole it takes the slot and `model_version` or its siblings rises. A failed load leaves the old one and gives its reason in `Assets.problems`; a file that never loaded fails in `Assets.failures`. Models on the GPU follow through `Figures.reload`, which keeps the figure and its instances while the old model stays drawn until the new one is whole. A picture follows through `Painter.replace_picture`, a font through `Fonts.replace` (whose version clears cached glyphs and layouts), and a sound file through `Mixer.set_file`, all under the same ids.

@@ -220,3 +220,59 @@ test "the frame's marks are drawn in place at every scale"(seed: u64) {
     let middle = (height / 2).to_u64() * width.to_u64() + (width.to_f32() - 22.0 * scale).to_u64()
     assert picture[middle * 4 + 3] == 255 && picture[middle * 4] > picture[(height / 2).to_u64() * width.to_u64() * 4 + 40]
 }
+
+test "project files stay inside the folder and are written, moved and removed whole" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/opencode/artery-project-test"
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(root)?
+        // No parent escapes and no links.
+        assert write_project(root, "../escape.json", "x", true, false, 0) is .Some(_)
+        assert write_project(root, "/abs.json", "x", true, false, 0) is .Some(_)
+        assert write_project(root, "levels/a.level.json", "one", false, false, 0) is .None
+        let bytes = read_file("$root/levels/a.level.json") ?? []
+        assert std.text.from_utf8_lossy(bytes) == "one"
+        // Overwriting needs the mark of what was read, or force.
+        assert write_project(root, "levels/a.level.json", "two", false, false, 0) is .Some(_)
+        assert write_project(root, "levels/a.level.json", "two", false, true, 99) is .Some(_)
+        let mark = artery.app.content_mark([111u8, 110, 101])
+        assert write_project(root, "levels/a.level.json", "two", false, true, mark) is .None
+        assert std.text.from_utf8_lossy(read_file("$root/levels/a.level.json") ?? []) == "two"
+        assert write_project(root, "levels/a.level.json", "three", true, false, 0) is .None
+        // List gives mode and entries.
+        let listed = project_list(root, "") ?? ""
+        assert listed.contains("\"mode\":\"folder\"") && listed.contains("levels/a.level.json") && listed.contains("\"folder\":true")
+        // Move refuses an existing destination unless forced, and removes the old name.
+        assert write_project(root, "levels/b.level.json", "bee", false, false, 0) is .None
+        assert move_project(root, "levels/a.level.json", "levels/b.level.json", false) is .Some(_)
+        assert move_project(root, "levels/a.level.json", "levels/c.level.json", false) is .None
+        assert read_file("$root/levels/a.level.json") is .None && read_file("$root/levels/c.level.json") is .Some(_)
+        assert remove_project(root, "levels/c.level.json") is .None
+        assert remove_project(root, "levels/c.level.json") is .Some(_)
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "project file requests make the right worker jobs from their words" {
+    let r = artery.app.Requests.new()
+    let _ = r.list("levels")
+    let _ = r.write_file("levels/a.json", "café", .Some(0x1122334455667788), true)
+    let _ = r.move_file("a", "b/c", false)
+    let _ = r.remove_file("a")
+    let all = asked(r.words)
+    let j0 = project_job(all[0].0, all[0].1) ?? .Forget { name: "" }
+    let j1 = project_job(all[1].0, all[1].1) ?? .Forget { name: "" }
+    let j2 = project_job(all[2].0, all[2].1) ?? .Forget { name: "" }
+    let j3 = project_job(all[3].0, all[3].1) ?? .Forget { name: "" }
+    match j0 { .List { id, path } => assert id == 1 && path == "levels", _ => assert false }
+    match j1 {
+        .Write { id, path, bytes, force, has_expected, expected } => {
+            let _ = id
+            assert path == "levels/a.json" && force && has_expected && expected == 0x1122334455667788
+            assert std.text.from_utf8_lossy(bytes) == "café"
+        }
+        _ => assert false
+    }
+    match j2 { .Move { id, from, to, force } => { let _ = id; assert from == "a" && to == "b/c" && !force }, _ => assert false }
+    match j3 { .Remove { id, path } => { let _ = id; assert path == "a" }, _ => assert false }
+}

@@ -299,28 +299,51 @@ test "a mixed field edit reaches every selected item and leaves the other fields
     check_level(c)
 }
 
-test "files keep saves in the store, offer recovery copies and remember the layout" {
+test "files list and write through the host and offer recovery copies and layout" {
     let out = artery.app.Output.new()
     let f = Files.new()
     f.start(mut out)
-    let d4 = artery.world.Dice { state: 4 }
-    let l = random_level(mut d4, 4)
-    let text = l.text()
+    let d9 = artery.world.Dice { state: 4 }
+    let l9 = random_level(mut d9, 4)
+    let text = l9.text()
     let path = "levels/test.level.json"
-    f.save(mut out, path.clone(), text.clone())
+    f.save(mut out, path.clone(), text.clone(), false)
+    assert f.writes.len() == 1
+    let write_id = f.writes[0].id
+    let input = artery.app.Input.new()
+    let listing = "{\"mode\":\"folder\",\"entries\":[{\"name\":\"test.level.json\",\"path\":\"levels/test.level.json\",\"folder\":false},{\"name\":\"levels\",\"path\":\"levels\",\"folder\":true}]}"
+    input.files.push(artery.app.Arrival { request: f.list_req, bytes: .Some(artery.app.result_ok(listing)) })
+    input.files.push(artery.app.Arrival { request: write_id, bytes: .Some(artery.app.result_ok("")) })
+    f.arrive(input, mut out)
+    assert f.known == [path.clone()]
+    let wrote = f.take_wrote() ?? ("", false, "")
+    assert wrote.0 == path && wrote.1 && wrote.2 == ""
     assert f.path == path
-    assert f.known.contains(path)
-    assert file_key(path).starts_with("studio.file.")
-    assert file_key(path) != file_key("levels/other.level.json")
+    assert f.has_mark && f.mark == artery.app.content_mark(bytes_of(text))
+    // A refused overwrite comes back with its reason.
+    f.save(mut out, path.clone(), text.clone(), false)
+    let write_id2 = f.writes[0].id
+    let bad = artery.app.Input.new()
+    bad.files.push(artery.app.Arrival { request: write_id2, bytes: .Some(artery.app.result_bad("the file changed since it was read")) })
+    f.arrive(bad, mut out)
+    let wrote2 = f.take_wrote() ?? ("", false, "")
+    assert wrote2.0 == path && !wrote2.1 && wrote2.2 == "the file changed since it was read"
+    // A read-only host says why in the files panel.
+    f.refresh_list(mut out)
+    let ro = artery.app.Input.new()
+    ro.files.push(artery.app.Arrival { request: f.list_req, bytes: .Some(artery.app.result_bad("start the program with --edit")) })
+    f.arrive(ro, mut out)
+    assert f.known.len() == 0 && f.list_note == "start the program with --edit"
+    // Recovery copies still live in the store.
     f.autosave(mut out, path.clone(), text.clone())
     let stored = artery.store.object([("path", artery.store.text(path)), ("text", artery.store.text(text))]).encode()
     let bytes: Vec<u8> = []
     for i in 0..stored.len { bytes.push(stored.byte(i)) }
     let got = Files.new()
     got.start(mut out)
-    let input = artery.app.Input.new()
-    input.files.push(artery.app.Arrival { request: got.autosave_req, bytes: .Some(bytes) })
-    got.arrive(input, mut out)
+    let inp = artery.app.Input.new()
+    inp.files.push(artery.app.Arrival { request: got.autosave_req, bytes: .Some(bytes) })
+    got.arrive(inp, mut out)
     assert got.recovered is .Some(_)
     let rec = got.recovered ?? ("", "")
     assert rec.0 == path && rec.1 == text
@@ -518,11 +541,72 @@ test "recorded storms of real pointer, drag and key frames keep the level and un
 }
 }
 
-test "startup requests fonts, project, layout and the level" {
+test "startup requests fonts, project files, layout and the level" {
     let out = artery.app.Output.new()
     let s = Studio.new(artery.app.Host.read(0, 48000), mut out)
     assert s.font_reqs[0] == 1 && s.font_reqs[1] == 2 && s.font_reqs[2] == 3
-    assert s.files.manifest_req == 4 && s.files.layout_req == 5 && s.files.listing_req == 6 && s.files.autosave_req == 7
-    assert s.files.pending.len() == 1 && s.files.pending[0].id == 8
-    assert s.files.pending[0].kind == 2
+    assert s.files.list_req == 4 && s.files.layout_req == 5 && s.files.autosave_req == 6
+    assert s.files.open_req == 7 && s.files.open_path == "level.json"
+}
+
+test "turn degrees round trip and setting one scale touches every selected item" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 3 }
+    for _ in 0..50 {
+        let axis = tv3(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0)).normalize_or_zero()
+        if axis.length_sq() < 0.01 { continue }
+        let q = math.Quat.from_axis_angle(axis, d.between(-3.0, 3.0))
+        let e = quat_to_euler_deg(q)
+        let q2 = euler_deg_to_quat(e)
+        assert q.mul_vec3(math.Vec3.X).distance(q2.mul_vec3(math.Vec3.X)) < 0.001
+        assert q.mul_vec3(math.Vec3.Y).distance(q2.mul_vec3(math.Vec3.Y)) < 0.001
+        assert q.mul_vec3(math.Vec3.Z).distance(q2.mul_vec3(math.Vec3.Z)) < 0.001
+    }
+    let l = random_level(mut d, 5)
+    let c = Core.new(l, test_kinds())
+    c.select_all()
+    assert c.set_pose_component(6, 2.5, 0)
+    for id in c.selected {
+        let item = c.item(id) ?? artery.level.Item { id: id, name: "" }
+        assert (item.pose.scale.x - 2.5).abs() < 0.001
+    }
+    assert c.undo()
+}
+
+test "figure parts with lists and groups draw and edit in the inspector" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let s = studio_for_test(mut out)?
+        let k = test_kinds()
+        let .Some(ki) = k.find("figure") else { assert false; return }
+        let l = artery.level.Level.new()
+        l.put(artery.level.Item { id: 9, name: "Actor", parent: artery.level.NOTHING, parts: [k.list[ki].fresh()] }, 0)
+        s.core.load(l)
+        s.core.select_only(9)
+        s.pending_all = true
+        s.tree.dirty = true
+        let input = artery.app.Input.new()
+        out.begin()
+        let ev: Vec<u32> = [1u32, 4, 1280, 720, 0.016f32.to_bits(), 1.0f32.to_bits()]
+        input.read(ev)
+        ui_frame(mut s, mut out, input)
+        assert s.core.editing.look().faults(s.core.kinds).is_empty()
+        let morph = artery.store.object([("name", artery.store.text("smile")), ("weight", artery.store.number_f(0.5))])
+        let p: Vec<PathStep> = [.Key { name: "morphs" }, .Index { at: 0 }]
+        assert apply_edits(mut s.core, "figure", [Edit { path: p, value: .Some(morph), join: 0 }])
+        let .Some(item) = s.core.item(9) else { assert false; return }
+        let .Some(fi) = item.find("figure") else { assert false; return }
+        let .Some(morphs) = item.parts[fi].value.get_view("morphs") else { assert false; return }
+        assert morphs.len() == 1
+        let p2: Vec<PathStep> = [.Key { name: "morphs" }, .Index { at: 0 }, .Key { name: "weight" }]
+        assert apply_edits(mut s.core, "figure", [Edit { path: p2, value: .Some(artery.store.number_f(0.8)), join: 0 }])
+        let .Some(item2) = s.core.item(9) else { assert false; return }
+        let .Some(fi2) = item2.find("figure") else { assert false; return }
+        let .Some(morphs2) = item2.parts[fi2].value.get_view("morphs") else { assert false; return }
+        let .Some(m0) = morphs2.at_view(0) else { assert false; return }
+        let w = m0.get_view("weight") ?? std.json.Value.Null
+        assert (w.as_f64() ?? 0.0) > 0.799 && (w.as_f64() ?? 0.0) < 0.801
+        assert s.core.editing.look().faults(s.core.kinds).is_empty()
+        ui_frame(mut s, mut out, input)
+        assert s.core.editing.look().faults(s.core.kinds).is_empty()
+    }
 }

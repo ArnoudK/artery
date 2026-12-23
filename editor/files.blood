@@ -1,51 +1,41 @@
-/// All the editor's file work, in one place. Until the hosts can list and write project files,
-/// saves live in the host's small store beside the read-only project files.
+/// All the editor's file work, in one place: the project's files through the host, layout and the
+/// recovery copy in the host's store.
 namespace artery.editor
 
-struct Opened { path: str, level: Option<artery.level.Level>, why: str }
+struct Opened { path: str, level: Option<artery.level.Level>, why: str, mark: u64, external: bool, request: u32 }
 
-struct Pending { id: u32, path: str, kind: u8 }
+struct PendingWrite { id: u32, path: str, text: str, mark: u64 }
 
 struct Files {
     path: str = "level.json",
     known: Vec<str> = [],
+    list_note: str = "",
+    mode: str = "",
     recovered: Option<(str, str)> = .None,
     opened: Option<Opened> = .None,
+    external: Option<Opened> = .None,
+    wrote: Option<(str, bool, str)> = .None,
     notes: Vec<str> = [],
     layout: str = "",
     layout_ready: bool = false,
-    pending: Vec<Pending>,
-    manifest_req: u32 = 0,
-    listing_req: u32 = 0,
-    autosave_req: u32 = 0,
+    open_req: u32 = 0,
+    open_path: str = "level.json",
+    open_external: bool = false,
+    list_req: u32 = 0,
     layout_req: u32 = 0,
+    autosave_req: u32 = 0,
+    watch_req: u32 = 0,
+    watch_path: str = "",
+    watched_req: u32 = 0,
+    watched: bool = false,
+    mark: u64 = 0,
+    has_mark: bool = false,
     started: bool = false,
+    writes: Vec<PendingWrite> = [],
 }
 
-fn Files.new() -> Files {
-    Files { path: "level.json", known: [], recovered: .None, opened: .None, notes: [], layout: "", layout_ready: false, pending: [], manifest_req: 0, listing_req: 0, autosave_req: 0, layout_req: 0, started: false }
-}
+fn Files.new() -> Files { Files {} }
 
-@overflow(wrap) fn fnv(s: str) -> u64 {
-    let h: u64 = 0xcbf29ce484222325
-    for i in 0..s.len { h = (h ^ s.byte(i).to_u64()) * 0x100000001b3 }
-    h
-}
-
-fn hex8(v: u64) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.text.Builder.new()
-    for i in 0..16u64 {
-        let d = v >> (60 - i * 4) & 15
-        out.push_str(digits[d..d + 1])
-    }
-    out.finish()
-}
-
-/// The store name of a project file's saved bytes.
-fn file_key(path: str) -> str { "studio.file.${hex8(fnv(path))}" }
-
-/// Whether bytes are the text of something that reads as UTF-8.
 fn utf8(b: [u8]) -> Option<str> {
     try { .Some(std.text.from_utf8(b.to_vec())?) } catch { std.Malformed { .. } => .None }
 }
@@ -56,58 +46,62 @@ fn bytes_of(s: str) -> Vec<u8> {
     out
 }
 
-/// Starts the editor's file requests: the project's files, the layout, and a recovery copy.
-fn Files.start(mut f: Files, mut out: artery.app.Output) {
-    if f.started { return }
-    f.started = true
-    f.manifest_req = out.ask.read("project.json")
-    f.layout_req = out.ask.recall("studio.layout")
-    f.listing_req = out.ask.recall("studio.listing")
-    f.autosave_req = out.ask.recall("studio.autosave")
-    f.open(mut out, f.path)
-}
-
-/// The store name of the project's file list.
-fn listing_key() -> str { "studio.listing" }
-
 fn add_known(mut f: Files, path: str) {
     if !f.known.contains(path) { f.known.push(path.clone()) }
 }
 
-fn encode_listing(known: [str]) -> str {
-    let items: Vec<std.json.Value> = []
-    for p in known { items.push(artery.store.text(p)) }
-    artery.store.object([("files", artery.store.list(items))]).encode()
-}
-
-fn read_listing(text: str) -> Vec<str> {
+/// The files a listing brought, keeping only files and sorting them by path.
+fn read_listing(text: str) -> (Vec<str>, str) {
     let out: Vec<str> = []
+    let mode = ""
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
-    if parsed is .Some(v) {
-        if v.get_view("files") is .Some(list) && list.is_array() {
+    if parsed is .Some(root) {
+        if root.get_view("mode") is .Some(m) && m.as_str() is .Some(s) { mode = s.clone() }
+        let list: std.json.Value = if root.get_view("entries") is .Some(e) { e.to_owned() } else { root }
+        if list.is_array() {
             for i in 0..list.len() {
-                if list.at_view(i) is .Some(x) && x.is_str() {
-                    if x.as_str() is .Some(s) && s.len > 0 && !out.contains(s) { out.push(s.clone()) }
+                let .Some(x) = list.at_view(i) else { continue }
+                let folder = if x.get_view("folder") is .Some(f) { f.as_bool() ?? false } else { false }
+                if folder { continue }
+                if x.get_view("path") is .Some(p) {
+                    if p.as_str() is .Some(s) && s.len > 0 && !out.contains(s) { out.push(s.clone()) }
                 }
             }
         }
     }
-    out
+    out.sort()
+    (out, mode)
 }
 
-/// Reads a level from the project, using the saved bytes in the store when there are some.
+/// Starts the editor's file requests: the project's files, the layout, a recovery copy and the level.
+fn Files.start(mut f: Files, mut out: artery.app.Output) {
+    if f.started { return }
+    f.started = true
+    f.list_req = out.ask.list("")
+    f.layout_req = out.ask.recall("studio.layout")
+    f.autosave_req = out.ask.recall("studio.autosave")
+    f.open(mut out, f.path.clone())
+}
+
+fn Files.refresh_list(mut f: Files, mut out: artery.app.Output) {
+    f.list_req = out.ask.list("")
+}
+
+/// Reads a level from the project.
 fn Files.open(mut f: Files, mut out: artery.app.Output, path: str) {
-    let id = out.ask.recall(file_key(path))
-    f.pending.push(Pending { id: id, path: path.clone(), kind: 2 })
+    f.open_path = path.clone()
+    f.open_external = false
+    f.open_req = out.ask.read(path)
 }
 
-/// Saves a level's text under `path`, and forgets the recovery copy.
-fn Files.save(mut f: Files, mut out: artery.app.Output, path: str, text: str) {
-    out.ask.store(file_key(path), bytes_of(text))
-    out.ask.forget("studio.autosave")
-    add_known(mut f, path)
-    f.path = path.clone()
-    out.ask.store(listing_key(), bytes_of(encode_listing(f.known)))
+/// Sends a save. The answer comes later in `Files.take_wrote`.
+fn Files.save(mut f: Files, mut out: artery.app.Output, path: str, text: str, force: bool) {
+    let bytes = bytes_of(text)
+    let mark = artery.app.content_mark(bytes)
+    let same = path == f.path && f.has_mark
+    let expected: Option<u64> = if same { .Some(f.mark) } else { .None }
+    let id = out.ask.write_file(path, bytes, expected, force)
+    f.writes.push(PendingWrite { id: id, path: path.clone(), text: text.clone(), mark: mark })
 }
 
 /// Keeps a recovery copy under one name, offered after a crash.
@@ -127,25 +121,35 @@ fn Files.save_layout(f: Files, mut out: artery.app.Output, text: str) {
 }
 
 fn Files.take_opened(mut f: Files) -> Option<Opened> { std.mem.take(mut f.opened) }
+fn Files.take_external(mut f: Files) -> Option<Opened> { std.mem.take(mut f.external) }
+fn Files.take_wrote(mut f: Files) -> Option<(str, bool, str)> { std.mem.take(mut f.wrote) }
 fn Files.take_notes(mut f: Files) -> Vec<str> { std.mem.take(mut f.notes) }
 
-/// Takes in arrivals for the editor's file requests.
+/// Takes in arrivals for the editor's file requests and watched changes.
 fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Output) {
+    // A change to the open file read from disk again.
+    if f.watched && f.watch_req != 0 && input.changed.contains(f.watch_req) {
+        f.open_path = f.watch_path.clone()
+        f.open_external = true
+        f.open_req = out.ask.read(f.open_path)
+    }
     for arr in input.files {
         let id = arr.request
-        if id == f.manifest_req {
+        if id == f.list_req {
             if arr.bytes is .Some(b) {
-                if utf8(b) is .Some(t) {
-                    for p in read_listing(t) { add_known(mut f, p) }
+                match artery.app.result_read(b) {
+                    .Some((true, text)) => {
+                        let listed = read_listing(text)
+                        f.known = listed.0
+                        f.mode = listed.1
+                        f.list_note = ""
+                    }
+                    .Some((false, why)) => { f.known.clear(); f.list_note = why }
+                    .None => { f.list_note = "the host gave no answer for the file list" }
                 }
-            }
-            continue
-        }
-        if id == f.listing_req {
-            if arr.bytes is .Some(b) {
-                if utf8(b) is .Some(t) {
-                    for p in read_listing(t) { add_known(mut f, p) }
-                }
+            } else {
+                f.known.clear()
+                f.list_note = "this host cannot list project files"
             }
             continue
         }
@@ -171,49 +175,57 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
             }
             continue
         }
-        // One of the reads in flight.
-        for i in 0..f.pending.len() {
-            if f.pending[i].id != id { continue }
-            let p = Pending { id: f.pending[i].id, path: f.pending[i].path.clone(), kind: f.pending[i].kind }
-            if p.kind == 2 {
-                // A recall of the saved bytes: when there are none, read the project file itself.
-                if arr.bytes is .Some(b) {
-                    if utf8(b) is .Some(t) {
-                        try {
-                            let level = artery.level.Level.read(t)?
-                            f.opened = .Some(Opened { path: p.path.clone(), level: .Some(level), why: "" })
-                        } catch { artery.level.Bad { why } => {
-                            f.opened = .Some(Opened { path: p.path.clone(), level: .None, why: "the saved ${p.path} cannot be read: $why" })
-                        } }
-                    } else {
-                        f.notes.push("the saved ${p.path} is not text")
-                    }
-                    let pid = p.id
-                    f.pending.retain({ x => x.id != pid })
-                    break
-                }
-                f.pending[i].kind = 1
-                f.pending[i].id = out.ask.read(p.path)
-                continue
-            }
+        if id == f.open_req {
+            let external = f.open_external
+            f.open_external = false
+            let path = f.open_path.clone()
+            f.open_req = 0
             if arr.bytes is .Some(b) {
+                let mark = artery.app.content_mark(b)
                 if utf8(b) is .Some(t) {
                     try {
                         let level = artery.level.Level.read(t)?
-                        f.opened = .Some(Opened { path: p.path.clone(), level: .Some(level), why: "" })
+                        let op = Opened { path: path.clone(), level: .Some(level), why: "", mark: mark, external: external, request: id }
+                        if external { f.external = .Some(op) } else { f.opened = .Some(op) }
                     } catch { artery.level.Bad { why } => {
-                        f.opened = .Some(Opened { path: p.path.clone(), level: .None, why: "${p.path}: $why" })
+                        let op = Opened { path: path.clone(), level: .None, why: "${path}: $why", mark: mark, external: external, request: id }
+                        if external { f.external = .Some(op) } else { f.opened = .Some(op) }
                     } }
                 } else {
-                    f.notes.push("${p.path} is not text")
+                    let op = Opened { path: path.clone(), level: .None, why: "${path} is not text", mark: mark, external: external, request: id }
+                    if external { f.external = .Some(op) } else { f.opened = .Some(op) }
                 }
             } else {
-                f.opened = .Some(Opened { path: p.path.clone(), level: .None, why: "there is no file ${p.path}" })
+                let op = Opened { path: path.clone(), level: .None, why: "there is no file ${path}", mark: 0, external: external, request: id }
+                if external { f.external = .Some(op) } else { f.opened = .Some(op) }
             }
-            let pid = p.id
-            f.pending.retain({ x => x.id != pid })
+            continue
+        }
+        let is_write = false
+        for i in 0..f.writes.len() {
+            if f.writes[i].id != id { continue }
+            is_write = true
+            let w = PendingWrite { id: f.writes[i].id, path: f.writes[i].path.clone(), text: f.writes[i].text.clone(), mark: f.writes[i].mark }
+            let result: (bool, str) = if arr.bytes is .Some(b) {
+                match artery.app.result_read(b) {
+                    .Some(r) => r
+                    .None => (false, "the host gave no answer for the save")
+                }
+            } else { (false, "this host cannot write project files") }
+            if result.0 {
+                f.path = w.path.clone()
+                f.mark = w.mark
+                f.has_mark = true
+                add_known(mut f, w.path.clone())
+                f.wrote = .Some((w.path.clone(), true, ""))
+            } else {
+                f.wrote = .Some((w.path.clone(), false, result.1.clone()))
+            }
+            let pid = w.id
+            f.writes.retain({ x => x.id != pid })
             break
         }
+        let _ = is_write
+        let _ = out
     }
 }
-
