@@ -1,0 +1,610 @@
+/// Where one body can walk: polygons in tiles, and the ways between them.
+namespace artery.navigate
+
+/// A spot on a mesh. Its polygon holds until the tile it lies in is built again.
+@derive(Copy, Eq) pub struct Spot { pub at: math.Vec3, pub poly: u32 }
+
+struct MeshLink { link: Link, from: Option<Spot>, to: Option<Spot> }
+
+/// Polygons are numbered by the slot of their tile, times 65536, and their place in it.
+pub struct Mesh {
+    pub body: Body
+    pub cell: f32
+    /// Grows with every change.
+    pub version: u32
+    priv tiles: Vec<Tile>
+    priv slots: Map<u64, u32>
+    priv free: Vec<u32>
+    priv links: Vec<MeshLink>
+    priv tops: Vec<u32>
+    /// The first of each tile's islands in `tops`.
+    priv bases: Vec<u32>
+    priv tops_version: u32
+    /// Tiles whose corners are to be judged again.
+    priv unsure: Vec<u32>
+}
+
+fn Mesh.new(cell: f32, body: Body) -> Mesh {
+    Mesh { body: body, cell: cell, version: 1, tiles: [], slots: Map.new(), free: [], links: [], tops: [], bases: [], tops_version: 0, unsure: [] }
+}
+
+pub fn Mesh.poly(m: Mesh, id: u32) -> Poly { m.tiles[(id >> 16).to_u64()].polys[(id & 65535).to_u64()] }
+
+/// Every polygon, for drawing.
+pub fn Mesh.each_poly(m: Mesh, f: (u32, Poly) -> ()) {
+    for t in 0..m.tiles.len() { for p in 0..m.tiles[t].polys.len() { f((t << 16 | p).to_u32(), m.tiles[t].polys[p]) } }
+}
+
+pub fn Mesh.poly_count(m: Mesh) -> u64 {
+    let n: u64 = 0
+    for t in m.tiles { n += t.polys.len() }
+    n
+}
+
+/// Whether a spot's polygon is still what it was when the spot was found.
+pub fn Mesh.holds(m: Mesh, s: Spot) -> bool {
+    let t = (s.poly >> 16).to_u64()
+    t < m.tiles.len() && m.tiles[t].used && (s.poly & 65535).to_u64() < m.tiles[t].polys.len() && m.poly(s.poly).has(math.Vec2.new(s.at.x, s.at.z), m.cell * 0.01)
+}
+
+/// Whether a point lies in a polygon, or out of it by `slack` at most.
+fn Poly.has(p: Poly, at: math.Vec2, slack: f32) -> bool {
+    if at.y < p.z0 - slack || at.y > p.z1 + slack { return false }
+    let (left, right) = p.sides(at.y)
+    at.x >= left - slack && at.x <= right + slack
+}
+
+/// The left and right ends of a polygon at a Z.
+pub fn Poly.sides(p: Poly, z: f32) -> (f32, f32) {
+    let t = ((z - p.z0) / (p.z1 - p.z0)).max(0.0).min(1.0)
+    (p.left0 + (p.left1 - p.left0) * t, p.right0 + (p.right1 - p.right0) * t)
+}
+
+/// The corners of a polygon, anticlockwise with Z up the page.
+fn Poly.corner(p: Poly, i: u64) -> math.Vec2 {
+    match i % 4 { 0 => math.Vec2.new(p.left0, p.z0), 1 => math.Vec2.new(p.right0, p.z0), 2 => math.Vec2.new(p.right1, p.z1), _ => math.Vec2.new(p.left1, p.z1) }
+}
+
+/// The point of a polygon nearest to another.
+fn Poly.clamp(p: Poly, at: math.Vec2) -> math.Vec2 {
+    if p.has(at, 0.0) { return at }
+    let (best, least) = (at, std.f32.INFINITY)
+    for i in 0..4u64 {
+        let q = nearest_on(p.corner(i), p.corner(i + 1), at)
+        let gap = q.distance_sq(at)
+        if gap < least {
+            least = gap
+            best = q
+        }
+    }
+    best
+}
+
+fn nearest_on(a: math.Vec2, b: math.Vec2, at: math.Vec2) -> math.Vec2 {
+    let along = b.sub(a)
+    let size = along.length_sq()
+    if size <= 0.0 { return a }
+    a.add(along.scale((at.sub(a).dot(along) / size).max(0.0).min(1.0)))
+}
+
+fn Mesh.put_tile(mut m: Mesh, x: i64, z: i64, move tile: Tile) {
+    let key = tile_key(x, z)
+    m.version += 1
+    let old = m.slots.get_cloned(key) ?? NONE
+    if old == NONE && !tile.used { return }
+    let slot = if old != NONE { old } else { try { m.free.pop()? } catch { std.NotFound => {
+        m.tiles.push(Tile.empty(x, z))
+        (m.tiles.len() - 1).to_u32()
+    } } }
+    let used = tile.used
+    m.tiles[slot.to_u64()] = move tile
+    if used { let _ = m.slots.insert(key, slot) } else {
+        let _ = m.slots.remove(key)
+        m.free.push(slot)
+    }
+    m.tiles[slot.to_u64()].stamp = m.version
+    // Links near the tile may have found or lost a floor.
+    for i in 0..m.links.len() {
+        let l = m.links[i].link
+        if m.near_tile(l.from, x, z) || m.near_tile(l.to, x, z) { m.lift_link(i) }
+    }
+    if used { m.connect(slot) }
+    for dz in -1..2i64 { for dx in -1..2i64 {
+        let near = m.slot_at(x + dx, z + dz)
+        if near != NONE && !m.unsure.contains(near) { m.unsure.push(near) }
+    } }
+    for way in 0..4u64 {
+        let beside = m.slot_at(x + STEP_X[way].to_i64(), z + STEP_Z[way].to_i64())
+        if beside != NONE { m.connect(beside) }
+    }
+    for i in 0..m.links.len() {
+        let l = m.links[i].link
+        if m.near_tile(l.from, x, z) || m.near_tile(l.to, x, z) { m.seat_link(i) }
+    }
+}
+
+fn Mesh.near_tile(m: Mesh, at: math.Vec3, x: i64, z: i64) -> bool {
+    let span = m.cell * TILE_CELLS.to_f32()
+    (cell_at(at.x, span) - x).abs() <= 1 && (cell_at(at.z, span) - z).abs() <= 1
+}
+
+fn Mesh.slot_at(m: Mesh, x: i64, z: i64) -> u32 { m.slots.get_cloned(tile_key(x, z)) ?? NONE }
+
+/// Works out a tile's portals, those to its neighbours included.
+fn Mesh.connect(mut m: Mesh, slot: u32) {
+    let t = slot.to_u64()
+    let ways: Vec<(u32, Portal)> = []
+    let base = slot << 16
+    for w in m.tiles[t].inner { ways.push((w.0, Portal { to: base | w.1.to, ..w.1 })) }
+    let (x, z) = (m.tiles[t].x, m.tiles[t].z)
+    for way in 0..4u64 {
+        let other = m.slot_at(x + STEP_X[way].to_i64(), z + STEP_Z[way].to_i64())
+        if other != NONE { m.border(t, other, way, mut ways) }
+    }
+    // A stable sort by polygon, by counting.
+    let count = m.tiles[t].polys.len()
+    let first: Vec<u32> = []
+    for i in 0..=count { first.push(0) }
+    for w in ways { first[w.0.to_u64() + 1] += 1 }
+    for i in 1..=count { first[i] += first[i - 1] }
+    let next = first.clone()
+    let portals: Vec<Portal> = []
+    if ways.len() > 0 { for i in 0..ways.len() { portals.push(ways[0].1) } }
+    for w in ways {
+        portals[next[w.0.to_u64()].to_u64()] = w.1
+        next[w.0.to_u64()] += 1
+    }
+    m.tiles[t].first = move first
+    m.tiles[t].portals = move portals
+    m.tiles[t].stamp = m.version
+    m.tiles[t].links.clear()
+    for i in 0..m.links.len() { m.attach_link(i, slot) }
+    m.find_doors(slot)
+}
+
+/// Judges at which ends of portals a way can turn.
+fn Mesh.find_corners(mut m: Mesh) {
+    let unsure = std.mem.take(mut m.unsure)
+    let round: Vec<u32> = []
+    for slot in unsure {
+        let t = slot.to_u64()
+        for p in 0..m.tiles[t].polys.len() {
+            for i in m.tiles[t].first[p].to_u64()..m.tiles[t].first[p + 1].to_u64() {
+                let q = m.tiles[t].portals[i]
+                let id = slot << 16 | p.to_u32()
+                q.a_turns = m.is_corner(id, q.a, mut round)
+                q.b_turns = m.is_corner(id, q.b, mut round)
+                m.tiles[t].portals[i] = q
+            }
+        }
+    }
+    unsure.clear()
+    m.unsure = move unsure
+}
+
+/// Whether the polygons that meet at a point leave any part of the way round it open, or differ.
+fn Mesh.is_corner(m: Mesh, poly: u32, at: math.Vec2, mut round: Vec<u32>) -> bool {
+    round.clear()
+    round.push(poly)
+    let area = m.poly(poly).area
+    let slack = m.cell * 0.0005
+    let (open, next): (f32, u64) = (std.f32.TAU, 0)
+    while next < round.len() && next < 12 {
+        let id = round[next]
+        next += 1
+        let (t, k) = ((id >> 16).to_u64(), (id & 65535).to_u64())
+        let p = m.tiles[t].polys[k]
+        if p.area != area { return true }
+        open -= p.angle_at(at, slack)
+        for i in m.tiles[t].first[k].to_u64()..m.tiles[t].first[k + 1].to_u64() {
+            let q = m.tiles[t].portals[i]
+            if nearest_on(q.a, q.b, at).distance_sq(at) <= slack * slack && !round.contains(q.to) { round.push(q.to) }
+        }
+    }
+    open > 0.001
+}
+
+/// How much of the way round a point on its edge a polygon takes.
+fn Poly.angle_at(p: Poly, at: math.Vec2, slack: f32) -> f32 {
+    for i in 0..4u64 {
+        let c = p.corner(i)
+        if c.distance_sq(at) > slack * slack { continue }
+        // A triangle has two corners in one place.
+        let (before, after) = (p.corner(i + 3), p.corner(i + 1))
+        if before.distance_sq(c) <= slack * slack { before = p.corner(i + 2) }
+        if after.distance_sq(c) <= slack * slack { after = p.corner(i + 2) }
+        let (u, v) = (after.sub(c), before.sub(c))
+        return cross(u, v).atan2(u.dot(v))
+    }
+    std.f32.PI
+}
+
+/// Adds the portals from tile `t` to the one beside it.
+fn Mesh.border(m: Mesh, t: u64, other: u32, way: u64, mut ways: Vec<(u32, Portal)>) {
+    let begun = ways.len()
+    let edge = TILE_CELLS - 1
+    let (x0, z0) = (m.tiles[t].x * TILE_CELLS, m.tiles[t].z * TILE_CELLS)
+    for k in 0..TILE_CELLS {
+        let (cx, cz) = match way { 0 => (edge, k), 1 => (k, edge), 2 => (0i64, k), _ => (k, 0i64) }
+        let (ox, oz) = match way { 0 => (0i64, k), 1 => (k, 0i64), 2 => (edge, k), _ => (k, edge) }
+        let (here, there) = ((cz * TILE_CELLS + cx).to_u64(), (oz * TILE_CELLS + ox).to_u64())
+        for i in m.tiles[t].starts[here]..m.tiles[t].starts[here + 1] {
+            let j = m.across(m.tiles[t], i, m.tiles[other.to_u64()], there)
+            if j == NONE || m.across(m.tiles[other.to_u64()], j, m.tiles[t], here) != i { continue }
+            let (from, to) = (m.tiles[t].owners[i.to_u64()].to_u32(), m.tiles[other.to_u64()].owners[j.to_u64()].to_u32())
+            let height = (m.tiles[t].heights[i.to_u64()] + m.tiles[other.to_u64()].heights[j.to_u64()]) * 0.5
+            let (p, q) = (m.tiles[t].polys[from.to_u64()], m.tiles[other.to_u64()].polys[to.to_u64()])
+            // The ends of the cell along the edge, and what the two polygons have of it.
+            let (low, high): (f32, f32) = if way % 2 == 0 { ((z0 + k).to_f32() * m.cell, (z0 + k + 1).to_f32() * m.cell) } else {
+                let ((pl, pr), (ql, qr)) = if way == 1 { ((p.left1, p.right1), (q.left0, q.right0)) } else { ((p.left0, p.right0), (q.left1, q.right1)) }
+                (((x0 + k).to_f32() * m.cell).max(pl).max(ql), ((x0 + k + 1).to_f32() * m.cell).min(pr).min(qr))
+            }
+            if high - low <= 0.0 { continue }
+            let to_id = other << 16 | to
+            let joined = for w in begun..ways.len() {
+                if ways[w].0 != from || ways[w].1.to != to_id { continue }
+                let was = ways[w].1
+                let end = if way % 2 == 0 { was.a.y.max(was.b.y) } else { was.a.x.max(was.b.x) }
+                if (end - low).abs() > m.cell * 0.001 { continue }
+                // Out over +X and -Z the way round leads up, and over +Z and -X down.
+                if way == 0 {
+                    was.b.y = high
+                    was.height_b = height
+                } else if way == 2 {
+                    was.a.y = high
+                    was.height_a = height
+                } else if way == 1 {
+                    was.a.x = high
+                    was.height_a = height
+                } else {
+                    was.b.x = high
+                    was.height_b = height
+                }
+                ways[w] = (from, was)
+                break true
+            } else { false }
+            if joined { continue }
+            let line = if way % 2 == 0 { (x0 + (if way == 0 { TILE_CELLS } else { 0i64 })).to_f32() * m.cell } else { (z0 + (if way == 1 { TILE_CELLS } else { 0i64 })).to_f32() * m.cell }
+            let (l, h) = if way % 2 == 0 { (math.Vec2.new(line, low), math.Vec2.new(line, high)) } else { (math.Vec2.new(low, line), math.Vec2.new(high, line)) }
+            let (a, b) = if way == 0 || way == 3 { (l, h) } else { (h, l) }
+            ways.push((from, Portal { a: a, b: b, height_a: height, height_b: height, to: to_id }))
+        }
+    }
+}
+
+/// The floor in a column of another tile that is beside floor `i` of this.
+fn Mesh.across(m: Mesh, here: Tile, i: u32, there: Tile, column: u64) -> u32 {
+    let (best, least) = (NONE, std.f32.INFINITY)
+    for j in there.starts[column]..there.starts[column + 1] {
+        let gap = (there.heights[j.to_u64()] - here.heights[i.to_u64()]).abs()
+        if gap < least && gap <= here.rises[i.to_u64()].max(there.rises[j.to_u64()]) {
+            least = gap
+            best = j
+        }
+    }
+    best
+}
+
+fn Mesh.add_link(mut m: Mesh, link: Link) -> u32 {
+    m.links.push(MeshLink { link: link, from: .None, to: .None })
+    let i = m.links.len() - 1
+    m.version += 1
+    m.seat_link(i)
+    i.to_u32()
+}
+
+/// Finds the floors a link joins, and tells the tiles that hold them.
+fn Mesh.seat_link(mut m: Mesh, i: u64) {
+    m.lift_link(i)
+    let l = m.links[i].link
+    m.links[i].from = m.nearest(l.from, l.reach)
+    m.links[i].to = m.nearest(l.to, l.reach)
+    let (.Some(from), .Some(to)) = (m.links[i].from, m.links[i].to) else { return }
+    m.attach_link(i, from.poly >> 16)
+    if to.poly >> 16 != from.poly >> 16 { m.attach_link(i, to.poly >> 16) }
+    for slot in [from.poly >> 16, to.poly >> 16] {
+        m.find_doors(slot)
+        m.tiles[slot.to_u64()].stamp = m.version
+    }
+}
+
+/// Takes a link off the floors it joins.
+fn Mesh.lift_link(mut m: Mesh, i: u64) {
+    for end in [m.links[i].from, m.links[i].to] {
+        if end is .Some(s) {
+            let t = (s.poly >> 16).to_u64()
+            let links = std.mem.take(mut m.tiles[t].links)
+            links.retain { l => (l.1 >> 1).to_u64() != i }
+            m.tiles[t].links = move links
+            let doors = std.mem.take(mut m.tiles[t].doors)
+            doors.retain { d => d.link.to_u64() != i }
+            m.tiles[t].doors = move doors
+        }
+    }
+    m.links[i].from = .None
+    m.links[i].to = .None
+}
+
+fn Mesh.attach_link(mut m: Mesh, i: u64, slot: u32) {
+    let (.Some(from), .Some(to)) = (m.links[i].from, m.links[i].to) else { return }
+    if from.poly >> 16 == slot { m.tiles[slot.to_u64()].links.push((from.poly & 65535, (i * 2).to_u32())) }
+    if to.poly >> 16 == slot { m.tiles[slot.to_u64()].links.push((to.poly & 65535, (i * 2 + 1).to_u32())) }
+}
+
+fn Mesh.open_link(mut m: Mesh, link: u32, open: bool) {
+    let i = link.to_u64()
+    if m.links[i].link.open == open { return }
+    m.links[i].link.open = open
+    m.version += 1
+}
+
+pub fn Mesh.get_link(m: Mesh, link: u32) -> Link { m.links[link.to_u64()].link }
+
+/// What a link costs in metres, at least the way between its ends, which searches count on.
+fn Mesh.link_cost(m: Mesh, link: u32) -> f32 {
+    let (.Some(a), .Some(b)) = (m.links[link.to_u64()].from, m.links[link.to_u64()].to) else { return std.f32.INFINITY }
+    m.links[link.to_u64()].link.cost.max(flat(a.at).distance(flat(b.at)))
+}
+
+fn flat(v: math.Vec3) -> math.Vec2 { math.Vec2.new(v.x, v.z) }
+
+/// The height of the floor of a polygon at a point in it.
+pub fn Mesh.height(m: Mesh, poly: u32, at: math.Vec2) -> f32 {
+    let t = (poly >> 16).to_u64()
+    let owner = (poly & 65535).to_u16()
+    let (cx, cz) = (cell_at(at.x, m.cell) - m.tiles[t].x * TILE_CELLS, cell_at(at.y, m.cell) - m.tiles[t].z * TILE_CELLS)
+    // An edge can round into the next cell.
+    for ring in 0..3i64 {
+        for dz in -ring..=ring {
+            for dx in -ring..=ring {
+                let (x, z) = (cx + dx, cz + dz)
+                if (dx.abs() != ring && dz.abs() != ring) || x < 0 || z < 0 || x >= TILE_CELLS || z >= TILE_CELLS { continue }
+                let c = (z * TILE_CELLS + x).to_u64()
+                for i in m.tiles[t].starts[c].to_u64()..m.tiles[t].starts[c + 1].to_u64() {
+                    if m.tiles[t].owners[i] == owner { return m.tiles[t].heights[i] }
+                }
+            }
+        }
+    }
+    std.f32.NAN
+}
+
+/// The spot nearest to a point, no further than `reach` along the ground and in height.
+pub fn Mesh.nearest(m: Mesh, at: math.Vec3, reach: f32) -> Option<Spot> {
+    let (cx, cz) = (cell_at(at.x, m.cell), cell_at(at.z, m.cell))
+    let tall = reach.max(m.body.height * 0.5)
+    let (best, least): (Option<Spot>, f32) = (.None, reach * reach + 0.000001)
+    let ring: i64 = 0
+    while (ring - 1).to_f32() * m.cell <= reach {
+        // Nothing in this ring or beyond can be nearer than what is found.
+        let inner = ((ring - 1).to_f32() * m.cell).max(0.0)
+        if inner * inner > least { break }
+        let z = -ring
+        while z <= ring {
+            let x = -ring
+            while x <= ring {
+                m.look_in(cx + x, cz + z, at, tall, mut best, mut least)
+                x += if z.abs() == ring || ring == 0 { 1 } else { ring * 2 }
+            }
+            z += 1
+        }
+        ring += 1
+    }
+    best
+}
+
+fn Mesh.look_in(m: Mesh, x: i64, z: i64, at: math.Vec3, tall: f32, mut best: Option<Spot>, mut least: f32) {
+    let slot = m.slot_at(x >> 6, z >> 6)
+    if slot == NONE { return }
+    let t = slot.to_u64()
+    let c = ((z & 63) * TILE_CELLS + (x & 63)).to_u64()
+    for i in m.tiles[t].starts[c].to_u64()..m.tiles[t].starts[c + 1].to_u64() {
+        let rise = (m.tiles[t].heights[i] - at.y).abs()
+        if rise > tall { continue }
+        let owner = m.tiles[t].owners[i].to_u32()
+        let p = m.tiles[t].polys[owner.to_u64()].clamp(flat(at))
+        // Height settles which of two floors in one place is meant.
+        let gap = p.distance_sq(flat(at)) + rise * rise * 0.01
+        if gap < least {
+            least = gap
+            best = .Some(Spot { at: math.Vec3.new(p.x, m.tiles[t].heights[i], p.y), poly: slot << 16 | owner })
+        }
+    }
+}
+
+/// Any spot, each part of the floor as likely as the next, or none on an empty mesh.
+pub fn Mesh.random(m: Mesh, mut dice: artery.world.Dice) -> Option<Spot> {
+    let total: f32 = 0.0
+    for t in m.tiles { for p in t.polys { total += p.size() } }
+    let left = dice.between(0.0, total)
+    let last: Option<Spot> = .None
+    for t in 0..m.tiles.len() {
+        for i in 0..m.tiles[t].polys.len() {
+            let p = m.tiles[t].polys[i]
+            left -= p.size()
+            if left > 0.0 { continue }
+            return .Some(m.within((t << 16 | i).to_u32(), mut dice))
+        }
+    }
+    if total > 0.0 { return m.random(mut dice) }
+    last
+}
+
+/// Any spot that `from` can walk to in `radius` metres as the crow flies, or `from` when chance finds none.
+pub fn Mesh.random_near(m: Mesh, from: Spot, radius: f32, mut dice: artery.world.Dice) -> Spot {
+    for i in 0..16u64 {
+        let (turn, far) = (dice.between(0.0, std.f32.TAU), radius * dice.between(0.0, 1.0).sqrt())
+        let at = from.at.add(math.Vec3.new(turn.cos() * far, 0.0, turn.sin() * far))
+        if m.nearest(at, m.body.height) is .Some(s) && m.same_island(s, from) { return s }
+    }
+    from
+}
+
+fn Mesh.same_island(m: Mesh, a: Spot, b: Spot) -> bool { m.top_of_poly(a.poly) == m.top_of_poly(b.poly) }
+
+fn Mesh.within(m: Mesh, poly: u32, mut dice: artery.world.Dice) -> Spot {
+    let p = m.poly(poly)
+    // A trapezoid is as wide as the greater of two chances is likely.
+    let (w0, w1) = (p.right0 - p.left0, p.right1 - p.left1)
+    let t = dice.between(0.0, 1.0)
+    let up = if (w1 - w0).abs() < 0.0001 * (w0 + w1) { t } else { ((w0 * w0 + (w1 * w1 - w0 * w0) * t).sqrt() - w0) / (w1 - w0) }
+    let z = p.z0 + (p.z1 - p.z0) * up.max(0.0).min(1.0)
+    let (left, right) = p.sides(z)
+    let at = math.Vec2.new(dice.between(left, right), z)
+    Spot { at: math.Vec3.new(at.x, m.height(poly, at), at.y), poly: poly }
+}
+
+fn Poly.size(p: Poly) -> f32 { (p.right0 - p.left0 + p.right1 - p.left1) * 0.5 * (p.z1 - p.z0) }
+
+/// How a straight walk went: where it ended, and whether a wall or drop ended it, whose outward
+/// direction is `wall`.
+@derive(Copy) pub struct Walk { pub spot: Spot, pub stopped: bool, pub wall: math.Vec2 }
+
+/// Walks straight from a spot towards a point, over the floor and never off it.
+pub fn Mesh.ray(m: Mesh, from: Spot, to: math.Vec2) -> Walk { m.walk(from, to, true) }
+
+fn Mesh.walk(m: Mesh, from: Spot, to: math.Vec2, heights: bool) -> Walk {
+    let start = flat(from.at)
+    let way = to.sub(start)
+    let (poly, along): (u32, f32) = (from.poly, 0.0)
+    // Polygons count as this much wider, so that a way along a wall or round a corner goes through.
+    let slack = m.cell * 0.002
+    for turn in 0..4096u32 {
+        let p = m.poly(poly)
+        if p.has(to, 0.0) { return m.stop(poly, to, false, math.Vec2.ZERO, heights) }
+        // Where the line leaves this polygon.
+        let (out, cross_at, side): (f32, f32, u64) = (std.f32.INFINITY, 0.0, 4)
+        for i in 0..4u64 {
+            let (a, b) = (p.corner(i), p.corner(i + 1))
+            let edge = b.sub(a)
+            // Positive when going out over this side.
+            let leaving = -cross(edge, way)
+            if leaving <= 0.0 || edge.length_sq() <= 0.0 { continue }
+            let t = (cross(edge, start.sub(a)) + slack * edge.length()) / leaving
+            if t < out {
+                out = t
+                cross_at = cross(edge, start.sub(a)) / leaving
+                side = i
+            }
+        }
+        if side == 4 { return m.stop(poly, p.clamp(to), false, math.Vec2.ZERO, heights) }
+        if out >= 1.0 { return m.stop(poly, p.clamp(to), false, math.Vec2.ZERO, heights) }
+        out = out.max(along)
+        let at = start.add(way.scale(out))
+        // Of the polygons that meet here, the one the line stays in the longest.
+        let (next, furthest) = m.onward(poly, start.add(way.scale(cross_at)), start, way, slack)
+        if next == NONE || furthest <= out {
+            let edge = p.corner(side + 1).sub(p.corner(side))
+            return m.stop(poly, p.clamp(at), true, math.Vec2.new(edge.y, -edge.x).normalize_or_zero(), heights)
+        }
+        along = out
+        poly = next
+    }
+    m.stop(poly, m.poly(poly).clamp(start.add(way.scale(along))), true, way.normalize_or_zero(), heights)
+}
+
+/// Of the other polygons that meet at a point, the one that a line leaves last, and where that is.
+fn Mesh.onward(m: Mesh, poly: u32, at: math.Vec2, start: math.Vec2, way: math.Vec2, slack: f32) -> (u32, f32) {
+    let round: [u32; 12] = [poly; 12]
+    let (count, next): (u64, u64) = (1, 0)
+    let (best, furthest) = (NONE, -std.f32.INFINITY)
+    while next < count {
+        let (t, k) = ((round[next] >> 16).to_u64(), (round[next] & 65535).to_u64())
+        next += 1
+        for i in m.tiles[t].first[k].to_u64()..m.tiles[t].first[k + 1].to_u64() {
+            let q = m.tiles[t].portals[i]
+            if nearest_on(q.a, q.b, at).distance_sq(at) > slack * slack * 4.0 || count == 12 { continue }
+            for r in 0..count { if round[r] == q.to { break } }
+            else {
+                round[count] = q.to
+                count += 1
+                let far = m.leaves(q.to, start, way)
+                if far > furthest {
+                    furthest = far
+                    best = q.to
+                }
+            }
+        }
+    }
+    (best, furthest)
+}
+
+/// How far along a line leaves a polygon, as a share of `way`.
+fn Mesh.leaves(m: Mesh, poly: u32, start: math.Vec2, way: math.Vec2) -> f32 {
+    let p = m.poly(poly)
+    let out = std.f32.INFINITY
+    let slack = m.cell * 0.002
+    for i in 0..4u64 {
+        let edge = p.corner(i + 1).sub(p.corner(i))
+        let leaving = -cross(edge, way)
+        if leaving > 0.0 && edge.length_sq() > 0.0 { out = out.min((cross(edge, start.sub(p.corner(i))) + slack * edge.length()) / leaving) }
+    }
+    out
+}
+
+priv fn Mesh.stop(m: Mesh, poly: u32, at: math.Vec2, stopped: bool, wall: math.Vec2, heights: bool) -> Walk {
+    Walk { spot: Spot { at: math.Vec3.new(at.x, if heights { m.height(poly, at) } else { 0.0 }, at.y), poly: poly }, stopped: stopped, wall: wall }
+}
+
+/// Whether one can walk straight from a spot to a point.
+pub fn Mesh.sees(m: Mesh, from: Spot, to: math.Vec2) -> bool { !m.walk(from, to, false).stopped }
+
+/// Moves a spot by up to `by`, sliding along walls and drops.
+pub fn Mesh.slide(m: Mesh, from: Spot, by: math.Vec2) -> Spot {
+    let (at, left) = (from, by)
+    for turn in 0..4u32 {
+        let target = flat(at.at).add(left)
+        let w = m.walk(at, target, true)
+        at = w.spot
+        if !w.stopped { break }
+        left = target.sub(flat(at.at))
+        left = left.sub(w.wall.scale(left.dot(w.wall)))
+        if left.length_sq() < 0.00000001 { break }
+    }
+    at
+}
+
+/// Gives `f` every stretch of wall or drop within `range` of a spot, with the floor on its left.
+pub fn Mesh.walls(m: Mesh, from: Spot, range: f32, mut work: Walls) {
+    work.found.clear()
+    work.polys.clear()
+    work.polys.push(from.poly)
+    let at = flat(from.at)
+    let next: u64 = 0
+    while next < work.polys.len() && work.polys.len() < 256 {
+        let id = work.polys[next]
+        next += 1
+        let (t, k) = ((id >> 16).to_u64(), (id & 65535).to_u64())
+        let p = m.tiles[t].polys[k]
+        for side in 0..4u64 {
+            let (a, b) = (p.corner(side), p.corner(side + 1))
+            if nearest_on(a, b, at).distance_sq(at) > range * range { continue }
+            let line = b.sub(a)
+            let size = line.length()
+            if size <= 0.0001 { continue }
+            // What portals leave of the side is wall.
+            work.gaps.clear()
+            for i in m.tiles[t].first[k].to_u64()..m.tiles[t].first[k + 1].to_u64() {
+                let q = m.tiles[t].portals[i]
+                if (cross(line, q.a.sub(a)) / size).abs() > m.cell * 0.01 || (cross(line, q.b.sub(a)) / size).abs() > m.cell * 0.01 { continue }
+                if line.dot(q.b.sub(q.a)) <= 0.0 { continue }
+                work.gaps.push((q.a.sub(a).dot(line) / size, q.b.sub(a).dot(line) / size))
+                if nearest_on(q.a, q.b, at).distance_sq(at) <= range * range && !work.polys.contains(q.to) { work.polys.push(q.to) }
+            }
+            work.gaps.sort_by { g, h => if g.0 < h.0 { .Less } else if g.0 > h.0 { .Greater } else { .Equal } }
+            let done: f32 = 0.0
+            for g in 0..=work.gaps.len() {
+                let (low, high) = if g < work.gaps.len() { work.gaps[g] } else { (size, size) }
+                if low - done > m.cell * 0.05 {
+                    let (from_at, to_at) = (a.add(line.scale(done / size)), a.add(line.scale(low / size)))
+                    if nearest_on(from_at, to_at, at).distance_sq(at) <= range * range { work.found.push((from_at, to_at)) }
+                }
+                done = done.max(high)
+            }
+        }
+    }
+}
+
+/// What `Mesh.walls` found, and its working space.
+pub struct Walls { pub found: Vec<(math.Vec2, math.Vec2)>, priv polys: Vec<u32>, priv gaps: Vec<(f32, f32)> }
+pub fn Walls.new() -> Walls { Walls { found: [], polys: [], gaps: [] } }

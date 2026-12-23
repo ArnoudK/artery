@@ -1,0 +1,241 @@
+/// What the ground is made of, and the meshes of where bodies can walk on it.
+///
+/// A `Land` holds pieces: triangles, height grids, and volumes that mark or block floors. It cuts
+/// the world into square tiles, and whenever a piece comes, goes or changes, the tiles it touches
+/// wait to be built again. `Land.build` builds a few of them, so a changing world costs a little of
+/// each step. Until a tile is built again, paths use it as it was.
+///
+/// ```blood
+/// let land = Land.new(0.25, [Body { radius: 0.35, height: 1.8, step: 0.4, slope: 0.8 }])
+/// let floor = land.add(Piece.Triangles { points: points, corners: corners, area: WALK, filled: false })
+/// while land.build(4, focus) > 0 {}
+/// let mesh = land.meshes[0]   // of the first body
+/// ```
+namespace artery.navigate
+
+/// Cells along each side of a tile.
+pub const TILE_CELLS: i64 = 64
+
+/// A shape that walks. A floor must have `height` above it, lean no more than `slope` radians, and
+/// lie within `step` of the floors round it. Paths keep the body's middle `radius` away from walls
+/// and drops, to within half a cell.
+@derive(Copy, Eq) pub struct Body { pub radius: f32, pub height: f32, pub step: f32, pub slope: f32 }
+
+/// Areas are kinds of floor, from 1 to 31, which each search gives its own cost.
+pub const BLOCKED: u32 = 0
+pub const WALK: u32 = 1
+pub const AREAS: u64 = 32
+
+/// Something that shapes the floors. Where two floors meet, the piece added later gives the area.
+pub enum Piece {
+    /// Any triangles, `corners` naming three points for each, anticlockwise seen from above where
+    /// one can stand. `filled` makes a convex shape solid, so that no floor is found inside.
+    Triangles { points: Vec<math.Vec3>, corners: Vec<u32>, area: u32, filled: bool }
+    /// Ground as heights in rows along X, `spacing` apart, from the corner `at`. It is solid all the
+    /// way down. A height that is not a number leaves a hole.
+    Heights { at: math.Vec3, spacing: f32, across: u32, heights: Vec<f32>, area: u32 }
+    /// Gives the floors inside a box an area, or takes them away with `BLOCKED`.
+    Box { low: math.Vec3, high: math.Vec3, area: u32 }
+    /// The same for an upright cylinder, whose foot is at `at`.
+    Round { at: math.Vec3, radius: f32, height: f32, area: u32 }
+}
+
+@derive(Copy, Eq) pub struct PieceId { priv index: u32, priv age: u32 }
+
+struct Placed { shape: Piece, age: u32, order: u64, low: math.Vec3, high: math.Vec3, used: bool }
+
+/// A way that is not walked: a jump, a ladder, a door, a lift. Its ends are taken to the nearest
+/// floors within `reach`. A search pays `cost` metres for it, and never less than its length.
+@derive(Copy, Eq) pub struct Link {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    pub cost: f32
+    /// What it is, for the game.
+    pub kind: u32
+    pub both_ways: bool
+    pub open: bool
+    pub reach: f32 = 0.75
+}
+
+pub struct Land {
+    pub meshes: Vec<Mesh>
+    priv cell: f32
+    priv border: i64
+    priv pieces: Vec<Placed>
+    priv free: Vec<u32>
+    priv order: u64
+    /// The pieces that touch each tile, by its key.
+    priv touching: Map<u64, Vec<u32>>
+    priv waiting: Vec<u64>
+    priv waits: Map<u64, bool>
+    priv voxels: Voxels
+    priv maker: Maker
+}
+
+/// Cells are `cell` metres wide: about half a body's radius indoors, or its whole radius outside.
+pub fn Land.new(cell: f32, bodies: [Body]) -> Land requires cell > 0.0 && bodies.len() > 0 {
+    let widest: f32 = 0.0
+    let meshes: Vec<Mesh> = []
+    for b in bodies {
+        assert b.radius > 0.0 && b.height > 0.0 && b.step >= 0.0 && b.slope >= 0.0 && b.slope < 1.5
+        widest = widest.max(b.radius)
+        meshes.push(Mesh.new(cell, b))
+    }
+    let border = (widest / cell).ceil().to_i64() + 1
+    assert border <= TILE_CELLS / 2
+    Land {
+        meshes: move meshes, cell: cell, border: border, pieces: [], free: [], order: 0, touching: Map.new(), waiting: [], waits: Map.new(),
+        voxels: Voxels.new(), maker: Maker.new()
+    }
+}
+
+pub fn Land.add(mut l: Land, move piece: Piece) -> PieceId {
+    let (low, high) = bounds(piece)
+    l.order += 1
+    let index = try { l.free.pop()? } catch { std.NotFound => {
+        l.pieces.push(Placed { shape: Piece.Box { low: low, high: high, area: 0 }, age: 0, order: 0, low: low, high: high, used: false })
+        (l.pieces.len() - 1).to_u32()
+    } }
+    let age = l.pieces[index.to_u64()].age
+    l.pieces[index.to_u64()] = Placed { shape: move piece, age: age, order: l.order, low: low, high: high, used: true }
+    l.touch(index, true)
+    PieceId { index: index, age: age }
+}
+
+@overflow(wrap)
+pub fn Land.remove(mut l: Land, id: PieceId) -> bool {
+    if !l.has(id) { return false }
+    l.touch(id.index, false)
+    let p = id.index.to_u64()
+    l.pieces[p] = Placed { shape: Piece.Box { low: math.Vec3.ZERO, high: math.Vec3.ZERO, area: 0 }, age: id.age + 1, order: 0, low: math.Vec3.ZERO, high: math.Vec3.ZERO, used: false }
+    l.free.push(id.index)
+    true
+}
+
+/// Puts another shape in a piece's place, as for a crate that was pushed or a gate that swung.
+pub fn Land.change(mut l: Land, id: PieceId, move piece: Piece) -> bool {
+    if !l.has(id) { return false }
+    l.touch(id.index, false)
+    let (low, high) = bounds(piece)
+    let p = id.index.to_u64()
+    l.pieces[p].shape = move piece
+    l.pieces[p].low = low
+    l.pieces[p].high = high
+    l.touch(id.index, true)
+    true
+}
+
+fn Land.has(l: Land, id: PieceId) -> bool { id.index.to_u64() < l.pieces.len() && l.pieces[id.index.to_u64()].used && l.pieces[id.index.to_u64()].age == id.age }
+
+/// Gives every mesh a link, and answers its number.
+pub fn Land.link(mut l: Land, link: Link) -> u32 {
+    let id: u32 = 0
+    for m in mut l.meshes {
+        id = m.add_link(link)
+        m.settle()
+    }
+    id
+}
+
+/// Opens or shuts a link at once, as for a door. Searches begun before may still cross it.
+pub fn Land.open(mut l: Land, link: u32, open: bool) { 
+    for m in mut l.meshes {
+        m.open_link(link, open)
+        m.settle()
+    }
+}
+
+/// Tiles that wait to be built.
+pub fn Land.waiting(l: Land) -> u64 { l.waiting.len() }
+
+/// Builds up to `most` waiting tiles, those nearest `near` first, and answers how many still wait.
+pub fn Land.build(mut l: Land, most: u32, near: math.Vec3) -> u64 {
+    let span = l.cell * TILE_CELLS.to_f32()
+    for turn in 0..most {
+        if l.waiting.len() == 0 { break }
+        let (best, least): (u64, f32) = (0, std.f32.INFINITY)
+        for i in 0..l.waiting.len() {
+            let (x, z) = key_tile(l.waiting[i])
+            let gap = math.Vec2.new((x.to_f32() + 0.5) * span - near.x, (z.to_f32() + 0.5) * span - near.z).length_sq()
+            if gap < least {
+                least = gap
+                best = i
+            }
+        }
+        let key = l.waiting[best]
+        let _: u64 = try { l.waiting.swap_remove(best)? } catch { std.NotFound => break }
+        let _ = l.waits.remove(key)
+        l.build_tile(key)
+    }
+    for m in mut l.meshes { m.settle() }
+    l.waiting.len()
+}
+
+fn Land.build_tile(mut l: Land, key: u64) {
+    let (x, z) = key_tile(key)
+    l.voxels.begin(x, z, l.cell, l.border)
+    let touching = l.touching.get_cloned(key) ?? []
+    touching.sort_by_key { p => l.pieces[p.to_u64()].order }
+    for p in touching { l.voxels.add(l.pieces[p.to_u64()].shape) }
+    for p in touching { l.voxels.mark(l.pieces[p.to_u64()].shape) }
+    l.voxels.settle()
+    for m in mut l.meshes {
+        let tile = l.maker.make(l.voxels, m.body, m.cell)
+        m.put_tile(x, z, move tile)
+    }
+}
+
+/// Notes that a piece came to the tiles it touches, or left them.
+fn Land.touch(mut l: Land, index: u32, comes: bool) {
+    let p = index.to_u64()
+    let edge = l.border.to_f32() * l.cell
+    let span = l.cell * TILE_CELLS.to_f32()
+    let (low, high) = (l.pieces[p].low, l.pieces[p].high)
+    for z in cell_at(low.z - edge, span)..=cell_at(high.z + edge, span) {
+        for x in cell_at(low.x - edge, span)..=cell_at(high.x + edge, span) {
+            let key = tile_key(x, z)
+            let list = l.touching.remove(key) ?? []
+            if comes { list.push(index) } else { list.retain { i => i != index } }
+            if list.len() > 0 { let _ = l.touching.insert(key, move list) }
+            if !l.waits.contains(key) {
+                let _ = l.waits.insert(key, true)
+                l.waiting.push(key)
+            }
+        }
+    }
+}
+
+fn bounds(piece: Piece) -> (math.Vec3, math.Vec3) {
+    let (low, high) = match piece {
+        .Triangles { points, corners, area, .. } => {
+            assert corners.len() % 3 == 0 && corners.len() > 0 && area.to_u64() < AREAS
+            let (low, high) = (math.Vec3.splat(std.f32.INFINITY), math.Vec3.splat(-std.f32.INFINITY))
+            for c in corners {
+                low = low.min(points[c.to_u64()])
+                high = high.max(points[c.to_u64()])
+            }
+            (low, high)
+        },
+        .Heights { at, spacing, across, heights, area } => {
+            assert spacing > 0.0 && across >= 2 && heights.len() % across.to_u64() == 0 && heights.len() / across.to_u64() >= 2 && area.to_u64() < AREAS
+            let down = heights.len() / across.to_u64() - 1
+            (at, at.add(math.Vec3.new((across - 1).to_f32() * spacing, 0.0, down.to_f32() * spacing)))
+        },
+        .Box { low, high, area } => {
+            assert area.to_u64() < AREAS
+            (low, high)
+        },
+        .Round { at, radius, height, area } => {
+            assert radius >= 0.0 && area.to_u64() < AREAS
+            (at.sub(math.Vec3.new(radius, 0.0, radius)), at.add(math.Vec3.new(radius, height, radius)))
+        }
+    }
+    assert low.is_finite() && high.is_finite()
+    (low, high)
+}
+
+fn cell_at(v: f32, cell: f32) -> i64 { (v / cell).floor().to_i64() }
+
+/// Tile coordinates as one number.
+fn tile_key(x: i64, z: i64) -> u64 { (x + 2147483648).to_u64() << 32 | (z + 2147483648).to_u64() }
+fn key_tile(key: u64) -> (i64, i64) { ((key >> 32).to_i64() - 2147483648, (key & 0xFFFFFFFF).to_i64() - 2147483648) }

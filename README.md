@@ -43,6 +43,10 @@ In the browser the files are in `assets`, beside the page.
 | `terrain` | Ground as tiles of heights and layers: files, a country generator, brushes, paths, queries and drawing |
 | `scatter` | Rules for planting, grass blades, instanced trees, bushes and rocks with levels of detail and impostors |
 | `world` | Entities and their data, places and what hangs from them, fixed steps, seeded chance |
+| `navigate` | Where bodies can walk, as meshes built tile by tile, and the shortest ways over them for one or for a crowd |
+| `crowd` | People walking on a mesh: steering clear of each other, queues at narrow doors, and groups in ranks |
+| `mind` | Decisions as data: behaviour trees, state machines, utility scoring, planning, senses and scripted sequences |
+| `store` | Saving worlds, prefabs, diffs and scenes in compact bytes or readable text, built on `std.Json` derive |
 | `physics` | Rigid bodies, joints, terrain, queries, checkpoints, capsule movement and ray wheels |
 | `model` | 3D models as plain data, PNG, JPEG and WebP images, and coarser levels of a mesh |
 | `gltf` | Reads glTF 2.0 files into models, a little at a time |
@@ -65,6 +69,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
 | `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw a ball, press B to throw a bean at the pointer, Space to hit the wall or R to swing the ropes |
+| `demos/minds` | A town square of walkers, queued at doors, fleeing and chased by guards, seen from above with what they see and why |
 | `demos/devices` | Every key, stick, finger, typed text, clipboard, file, save and tone the hosts report, with actions bound to them |
 | `demos/interface` | Embergate: a game's title, settings, HUD, dialog and inventory over a 3D scene, in two art directions |
 

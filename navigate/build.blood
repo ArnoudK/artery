@@ -1,0 +1,495 @@
+/// Floors as polygons.
+///
+/// The floors of a tile that a body can stand on, with those near walls and drops taken off, fall
+/// into rows of cells along X. Rows that follow each other along Z with nothing between them make
+/// one polygon: two sides along X, and a straight line on the left and on the right that stays
+/// inside the cells and strays from their edge by a cell at most. So polygons are convex by the way
+/// they are made, there is no floor without one, and what cells join, polygons join.
+namespace artery.navigate
+
+/// How far, in cells, a polygon's side may lie inside the cells it stands for.
+const SLACK: f32 = 1.001
+/// The least width of a way between two polygons, in cells.
+const NARROW: f32 = 0.5
+
+/// A convex piece of floor, from `z0` to `z1`. Its left side runs from `left0` at `z0` to `left1` at
+/// `z1`, and its right side likewise.
+@derive(Copy) pub struct Poly { pub z0: f32, pub z1: f32, pub left0: f32, pub right0: f32, pub left1: f32, pub right1: f32, pub area: u32, pub island: u32 }
+
+/// A way out of a polygon, over the line from `a` to `b`, which turns anticlockwise about any
+/// point inside when seen with Z up the page. `to` is the polygon behind it. A way can only be
+/// shortest when it turns at an end that has something other than like floor beside it.
+@derive(Copy) struct Portal { a: math.Vec2, b: math.Vec2, height_a: f32, height_b: f32, to: u32, a_turns: bool = true, b_turns: bool = true }
+
+struct Tile {
+    x: i64
+    z: i64
+    used: bool
+    /// Changes whenever the tile or a neighbour is built again.
+    stamp: u32
+    /// The floors of column `c` are `starts[c]..starts[c + 1]`.
+    starts: Vec<u32>
+    heights: Vec<f32>
+    /// How far a neighbouring floor may lie above or below each: the step, or more on a slope.
+    rises: Vec<f32>
+    /// The polygon of each floor.
+    owners: Vec<u16>
+    polys: Vec<Poly>
+    islands: u32
+    island_areas: Vec<u32>
+    /// Portals inside the tile, by the polygon they leave.
+    inner: Vec<(u32, Portal)>
+    /// All portals: those of polygon `p` are `first[p]..first[p + 1]`.
+    first: Vec<u32>
+    portals: Vec<Portal>
+    /// Links that leave each polygon: polygon and link number, doubled, with 1 more backwards.
+    links: Vec<(u32, u32)>
+    /// Ways from an island to one elsewhere.
+    doors: Vec<Door>
+}
+
+@derive(Copy) struct Door { from: u32, to: u32, at: math.Vec2, extra: f32, link: u32 }
+
+fn Tile.empty(x: i64, z: i64) -> Tile {
+    Tile { x: x, z: z, used: false, stamp: 0, starts: [], heights: [], rises: [], owners: [], polys: [], islands: 0, island_areas: [], inner: [], first: [], portals: [], links: [], doors: [] }
+}
+
+/// A row of cells from `x0` up to `x1`.
+@derive(Copy) struct Run { z: i64, x0: i64, x1: i64, area: u32, poly: u32, alone: bool, hard_left: bool, hard_right: bool, ups: u32, downs: u32, up: u32, whole: bool }
+
+/// Cells `x0` up to `x1` over which run `a` meets run `b` of the next row.
+@derive(Copy) struct Meeting { a: u32, b: u32, x0: i64, x1: i64 }
+
+/// The working space for making tiles.
+struct Maker {
+    starts: Vec<u32>
+    floors: Vec<Floor>
+    rises: Vec<f32>
+    /// The floor next to each, along +X, +Z, -X and -Z.
+    beside: Vec<[u32; 4]>
+    /// The way to the nearest cell that is no floor, in cells.
+    away: Vec<math.Vec2>
+    kept: Vec<bool>
+    run_of: Vec<u32>
+    runs: Vec<Run>
+    meetings: Vec<Meeting>
+    chain: Vec<u32>
+    lefts: Vec<Side>
+    rights: Vec<Side>
+    hull: Vec<math.Vec2>
+}
+
+/// How far in a side must lie along one row, and whether it must lie just there.
+@derive(Copy) struct Side { at: f32, hard: bool }
+
+fn Maker.new() -> Maker {
+    Maker { starts: [], floors: [], rises: [], beside: [], away: [], kept: [], run_of: [], runs: [], meetings: [], chain: [], lefts: [], rights: [], hull: [] }
+}
+
+fn Maker.make(mut m: Maker, v: Voxels, body: Body, cell: f32) -> Tile {
+    m.stand(v, body)
+    m.join(v.side, body)
+    m.shrink(v.side, body.radius / cell)
+    m.row(v.side, v.border)
+    let tile = Tile.empty((v.x + v.border) / TILE_CELLS, (v.z + v.border) / TILE_CELLS)
+    loop {
+        m.group(mut tile.polys)
+        if m.all_meet(tile.polys) { break }
+    }
+    m.write(v, cell, mut tile)
+    tile
+}
+
+/// Keeps the floors the body fits on.
+fn Maker.stand(mut m: Maker, v: Voxels, body: Body) {
+    m.starts.clear()
+    m.floors.clear()
+    m.rises.clear()
+    m.starts.push(0)
+    let steepest = body.slope.tan() + 0.0001
+    for c in 0..(v.starts.len() - 1) {
+        for i in v.starts[c].to_u64()..v.starts[c + 1].to_u64() {
+            let f = v.floors[i]
+            if f.lean > steepest || f.ceiling - f.height < body.height { continue }
+            m.floors.push(f)
+            m.rises.push(body.step.max(f.lean * v.cell * 1.1))
+        }
+        m.starts.push(m.floors.len().to_u32())
+    }
+}
+
+/// Finds the floor beside each. Two floors are beside each other when each is the other's nearest.
+fn Maker.join(mut m: Maker, side: i64, body: Body) {
+    m.beside.clear()
+    for i in 0..m.floors.len() { m.beside.push([NONE; 4]) }
+    for z in 0..side {
+        for x in 0..side {
+            let c = (z * side + x).to_u64()
+            for i in m.starts[c]..m.starts[c + 1] {
+                if x + 1 < side { m.meet(i, c, c + 1, 0, body.height) }
+                if z + 1 < side { m.meet(i, c, c + side.to_u64(), 1, body.height) }
+            }
+        }
+    }
+}
+
+fn Maker.meet(mut m: Maker, i: u32, from: u64, to: u64, way: u64, tall: f32) {
+    let other = m.nearest(to, i, tall)
+    if other == NONE || m.nearest(from, other, tall) != i { return }
+    m.beside[i.to_u64()][way] = other
+    m.beside[other.to_u64()][way + 2] = i
+}
+
+/// The floor of a column nearest in height to floor `i`, if a body passes between them.
+fn Maker.nearest(m: Maker, column: u64, i: u32, tall: f32) -> u32 {
+    let f = m.floors[i.to_u64()]
+    let (best, least) = (NONE, std.f32.INFINITY)
+    for j in m.starts[column]..m.starts[column + 1] {
+        let g = m.floors[j.to_u64()]
+        let gap = (g.height - f.height).abs()
+        if gap < least && gap <= m.rises[i.to_u64()].max(m.rises[j.to_u64()]) && f.ceiling.min(g.ceiling) - f.height.max(g.height) >= tall {
+            least = gap
+            best = j
+        }
+    }
+    best
+}
+
+/// Drops the floors whose middle lies nearer than `radius` cells to one that is missing.
+fn Maker.shrink(mut m: Maker, side: i64, radius: f32) {
+    m.away.clear()
+    m.kept.clear()
+    for i in 0..m.floors.len() {
+        let near = math.Vec2.new(1000.0, 1000.0)
+        for way in 0..4u64 {
+            if m.beside[i][way] == NONE {
+                near = math.Vec2.new(STEP_X[way], STEP_Z[way])
+                break
+            }
+        }
+        m.away.push(near)
+    }
+    for i in 0..m.floors.len() {
+        if clear_of(m.away[i]) < 1.0 { continue }
+        for way in 0..4u64 {
+            let turn = (way + 1) % 4
+            if m.beyond(i.to_u32(), way, turn) == NONE && m.beyond(i.to_u32(), turn, way) == NONE {
+                m.away[i] = math.Vec2.new(STEP_X[way] + STEP_X[turn], STEP_Z[way] + STEP_Z[turn])
+            }
+        }
+    }
+    // The nearest gap passes from floor to floor, once down and once up the rows.
+    let last = m.starts.len() - 1
+    for c in 0..last { for i in m.starts[c]..m.starts[c + 1] {
+        for way in 2..4u64 { m.pass(i, m.beside[i.to_u64()][way], STEP_X[way], STEP_Z[way]) }
+        m.pass(i, m.beyond(i, 3, 2), -1.0, -1.0)
+        m.pass(i, m.beyond(i, 3, 0), 1.0, -1.0)
+    } }
+    let c = last
+    while c > 0 {
+        c -= 1
+        for i in m.starts[c]..m.starts[c + 1] {
+            for way in 0..2u64 { m.pass(i, m.beside[i.to_u64()][way], STEP_X[way], STEP_Z[way]) }
+            m.pass(i, m.beyond(i, 1, 0), 1.0, 1.0)
+            m.pass(i, m.beyond(i, 1, 2), -1.0, 1.0)
+        }
+    }
+    // Rows were walked one way each time, so the other way along them is still to do.
+    for c in 0..last { for i in m.starts[c]..m.starts[c + 1] { m.pass(i, m.beside[i.to_u64()][2], -1.0, 0.0) } }
+    for i in 0..m.floors.len() { m.kept.push(clear_of(m.away[i]) >= radius) }
+}
+
+const STEP_X: [f32; 4] = [1.0, 0.0, -1.0, 0.0]
+const STEP_Z: [f32; 4] = [0.0, 1.0, 0.0, -1.0]
+
+/// The distance in cells from a cell's middle to the near edge of another.
+fn clear_of(away: math.Vec2) -> f32 { away.abs().sub(math.Vec2.splat(0.5)).max(math.Vec2.ZERO).length() }
+
+/// The floor one step on and one step aside.
+fn Maker.beyond(m: Maker, i: u32, way: u64, turn: u64) -> u32 {
+    let next = m.beside[i.to_u64()][way]
+    if next == NONE { NONE } else { m.beside[next.to_u64()][turn] }
+}
+
+fn Maker.pass(mut m: Maker, i: u32, from: u32, x: f32, z: f32) {
+    if from == NONE { return }
+    let through = m.away[from.to_u64()].add(math.Vec2.new(x, z))
+    if clear_of(through) < clear_of(m.away[i.to_u64()]) { m.away[i.to_u64()] = through }
+}
+
+/// Finds the runs inside the tile, and where those of one row meet those of the next.
+fn Maker.row(mut m: Maker, side: i64, border: i64) {
+    m.runs.clear()
+    m.meetings.clear()
+    m.run_of.clear()
+    for i in 0..m.floors.len() { m.run_of.push(NONE) }
+    for z in 0..TILE_CELLS {
+        for x in 0..TILE_CELLS {
+            let c = ((z + border) * side + x + border).to_u64()
+            for i in m.starts[c]..m.starts[c + 1] {
+                if !m.kept[i.to_u64()] || m.run_of[i.to_u64()] != NONE { continue }
+                let index = m.runs.len().to_u32()
+                let area = m.floors[i.to_u64()].area
+                let back = m.beside[i.to_u64()][2]
+                let r = Run {
+                    z: z, x0: x, x1: x, area: area, poly: NONE, alone: false, hard_left: x == 0 || (back != NONE && m.kept[back.to_u64()]), hard_right: false,
+                    ups: 0, downs: 0, up: NONE, whole: false
+                }
+                let at = i
+                loop {
+                    m.run_of[at.to_u64()] = index
+                    r.x1 += 1
+                    let next = m.beside[at.to_u64()][0]
+                    if r.x1 == TILE_CELLS {
+                        r.hard_right = true
+                        break
+                    }
+                    if next == NONE || !m.kept[next.to_u64()] { break }
+                    if m.floors[next.to_u64()].area != area || m.run_of[next.to_u64()] != NONE {
+                        r.hard_right = true
+                        break
+                    }
+                    at = next
+                }
+                m.runs.push(r)
+            }
+        }
+    }
+    for z in 0..(TILE_CELLS - 1) {
+        let first = m.meetings.len()
+        for x in 0..TILE_CELLS {
+            let c = ((z + border) * side + x + border).to_u64()
+            for i in m.starts[c]..m.starts[c + 1] {
+                let up = m.beside[i.to_u64()][1]
+                if m.run_of[i.to_u64()] == NONE || up == NONE || m.run_of[up.to_u64()] == NONE { continue }
+                let (a, b) = (m.run_of[i.to_u64()], m.run_of[up.to_u64()])
+                for k in first..m.meetings.len() {
+                    if m.meetings[k].a == a && m.meetings[k].b == b && m.meetings[k].x1 == x {
+                        m.meetings[k].x1 = x + 1
+                        break
+                    }
+                } else { m.meetings.push(Meeting { a: a, b: b, x0: x, x1: x + 1 }) }
+            }
+        }
+        for k in first..m.meetings.len() {
+            let t = m.meetings[k]
+            let (a, b) = (m.runs[t.a.to_u64()], m.runs[t.b.to_u64()])
+            a.ups += 1
+            a.up = t.b
+            a.whole = t.x0 == greater(a.x0, b.x0) && t.x1 == lesser(a.x1, b.x1) && a.area == b.area
+            b.downs += 1
+            m.runs[t.a.to_u64()] = a
+            m.runs[t.b.to_u64()] = b
+        }
+    }
+}
+
+/// Gathers runs into polygons, in cells of the tile.
+fn Maker.group(mut m: Maker, mut polys: Vec<Poly>) {
+    polys.clear()
+    for r in mut m.runs { r.poly = NONE }
+    for i in 0..m.runs.len() {
+        if m.runs[i].poly != NONE { continue }
+        m.chain.clear()
+        m.lefts.clear()
+        m.rights.clear()
+        let at = i.to_u32()
+        let best = Poly { z0: 0.0, z1: 0.0, left0: 0.0, right0: 0.0, left1: 0.0, right1: 0.0, area: m.runs[i].area, island: 0 }
+        loop {
+            let r = m.runs[at.to_u64()]
+            m.lefts.push(Side { at: r.x0.to_f32(), hard: r.hard_left })
+            m.rights.push(Side { at: -r.x1.to_f32(), hard: r.hard_right })
+            let first = m.runs[i].z
+            let .Some((left0, left1)) = fit(m.lefts, mut m.hull, first) else { break }
+            let .Some((right0, right1)) = fit(m.rights, mut m.hull, first) else { break }
+            if -right0 - left0 < NARROW || -right1 - left1 < NARROW { break }
+            best.z0 = first.to_f32()
+            best.z1 = (r.z + 1).to_f32()
+            best.left0 = left0
+            best.left1 = left1
+            best.right0 = -right0
+            best.right1 = -right1
+            m.chain.push(at)
+            if r.alone || r.ups != 1 || !r.whole { break }
+            let next = m.runs[r.up.to_u64()]
+            if next.alone || next.downs != 1 || next.poly != NONE { break }
+            at = r.up
+        }
+        for c in m.chain { m.runs[c.to_u64()].poly = polys.len().to_u32() }
+        polys.push(best)
+    }
+}
+
+/// The straight line that keeps inside every row with the least room lost, as where it begins and
+/// ends, or nothing when it strays too far.
+fn fit(rows: [Side], mut hull: Vec<math.Vec2>, first: i64) -> Option<(f32, f32)> {
+    let n = rows.len()
+    if n == 1 { return .Some((rows[0].at, rows[0].at)) }
+    hull.clear()
+    for k in 0..=n {
+        let p = math.Vec2.new(k.to_f32(), if k == 0 { rows[0].at } else if k == n { rows[n - 1].at } else { rows[k - 1].at.max(rows[k].at) })
+        while hull.len() >= 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) >= 0.0 { hull.truncate(hull.len() - 1) }
+        hull.push(p)
+    }
+    // Of the lines over all points, the lowest on the whole lies along the hull at the middle.
+    let e: u64 = 0
+    while hull[e + 1].x * 2.0 < n.to_f32() { e += 1 }
+    let (p, q) = (hull[e], hull[e + 1])
+    let lean = (q.y - p.y) / (q.x - p.x)
+    let slack = SLACK * (1.0 + lean * lean).sqrt()
+    let start = p.y - p.x * lean
+    for k in 0..n {
+        let (here, there) = (start + k.to_f32() * lean, start + (k + 1).to_f32() * lean)
+        let most = here.max(there) - rows[k].at
+        if most > slack || (rows[k].hard && most > 0.0001) { return .None }
+    }
+    // Where tiles meet, both must see the same edge.
+    let end = start + n.to_f32() * lean
+    if first == 0 && start - rows[0].at > 0.0001 { return .None }
+    if first + n.to_i64() == TILE_CELLS && end - rows[n - 1].at > 0.0001 { return .None }
+    .Some((start, end))
+}
+
+fn lesser(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn greater(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn turn(a: math.Vec2, b: math.Vec2, c: math.Vec2) -> f32 { cross(b.sub(a), c.sub(a)) }
+fn cross(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+/// Whether polygons touch wherever their rows do. Rows that lost touch become polygons of their
+/// own, with upright sides.
+fn Maker.all_meet(mut m: Maker, polys: [Poly]) -> bool {
+    let good = true
+    for t in m.meetings {
+        let (a, b) = (m.runs[t.a.to_u64()].poly, m.runs[t.b.to_u64()].poly)
+        if a == b { continue }
+        let (x0, x1) = shared(t, polys[a.to_u64()], polys[b.to_u64()])
+        if x1 - x0 < NARROW {
+            m.runs[t.a.to_u64()].alone = true
+            m.runs[t.b.to_u64()].alone = true
+            good = false
+        }
+    }
+    good
+}
+
+fn shared(t: Meeting, a: Poly, b: Poly) -> (f32, f32) {
+    (t.x0.to_f32().max(a.left1).max(b.left0), t.x1.to_f32().min(a.right1).min(b.right0))
+}
+
+/// Writes what was found as a tile in the world's space.
+fn Maker.write(mut m: Maker, v: Voxels, cell: f32, mut tile: Tile) {
+    assert tile.polys.len() < 65535
+    let (x0, z0) = (tile.x * TILE_CELLS, tile.z * TILE_CELLS)
+    let place: math.Vec2 = math.Vec2.new(x0.to_f32(), z0.to_f32())
+    for t in m.meetings {
+        let (a, b) = (m.runs[t.a.to_u64()].poly, m.runs[t.b.to_u64()].poly)
+        if a == b { continue }
+        let (left, right) = shared(t, tile.polys[a.to_u64()], tile.polys[b.to_u64()])
+        let z = m.runs[t.b.to_u64()].z
+        let row = (z + v.border) * v.side + v.border
+        let (hl, hr) = (m.height_on(row + t.x0, t.a, t.b, v.side), m.height_on(row + t.x1 - 1, t.a, t.b, v.side))
+        let (l, r) = (place.add(math.Vec2.new(left, z.to_f32())).scale(cell), place.add(math.Vec2.new(right, z.to_f32())).scale(cell))
+        // Up the page the right end comes first on the way round.
+        tile.inner.push((a, Portal { a: r, b: l, height_a: hr, height_b: hl, to: b }))
+        tile.inner.push((b, Portal { a: l, b: r, height_a: hl, height_b: hr, to: a }))
+    }
+    // Side by side, where the area changes.
+    let begun = tile.inner.len()
+    for z in 0..TILE_CELLS {
+        for x in 0..(TILE_CELLS - 1) {
+            let c = ((z + v.border) * v.side + x + v.border).to_u64()
+            for i in m.starts[c]..m.starts[c + 1] {
+                let next = m.beside[i.to_u64()][0]
+                if m.run_of[i.to_u64()] == NONE || next == NONE || m.run_of[next.to_u64()] == NONE || m.run_of[next.to_u64()] == m.run_of[i.to_u64()] { continue }
+                let (a, b) = (m.runs[m.run_of[i.to_u64()].to_u64()].poly, m.runs[m.run_of[next.to_u64()].to_u64()].poly)
+                let height = (m.floors[i.to_u64()].height + m.floors[next.to_u64()].height) * 0.5
+                let (low, high) = (math.Vec2.new((x0 + x + 1).to_f32() * cell, (z0 + z).to_f32() * cell), math.Vec2.new((x0 + x + 1).to_f32() * cell, (z0 + z + 1).to_f32() * cell))
+                add_beside(mut tile.inner, begun, a, b, low, high, height)
+            }
+        }
+    }
+    for p in mut tile.polys {
+        p.z0 = (place.y + p.z0) * cell
+        p.z1 = (place.y + p.z1) * cell
+        p.left0 = (place.x + p.left0) * cell
+        p.left1 = (place.x + p.left1) * cell
+        p.right0 = (place.x + p.right0) * cell
+        p.right1 = (place.x + p.right1) * cell
+    }
+    tile.starts.push(0)
+    for z in 0..TILE_CELLS {
+        for x in 0..TILE_CELLS {
+            let c = ((z + v.border) * v.side + x + v.border).to_u64()
+            for i in m.starts[c].to_u64()..m.starts[c + 1].to_u64() {
+                if m.run_of[i] == NONE { continue }
+                tile.heights.push(m.floors[i].height)
+                tile.rises.push(m.rises[i])
+                tile.owners.push(m.runs[m.run_of[i].to_u64()].poly.to_u16())
+            }
+            tile.starts.push(tile.heights.len().to_u32())
+        }
+    }
+    tile.used = tile.polys.len() > 0
+    tile.find_islands()
+}
+
+/// The height between the floors of runs `a` and `b` in a column of `b` and the one before it.
+fn Maker.height_on(m: Maker, column: i64, a: u32, b: u32, side: i64) -> f32 {
+    let c = column.to_u64()
+    for i in m.starts[c].to_u64()..m.starts[c + 1].to_u64() {
+        let down = m.beside[i][3]
+        if m.run_of[i] == b && down != NONE && m.run_of[down.to_u64()] == a { return (m.floors[i].height + m.floors[down.to_u64()].height) * 0.5 }
+    }
+    assert false
+    0.0
+}
+
+/// Adds both ways over an upright line between two polygons, or makes the last such way longer.
+fn add_beside(mut ways: Vec<(u32, Portal)>, begun: u64, a: u32, b: u32, low: math.Vec2, high: math.Vec2, height: f32) {
+    for k in begun..ways.len() {
+        // The first of each two leads towards +X.
+        if (k - begun) % 2 == 0 && ways[k].0 == a && ways[k].1.to == b && ways[k].1.b == low {
+            let (out, back) = (ways[k].1, ways[k + 1].1)
+            out.b = high
+            out.height_b = height
+            back.a = high
+            back.height_a = height
+            ways[k] = (a, out)
+            ways[k + 1] = (b, back)
+            return
+        }
+    }
+    ways.push((a, Portal { a: low, b: high, height_a: height, height_b: height, to: b }))
+    ways.push((b, Portal { a: high, b: low, height_a: height, height_b: height, to: a }))
+}
+
+/// Numbers the islands: polygons of one area that hang together inside the tile.
+fn Tile.find_islands(mut t: Tile) {
+    let above: Vec<u32> = []
+    for i in 0..t.polys.len() { above.push(i.to_u32()) }
+    for w in t.inner {
+        if t.polys[w.0.to_u64()].area != t.polys[w.1.to.to_u64()].area { continue }
+        let (a, b) = (top_of(mut above, w.0), top_of(mut above, w.1.to))
+        if a < b { above[b.to_u64()] = a } else { above[a.to_u64()] = b }
+    }
+    t.islands = 0
+    for i in 0..t.polys.len() {
+        let top = top_of(mut above, i.to_u32())
+        if top == i.to_u32() {
+            t.polys[i].island = t.islands
+            t.islands += 1
+            t.island_areas.push(t.polys[i].area)
+        } else {
+            t.polys[i].island = t.polys[top.to_u64()].island
+        }
+    }
+}
+
+fn top_of(mut above: [u32], i: u32) -> u32 {
+    let at = i
+    while above[at.to_u64()] != at {
+        above[at.to_u64()] = above[above[at.to_u64()].to_u64()]
+        at = above[at.to_u64()]
+    }
+    at
+}

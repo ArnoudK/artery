@@ -1,0 +1,356 @@
+namespace artery.navigate
+
+const MAN: Body = Body { radius: 0.35, height: 1.8, step: 0.4, slope: 0.8 }
+
+priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The points and corners of a box.
+priv fn box_of(low: math.Vec3, high: math.Vec3) -> (Vec<math.Vec3>, Vec<u32>) {
+    let points: Vec<math.Vec3> = []
+    for i in 0..8u32 { points.push(v3(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z })) }
+    (points, [2, 6, 7, 2, 7, 3, 0, 1, 5, 0, 5, 4, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6])
+}
+
+priv fn block(low: math.Vec3, high: math.Vec3) -> Piece {
+    let (points, corners) = box_of(low, high)
+    Piece.Triangles { points: points, corners: corners, area: WALK, filled: true }
+}
+
+/// A flat square from the middle out.
+priv fn ground(half: f32) -> Piece {
+    Piece.Triangles { points: [v3(-half, 0.0, -half), v3(-half, 0.0, half), v3(half, 0.0, half), v3(half, 0.0, -half)], corners: [0, 1, 2, 0, 2, 3], area: WALK, filled: false }
+}
+
+priv fn town(seed: u64, half: f32, blocks: u32) -> Land {
+    let dice = artery.world.Dice { state: seed * 7919 + 5 }
+    let l = Land.new(0.25, [MAN])
+    l.add(ground(half))
+    for i in 0..blocks {
+        let (x, z) = (dice.between(-half, half), dice.between(-half, half))
+        let (w, d) = (dice.between(0.2, half * 0.35), dice.between(0.2, half * 0.35))
+        if dice.below(3) == 0 {
+            // A wall that stands aslant.
+            let turn = math.Quat.from_rotation_y(dice.between(0.0, 3.0))
+            let (points, corners) = box_of(v3(-w, 0.0, -0.1), v3(w, 2.5, 0.1))
+            for p in mut points { p = turn.mul_vec3(p).add(v3(x, 0.0, z)) }
+            l.add(Piece.Triangles { points: points, corners: corners, area: WALK, filled: true })
+        } else {
+            l.add(block(v3(x - w * 0.5, 0.0, z - d * 0.5), v3(x + w * 0.5, 2.5, z + d * 0.5)))
+        }
+    }
+    while l.build(8, math.Vec3.ZERO) > 0 {}
+    l
+}
+
+/// Whether a line lies wholly on the polygons, worked out from their shapes alone.
+priv fn covered(polys: [Poly], from: math.Vec2, to: math.Vec2) -> bool {
+    let spans: Vec<(f32, f32)> = []
+    let way = to.sub(from)
+    for p in polys {
+        let (t0, t1): (f32, f32) = (0.0, 1.0)
+        for i in 0..4u64 {
+            let (a, edge) = (p.corner(i), p.corner(i + 1).sub(p.corner(i)))
+            let size = edge.length()
+            if size == 0.0 { continue }
+            let (inside, change) = (cross(edge, from.sub(a)) / size + 0.0005, cross(edge, way) / size)
+            if change.abs() < 0.0000001 {
+                if inside < 0.0 { t1 = -1.0 }
+            } else if change > 0.0 { t0 = t0.max(-inside / change) } else { t1 = t1.min(-inside / change) }
+        }
+        if t1 >= t0 { spans.push((t0, t1)) }
+    }
+    let done: f32 = 0.0
+    loop {
+        let further = done
+        for s in spans { if s.0 <= done + 0.0001 { further = further.max(s.1) } }
+        if further >= 0.9999 { return true }
+        if further <= done { return false }
+        done = further
+    }
+}
+
+/// The length of the shortest way, by trying every corner with every other.
+priv fn slow_way(polys: [Poly], from: math.Vec2, to: math.Vec2) -> f32 {
+    let points: Vec<math.Vec2> = [from, to]
+    for p in polys { for i in 0..4u64 { if !points.contains(p.corner(i)) { points.push(p.corner(i)) } } }
+    let far: Vec<f32> = [std.f32.INFINITY for _ in points]
+    let done: Vec<bool> = [false for _ in points]
+    far[0] = 0.0
+    loop {
+        let (best, least) = (points.len(), std.f32.INFINITY)
+        for i in 0..points.len() {
+            if !done[i] && far[i] < least {
+                least = far[i]
+                best = i
+            }
+        }
+        if best == points.len() || best == 1 { return far[1] }
+        done[best] = true
+        for i in 0..points.len() {
+            let sum = least + points[i].distance(points[best])
+            if !done[i] && sum < far[i] && covered(polys, points[best], points[i]) { far[i] = sum }
+        }
+    }
+}
+
+priv fn length_of(path: [Waypoint]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..path.len { sum += flat(path[i].at).distance(flat(path[i - 1].at)) }
+    sum
+}
+
+priv fn polys_of(m: Mesh) -> Vec<Poly> {
+    let polys: Vec<Poly> = []
+    for t in m.tiles { for p in t.polys { polys.push(p) } }
+    polys
+}
+
+test "paths are as short as the shortest that a slow search of all corners finds" (seed: u64) {
+    let l = town(seed, 7.0, 7)
+    let m = l.meshes[0]
+    assert m.poly_count() > 0
+    let polys = polys_of(m)
+    let dice = artery.world.Dice { state: seed }
+    let s = Search.new()
+    let ways: u32 = 0
+    for turn in 0..6u32 {
+        let (.Some(a), .Some(b)) = (m.random(mut dice), m.random(mut dice)) else { continue }
+        let exact = slow_way(polys, flat(a.at), flat(b.at))
+        let outcome = s.run(m, Ask { from: a.at, to: b.at }, Costs.even())
+        assert (outcome == .Found) == exact.is_finite()
+        assert m.reachable(a, b) == exact.is_finite()
+        if outcome != .Found { continue }
+        ways += 1
+        assert (s.cost - exact).abs() < 0.004 + exact * 0.0005
+        assert (length_of(s.path) - s.cost).abs() < 0.001 + exact * 0.0001
+        for i in 1..s.path.len() { assert covered(polys, flat(s.path[i - 1].at), flat(s.path[i].at)) }
+        assert m.clear_ahead(a, s.path, 1000)
+    }
+}
+
+test "fields lead everyone along the shortest ways" (seed: u64) {
+    let l = town(seed + 100, 12.0, 14)
+    let m = l.meshes[0]
+    assert m.poly_count() > 0
+    let dice = artery.world.Dice { state: seed }
+    let .Some(goal) = m.random(mut dice) else { return }
+    let f = Field.new()
+    assert f.begin(m, goal.at, Costs.even(), 1000.0)
+    while !f.step(m, 100) {}
+    let s = Search.new()
+    for turn in 0..40u32 {
+        let .Some(a) = m.random(mut dice) else { continue }
+        let found = s.run(m, Ask { from: a.at, to: goal.at }, Costs.even()) == .Found
+        let lead = f.lead(m, a)
+        assert lead.is_some() == found
+        if lead is .Some(w) {
+            assert (w.far - s.cost).abs() < 0.01 + s.cost * 0.002
+            // Following it from corner to corner comes to the goal.
+            let at = a
+            for corner in 0..200u32 {
+                let .Some(next) = f.lead(m, at) else { break }
+                let walk = m.ray(at, flat(next.at))
+                assert !walk.stopped || walk.spot.at.distance(next.at) < 0.02
+                at = walk.spot
+                if at.at.distance(goal.at) < 0.06 { break }
+            }
+            assert at.at.distance(goal.at) < 0.06
+        }
+    }
+}
+
+test "the mesh covers what a body can stand on, and nothing else" (seed: u64) {
+    let dice = artery.world.Dice { state: seed + 31 }
+    let l = Land.new(0.25, [MAN, Body { radius: 0.9, height: 3.0, step: 0.4, slope: 0.8 }])
+    l.add(ground(10.0))
+    let boxes: Vec<(math.Vec3, math.Vec3)> = []
+    for i in 0..10u32 {
+        let low = v3(dice.between(-10.0, 9.0), if dice.below(3) == 0 { dice.between(1.0, 3.5) } else { 0.0 }, dice.between(-10.0, 9.0))
+        let high = low.add(v3(dice.between(0.3, 4.0), dice.between(0.1, 3.0), dice.between(0.3, 4.0)))
+        boxes.push((low, high))
+        l.add(block(low, high))
+    }
+    while l.build(8, math.Vec3.ZERO) > 0 {}
+    assert l.waiting() == 0
+    for m in l.meshes {
+        for turn in 0..400u32 {
+            let (x, z) = (dice.between(-9.9, 9.9), dice.between(-9.9, 9.9))
+            // How far the nearest thing is that keeps this body from standing here on the ground.
+            let gap = (10.0f32 - x.abs()).min(10.0 - z.abs())
+            for b in boxes {
+                if b.0.y >= m.body.height || b.1.y <= m.body.step { continue }
+                let away = math.Vec2.new((b.0.x - x).max(x - b.1.x).max(0.0), (b.0.z - z).max(z - b.1.z).max(0.0))
+                gap = gap.min(away.length())
+            }
+            let on = m.nearest(v3(x, 0.0, z), 0.001) is .Some(s) && s.at.y < 0.5
+            let slack = m.cell * 1.5
+            if gap > m.body.radius + slack * 1.8 { assert on || boxes.any({ b => b.1.y <= m.body.step + 0.5 }) }
+            if on && gap < m.body.radius - slack { assert boxes.any({ b => b.1.y <= m.body.step + 0.5 }) }
+        }
+    }
+}
+
+test "polygons do not overlap, and portals agree from both sides" (seed: u64) {
+    let l = town(seed + 9, 20.0, 40)
+    let m = l.meshes[0]
+    assert m.poly_count() > 0
+    let dice = artery.world.Dice { state: seed }
+    for turn in 0..500u32 {
+        let at = math.Vec2.new(dice.between(-20.0, 20.0), dice.between(-20.0, 20.0))
+        let count: u32 = 0
+        m.each_poly { _, p => if p.has(at, -0.0005) { count += 1 } }
+        // Tops of blocks are out of reach of their feet but lie apart from them.
+        assert count <= 1
+    }
+    for t in 0..m.tiles.len() {
+        for p in 0..m.tiles[t].polys.len() {
+            for i in m.tiles[t].first[p].to_u64()..m.tiles[t].first[p + 1].to_u64() {
+                let q = m.tiles[t].portals[i]
+                assert cross(q.a.sub(m.tiles[t].polys[p].corner(0)), q.b.sub(m.tiles[t].polys[p].corner(0))) > -0.001
+                let (ot, op) = ((q.to >> 16).to_u64(), (q.to & 65535).to_u64())
+                let back = false
+                for j in m.tiles[ot].first[op].to_u64()..m.tiles[ot].first[op + 1].to_u64() {
+                    let r = m.tiles[ot].portals[j]
+                    if r.to == (t << 16 | p).to_u32() && r.a == q.b && r.b == q.a { back = true }
+                }
+                assert back
+            }
+        }
+    }
+}
+
+test "costs lead round what is dear, and never past what is closed" {
+    let l = Land.new(0.25, [MAN])
+    l.add(ground(15.0))
+    // A bog across the middle, open at one end.
+    l.add(Piece.Box { low: v3(-2.0, -1.0, -20.0), high: v3(2.0, 1.0, 10.0), area: 2 })
+    while l.build(8, math.Vec3.ZERO) > 0 {}
+    let m = l.meshes[0]
+    assert m.poly_count() > 0
+    let s = Search.new()
+    let ask = Ask { from: v3(-8.0, 0.0, 0.0), to: v3(8.0, 0.0, 0.0) }
+    let costs = Costs.even()
+    assert s.run(m, ask, costs) == .Found && (s.cost - 16.0).abs() < 0.001
+    costs.of[2] = 1.5
+    assert s.run(m, ask, costs) == .Found && (s.cost - 18.0).abs() < 0.01
+    costs.of[2] = 5.0
+    assert s.run(m, ask, costs) == .Found
+    let round = 4.0 + 2.0 * math.Vec2.new(6.0, 10.0).length()
+    assert (s.cost - round).abs() < 0.02
+    costs.of[2] = CLOSED
+    assert s.run(m, ask, costs) == .Found && (s.cost - round).abs() < 0.02
+    // Aslant over a border the way bends as light does.
+    costs.of[2] = 2.0
+    assert s.run(m, Ask { from: v3(-6.0, 0.0, -10.0), to: v3(0.0, 0.0, 0.0) }, costs) == .Found
+    let best: f32 = 1000.0
+    for i in 0..2000u32 {
+        let z = -10.0 + i.to_f32() * 0.005
+        best = best.min(math.Vec2.new(4.0, z + 10.0).length() + 2.0 * math.Vec2.new(2.0, z).length())
+    }
+    assert s.cost >= best - 0.001 && s.cost < best * 1.003
+}
+
+test "links, doors and layers" {
+    let l = Land.new(0.25, [MAN])
+    l.add(ground(10.0))
+    // A deck three metres up, and stairs to it from one side.
+    l.add(block(v3(2.0, 2.8, -4.0), v3(8.0, 3.0, 4.0)))
+    for i in 0..10u32 { l.add(block(v3(-1.0 + i.to_f32() * 0.3, 0.0, -1.0), v3(2.0, 0.3 * (i + 1).to_f32(), 1.0))) }
+    while l.build(8, math.Vec3.ZERO) > 0 {}
+    let s = Search.new()
+    let up = Ask { from: v3(5.0, 0.0, 0.0), to: v3(5.0, 3.0, 0.0) }
+    assert s.run(l.meshes[0], up, Costs.even()) == .Found
+    let walked = s.cost
+    assert walked > 8.0 && s.path[s.path.len() - 1].at.y > 2.9
+    let ladder = l.link(Link { from: v3(9.0, 0.0, 0.0), to: v3(7.4, 3.0, 0.0), cost: 3.0, kind: 7, both_ways: false, open: true })
+    assert s.run(l.meshes[0], up, Costs.even()) == .Found
+    assert s.cost < walked && s.path.any({ w => w.link == ladder })
+    // It leads up and not down.
+    assert s.run(l.meshes[0], Ask { from: up.to, to: up.from }, Costs.even()) == .Found && !s.path.any({ w => w.link != NO_LINK })
+    l.open(ladder, false)
+    assert s.run(l.meshes[0], up, Costs.even()) == .Found && (s.cost - walked).abs() < 0.001
+    l.open(ladder, true)
+    let f = Field.new()
+    assert f.begin(l.meshes[0], up.to, Costs.even(), 100.0)
+    while !f.step(l.meshes[0], 50) {}
+    let .Some(start) = l.meshes[0].nearest(v3(9.2, 0.0, 0.0), 0.5) else { return }
+    assert f.lead(l.meshes[0], start) is .Some(w) && w.link == ladder && w.far < 6.5
+}
+
+test "a change under a search is noticed, and moving it back gives the same mesh" (seed: u64) {
+    let l = town(seed + 50, 20.0, 12)
+    let before = polys_of(l.meshes[0])
+    assert before.len() > 0
+    let dice = artery.world.Dice { state: seed }
+    let s = Search.new()
+    let (.Some(a), .Some(b)) = (l.meshes[0].random(mut dice), l.meshes[0].random(mut dice)) else { return }
+    s.begin(l.meshes[0], Ask { from: a.at, to: b.at }, Costs.even())
+    let crate = l.add(block(v3(-1.0, 0.0, -1.0), v3(1.0, 1.0, 1.0)))
+    let turn: u32 = 0
+    while s.step(l.meshes[0], 3) == .Working {
+        turn += 1
+        if turn % 3 == 0 && turn < 40 { l.change(crate, block(v3(-1.0 + turn.to_f32() * 0.2, 0.0, -1.0), v3(1.0 + turn.to_f32() * 0.2, 1.0, 1.0))) }
+        l.build(1, math.Vec3.ZERO)
+    }
+    while l.build(4, math.Vec3.ZERO) > 0 {}
+    let once = s.run(l.meshes[0], Ask { from: a.at, to: b.at }, Costs.even())
+    if once == .Found && l.meshes[0].nearest(a.at, 0.01) is .Some(start) { assert l.meshes[0].clear_ahead(start, s.path, 1000) }
+    assert l.remove(crate) && !l.remove(crate)
+    while l.build(4, math.Vec3.ZERO) > 0 {}
+    let after = polys_of(l.meshes[0])
+    assert after.len() == before.len()
+    let area: f32 = 0.0
+    for p in before { area += p.size() }
+    for p in after { area -= p.size() }
+    assert area.abs() < 0.01
+}
+
+test "hills, holes and far places" {
+    let l = Land.new(0.5, [MAN])
+    let heights: Vec<f32> = []
+    for z in 0..301u32 { for x in 0..301u32 { heights.push((x.to_f32() * 0.05).sin() * (z.to_f32() * 0.04).cos() * 6.0) } }
+    // Pits.
+    let dice = artery.world.Dice { state: 4 }
+    for i in 0..200u32 { heights[dice.below(90601).to_u64()] = std.f32.NAN }
+    l.add(Piece.Heights { at: v3(-300.0, 0.0, -300.0), spacing: 2.0, across: 301, heights: heights, area: WALK })
+    while l.build(64, math.Vec3.ZERO) > 0 {}
+    let m = l.meshes[0]
+    assert m.poly_count() > 0
+    let s = Search.new()
+    let ask = Ask { from: v3(-290.0, 0.0, -290.0), to: v3(290.0, 0.0, 285.0), reach: 8.0 }
+    assert s.run(m, ask, Costs.even()) == .Found
+    let straight = flat(ask.from).distance(flat(ask.to))
+    assert s.cost < straight * 1.03 && s.cost > straight - 16.0
+    // Held to the islands on the way, and still about as short as a search of everything.
+    let held = s.cost
+    s.begin(m, ask, Costs.even())
+    s.routing = false
+    while s.step(m, 1000) == .Working {}
+    assert s.cost <= held + 0.01 && held < s.cost * 1.01
+}
+
+test "sliding never leaves the floor" (seed: u64) {
+    let l = town(seed + 70, 10.0, 16)
+    let m = l.meshes[0]
+    assert m.poly_count() > 0
+    let dice = artery.world.Dice { state: seed }
+    let .Some(at) = m.random(mut dice) else { return }
+    let walls = Walls.new()
+    for turn in 0..600u32 {
+        let a = dice.between(0.0, 6.28)
+        let next = m.slide(at, math.Vec2.new(a.cos(), a.sin()).scale(dice.between(0.0, 1.5)))
+        assert m.holds(next) && next.at.is_finite()
+        assert flat(next.at).distance(flat(at.at)) < 1.52
+        assert m.reachable(at, next)
+        at = next
+        if turn % 20 == 0 {
+            m.walls(at, 1.0, mut walls)
+            // Walking at a wall that was named ends there.
+            for w in walls.found {
+                let middle = w.0.lerp(w.1, 0.5)
+                let out = math.Vec2.new(w.1.y - w.0.y, w.0.x - w.1.x).normalize_or_zero()
+                if m.sees(at, middle.sub(out.scale(0.01))) { assert m.ray(at, middle.add(out.scale(0.05))).stopped }
+            }
+        }
+    }
+}

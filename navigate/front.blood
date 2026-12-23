@@ -1,0 +1,410 @@
+/// The search that paths and fields share: the shortest ways over a mesh, found whole.
+///
+/// It keeps for each step the last corner a way turned at, and the stretch of a portal that can be
+/// seen from there. Growing such stretches from polygon to polygon tries only ways that run
+/// straight and bend at corners, so on floor of one cost the way found is the shortest there is,
+/// with nothing left to straighten. (Cui, Harabor and Grastien call this Polyanya.) Where the cost
+/// changes, a way may also bend at points along the border, half a metre apart.
+namespace artery.navigate
+
+/// What each area costs to cross, as metres for each metre: more than 0, or `CLOSED`.
+pub struct Costs { pub of: [f32; 32] }
+pub const CLOSED: f32 = std.f32.INFINITY
+pub fn Costs.even() -> Costs { Costs { of: [1.0; 32] } }
+
+fn Costs.least(c: Costs) -> f32 {
+    let least = CLOSED
+    for i in 1..AREAS {
+        assert c.of[i] > 0.0
+        least = least.min(c.of[i])
+    }
+    least
+}
+
+/// Along a border between costs, ways may bend this often.
+const BEND_EVERY: f32 = 0.5
+const MOST_BENDS: f32 = 32.0
+
+/// Everything reached from `root` through the stretch from `l` to `r` into a polygon. `l` comes
+/// first anticlockwise as seen from `root`.
+@derive(Copy) struct Node {
+    root: math.Vec2
+    root_height: f32
+    /// The cost up to `root`.
+    cost: f32
+    l: math.Vec2
+    r: math.Vec2
+    l_height: f32
+    r_height: f32
+    /// Whether the stretch ends there because the portal does, so that a way can turn round it.
+    l_turns: bool
+    r_turns: bool
+    last: bool
+    poly: u32
+    from: u32
+    /// Tells the portal it came by from others.
+    gate: u32
+    parent: u32
+    /// The link crossed to come to `root`.
+    link: u32
+}
+
+@derive(Copy) struct Ready { rank: f32, node: u32 }
+
+struct Front {
+    nodes: Vec<Node>
+    heap: Vec<Ready>
+    /// The least cost up to each corner.
+    roots: Marks
+    /// The stretches grown to, each with its corner: round one point a way could turn for ever.
+    met: Marks
+    costs: Costs
+    least: f32
+    goal: Option<Spot>
+    /// Whether ways lead towards the start, so that links are crossed the other way.
+    backwards: bool
+    /// The islands a search is held to.
+    allowed: Marks
+    held: bool
+    /// The tiles looked at, and what they were then.
+    seen: Vec<(u32, u32)>
+    seen_marks: Marks
+    version: u32
+}
+
+fn Front.new() -> Front {
+    Front {
+        nodes: [], heap: [], roots: Marks.new(), met: Marks.new(), costs: Costs.even(), least: 1.0, goal: .None, backwards: false, allowed: Marks.new(), held: false,
+        seen: [], seen_marks: Marks.new(), version: 0
+    }
+}
+
+fn Front.begin(mut f: Front, m: Mesh, start: Spot, goal: Option<Spot>, costs: Costs, backwards: bool) {
+    f.nodes.clear()
+    f.heap.clear()
+    f.roots.clear()
+    f.met.clear()
+    f.seen.clear()
+    f.seen_marks.clear()
+    f.version = m.version
+    f.costs = Costs { of: costs.of }
+    f.least = costs.least()
+    f.goal = goal
+    f.backwards = backwards
+    f.push(m, point_node(flat(start.at), start.at.y, 0.0, start.poly, NONE, NONE))
+}
+
+fn gate_mark(at: math.Vec2) -> u32 { at.x.to_bits() ^ at.y.to_bits().rotate_left(13) }
+
+fn point_node(at: math.Vec2, height: f32, cost: f32, poly: u32, parent: u32, link: u32) -> Node {
+    Node {
+        root: at, root_height: height, cost: cost, l: at, r: at, l_height: height, r_height: height, l_turns: true, r_turns: true, last: false, poly: poly,
+        from: NONE, gate: 0, parent: parent, link: link
+    }
+}
+
+/// Whether all that was looked at is still as it was.
+fn Front.holds(mut f: Front, m: Mesh) -> bool {
+    if f.version == m.version { return true }
+    for s in f.seen { if s.0.to_u64() >= m.tiles.len() || m.tiles[s.0.to_u64()].stamp != s.1 { return false } }
+    f.version = m.version
+    true
+}
+
+/// Keeps a node to grow later, unless its corner was reached at less cost already.
+fn Front.push(mut f: Front, m: Mesh, node: Node) {
+    let n = node
+    if n.l != n.r && n.root != n.l && n.root != n.r {
+        // Seen edge on: the way runs to the near end and along.
+        let (dl, dr) = (n.root.distance(n.l), n.root.distance(n.r))
+        if cross(n.l.sub(n.root), n.r.sub(n.root)).abs() <= 0.000001 * (1.0 + dl * dr) {
+            let c = f.costs.of[m.poly(n.poly).area.to_u64()]
+            f.nodes.push(Node { last: false, ..n })
+            n.parent = (f.nodes.len() - 1).to_u32()
+            n.link = NONE
+            n.cost += c * dl.min(dr)
+            n.root_height = if dl < dr { n.l_height } else { n.r_height }
+            n.root = if dl < dr { n.l } else { n.r }
+        }
+    }
+    if !f.better_root(n) { return }
+    let index = f.nodes.len().to_u32()
+    let ahead = if n.last { 0.0 } else if f.goal is .Some(g) { f.least * n.ahead(flat(g.at)) } else { n.reach(nearest_on(n.l, n.r, n.root)) * f.least }
+    f.nodes.push(n)
+    push_ready(mut f.heap, Ready { rank: n.cost + ahead, node: index })
+}
+
+fn root_key(at: math.Vec2, height: f32) -> u64 {
+    (at.x.to_bits().to_u64() << 32 | at.y.to_bits().to_u64()) ^ (height * 0.5).floor().to_i64().to_u64() << 13
+}
+
+fn Front.better_root(mut f: Front, n: Node) -> bool {
+    if n.last { return true }
+    let key = root_key(n.root, n.root_height)
+    let best = f.roots.get(key)
+    if best is .Some(b) {
+        let known = std.f32.from_bits(b)
+        if n.cost > known + 0.00001 * (1.0 + known) { return false }
+        if n.cost >= known {
+            let place = n.place(key)
+            if f.met.has(place) { return false }
+            f.met.put(place, 0)
+            return true
+        }
+    }
+    f.roots.put(key, n.cost.to_bits())
+    f.met.put(n.place(key), 0)
+    true
+}
+
+/// A number for the root, the stretch and the polygon together.
+@overflow(wrap)
+fn Node.place(n: Node, root: u64) -> u64 {
+    let h: u64 = root * 0x9E3779B97F4A7C15 ^ n.poly.to_u64()
+    for v in [n.l, n.r] { h = (h ^ h >> 31) * 0xBF58476D1CE4E5B9 ^ (v.x.to_bits().to_u64() << 32 | v.y.to_bits().to_u64()) }
+    (h ^ h >> 30) * 0x94D049BB133111EB
+}
+
+/// The least length of a way from the root through the stretch to a point beyond.
+fn Node.reach(n: Node, to: math.Vec2) -> f32 {
+    let t = n.bend(to)
+    if t == 0 { n.root.distance(to) } else if t < 0 { n.root.distance(n.l) + n.l.distance(to) } else { n.root.distance(n.r) + n.r.distance(to) }
+}
+
+/// Whether a way from the root to a point beyond bends at `l`, -1, at `r`, 1, or not at all, 0.
+fn Node.bend(n: Node, to: math.Vec2) -> i32 {
+    let way = to.sub(n.root)
+    if cross(n.l.sub(n.root), way) < 0.0 { -1 } else if cross(n.r.sub(n.root), way) > 0.0 { 1 } else { 0 }
+}
+
+/// A length no way to the goal is shorter than.
+fn Node.ahead(n: Node, goal: math.Vec2) -> f32 {
+    let line = n.r.sub(n.l)
+    let size = line.length_sq()
+    if size > 0.0 && cross(line, goal.sub(n.l)) > 0.0 {
+        // The goal lies back on this side. It is as far as its image in the stretch.
+        let on = n.l.add(line.scale(goal.sub(n.l).dot(line) / size))
+        return n.reach(on.add(on).sub(goal))
+    }
+    n.reach(goal)
+}
+
+/// Takes the most promising node, if any is left.
+fn Front.pop(mut f: Front) -> Option<u32> {
+    while pop_ready(mut f.heap) is .Some(top) {
+        let n = f.nodes[top.node.to_u64()]
+        if n.last { return .Some(top.node) }
+        let known = f.roots.get(root_key(n.root, n.root_height)) ?? n.cost.to_bits()
+        if n.cost > std.f32.from_bits(known) + 0.00001 * (1.0 + n.cost) { continue }
+        return .Some(top.node)
+    }
+    .None
+}
+
+/// Grows a node through the polygon it leads into.
+fn Front.grow(mut f: Front, m: Mesh, index: u32) {
+    let n = f.nodes[index.to_u64()]
+    let (t, k) = ((n.poly >> 16).to_u64(), (n.poly & 65535).to_u64())
+    if !f.seen_marks.has(t) {
+        f.seen_marks.put(t, 0)
+        f.seen.push((t.to_u32(), m.tiles[t].stamp))
+    }
+    let cost = f.costs.of[m.tiles[t].polys[k].area.to_u64()]
+    if f.goal is .Some(g) && g.poly == n.poly {
+        let at = f.turn_to(n, index, flat(g.at), cost)
+        if at is .Some((from, sum)) {
+            f.push(m, Node { last: true, ..point_node(flat(g.at), g.at.y, sum, n.poly, from, NONE) })
+            if cost <= f.least { return }
+        }
+    }
+    for i in m.tiles[t].first[k].to_u64()..m.tiles[t].first[k + 1].to_u64() {
+        let q = m.tiles[t].portals[i]
+        if q.to == n.from && gate_mark(q.b) == n.gate { continue }
+        let next = f.costs.of[m.poly(q.to).area.to_u64()]
+        if next == CLOSED || (f.held && !f.allowed.has(island_id(m, q.to).to_u64())) { continue }
+        f.through(m, n, index, q, cost, next)
+    }
+    if m.tiles[t].links.len() > 0 { f.over_links(m, n, index, cost) }
+}
+
+/// Grows a node over one portal: straight on through what the root sees of it, and round the ends
+/// of the stretch to the rest.
+fn Front.through(mut f: Front, m: Mesh, n: Node, index: u32, q: Portal, cost: f32, next: f32) {
+    let (left, right) = (n.l.sub(n.root), n.r.sub(n.root))
+    let (a, b) = (q.a.sub(n.root), q.b.sub(n.root))
+    let (la, lb, ra, rb) = (cross(left, a), cross(left, b), cross(right, a), cross(right, b))
+    let cuts: [f32; 4] = [0.0, 1.0, 1.0, 1.0]
+    let count: u64 = 1
+    let (c0, c1) = (if (la < 0.0) != (lb < 0.0) { la / (la - lb) } else { 1.0 }, if (ra > 0.0) != (rb > 0.0) { ra / (ra - rb) } else { 1.0 })
+    let size = q.a.distance(q.b)
+    for c in [c0.min(c1), c0.max(c1)] {
+        // A cut next to an end is at the end, where ways can turn.
+        if c * size > 0.0001 && (1.0 - c) * size > 0.0001 && c > cuts[count - 1] {
+            cuts[count] = c
+            count += 1
+        }
+    }
+    cuts[count] = 1.0
+    for i in 0..count {
+        let (t0, t1) = (cuts[i], cuts[i + 1])
+        if (t1 - t0) * size < 0.0001 { continue }
+        let middle = (t0 + t1) * 0.5
+        let (on_left, on_right) = (la + (lb - la) * middle < 0.0, ra + (rb - ra) * middle > 0.0)
+        if (on_left && !n.l_turns) || (!on_left && on_right && !n.r_turns) { continue }
+        let (at0, at1) = (if t0 == 0.0 { q.a } else { q.a.lerp(q.b, t0) }, if t1 == 1.0 { q.b } else { q.a.lerp(q.b, t1) })
+        let rise = q.height_b - q.height_a
+        let way = Node {
+            l: at0, r: at1, l_height: q.height_a + rise * t0, r_height: q.height_a + rise * t1, l_turns: t0 == 0.0 && q.a_turns, r_turns: t1 == 1.0 && q.b_turns, last: false,
+            poly: q.to, from: n.poly, gate: gate_mark(q.a), parent: index, link: NONE, ..n
+        }
+        if on_left {
+            way.root = n.l
+            way.root_height = n.l_height
+            way.cost += cost * n.root.distance(n.l)
+        } else if on_right {
+            way.root = n.r
+            way.root_height = n.r_height
+            way.cost += cost * n.root.distance(n.r)
+        }
+        if next == cost {
+            f.push(m, way)
+            continue
+        }
+        // Another cost begins here, so ways may bend anywhere along the border.
+        f.nodes.push(way)
+        let bent = (f.nodes.len() - 1).to_u32()
+        let steps = (size / BEND_EVERY).ceil().max(1.0).min(MOST_BENDS).to_u32()
+        let any = false
+        for s in 0..=steps {
+            let t = s.to_f32() / steps.to_f32()
+            if t < t0 || t > t1 { continue }
+            any = true
+            f.push(m, bend_node(way, q, t, bent, cost))
+        }
+        if !any { f.push(m, bend_node(way, q, middle, bent, cost)) }
+    }
+}
+
+fn bend_node(way: Node, q: Portal, t: f32, parent: u32, cost: f32) -> Node {
+    let at = if t == 0.0 { q.a } else if t == 1.0 { q.b } else { q.a.lerp(q.b, t) }
+    Node { from: way.from, gate: gate_mark(q.a), ..point_node(at, q.height_a + (q.height_b - q.height_a) * t, way.cost + cost * way.root.distance(at), way.poly, parent, NONE) }
+}
+
+/// Goes from a node to a point in its polygon, and answers the node to come from and the cost. The
+/// way must be able to turn where it bends.
+fn Front.turn_to(mut f: Front, n: Node, index: u32, to: math.Vec2, cost: f32) -> Option<(u32, f32)> {
+    let bend = n.bend(to)
+    if bend == 0 { return .Some((index, n.cost + cost * n.root.distance(to))) }
+    if (bend < 0 && !n.l_turns) || (bend > 0 && !n.r_turns) { return .None }
+    let (at, height) = if bend < 0 { (n.l, n.l_height) } else { (n.r, n.r_height) }
+    let sum = n.cost + cost * n.root.distance(at)
+    f.nodes.push(point_node(at, height, sum, n.poly, index, NONE))
+    .Some(((f.nodes.len() - 1).to_u32(), sum + cost * at.distance(to)))
+}
+
+fn Front.over_links(mut f: Front, m: Mesh, n: Node, index: u32, cost: f32) {
+    let t = (n.poly >> 16).to_u64()
+    for l in m.tiles[t].links {
+        if l.0 != n.poly & 65535 { continue }
+        let (id, back) = (l.1 >> 1, l.1 & 1 == 1)
+        let link = m.links[id.to_u64()]
+        if !link.link.open || (back != f.backwards && !link.link.both_ways) { continue }
+        let (.Some(from), .Some(to)) = (link.from, link.to) else { continue }
+        let (near, far) = if back { (to, from) } else { (from, to) }
+        if f.costs.of[m.poly(far.poly).area.to_u64()] == CLOSED || (f.held && !f.allowed.has(island_id(m, far.poly).to_u64())) { continue }
+        if f.turn_to(n, index, flat(near.at), cost) is .Some((bent, sum)) {
+            f.nodes.push(point_node(flat(near.at), near.at.y, sum, n.poly, bent, NONE))
+            let over = m.link_cost(id).max(f.least * flat(near.at).distance(flat(far.at)))
+            f.push(m, point_node(flat(far.at), far.at.y, sum + over, far.poly, (f.nodes.len() - 1).to_u32(), id))
+        }
+    }
+}
+
+fn sooner(a: Ready, b: Ready) -> bool { a.rank < b.rank || (a.rank == b.rank && a.node > b.node) }
+
+fn push_ready(mut heap: Vec<Ready>, item: Ready) {
+    let at = heap.len()
+    heap.push(item)
+    while at > 0 {
+        let above = (at - 1) / 2
+        if !sooner(item, heap[above]) { break }
+        heap[at] = heap[above]
+        at = above
+    }
+    heap[at] = item
+}
+
+fn pop_ready(mut heap: Vec<Ready>) -> Option<Ready> {
+    if heap.len() == 0 { return .None }
+    let top = heap[0]
+    let last = heap.len() - 1
+    let item = heap[last]
+    heap.truncate(last)
+    if last == 0 { return .Some(top) }
+    let at: u64 = 0
+    loop {
+        let child = at * 2 + 1
+        if child >= last { break }
+        if child + 1 < last && sooner(heap[child + 1], heap[child]) { child += 1 }
+        if !sooner(heap[child], item) { break }
+        heap[at] = heap[child]
+        at = child
+    }
+    heap[at] = item
+    .Some(top)
+}
+
+/// Numbers by key, all forgotten at once at no cost.
+struct Marks { keys: Vec<u64>, values: Vec<u32>, stamps: Vec<u32>, stamp: u32, count: u64 }
+
+fn Marks.new() -> Marks { Marks { keys: [], values: [], stamps: [], stamp: 1, count: 0 } }
+
+fn Marks.clear(mut m: Marks) {
+    if m.stamp == NONE {
+        for s in mut m.stamps { s = 0 }
+        m.stamp = 0
+    }
+    m.stamp += 1
+    m.count = 0
+}
+
+@overflow(wrap)
+fn Marks.place(m: Marks, key: u64) -> u64 {
+    let mask = m.keys.len() - 1
+    let h: u64 = (key ^ key >> 29) * 0x9E3779B97F4A7C15
+    let at = (h ^ h >> 32) & mask
+    while m.stamps[at] == m.stamp && m.keys[at] != key { at = (at + 1) & mask }
+    at
+}
+
+fn Marks.get(m: Marks, key: u64) -> Option<u32> {
+    if m.count == 0 { return .None }
+    let at = m.place(key)
+    if m.stamps[at] == m.stamp { .Some(m.values[at]) } else { .None }
+}
+
+fn Marks.has(m: Marks, key: u64) -> bool { m.get(key) is .Some(_) }
+
+fn Marks.put(mut m: Marks, key: u64, value: u32) {
+    if m.count * 2 >= m.keys.len() { m.widen() }
+    let at = m.place(key)
+    if m.stamps[at] != m.stamp {
+        m.stamps[at] = m.stamp
+        m.keys[at] = key
+        m.count += 1
+    }
+    m.values[at] = value
+}
+
+fn Marks.widen(mut m: Marks) {
+    let old = Marks { keys: std.mem.take(mut m.keys), values: std.mem.take(mut m.values), stamps: std.mem.take(mut m.stamps), stamp: m.stamp, count: 0 }
+    let size = if old.keys.len() == 0 { 64u64 } else { old.keys.len() * 2 }
+    for i in 0..size {
+        m.keys.push(0)
+        m.values.push(0)
+        m.stamps.push(0)
+    }
+    m.stamp = 1
+    m.count = 0
+    for i in 0..old.keys.len() { if old.stamps[i] == old.stamp { m.put(old.keys[i], old.values[i]) } }
+}

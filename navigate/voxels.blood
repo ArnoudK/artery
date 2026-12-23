@@ -1,0 +1,259 @@
+/// Pieces as columns of solid spans: for each cell of a tile and its border, what is solid from
+/// where to where, and the floors on top.
+namespace artery.navigate
+
+const NONE: u32 = 0xFFFFFFFF
+/// Where solid ground has no bottom.
+const DEEP: f32 = -1.0e9
+/// Floors this close are one, and the later piece gives the area.
+const SAME_FLOOR: f32 = 0.02
+
+@derive(Copy) struct Solid { low: f32, high: f32, lean: f32, area: u32, next: u32 }
+
+/// The columns of one tile, used over again for each.
+struct Voxels {
+    cell: f32
+    /// Cells along a side, border included.
+    side: i64
+    border: i64
+    /// The first cell of the border, counted from the world's middle.
+    x: i64
+    z: i64
+    heads: Vec<u32>
+    solids: Vec<Solid>
+    /// The lowest and highest points of a filled piece in each column.
+    lows: Vec<f32>
+    highs: Vec<f32>
+    leans: Vec<f32>
+    /// After `settle`: the floors of column `c` are `starts[c]..starts[c + 1]`, lowest first.
+    starts: Vec<u32>
+    floors: Vec<Floor>
+}
+
+/// `lean` is the tangent of its slope.
+@derive(Copy) struct Floor { height: f32, ceiling: f32, lean: f32, area: u32 }
+
+fn Voxels.new() -> Voxels { Voxels { cell: 1.0, side: 0, border: 0, x: 0, z: 0, heads: [], solids: [], lows: [], highs: [], leans: [], starts: [], floors: [] } }
+
+fn Voxels.begin(mut v: Voxels, tile_x: i64, tile_z: i64, cell: f32, border: i64) {
+    v.cell = cell
+    v.border = border
+    v.side = TILE_CELLS + border * 2
+    v.x = tile_x * TILE_CELLS - border
+    v.z = tile_z * TILE_CELLS - border
+    v.heads.clear()
+    v.solids.clear()
+    for i in 0..(v.side * v.side) { v.heads.push(NONE) }
+}
+
+fn Voxels.add(mut v: Voxels, piece: Piece) {
+    match piece {
+        .Triangles { points, corners, area, filled } => {
+            if filled {
+                v.lows.clear()
+                v.highs.clear()
+                v.leans.clear()
+                for i in 0..v.heads.len() {
+                    v.lows.push(std.f32.INFINITY)
+                    v.highs.push(-std.f32.INFINITY)
+                    v.leans.push(std.f32.INFINITY)
+                }
+            }
+            let i: u64 = 0
+            while i < corners.len() {
+                v.triangle(points[corners[i].to_u64()], points[corners[i + 1].to_u64()], points[corners[i + 2].to_u64()], area, filled)
+                i += 3
+            }
+            if filled {
+                for c in 0..v.heads.len() {
+                    if v.highs[c] >= v.lows[c] { v.solid(c, v.lows[c], v.highs[c], v.leans[c], area) }
+                }
+            }
+        },
+        .Heights { at, spacing, across, heights, area } => v.heights(at, spacing, across.to_i64(), heights, area),
+        _ => ()
+    }
+}
+
+/// Solid from `low` to `high` in a column, joined with what it touches.
+fn Voxels.solid(mut v: Voxels, column: u64, low: f32, high: f32, lean: f32, area: u32) {
+    let s = Solid { low: low, high: high, lean: lean, area: area, next: NONE }
+    let before = NONE
+    let at = v.heads[column]
+    while at != NONE {
+        let old = v.solids[at.to_u64()]
+        if old.low > s.high { break }
+        if old.high >= s.low {
+            // The upper top stays, and of two at one height the later that can be stood on.
+            if old.high > s.high + SAME_FLOOR || (old.high >= s.high - SAME_FLOOR && !s.lean.is_finite()) {
+                s.lean = old.lean
+                s.area = old.area
+            }
+            s.low = s.low.min(old.low)
+            s.high = s.high.max(old.high)
+            if before == NONE { v.heads[column] = old.next } else { v.solids[before.to_u64()].next = old.next }
+        } else {
+            before = at
+        }
+        at = old.next
+    }
+    s.next = at
+    v.solids.push(s)
+    let index = (v.solids.len() - 1).to_u32()
+    if before == NONE { v.heads[column] = index } else { v.solids[before.to_u64()].next = index }
+}
+
+/// Every cell a triangle touches is solid between the lowest and highest point it has there.
+fn Voxels.triangle(mut v: Voxels, a: math.Vec3, b: math.Vec3, c: math.Vec3, area: u32, filled: bool) {
+    let normal = b.sub(a).cross(c.sub(a))
+    let flat = math.Vec2.new(normal.x, normal.z).length()
+    // A face that looks down, or stands upright, has no floor on it.
+    let lean = if normal.y > 0.0 { flat / normal.y } else { std.f32.INFINITY }
+    let (x0, z0) = (v.x.to_f32() * v.cell, v.z.to_f32() * v.cell)
+    let far = v.side.to_f32()
+    let whole = Shape { count: 3, x: [0.0; 9], y: [0.0; 9], z: [0.0; 9] }
+    for i in 0..3u64 {
+        let p = if i == 0 { a } else if i == 1 { b } else { c }
+        whole.x[i] = (p.x - x0) / v.cell
+        whole.y[i] = p.y
+        whole.z[i] = (p.z - z0) / v.cell
+    }
+    let (low, high) = range(whole.z, 3)
+    if high < 0.0 || low >= far { return }
+    let (row0, row1) = cells(low, high, far)
+    for row in row0..row1 {
+        let strip = whole.cut(false, row.to_f32(), 1.0).cut(false, row.to_f32() + 1.0, -1.0)
+        if strip.count < 3 { continue }
+        let (left, right) = range(strip.x, strip.count)
+        if right < 0.0 || left >= far { continue }
+        let (x0, x1) = cells(left, right, far)
+        for x in x0..x1 {
+            let part = strip.cut(true, x.to_f32(), 1.0).cut(true, x.to_f32() + 1.0, -1.0)
+            if part.count < 3 { continue }
+            let (bottom, top) = range(part.y, part.count)
+            let column = (row * v.side + x).to_u64()
+            if filled {
+                v.lows[column] = v.lows[column].min(bottom)
+                if top > v.highs[column] + SAME_FLOOR { v.leans[column] = lean } else if top >= v.highs[column] - SAME_FLOOR { v.leans[column] = v.leans[column].min(lean) }
+                v.highs[column] = v.highs[column].max(top)
+            } else {
+                v.solid(column, bottom, top, lean, area)
+            }
+        }
+    }
+}
+
+/// The cells that have more than an edge in common with what runs from `low` to `high`.
+fn cells(low: f32, high: f32, side: f32) -> (i64, i64) {
+    let first = low.max(0.0).floor()
+    (first.to_i64(), high.min(side).ceil().max(first + 1.0).min(side).to_i64())
+}
+
+/// A convex polygon, as a triangle is while cells cut it.
+struct Shape { count: u64, x: [f32; 9], y: [f32; 9], z: [f32; 9] }
+
+fn range(v: [f32; 9], count: u64) -> (f32, f32) {
+    let (low, high) = (v[0], v[0])
+    for i in 1..count {
+        low = low.min(v[i])
+        high = high.max(v[i])
+    }
+    (low, high)
+}
+
+/// The part where X, or else Z, is at least `edge`, or at most with a `side` of -1.
+fn Shape.cut(s: Shape, along_x: bool, edge: f32, side: f32) -> Shape {
+    let out = Shape { count: 0, x: [0.0; 9], y: [0.0; 9], z: [0.0; 9] }
+    if s.count == 0 { return out }
+    let last = s.count - 1
+    let before = ((if along_x { s.x[last] } else { s.z[last] }) - edge) * side
+    for i in 0..s.count {
+        let here = ((if along_x { s.x[i] } else { s.z[i] }) - edge) * side
+        if (before < 0.0) != (here < 0.0) && out.count < 9 {
+            let t = before / (before - here)
+            out.x[out.count] = s.x[last] + (s.x[i] - s.x[last]) * t
+            out.y[out.count] = s.y[last] + (s.y[i] - s.y[last]) * t
+            out.z[out.count] = s.z[last] + (s.z[i] - s.z[last]) * t
+            out.count += 1
+        }
+        if here >= 0.0 && out.count < 9 {
+            out.x[out.count] = s.x[i]
+            out.y[out.count] = s.y[i]
+            out.z[out.count] = s.z[i]
+            out.count += 1
+        }
+        before = here
+        last = i
+    }
+    out
+}
+
+fn Voxels.heights(mut v: Voxels, at: math.Vec3, spacing: f32, across: i64, heights: [f32], area: u32) {
+    let down = heights.len().to_i64() / across
+    for row in 0..v.side {
+        let z = (((v.z + row).to_f32() + 0.5) * v.cell - at.z) / spacing
+        if z < 0.0 || z > (down - 1).to_f32() { continue }
+        let j = lesser(z.to_i64(), down - 2)
+        let fz = z - j.to_f32()
+        for x in 0..v.side {
+            let u = (((v.x + x).to_f32() + 0.5) * v.cell - at.x) / spacing
+            if u < 0.0 || u > (across - 1).to_f32() { continue }
+            let i = lesser(u.to_i64(), across - 2)
+            let fx = u - i.to_f32()
+            let corner = (j * across + i).to_u64()
+            let next = corner + across.to_u64()
+            let (h00, h10, h01, h11) = (heights[corner], heights[corner + 1], heights[next], heights[next + 1])
+            // Two triangles, split from the corner of least X and Z to the opposite one.
+            let (dx, dz) = if fx >= fz { (h10 - h00, h11 - h10) } else { (h11 - h01, h01 - h00) }
+            let height = at.y + h00 + dx * fx + dz * fz
+            if !height.is_finite() { continue }
+            v.solid((row * v.side + x).to_u64(), DEEP, height, math.Vec2.new(dx, dz).length() / spacing, area)
+        }
+    }
+}
+
+/// Lists the floors, now that all is solid that will be.
+fn Voxels.settle(mut v: Voxels) {
+    v.starts.clear()
+    v.floors.clear()
+    v.starts.push(0)
+    for c in 0..v.heads.len() {
+        let at = v.heads[c]
+        while at != NONE {
+            let s = v.solids[at.to_u64()]
+            let ceiling = if s.next == NONE { std.f32.INFINITY } else { v.solids[s.next.to_u64()].low }
+            if s.area != BLOCKED && s.lean.is_finite() { v.floors.push(Floor { height: s.high, ceiling: ceiling, lean: s.lean, area: s.area }) }
+            at = s.next
+        }
+        v.starts.push(v.floors.len().to_u32())
+    }
+}
+
+/// Gives floors inside a volume its area.
+fn Voxels.mark(mut v: Voxels, piece: Piece) {
+    let (low, high, area, radius): (math.Vec3, math.Vec3, u32, f32) = match piece {
+        .Box { low, high, area } => (low, high, area, -1.0),
+        .Round { at, radius, height, area } => (at.sub(math.Vec3.new(radius, 0.0, radius)), at.add(math.Vec3.new(radius, height, radius)), area, radius),
+        _ => return
+    }
+    let middle = low.add(high).scale(0.5)
+    // A volume that blocks takes every cell it touches, and one that marks those whose middle it holds.
+    let blocks = area == BLOCKED
+    for z in greater(cell_at(low.z, v.cell) - v.z, 0)..lesser(cell_at(high.z, v.cell) - v.z + 1, v.side) {
+        for x in greater(cell_at(low.x, v.cell) - v.x, 0)..lesser(cell_at(high.x, v.cell) - v.x + 1, v.side) {
+            let gap = math.Vec2.new((((v.x + x).to_f32() + 0.5) * v.cell - middle.x).abs(), (((v.z + z).to_f32() + 0.5) * v.cell - middle.z).abs())
+            if radius < 0.0 {
+                if !blocks && (gap.x > high.x - middle.x || gap.y > high.z - middle.z) { continue }
+            } else {
+                if blocks { gap = gap.sub(math.Vec2.splat(v.cell * 0.5)).max(math.Vec2.ZERO) }
+                if gap.length() > radius { continue }
+            }
+            let at = v.heads[(z * v.side + x).to_u64()]
+            while at != NONE {
+                let s = at.to_u64()
+                if v.solids[s].high >= low.y - SAME_FLOOR && v.solids[s].high <= high.y { v.solids[s].area = area }
+                at = v.solids[s].next
+            }
+        }
+    }
+}

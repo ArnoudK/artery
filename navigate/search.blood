@@ -1,0 +1,235 @@
+/// Paths from place to place, found over as many steps as one likes.
+namespace artery.navigate
+
+/// What to look for. `reach` is how far the ends may lie from the floor. After `most` nodes the
+/// search settles for a way that comes near.
+@derive(Copy) pub struct Ask { pub from: math.Vec3, pub to: math.Vec3, pub reach: f32 = 1.0, pub most: u32 = 20000 }
+
+@derive(Copy, Eq) pub enum Outcome {
+    Working
+    /// The path leads all the way.
+    Found
+    /// There is no way, or none was found in time. The path leads as near as was seen.
+    Near
+    /// No floor near the start, or near the goal.
+    NoStart
+    NoGoal
+}
+
+/// A point of a path. It is walked to straight from the one before, or over `link` where that is
+/// not `NO_LINK`.
+@derive(Copy, Eq) pub struct Waypoint { pub at: math.Vec3, pub link: u32 }
+pub const NO_LINK: u32 = 0xFFFFFFFF
+
+/// Searches longer than this many tiles first find which islands to go by.
+const FAR_TILES: f32 = 6.0
+
+@derive(Copy) struct Landing { island: u32, at: math.Vec2, cost: f32, parent: u32 }
+
+/// Finds one path at a time, and keeps its memory for the next.
+pub struct Search {
+    /// The path once found, from start to goal.
+    pub path: Vec<Waypoint>
+    /// What the path costs, in metres of plain floor.
+    pub cost: f32
+    /// Nodes looked at.
+    pub looked: u32
+    priv front: Front
+    priv ask: Ask
+    priv costs: Costs
+    priv state: Outcome
+    priv start: Option<Spot>
+    /// The nearest to the goal so far: its node, the point, and the distance.
+    priv near: (u32, math.Vec2, f32)
+    priv landings: Vec<Landing>
+    priv known: Marks
+    priv heap: Vec<Ready>
+    priv routing: bool
+}
+
+pub fn Search.new() -> Search {
+    Search {
+        path: [], cost: 0.0, looked: 0, front: Front.new(), ask: Ask { from: math.Vec3.ZERO, to: math.Vec3.ZERO }, costs: Costs.even(), state: .NoStart, start: .None,
+        near: (0, math.Vec2.ZERO, 0.0), landings: [], known: Marks.new(), heap: [], routing: false
+    }
+}
+
+/// Starts looking. Costs are copied, so the caller may change its own.
+pub fn Search.begin(mut s: Search, m: Mesh, ask: Ask, costs: Costs) {
+    s.ask = ask
+    s.costs = Costs { of: costs.of }
+    s.looked = 0
+    s.restart(m)
+}
+
+fn Search.restart(mut s: Search, m: Mesh) {
+    s.path.clear()
+    s.cost = 0.0
+    s.start = m.nearest(s.ask.from, s.ask.reach)
+    let goal = m.nearest(s.ask.to, s.ask.reach)
+    let .Some(start) = s.start else {
+        s.state = .NoStart
+        return
+    }
+    let .Some(end) = goal else {
+        s.state = .NoGoal
+        return
+    }
+    s.state = .Working
+    s.near = (0, flat(start.at), std.f32.INFINITY)
+    s.front.held = false
+    s.front.begin(m, start, goal, s.costs, false)
+    s.routing = m.same_island(start, end) && start.at.distance(end.at) > FAR_TILES * TILE_CELLS.to_f32() * m.cell
+    if s.routing {
+        s.landings.clear()
+        s.known.clear()
+        s.heap.clear()
+        s.land(Landing { island: island_id(m, start.poly), at: flat(start.at), cost: 0.0, parent: NONE }, flat(end.at))
+    }
+}
+
+/// Looks at up to `nodes` more nodes. A search over ground that has since changed starts afresh.
+pub fn Search.step(mut s: Search, m: Mesh, nodes: u32) -> Outcome {
+    if s.state != .Working { return s.state }
+    if !s.front.holds(m) { s.restart(m) }
+    let left = nodes
+    while left > 0 && s.state == .Working {
+        left -= 1
+        s.looked += 1
+        if s.routing { s.route(m) } else { s.look(m) }
+    }
+    s.state
+}
+
+/// Looks until done.
+pub fn Search.run(mut s: Search, m: Mesh, ask: Ask, costs: Costs) -> Outcome {
+    s.begin(m, ask, costs)
+    while s.step(m, 4096) == .Working {}
+    s.state
+}
+
+fn Search.look(mut s: Search, m: Mesh) {
+    let .Some(goal) = s.front.goal else { return }
+    let to = flat(goal.at)
+    let next = s.front.pop()
+    if next is .Some(i) {
+        let n = s.front.nodes[i.to_u64()]
+        if n.last {
+            s.trace(i, .None)
+            s.cost = n.cost
+            s.state = .Found
+            return
+        }
+        let p = m.poly(n.poly).clamp(to)
+        let gap = p.distance(to)
+        if gap < s.near.2 && (n.bend(p) == 0 || (n.bend(p) < 0 && n.l_turns) || (n.bend(p) > 0 && n.r_turns)) { s.near = (i, p, gap) }
+        s.front.grow(m, i)
+        if s.looked < s.ask.most { return }
+    }
+    // Nothing is left to look at, or no time.
+    let (i, at, _) = s.near
+    let n = s.front.nodes[i.to_u64()]
+    let cost = s.costs.of[m.poly(n.poly).area.to_u64()]
+    if s.front.turn_to(n, i, at, cost) is .Some((from, sum)) {
+        s.trace(from, .Some(math.Vec3.new(at.x, m.height(n.poly, at), at.y)))
+        s.cost = sum
+    }
+    s.state = .Near
+}
+
+/// Writes the corners up to a node, and `end` after them.
+fn Search.trace(mut s: Search, from: u32, end: Option<math.Vec3>) {
+    s.path.clear()
+    if end is .Some(at) { s.path.push(Waypoint { at: at, link: NO_LINK }) }
+    let i = from
+    while i != NONE {
+        let n = s.front.nodes[i.to_u64()]
+        i = n.parent
+        let k = s.path.len()
+        if k > 0 && flat(s.path[k - 1].at) == n.root {
+            // Grown on from the same corner: a link to it is noted where it was crossed.
+            if n.link != NONE { s.path[k - 1].link = n.link }
+            continue
+        }
+        s.path.push(Waypoint { at: math.Vec3.new(n.root.x, n.root_height, n.root.y), link: n.link })
+    }
+    s.path.reverse()
+    if s.path.len() == 1 { s.path.push(s.path[0]) }
+}
+
+fn Search.land(mut s: Search, l: Landing, goal: math.Vec2) {
+    let key = l.island.to_u64()
+    if s.known.get(key) is .Some(i) && s.landings[i.to_u64()].cost <= l.cost { return }
+    s.landings.push(l)
+    let index = (s.landings.len() - 1).to_u32()
+    s.known.put(key, index)
+    push_ready(mut s.heap, Ready { rank: l.cost + l.at.distance(goal) * s.front.least, node: index })
+}
+
+/// Looks at one island on the way, and holds the search to those by which the goal was reached and
+/// the ones round them.
+fn Search.route(mut s: Search, m: Mesh) {
+    let .Some(goal) = s.front.goal else { return }
+    let .Some(top) = pop_ready(mut s.heap) else {
+        s.routing = false
+        return
+    }
+    let l = s.landings[top.node.to_u64()]
+    if s.known.get(l.island.to_u64()) != .Some(top.node) { return }
+    let t = (l.island >> 16).to_u64()
+    if l.island == island_id(m, goal.poly) {
+        s.front.allowed.clear()
+        let i = top.node
+        while i != NONE {
+            let on = s.landings[i.to_u64()]
+            s.front.allowed.put(on.island.to_u64(), 0)
+            for d in m.tiles[(on.island >> 16).to_u64()].doors { if d.from == on.island & 65535 { s.front.allowed.put(d.to.to_u64(), 0) } }
+            i = on.parent
+        }
+        s.front.held = true
+        s.routing = false
+        return
+    }
+    for d in m.tiles[t].doors {
+        if d.from != l.island & 65535 { continue }
+        if d.link != NONE && !m.links[d.link.to_u64()].link.open { continue }
+        let area = m.island_area(d.to)
+        let (here, there) = (s.costs.of[m.island_area(l.island).to_u64()], s.costs.of[area.to_u64()])
+        if there == CLOSED { continue }
+        let cost = l.cost + here * l.at.distance(d.at) + d.extra
+        let at = if d.link == NONE { d.at } else { m.far_end(d.link, l.island) }
+        s.land(Landing { island: d.to, at: at, cost: cost, parent: top.node }, flat(goal.at))
+    }
+}
+
+fn Mesh.island_area(m: Mesh, island: u32) -> u32 { m.tiles[(island >> 16).to_u64()].island_areas[(island & 65535).to_u64()] }
+
+fn Mesh.far_end(m: Mesh, link: u32, island: u32) -> math.Vec2 {
+    let l = m.links[link.to_u64()]
+    if l.from is .Some(a) && island_id(m, a.poly) != island { return flat(a.at) }
+    if l.to is .Some(b) { flat(b.at) } else { flat(l.link.to) }
+}
+
+/// Whether there is any way between two spots, by doors that are open and areas of any cost. It
+/// answers at once. A way that leads only over links that go one way counts for both.
+pub fn Mesh.reachable(m: Mesh, from: Spot, to: Spot) -> bool { m.same_island(from, to) }
+
+/// Whether a path can still be walked from a spot on, looking no further than `most` points.
+pub fn Mesh.clear_ahead(m: Mesh, from: Spot, path: [Waypoint], most: u64) -> bool {
+    let at = from
+    for i in 0..path.len {
+        if i >= most { break }
+        let w = path[i]
+        if w.link != NO_LINK {
+            let l = m.links[w.link.to_u64()]
+            if !l.link.open { return false }
+            let .Some(end) = (if l.to is .Some(t) && flat(t.at) == flat(w.at) { l.to } else { l.from }) else { return false }
+            at = end
+            continue
+        }
+        let walk = m.walk(at, flat(w.at), true)
+        if walk.stopped && flat(walk.spot.at).distance(flat(w.at)) > m.cell * 0.05 { return false }
+        at = walk.spot
+    }
+    true
+}
