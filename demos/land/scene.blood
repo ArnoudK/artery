@@ -25,14 +25,9 @@ pub struct Scene {
     keys: [math.Vec3; 6]
     looks: [math.Vec3; 6]
     times: [f32; 6]
-}
-
-fn load_around(mut g: artery.terrain.Ground, c: artery.terrain.Country, mut maker: artery.terrain.Maker, eye: math.Vec3) {
-    while true {
-        g.tend([eye])
-        maker.work(c, mut g, 1000000000)
-        if g.missing.len() == 0 { break }
-    }
+    /// Whether it knows how high its way lies, and whether tiles are still missing round the eye.
+    found: bool
+    loading: bool
 }
 
 fn grass_field() -> Vec<artery.scatter.Rule> {
@@ -130,25 +125,13 @@ impl artery.app.Program for Scene {
         while !country.work() {}
         let ground = artery.terrain.Ground.new(shape)
         let maker = artery.terrain.Maker.new()
-        let start_eye = v3(0.0, 50.0, 1500.0)
-        load_around(mut ground, country, mut maker, start_eye)
-        let ground_y = ground_at(ground, 0.0, 1500.0, 8.0)
-        let eye = v3(0.0, ground_y + 1.55, 1500.0)
-        load_around(mut ground, country, mut maker, eye)
-        let low = ground_at(ground, 0.0, 1280.0, ground_y) + 9.0
-        let low2 = ground_at(ground, 20.0, 1230.0, ground_y) + 18.0
-        let keys: [math.Vec3; 6] = [
-            eye, v3(0.0, ground_y + 3.5, 1480.0), v3(60.0, 55.0, 1470.0), v3(220.0, 260.0, 1580.0),
-            v3(520.0, 520.0, 1850.0), v3(650.0, 600.0, 1750.0)
-        ]
-        let looks: [math.Vec3; 6] = [
-            v3(0.0, low, 1280.0), v3(20.0, low2, 1230.0), v3(0.0, 30.0, 1000.0),
-            v3(0.0, 70.0, 500.0), v3(0.0, 80.0, 0.0), v3(0.0, 100.0, 0.0)
-        ]
+        // `find_way` puts in the rest once the ground is there.
+        let eye = v3(0.0, 50.0, 1500.0)
+        let keys: [math.Vec3; 6] = [eye, eye, v3(60.0, 55.0, 1470.0), v3(220.0, 260.0, 1580.0), v3(520.0, 520.0, 1850.0), v3(650.0, 600.0, 1750.0)]
+        let looks: [math.Vec3; 6] = [v3(0.0, 0.0, 1280.0), v3(20.0, 0.0, 1230.0), v3(0.0, 30.0, 1000.0), v3(0.0, 70.0, 500.0), v3(0.0, 80.0, 0.0), v3(0.0, 100.0, 0.0)]
         let times: [f32; 6] = [0.0, 2.5, 5.0, 8.0, 11.0, 14.0]
         let renderer = artery.render.Renderer.new(mut out.gpu)
         let terrain = artery.terrain.Terrain.new(mut renderer, mut out.gpu)
-        terrain.update(mut out.gpu, ground, eye, 0.0)
         let grass = artery.scatter.Grass.new(mut renderer, mut out.gpu)
         grass.reach = 125.0
         grass.chunk = 40.0
@@ -168,7 +151,7 @@ impl artery.app.Program for Scene {
                 shadow_distance: 700.0
             }
             camera: artery.render.Camera { eye: eye, target: looks[0], fov: 0.9, near: 0.12 }
-            things: [water], draws: [], time: 0.0, auto: true, yaw: 0.0, pitch: 0.0, keys: keys, looks: looks, times: times
+            things: [water], draws: [], time: 0.0, auto: true, yaw: 0.0, pitch: 0.0, keys: keys, looks: looks, times: times, found: false, loading: true
         }
     }
 
@@ -213,17 +196,55 @@ impl artery.app.Program for Scene {
             p.camera.target = p.camera.eye.add(dir.scale(12.0))
         }
         p.ground.tend([p.camera.eye])
-        p.maker.work(p.country, mut p.ground, 2600)
-        p.terrain.snow = 0.55
-        p.terrain.update(mut out.gpu, p.ground, p.camera.eye, p.time)
-        p.grass.update(mut out.gpu, p.ground, p.grass_rules, [], 11, p.camera.eye, [])
-        p.plants.update(mut out.gpu, p.ground, p.plant_rules, [], 23, p.camera.eye)
-        p.draws.clear()
-        p.terrain.draws(p.ground, mut p.draws)
-        p.grass.draws(mut p.draws)
-        p.plants.draws(p.camera.eye, mut p.draws)
-        p.renderer.draw(mut out.gpu, input.width, input.height, input.seconds, p.camera, p.light, p.things, p.draws)
+        p.maker.begin(p.country, p.ground, if p.loading { std.u64.MAX } else { 2600 })
+        if p.maker.pieces() == 0 { p.show(input, mut out) }
+    }
+
+    fn pieces(p: Self) -> u64 { p.maker.pieces() }
+    fn piece(p: Self, at: u64, mut lane: artery.app.Lane) { p.maker.piece(p.country, at, mut lane) }
+
+    fn join(mut p: Self, lanes: [artery.app.Lane], input: artery.app.Input, mut out: artery.app.Output) {
+        p.maker.join(p.country, mut p.ground, lanes)
+        if p.maker.pieces() > 0 { return }
+        if p.loading {
+            // Below the tiles that came are more.
+            p.ground.tend([p.camera.eye])
+            if p.ground.missing.len() == 0 && !p.found {
+                p.find_way()
+                p.ground.tend([p.camera.eye])
+            }
+            p.loading = p.ground.missing.len() > 0
+            if p.loading {
+                p.maker.begin(p.country, p.ground, std.u64.MAX)
+                return
+            }
+        }
+        p.show(input, mut out)
     }
 
     fn sound(mut p: Self, mut samples: [f32]) { for s in mut samples { s = 0.0 } }
+}
+
+/// Lays the first stretch of the flight just over the ground.
+fn Scene.find_way(mut p: Scene) {
+    p.found = true
+    let high = ground_at(p.ground, 0.0, 1500.0, 8.0)
+    p.keys[0] = v3(0.0, high + 1.55, 1500.0)
+    p.keys[1] = v3(0.0, high + 3.5, 1480.0)
+    p.looks[0].y = ground_at(p.ground, 0.0, 1280.0, high) + 9.0
+    p.looks[1].y = ground_at(p.ground, 20.0, 1230.0, high) + 18.0
+    p.camera.eye = p.keys[0]
+    p.camera.target = p.looks[0]
+}
+
+fn Scene.show(mut p: Scene, input: artery.app.Input, mut out: artery.app.Output) {
+    p.terrain.snow = 0.55
+    p.terrain.update(mut out.gpu, p.ground, p.camera.eye, p.time)
+    p.grass.update(mut out.gpu, p.ground, p.grass_rules, [], 11, p.camera.eye, [])
+    p.plants.update(mut out.gpu, p.ground, p.plant_rules, [], 23, p.camera.eye)
+    p.draws.clear()
+    p.terrain.draws(p.ground, mut p.draws)
+    p.grass.draws(mut p.draws)
+    p.plants.draws(p.camera.eye, mut p.draws)
+    p.renderer.draw(mut out.gpu, input.width, input.height, input.seconds, p.camera, p.light, p.things, p.draws)
 }

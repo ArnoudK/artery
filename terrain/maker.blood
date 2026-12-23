@@ -1,0 +1,96 @@
+/// Makes the tiles that a ground misses from a country, in pieces that any number of cores can share.
+namespace artery.terrain
+
+/// Rows of one tile, all heights or all paint.
+@derive(Copy) struct Strip { tile: u64, row: u64, rows: u64 }
+
+/// Call `begin` once a frame, after `Ground.tend`. Then hand out its `pieces` as `artery.app.Program`
+/// does and `join` them, until there are none. `work` does it all at once.
+pub struct Maker { priv making: Vec<Making>, priv bands: Vec<Strip>, priv left: u64, priv lanes: Vec<artery.app.Lane> }
+
+pub fn Maker.new() -> Maker { Maker { making: [], bands: [], left: 0, lanes: [] } }
+
+/// Rows in a band.
+const BAND: u64 = 17
+
+/// Begins `rows` rows of work, or less when less is missing. A tile takes `ROWS`.
+pub fn Maker.begin(mut m: Maker, c: Country, g: Ground, rows: u64) {
+    m.left = rows
+    m.cut(c, g)
+}
+
+pub fn Maker.pieces(m: Maker) -> u64 { m.bands.len() }
+
+pub fn Maker.piece(m: Maker, c: Country, at: u64, mut lane: artery.app.Lane) {
+    let b = m.bands[at]
+    let x = m.making[b.tile]
+    lane.floats.clear()
+    lane.bytes.clear()
+    if b.row < ACROSS {
+        let wet: Vec<f32> = Vec.with_capacity(b.rows * ACROSS)
+        for row in b.row..b.row + b.rows { c.make_heights(x.key, row, mut lane.floats, mut wet) }
+        for w in wet { lane.floats.push(w) }
+    } else {
+        for row in b.row..b.row + b.rows { c.make_paint(x, row - ACROSS, mut lane.bytes) }
+    }
+}
+
+pub fn Maker.join(mut m: Maker, c: Country, mut g: Ground, lanes: [artery.app.Lane]) {
+    assert lanes.len == m.bands.len()
+    for i in 0..m.bands.len() {
+        let b = m.bands[i]
+        let n = b.rows * ACROSS
+        if b.row < ACROSS {
+            for k in 0..n { m.making[b.tile].heights.push(lanes[i].floats[k]) }
+            for k in n..n * 2 { m.making[b.tile].wet.push(lanes[i].floats[k]) }
+        } else { m.making[b.tile].paint.append_copy(lanes[i].bytes) }
+        m.making[b.tile].row += b.rows
+    }
+    m.bands.clear()
+    let made = std.mem.take(mut m.making)
+    for x in move made {
+        if x.row < ROWS { m.making.push(move x) } else if g.can_take(x.key) { g.give(x.key, Tile { heights: move x.heights, paint: move x.paint }) }
+    }
+    m.cut(c, g)
+}
+
+/// Whether a tile's parent is there. By the time it is made, nobody may need it any more.
+fn Ground.can_take(g: Ground, key: Key) -> bool { key.level == g.shape.levels || g.place_of(key.parent()) is .Some(_) }
+
+/// Cuts what is left into bands: tiles that were begun first, then those the ground misses most.
+fn Maker.cut(mut m: Maker, c: Country, g: Ground) {
+    if m.left == 0 { return }
+    let there: u64 = 0
+    for x in m.making { there += ROWS - x.row }
+    for key in g.missing {
+        if there >= m.left { break }
+        // Those given since the last `tend` are no longer missing.
+        if g.place_of(key) is .Some(_) || (m.making.any { x => x.key == key }) { continue }
+        m.making.push(c.begin(key))
+        there += ROWS
+    }
+    for i in 0..m.making.len() {
+        let row = m.making[i].row
+        // Paint needs all heights, so the two never go together.
+        let end = row + std.num.min((if row < ACROSS { ACROSS } else { ROWS }) - row, m.left)
+        m.left -= end - row
+        while row < end {
+            let rows = std.num.min(BAND, end - row)
+            m.bands.push(Strip { tile: i, row: row, rows: rows })
+            row += rows
+        }
+    }
+}
+
+/// Makes up to `rows` rows at once, on one core.
+pub fn Maker.work(mut m: Maker, c: Country, mut g: Ground, rows: u64) {
+    m.begin(c, g, rows)
+    let lanes = std.mem.take(mut m.lanes)
+    while m.bands.len() > 0 {
+        let n = m.bands.len()
+        artery.app.lay_lanes(mut lanes, n)
+        for i in 0..n { m.piece(c, i, mut lanes[i]) }
+        m.join(c, mut g, lanes[0..n])
+    }
+    m.lanes = move lanes
+}

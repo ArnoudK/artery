@@ -23,6 +23,8 @@ stereo by calling `artery.sound.Mixer.fill`, which allocates nothing. Games read
 in their steps and clear them after; `Mixer.loudness` and `Mixer.level` read meters. A game makes
 its sounds with `artery.sound_files` or `artery.synth` and plays them through `artery.sound`.
 
+Work that is large and can be cut is shared out: `pieces`, `piece` and `join` of `Program`, and the same of `artery.engine.Game`. The host runs the pieces on all cores of a desktop, and one after another in the browser. Engine code starts no threads itself, since Blood keeps traits pure. A piece reads the program and writes to its `Lane` alone, so what comes out is the same for any number of cores; `--cores 1` is there to prove it. Cut by a count of work and never by time. `artery.terrain.Maker` is an example.
+
 Files, saves and messages are asked for through `Output.ask` and arrive in a later `Input`. Code that loads is a state machine that is given arrivals.
 
 ## A game on a stage
