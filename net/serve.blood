@@ -6,6 +6,8 @@ namespace artery.net
 struct Wire {
     id: u32
     open: bool
+    /// When it has to have joined.
+    until_ns: u64
     rx: Vec<u8>
     frags: Vec<u8>
     fragmented: bool
@@ -17,12 +19,13 @@ pub struct Host<W: Sim> {
     out: Vec<Outgoing>
     max_packet: u64
     max_wire: u64
+    join_ns: u64
 }
 
 pub fn Host.new<W: Sim>(move world: W, config: ServerConfig, now_ns: u64) -> Host<W> {
     Host {
         server: Server.new<W>(move world, config, now_ns), wire: [], out: [],
-        max_packet: config.max_packet, max_wire: config.max_players.to_u64() * 4u64 + 16u64
+        max_packet: config.max_packet, max_wire: config.max_players.to_u64() * 4u64 + 16u64, join_ns: config.join_ns
     }
 }
 
@@ -52,13 +55,12 @@ fn host_close_frame(code: u16) -> Vec<u8> {
 
 /// A TCP connection was accepted. It waits for an HTTP Upgrade before the game hears of it.
 pub fn Host.open<W: Sim>(mut h: Host<W>, conn: u32, now_ns: u64) {
-    let _ = now_ns
     for c in h.wire { if c.id == conn { return } }
     if h.wire.len() >= h.max_wire {
         h.out.push(Outgoing { conn: conn, bytes: host_bad_request(), close: true })
         return
     }
-    h.wire.push(Wire { id: conn, open: false, rx: [], frags: [], fragmented: false })
+    h.wire.push(Wire { id: conn, open: false, until_ns: now_ns.saturating_add(h.join_ns), rx: [], frags: [], fragmented: false })
 }
 
 /// Raw bytes from a connection: handshake bytes first, then masked WebSocket frames.
@@ -155,6 +157,7 @@ pub fn Host.closed<W: Sim>(mut h: Host<W>, conn: u32, now_ns: u64) {
 
 /// Gives the game its steps and turns everything they and the connections made into raw frames.
 pub fn Host.advance<W: Sim>(mut h: Host<W>, now_ns: u64) {
+    h.drop_idle(now_ns)
     Server.advance(mut h.server, now_ns)
     h.flush_server(now_ns)
 }
@@ -167,6 +170,20 @@ pub fn Host.past<W: Sim>(h: Host<W>, tick: u64) -> Option<WorldView> { Server.pa
 priv fn Host.wire_index<W: Sim>(h: Host<W>, conn: u32) -> Option<u64> {
     for i in 0..h.wire.len() { if h.wire[i].id == conn { return .Some(i) } }
     .None
+}
+
+/// Lets go of connections that did not join in time.
+priv fn Host.drop_idle<W: Sim>(mut h: Host<W>, now_ns: u64) {
+    let late: Vec<(u32, bool)> = []
+    for c in h.wire { if now_ns >= c.until_ns && !h.server.joined(c.id) { late.push((c.id, c.open)) } }
+    for (conn, open) in late {
+        if open {
+            h.protocol_close(conn, 1008u16, now_ns)
+        } else {
+            h.out.push(Outgoing { conn: conn, bytes: host_bad_request(), close: true })
+            host_remove(mut h, conn)
+        }
+    }
 }
 
 priv fn Host.protocol_close<W: Sim>(mut h: Host<W>, conn: u32, code: u16, now_ns: u64) {
