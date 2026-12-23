@@ -1,0 +1,234 @@
+/// Loading `character.txt`, fonts, bodies, garments and shapes, and building the characters.
+namespace artery.character_demo
+
+fn Demo.fail(mut p: Demo, mut s: artery.engine.Stage, why: str) {
+    if p.bad == "" {
+        p.bad = why.clone()
+        s.fail(why)
+    }
+}
+
+fn ask_bodies(mut p: Demo, mut s: artery.engine.Stage, mut out: artery.app.Output, ids: [u32]) {
+    let .Some(config) = p.config else { return }
+    for id in ids {
+        let def = config.bodies[id.to_u64()]
+        let (body, garment, bs, gs) = (def.body.clone(), def.garment.clone(), def.body_shapes.clone(), def.garment_shapes.clone())
+        let req = Req {
+            def: id
+            body: s.assets.model(mut out.ask, body), garment: s.assets.model(mut out.ask, garment)
+            body_shapes: s.assets.file(mut out.ask, bs), garment_shapes: s.assets.file(mut out.ask, gs)
+        }
+        p.requests.push(req)
+    }
+}
+
+fn take_reqs(mut s: artery.engine.Stage, reqs: [Req]) -> Vec<Loaded> fails { artery.character.Broken } {
+    let out: Vec<Loaded> = []
+    for r in reqs {
+        let .Some(body) = s.assets.take_model(r.body) else { fail artery.character.Broken { reason: "a body model did not come" } }
+        let .Some(garment) = s.assets.take_model(r.garment) else { fail artery.character.Broken { reason: "a garment model did not come" } }
+        let .Some(bs) = s.assets.take_file(r.body_shapes) else { fail artery.character.Broken { reason: "a body shapes file did not come" } }
+        let .Some(gs) = s.assets.take_file(r.garment_shapes) else { fail artery.character.Broken { reason: "a garment shapes file did not come" } }
+        let body_shapes = artery.character.Shapes.read(bs.view_of())?
+        let garment_shapes = artery.character.Shapes.read(gs.view_of())?
+        let wire_edges = make_wire_edges(body)
+        out.push(Loaded { def: r.def, body: move body, garment: move garment, body_shapes: move body_shapes, garment_shapes: move garment_shapes, wire_edges: move wire_edges })
+    }
+    out
+}
+
+fn split_keys(keys: [(str, f32)]) -> (Vec<(str, f32)>, Vec<(str, f32)>) {
+    let (shapes, exprs): (Vec<(str, f32)>, Vec<(str, f32)>) = ([], [])
+    for k in keys {
+        if is_expression(k.0) { exprs.push((k.0.clone(), k.1)) } else { shapes.push((k.0.clone(), k.1)) }
+    }
+    (move shapes, move exprs)
+}
+
+fn look_signature(body: u32, mut keys: Vec<(str, f32)>) -> str {
+    keys.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out = "$body|"
+    for k in keys {
+        out.push(k.0)
+        out.push("=")
+        std.text.push_u64(mut out, k.1.to_bits().to_u64())
+        out.push(";")
+    }
+    out
+}
+
+fn loaded_of(loaded: [Loaded], def: u32) -> Option<u64> {
+    for i in 0..loaded.len() { if loaded[i].def == def { return .Some(i) } }
+    .None
+}
+
+fn build_look(loaded: Loaded, shape_keys: [(str, f32)], stacks: [Vec<str>]) -> Look fails { artery.character.Broken } {
+    let base = loaded.body.meshes.len().to_u32()
+    let c = artery.character.Character.new(loaded.body.clone())?
+    artery.character.Character.shapes(mut c, 0, loaded.body_shapes.clone())?
+    let none: [(str, f32)] = []
+    artery.character.Character.dress(mut c, loaded.garment.clone(), none)?
+    artery.character.Character.shapes(mut c, base, loaded.garment_shapes.clone())?
+    artery.character.Character.set_stacks(mut c, stacks)?
+    for k in shape_keys { if k.1 != 0.0 { c.set_key(k.0, k.1) } }
+    let skeleton = artery.character.Character.skeleton(c)
+    let baking = artery.character.Character.bake(c)?
+    Look { body: loaded.def, character: c, skeleton: skeleton, figure: .None, baking: .Some(baking), dirty: false }
+}
+
+fn Demo.build_scene(mut p: Demo, mut s: artery.engine.Stage) fails { artery.character.Broken } {
+    let .Some(config) = p.config else { return }
+    let stacks = config.stacks.clone()
+    if p.shot_mode {
+        if config.shots.len() == 0 { fail artery.character.Broken { reason: "character.txt has no shot lines for --shot" } }
+        for item in config.shots {
+            let (shape_keys, exprs) = split_keys(item.keys.view_of())
+            let sig_keys = shape_keys.clone()
+            let sig = look_signature(item.body, mut sig_keys)
+            let look: u32 = 0xFFFFFFFF
+            for li in 0..p.look_sigs.len() { if p.look_sigs[li] == sig { look = li.to_u32() } }
+            if look == 0xFFFFFFFF {
+                let .Some(li) = loaded_of(p.loaded.view_of(), item.body) else { fail artery.character.Broken { reason: "an item uses a body that was not loaded" } }
+                let built = build_look(p.loaded[li], shape_keys, stacks.view_of())?
+                p.looks.push(move built)
+                p.look_sigs.push(move sig)
+                look = (p.looks.len() - 1).to_u32()
+            }
+            p.actors.push(Actor {
+                look: look, pose: item.pose.clone(), clip: item.clip.clone(), clip_time: item.clip_time, side: item.side.clone()
+                bones: item.bones, wires: item.wires, expressions: move exprs, instance: .None, x: 0.0
+            })
+        }
+        let n = p.actors.len().to_f32()
+        for i in 0..p.actors.len() { p.actors[i].x = (i.to_f32() - (n - 1.0) * 0.5) * 1.5 }
+    } else {
+        if p.loaded.len() == 0 { fail artery.character.Broken { reason: "no body was loaded" } }
+        let loaded = p.loaded[0]
+        let shape_keys: Vec<(str, f32)> = []
+        for i in 0..p.shape_names.len() { if p.shape_values[i] != 0.0 { shape_keys.push((p.shape_names[i].clone(), p.shape_values[i])) } }
+        let built = build_look(loaded, shape_keys, stacks.view_of())?
+        p.clip_names = artery.character.Character.clip_names(built.character)
+        p.clip_durations = []
+        for name in p.clip_names.view_of() {
+            p.clip_durations.push(artery.character.Character.clip_seconds(built.character, name) ?? 0.0)
+        }
+        p.looks.push(move built)
+        p.actors.push(Actor { look: 0, pose: "rest".clone(), clip: .None, clip_time: 0.0, side: SIDE_NAMES[p.side_idx.to_u64()].clone(), bones: false, wires: false, expressions: [], instance: .None, x: 0.0 })
+    }
+    // Every named clip must be on the body it plays.
+    for a in p.actors {
+        if a.clip is .Some(name) {
+            if artery.character.Character.clip_seconds(p.looks[a.look.to_u64()].character, name) is .None {
+                fail artery.character.Broken { reason: "the body has no clip $name" }
+            }
+        }
+    }
+}
+
+fn Demo.pump(mut p: Demo, mut s: artery.engine.Stage, mut out: artery.app.Output) {
+    if p.phase is .Config {
+        if s.assets.text_state(p.text_id) is .Ready {
+            let text = s.assets.look_text(p.text_id).to_owned()
+            let parsed: Option<Config> = try { .Some(parse_config(text)?) } catch { Bad { what } => { p.fail(mut s, what); .None } }
+            let .Some(config) = parsed else { return }
+            if config.shapes.len() > 0 { p.shape_names = config.shapes.clone() }
+            else { for name in DEFAULT_SHAPES { p.shape_names.push(name.clone()) } }
+            if config.expressions.len() > 0 { p.expr_names = config.expressions.clone() }
+            else { for name in DEFAULT_EXPRESSIONS { p.expr_names.push(name.clone()) } }
+            p.shape_values = Vec.filled(p.shape_names.len(), 0.0)
+            p.expr_values = Vec.filled(p.expr_names.len(), 0.0)
+            let ids: Vec<u32> = []
+            if p.shot_mode {
+                for item in config.shots {
+                    let seen = false
+                    for x in ids { if x == item.body { seen = true } }
+                    if !seen { ids.push(item.body) }
+                }
+            } else { ids.push(0) }
+            p.config = .Some(move config)
+            p.phase = .Assets
+            ask_bodies(mut p, mut s, mut out, ids.view_of())
+        }
+    }
+    // Fonts arrive in their own time.
+    if !p.fonts_ready {
+        let (a, b) = (p.font_reqs[0], p.font_reqs[1])
+        if s.assets.file_state(a) is .Ready && s.assets.file_state(b) is .Ready {
+            let .Some(ba) = s.assets.take_file(a) else { p.fail(mut s, "the regular font did not come"); return }
+            let .Some(bb) = s.assets.take_file(b) else { p.fail(mut s, "the bold font did not come"); return }
+            let fa = try { p.ui.fonts.add(ba)? } catch { artery.text.BadFont { why } => { p.fail(mut s, "the regular font: $why"); return } }
+            let fb = try { p.ui.fonts.add(bb)? } catch { artery.text.BadFont { why } => { p.fail(mut s, "the bold font: $why"); return } }
+            let theme = artery.ui.Theme.dark(fa, fb, fb)
+            theme.scale = 0.9
+            p.ui.set_theme(theme)
+            p.fonts_ready = true
+        }
+    }
+    if p.phase is .Assets && p.requests.len() > 0 {
+        let all = true
+        for r in p.requests {
+            if !(s.assets.model_state(r.body) is .Ready) || !(s.assets.model_state(r.garment) is .Ready) || !(s.assets.file_state(r.body_shapes) is .Ready) || !(s.assets.file_state(r.garment_shapes) is .Ready) {
+                all = false
+            }
+        }
+        if all {
+            let reqs = std.mem.take(mut p.requests)
+            let got: Option<Vec<Loaded>> = try { .Some(take_reqs(mut s, reqs.view_of())?) } catch { artery.character.Broken { reason } => { p.fail(mut s, reason); .None } }
+            let .Some(loaded) = got else { return }
+            p.loaded = move loaded
+            let built = try { p.build_scene(mut s)?; true } catch { artery.character.Broken { reason } => { p.fail(mut s, reason); false } }
+            if !built { return }
+            p.phase = .Ready
+        }
+    }
+    if p.phase is .Ready {
+        if p.pending_body is .Some(target) {
+            for li in 0..p.looks.len() {
+                if p.looks[li].figure is .Some(f) { s.figures.remove(mut out.gpu, f) }
+            }
+            p.looks.clear()
+            p.actors.clear()
+            p.loaded.clear()
+            p.look_sigs.clear()
+            p.requests.clear()
+            p.body_idx = target
+            p.pending_body = .None
+            p.clip_time = 0.0
+            p.clip_mode = false
+            p.clip_names.clear()
+            p.clip_durations.clear()
+            p.phase = .Assets
+            ask_bodies(mut p, mut s, mut out, [target])
+            return
+        }
+        p.tick_bakes(mut s, mut out)
+    }
+}
+
+fn Demo.tick_bakes(mut p: Demo, mut s: artery.engine.Stage, mut out: artery.app.Output) {
+    for i in 0..p.looks.len() {
+        if p.looks[i].dirty {
+            p.looks[i].dirty = false
+            p.looks[i].baking = .None
+            let fresh = try { artery.character.Character.bake(p.looks[i].character)? } catch { artery.character.Broken { reason } => { p.fail(mut s, reason); return } }
+            p.looks[i].baking = .Some(fresh)
+        }
+        let .Some(b) = std.mem.replace(mut p.looks[i].baking, .None) else { continue }
+        let _ = artery.character.Baking.step(mut b, 50000)
+        if artery.character.Baking.done(b) {
+            let model = (move b).take()
+            let fig = try { s.figures.add(model)? } catch { artery.figure.Unfit { what } => { p.fail(mut s, what); return } }
+            let old = p.looks[i].figure
+            p.looks[i].figure = .Some(fig)
+            for ai in 0..p.actors.len() {
+                if p.actors[ai].look == i.to_u32() {
+                    let inst = s.figures.spawn(fig, math.Transform.IDENTITY)
+                    p.actors[ai].instance = .Some(inst)
+                }
+            }
+            if old is .Some(o) { s.figures.remove(mut out.gpu, o) }
+        } else {
+            p.looks[i].baking = .Some(move b)
+        }
+    }
+}

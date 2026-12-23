@@ -82,6 +82,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/reload` | A fox and floor that follow shaders, models, pictures, fonts, texts and sounds changed on disk while running |
 | `demos/light` | A house and its yard through a day and a night, with every kind of lamp and material |
 | `demos/motion` | Six figures that walk, run, talk, wave, hop and look about on dunes |
+| `demos/character` | Bodies in their base layer, posed and animated, with shapes, expressions, bones and wires (`character_demo`, `character_demo_web`) |
 | `demos/physics` | Impulse Yard (`physics_demo.main`, `physics_demo_web`). Click to throw a ball, press B to throw a bean at the pointer, Space to hit the wall or R to swing the ropes |
 | `demos/minds` | A town square of walkers, queued at doors, fleeing and chased by guards, seen from above with what they see and why |
 | `demos/devices` | Every key, stick, finger, typed text, clipboard, file, save and tone the hosts report, with actions bound to them |
