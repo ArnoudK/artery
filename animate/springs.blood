@@ -19,12 +19,20 @@ pub struct StrandSpec {
     pub radius: f32 = 0.02
     /// The most radians a joint bends from where its clip has it.
     pub most: f32 = 1.4
+    /// Where the end of the last joint lies, in its own axes, when it is along its own +Y at this length.
+    pub tip: Option<f32> = .None
+    /// World down in the last joint's rest axes, when gravity pulls only as far as the pose tilts from rest.
+    pub down: Option<math.Vec3> = .None
+    /// Whether capsules keep the strand out; false lets it pass through them.
+    pub collide: bool = true
+    /// Whether a tip that already lies in a capsule where its clip puts it may stay that deep.
+    pub inside: bool = false
 }
 
 /// Part of the body that strands stay out of: a line between two points in a joint's space, and all within `radius`.
 @derive(Copy) pub struct Capsule { pub joint: u32, pub from: math.Vec3, pub to: math.Vec3, pub radius: f32 }
 
-struct Strand { joints: Vec<u32>, tip: math.Vec3, round: f32, calm: f32, air: f32, gravity: f32, radius: f32, most: f32, first: u64 }
+struct Strand { joints: Vec<u32>, tip: math.Vec3, round: f32, calm: f32, air: f32, gravity: f32, radius: f32, most: f32, first: u64, down: Option<math.Vec3>, collide: bool, inside: bool }
 /// The end of a joint of a strand, and where its clip would have it.
 @derive(Copy) struct Bob { at: math.Vec3, speed: math.Vec3, goal: math.Vec3 }
 
@@ -62,17 +70,27 @@ pub fn Springs.new(s: Skeleton, strands: [StrandSpec], capsules: [Capsule]) -> S
             joints.push(at)
         }
         joints.reverse()
-        // The last joint is as long as it is from its parent, straight on.
+        // The last joint is as long as it is from its parent, or along its own +Y where a model says so.
         let last = joints[joints.len() - 1].to_u64()
-        let tip = s.rest[last].turn.conjugate().mul_vec3(s.rest[last].at)
-        if tip.length() < 0.0001 { fail Broken { reason: "the last joint of the strand at ${x.first} has no length" } }
+        let tip = if x.tip is .Some(length) {
+            if !(length.is_finite() && length > 0.0001) { fail Broken { reason: "the strand at ${x.first} has no tip length" } }
+            math.Vec3.Y.scale(length)
+        } else {
+            let t = s.rest[last].turn.conjugate().mul_vec3(s.rest[last].at)
+            if t.length() < 0.0001 { fail Broken { reason: "the last joint of the strand at ${x.first} has no length" } }
+            t
+        }
+        let down: Option<math.Vec3> = if x.down is .Some(d) {
+            if !(d.is_finite() && d.length() > 0.000001) { fail Broken { reason: "the strand at ${x.first} has no down direction" } }
+            .Some(d.normalize_or_zero())
+        } else { .None }
         for j in 1..joints.len() { if s.rest[joints[j].to_u64()].at.length() < 0.0001 { fail Broken { reason: "the strand at ${x.first} has a joint without length" } } }
-        out.strands.push(Strand { joints: joints.clone(), tip: tip, round: x.swings * std.f32.TAU, calm: x.calm, air: x.air, gravity: x.gravity, radius: x.radius, most: x.most, first: out.bobs.len() })
+        out.strands.push(Strand { joints: joints.clone(), tip: tip, round: x.swings * std.f32.TAU, calm: x.calm, air: x.air, gravity: x.gravity, radius: x.radius, most: x.most, first: out.bobs.len(), down: down, collide: x.collide, inside: x.inside })
         for _ in joints { out.bobs.push(Bob { at: math.Vec3.ZERO, speed: math.Vec3.ZERO, goal: math.Vec3.ZERO }) }
         out.roots.push(artery.world.Pose {})
     }
     for c in capsules {
-        if c.joint.to_u64() >= s.len() || !(c.radius > 0.0) { fail Broken { reason: "a capsule has no joint or no size" } }
+        if c.joint.to_u64() >= s.len() || !(c.radius >= 0.0 && c.radius.is_finite()) { fail Broken { reason: "a capsule has no joint or no size" } }
         out.capsules.push(c)
         out.walls.push(artery.world.Pose {})
         out.walls_now.push(artery.world.Pose {})
@@ -129,15 +147,21 @@ fn Springs.swing_one(w: Springs, x: Strand, poses: [artery.world.Pose], root: ar
         if dt <= 0.0 { b = Bob { at: goal, speed: math.Vec3.ZERO, goal: goal } } else {
             // The exact way of a weight on a spring whose other end goes on evenly.
             let carried = goal.sub(b.goal).scale(1.0 / dt)
-            let sag = carried.scale(-2.0 * x.calm * x.air / x.round).sub(math.Vec3.Y.scale(x.gravity / (x.round * x.round)))
+            let fall = match x.down {
+                .Some(d) => math.Vec3.NEG_Y.sub(here.turn.mul_vec3(d)).scale(x.gravity)
+                .None => math.Vec3.NEG_Y.scale(x.gravity)
+            }
+            let sag = carried.scale(-2.0 * x.calm * x.air / x.round).add(fall.scale(1.0 / (x.round * x.round)))
             let (off, speed) = (b.at.sub(b.goal).sub(sag), b.speed.sub(carried))
             let to = goal.add(sag).add(off.scale(way.stay)).add(speed.scale(way.go))
             let free = to
             let after = carried.add(off.scale(-x.round * x.round * way.go)).add(speed.scale(way.keep))
             to = here.at.add(bend_within(bone, to.sub(here.at), x.most).scale(long))
-            for _ in 0..6 {
-                let .Some(out) = w.pushed_out(to, x.radius) else { break }
-                to = here.at.add(bend_within(bone, out.sub(here.at), x.most).scale(long))
+            if x.collide {
+                for _ in 0..6 {
+                    let .Some(out) = w.pushed_out(to, x.radius, if x.inside { .Some(goal) } else { .None }) else { break }
+                    to = here.at.add(bend_within(bone, out.sub(here.at), x.most).scale(long))
+                }
             }
             b = Bob { at: to, speed: after.add(to.sub(free).scale(1.0 / dt)), goal: goal }
         }
@@ -179,15 +203,26 @@ fn Springs.put_lines(mut w: Springs, along: f32) {
     }
 }
 
-/// Where a point goes that is in a capsule. Nothing if it is in none.
-fn Springs.pushed_out(w: Springs, point: math.Vec3, radius: f32) -> Option<math.Vec3> {
+/// Where a point goes that is in a capsule, going no deeper than its rest point `rest` already does.
+/// Nothing if it is in none.
+fn Springs.pushed_out(w: Springs, point: math.Vec3, radius: f32, rest: Option<math.Vec3>) -> Option<math.Vec3> {
     let (out, pushed) = (point, false)
     for l in w.lines {
-        let share: f32 = if l.way.length_sq() > 0.0 { (out.sub(l.from).dot(l.way) / l.way.length_sq()).max(0.0).min(1.0) } else { 0.0 }
+        let span = l.way.length_sq()
+        let share: f32 = if span > 0.0 { (out.sub(l.from).dot(l.way) / span).max(0.0).min(1.0) } else { 0.0 }
         let away = out.sub(l.from.add(l.way.scale(share)))
-        let (far, room): (f32, f32) = (away.length(), l.radius + radius)
-        if far < room && far > 0.000001 {
-            out = out.add(away.scale(room / far - 1.0))
+        let far = away.length()
+        let room = l.radius + radius
+        let allowed = match rest {
+            .Some(r) => {
+                let rest_share: f32 = if span > 0.0 { (r.sub(l.from).dot(l.way) / span).max(0.0).min(1.0) } else { 0.0 }
+                let rest_far = r.sub(l.from.add(l.way.scale(rest_share))).length()
+                room + (rest_far - room).min(0.0)
+            }
+            .None => room
+        }
+        if far < allowed && far > 0.000001 {
+            out = out.add(away.scale(allowed / far - 1.0))
             pushed = true
         }
     }

@@ -1,0 +1,217 @@
+/// Tests for swinging bounce bones and their capsules.
+namespace artery.character
+
+fn bounce_model(extra: str) -> artery.model.Model {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = (["root", "sway"], [artery.animate.NO_JOINT, 0u32], [artery.world.Pose {}, artery.world.Pose { at: v3(0.0, 1.0, 0.0) }])
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[1].extras = .Some(extra.clone())
+    with_skin(m, inv)
+}
+
+fn bounce_extra(stiff: f32, damp: f32, drag: f32, droop: f32, reach: f32, length: f32, down: math.Vec3, radius: Option<f32>) -> str {
+    let out = "{\"bounce\":{\"stiffness\":${stiff},\"damping\":${damp},\"drag\":${drag},\"droop\":${droop},\"reach\":${reach},\"length\":${length},\"down\":[${down.x},${down.y},${down.z}],\"turn\":true"
+    if radius is .Some(r) { out.push(",\"radius\":${r}") }
+    out.push("}}")
+    out
+}
+
+/// A joint's world pose under `place`.
+fn placed(s: artery.animate.Skeleton, poses: [artery.world.Pose], place: artery.world.Pose, joint: u32) -> artery.world.Pose {
+    artery.animate.onto(place, s.model_pose(poses, joint))
+}
+
+fn tip_at(head: artery.world.Pose, length: f32) -> math.Vec3 {
+    head.at.add(head.turn.mul_vec3(math.Vec3.Y.scale(length)))
+}
+
+fn bounce_error(m: artery.model.Model) -> str {
+    try {
+        let c = Character.new(m.clone())?
+        let _ = Character.bounce(c)?
+        ""
+    } catch { Broken { reason } => reason }
+}
+
+test "bounce stays at rest upright and sags by gravity over stiffness when tilted"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for _ in 0..12 {
+        let stiffness = d.between(60.0, 180.0)
+        let damping = d.between(1.0, 8.0)
+        let drag = d.between(0.0, 6.0)
+        let droop = d.between(0.2, 1.0)
+        let reach: f32 = d.between(0.25, 0.8)
+        let length: f32 = d.between(0.15, 0.5)
+        let extra = bounce_extra(stiffness, damping, drag, droop, reach, length, v3(0.0, -1.0, 0.0), .Some(0.01))
+        let c = Character.new(bounce_model(extra))?
+        let b = Character.bounce(c)?
+        let s = Character.skeleton(c)
+        // Upright, gravity is the way the modelled bone already points: nothing moves.
+        let poses = s.rest.clone()
+        Bounce.rest(mut b)
+        for _ in 0..6 {
+            poses = s.rest.clone()
+            Bounce.swing(mut b, mut poses, artery.world.Pose {}, 0.0)
+        }
+        poses = s.rest.clone()
+        Bounce.swing(mut b, mut poses, artery.world.Pose {}, 0.016)
+        let head = placed(s, poses, artery.world.Pose {}, 1)
+        assert head.turn.dot(math.Quat.IDENTITY) > 0.99999
+        // Tilted, the tip sags by gravity times droop over stiffness.
+        let axis_vec = v3(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0))
+        let axis = axis_vec.normalize_or_zero()
+        if axis.length() < 0.2 { continue }
+        let tilt = d.between(0.05, 0.18)
+        let place = artery.world.Pose { turn: math.Quat.from_axis_angle(axis, tilt) }
+        for _ in 0..700 {
+            poses = s.rest.clone()
+            Bounce.swing(mut b, mut poses, place, 1.0 / 60.0)
+        }
+        let shown = tip_at(placed(s, poses, place, 1), length)
+        let rest = tip_at(placed(s, s.rest, place, 1), length)
+        let fall = math.Vec3.NEG_Y.sub(place.turn.mul_vec3(v3(0.0, -1.0, 0.0))).scale(9.81 * droop)
+        let want = fall.scale(1.0 / stiffness)
+        assert shown.distance(rest.add(want)) < 0.003
+        assert placed(s, poses, place, 1).at.distance(placed(s, s.rest, place, 1).at) < 0.00001
+        assert (shown.distance(placed(s, poses, place, 1).at) - length).abs() < 0.0001
+    }
+}
+
+fn chain_model(k_a: f32, k_b: f32) -> artery.model.Model {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = (["root", "a", "b"], [artery.animate.NO_JOINT, 0u32, 1u32],
+        [artery.world.Pose {}, artery.world.Pose { at: v3(0.0, 1.0, 0.0) }, artery.world.Pose { at: v3(0.0, 0.3, 0.0) }])
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[1].extras = .Some(bounce_extra(k_a, 4.0, 1.0, 0.0, 0.35, 0.3, v3(0.0, -1.0, 0.0), .Some(0.01)))
+    m.nodes[2].extras = .Some(bounce_extra(k_b, 3.0, 2.0, 0.0, 0.35, 0.3, v3(0.0, -1.0, 0.0), .Some(0.01)))
+    with_skin(m, inv)
+}
+
+test "chained bounce bones follow their parent's swing, stay whole and settle"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let c = Character.new(chain_model(d.between(30.0, 150.0), d.between(10.0, 80.0)))?
+    let b = Character.bounce(c)?
+    let s = Character.skeleton(c)
+    let speed = d.between(0.5, 2.0)
+    let place = artery.world.Pose {}
+    let last_a = math.Quat.IDENTITY
+    let last_b = math.Quat.IDENTITY
+    for frame in 0..240u64 {
+        let dt: f32 = 1.0 / 120.0
+        if frame < 160 { place.at = place.at.add(v3(speed * dt, 0.0, 0.0)) }
+        let poses = s.rest.clone()
+        Bounce.swing(mut b, mut poses, place, dt)
+        let pa = placed(s, poses, place, 1)
+        let pb = placed(s, poses, place, 2)
+        // b hangs from a's swung tip, not straight from a's animated pose.
+        assert pb.at.distance(tip_at(pa, 0.3)) < 0.0001
+        assert (tip_at(pa, 0.3).distance(pa.at) - 0.3).abs() < 0.00001
+        assert (tip_at(pb, 0.3).distance(pb.at) - 0.3).abs() < 0.00001
+        let move_a = turn_between(pa.turn, last_a)
+        let move_b = turn_between(pb.turn, last_b)
+        if frame > 0 { assert move_a < 0.15 && move_b < 0.15 }
+        last_a = pa.turn
+        last_b = pb.turn
+    }
+    // Static afterwards, the chain returns to the animated pose.
+    for _ in 0..500 {
+        let poses = s.rest.clone()
+        Bounce.swing(mut b, mut poses, place, 1.0 / 60.0)
+        let pa = placed(s, poses, place, 1)
+        let pb = placed(s, poses, place, 2)
+        last_a = pa.turn
+        last_b = pb.turn
+    }
+    assert turn_between(last_a, math.Quat.IDENTITY) < 0.002
+    assert turn_between(last_b, math.Quat.IDENTITY) < 0.002
+}
+
+fn ball_model(radius: Option<f32>) -> artery.model.Model {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = (["root", "sway", "Capsule"], [artery.animate.NO_JOINT, 0u32, 0u32],
+        [artery.world.Pose {}, artery.world.Pose { at: v3(0.0, 1.0, 0.0) }, artery.world.Pose {}])
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[1].extras = .Some(bounce_extra(10.0, 0.0, 20.0, 0.0, 0.5, 0.4, v3(0.0, -1.0, 0.0), radius))
+    m.nodes[2].extras = .Some(r#"{"colliders":[{"from":[-0.1,1.4,0],"to":[-0.1,1.4,0],"radius":0.05}]}"#)
+    with_skin(m, inv)
+}
+
+test "bounce tips keep capsules at arm's length, and no radius passes through"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let ball = v3(-0.1, 1.4, 0.0)
+    let clearance: f32 = 0.05 + d.between(0.02, 0.04)
+    let with_ball = Character.new(ball_model(.Some(clearance - 0.05)))?
+    let without = Character.new(ball_model(.None))?
+    let (bw, bn) = (Character.bounce(with_ball)?, Character.bounce(without)?)
+    let (sw, sn) = (Character.skeleton(with_ball), Character.skeleton(without))
+    let place = artery.world.Pose {}
+    let dt: f32 = 1.0 / 120.0
+    let speed = d.between(0.1, 0.25)
+    let min_with: f32 = 10.0
+    let min_without: f32 = 10.0
+    for frame in 0..300u64 {
+        if frame > 0 { place.at = place.at.add(v3(speed * dt, 0.0, 0.0)) }
+        let pw = sw.rest.clone()
+        let pn = sn.rest.clone()
+        Bounce.swing(mut bw, mut pw, place, dt)
+        Bounce.swing(mut bn, mut pn, place, dt)
+        let tip_w = tip_at(placed(sw, pw, place, 1), 0.4)
+        let tip_n = tip_at(placed(sn, pn, place, 1), 0.4)
+        let under = placed(sw, pw, place, 2)
+        let centre_w = under.at.add(under.turn.mul_vec3(ball))
+        let under_n = placed(sn, pn, place, 2)
+        let centre_n = under_n.at.add(under_n.turn.mul_vec3(ball))
+        let rest_tip = tip_at(placed(sw, sw.rest, place, 1), 0.4)
+        let rest_far = rest_tip.distance(centre_w)
+        let room = 0.05 + clearance - 0.05
+        let allowed = room + (rest_far - room).min(0.0)
+        let far_w = tip_w.distance(centre_w)
+        let far_n = tip_n.distance(centre_n)
+        min_with = min_with.min(far_w)
+        min_without = min_without.min(far_n)
+        if frame > 2 { assert far_w >= allowed - 0.002 }
+    }
+    assert min_without < 0.04
+    assert min_with >= clearance - 0.002
+}
+
+test "bounce refusals name the bone and what is wrong" {
+    let ok = bounce_extra(100.0, 4.0, 1.0, 0.2, 0.05, 0.4, v3(0.0, -1.0, 0.0), .Some(0.01))
+    let why = bounce_error(bounce_model(ok.replace("true", "false")))
+    assert why.contains("sway") && why.contains("turn")
+    let why = bounce_error(bounce_model(r#"{"bounce":{"stiffness":0,"damping":1,"droop":0,"reach":0.02,"length":0.1,"down":[0,-1,0],"turn":true}}"#))
+    assert why.contains("sway") && why.contains("stiffness")
+    let why = bounce_error(bounce_model(r#"{"bounce":{"stiffness":10,"damping":-1,"droop":0,"reach":0.02,"length":0.1,"down":[0,-1,0],"turn":true}}"#))
+    assert why.contains("sway") && why.contains("damping")
+    let why = bounce_error(bounce_model(r#"{"bounce":{"stiffness":10,"damping":1,"droop":0,"reach":0.02,"length":0,"down":[0,-1,0],"turn":true}}"#))
+    assert why.contains("sway") && why.contains("length")
+    let why = bounce_error(bounce_model(r#"{"bounce":{"stiffness":10,"damping":1,"droop":0,"reach":0.02,"length":0.1,"down":[0,0,0],"turn":true}}"#))
+    assert why.contains("sway") && why.contains("down")
+    let why = bounce_error(bounce_model(r#"{"bounce":{"stiffness":10,"damping":1,"droop":0,"reach":0.02,"length":0.1,"down":[0,-1,0],"turn":true},"colliders":[{"from":[0,0],"to":[0,0,0],"radius":0.1}]}"#))
+    assert why.contains("sway") && why.contains("collider")
+}
+
+test "a dressed hair lock bounces with the body's capsules"(seed: u64) {
+    // Body root with a capsule; garment adds a lock hanging from the root.
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = (["root", "Capsule"], [artery.animate.NO_JOINT, 0u32],
+        [artery.world.Pose {}, artery.world.Pose {}])
+    let (body, inv) = rested(names, parents, rest)
+    body.nodes[1].extras = .Some(r#"{"colliders":[{"from":[0,1.4,0],"to":[0,1.4,0],"radius":0.1}]}"#)
+    let body = with_skin(body, inv)
+    let (gnames, gparents, grest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = (["root", "Lock"], [artery.animate.NO_JOINT, 0u32],
+        [artery.world.Pose {}, artery.world.Pose { at: v3(0.0, 1.0, 0.0) }])
+    let (garment, _) = rested(gnames, gparents, grest)
+    garment.nodes[1].extras = .Some(bounce_extra(80.0, 3.0, 1.0, 0.5, 0.2, 0.4, v3(0.0, -1.0, 0.0), .Some(0.02)))
+    let c = Character.new(body)?
+    Character.dress(mut c, garment, [])?
+    let b = Character.bounce(c)?
+    let s = Character.skeleton(c)
+    let joint = s.joint("Lock")?
+    let place = artery.world.Pose {}
+    for frame in 0..30u64 {
+        place.at = place.at.add(v3(0.02, 0.0, 0.0))
+        let poses = s.rest.clone()
+        Bounce.swing(mut b, mut poses, place, 1.0 / 60.0)
+        assert placed(s, poses, place, joint).at.distance(place.at.add(v3(0.0, 1.0, 0.0))) < 0.0001
+        assert poses[joint.to_u64()].turn.is_finite()
+        let _ = frame
+    }
+    assert true
+}

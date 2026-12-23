@@ -1,0 +1,147 @@
+/// Swinging joints a model marks with `bounce` extras, and the capsules going parts rest
+/// against, run on `artery.animate`'s springs.
+namespace artery.character
+
+struct BounceSpec {
+    stiffness: f32
+    damping: f32
+    drag: f32
+    droop: f32
+    reach: f32
+    length: f32
+    down: math.Vec3
+    radius: Option<f32>
+}
+
+/// The swinging joints of one character and the capsules they keep out of.
+pub struct Bounce {
+    priv skeleton: artery.animate.Skeleton
+    priv springs: artery.animate.Springs
+}
+
+fn nonneg_at(n: std.json.DocNode, key: str, owner: str) -> f32 fails { Broken } {
+    let x = number_at(n, key, owner)?
+    if !(x >= 0.0) { fail bad("$owner needs `$key` of at least 0") }
+    x
+}
+
+fn read_bounce(d: std.json.DocNode, owner: str) -> BounceSpec fails { Broken } {
+    if !d.is_object() { fail bad("$owner: `bounce` must be an object") }
+    let stiffness = nonneg_at(d, "stiffness", owner)?
+    if !(stiffness > 0.0) { fail bad("$owner: bounce `stiffness` must be above 0") }
+    let damping = nonneg_at(d, "damping", owner)?
+    let drag = if d.get("drag") is .Some(_) { nonneg_at(d, "drag", owner)? } else { 0.0 }
+    let droop = nonneg_at(d, "droop", owner)?
+    let reach = nonneg_at(d, "reach", owner)?
+    let length = nonneg_at(d, "length", owner)?
+    if !(length > 0.0) { fail bad("$owner: bounce `length` must be above 0") }
+    let raw_down = vec3_at(d, "down", owner)?
+    let down_len = raw_down.length()
+    if !(down_len > 0.000001) { fail bad("$owner: bounce `down` must not be zero") }
+    let down = raw_down.scale(1.0 / down_len)
+    let turn = match d.get("turn") {
+        .None => false
+        .Some(v) => match v.as_bool() {
+            .Some(x) => x
+            .None => fail bad("$owner: bounce `turn` must be true or false")
+        }
+    }
+    if !turn { fail bad("$owner: bounce with `turn` false is not done yet; springs only turn a joint") }
+    let radius: Option<f32> = if d.get("radius") is .Some(_) { .Some(nonneg_at(d, "radius", owner)?) } else { .None }
+    BounceSpec { stiffness: stiffness, damping: damping, drag: drag, droop: droop, reach: reach, length: length, down: down, radius: radius }
+}
+
+fn read_colliders(v: std.json.DocNode, owner: str, joint: u32) -> Vec<artery.animate.Capsule> fails { Broken } {
+    let out: Vec<artery.animate.Capsule> = []
+    if !v.is_array() { fail bad("$owner: `colliders` must be a list of capsules") }
+    let it = v.elems()
+    while it.next(v) is .Some(item) {
+        if !item.is_object() { fail bad("$owner: a collider must be an object") }
+        let from = vec3_at(item, "from", "$owner: a collider")?
+        let to = vec3_at(item, "to", "$owner: a collider")?
+        let radius = nonneg_at(item, "radius", "$owner: a collider")?
+        out.push(artery.animate.Capsule { joint: joint, from: from, to: to, radius: radius })
+    }
+    out
+}
+
+/// Makes the swinging springs of a character; call it after dressing so hair and cloth take part.
+pub fn Character.bounce(c: Character) -> Bounce fails { Broken } {
+    let s = Character.skeleton(c)
+    let found: Vec<(u32, BounceSpec)> = []
+    let is_bounce: Vec<bool> = Vec.filled(s.len(), false)
+    let capsules: Vec<artery.animate.Capsule> = []
+    for i in 0..c.model.nodes.len() {
+        let n = c.model.nodes[i]
+        let .Some(text) = n.extras else { continue }
+        let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail bad("${n.name}: extras are not JSON") }
+        let root = doc.root()
+        if !root.is_object() { continue }
+        let owner = n.name.clone()
+        if root.get("bounce") is .Some(d) {
+            let spec = try { read_bounce(d, owner)? } catch { Broken { reason } => fail bad("$owner: $reason") }
+            found.push((i.to_u32(), move spec))
+            is_bounce[i] = true
+        }
+        if root.get("colliders") is .Some(v) {
+            let list = try { read_colliders(v, owner, i.to_u32())? } catch { Broken { reason } => fail bad("$reason") }
+            for cap in list { capsules.push(cap) }
+        }
+    }
+    // Joints act before those hanging from them.
+    let order: Vec<(u32, u32)> = []
+    for k in 0..found.len() {
+        let node = found[k].0
+        let depth: u32 = 0
+        let up = s.parents[node.to_u64()]
+        if up != artery.animate.NO_JOINT {
+            let at = up
+            while at != artery.animate.NO_JOINT {
+                if is_bounce[at.to_u64()] { depth += 1 }
+                at = s.parents[at.to_u64()]
+            }
+        }
+        order.push((depth, k.to_u32()))
+    }
+    order.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } }
+    let strands: Vec<artery.animate.StrandSpec> = []
+    for pair in order {
+        let (node, spec) = found[pair.1.to_u64()]
+        let owner = s.names[node.to_u64()].clone()
+        let spring = spec.stiffness.sqrt()
+        let total = spec.damping + spec.drag
+        let calm: f32 = if total > 0.0 { total / (2.0 * spring) } else { 0.0 }
+        let air: f32 = if total > 0.0 { spec.drag / total } else { 0.0 }
+        let (radius, collide): (f32, bool) = match spec.radius {
+            .Some(r) => (r, true)
+            .None => (0.0, false)
+        }
+        strands.push(artery.animate.StrandSpec {
+            first: owner.clone(), last: owner
+            swings: spring / std.f32.TAU
+            calm: calm
+            air: air
+            gravity: 9.81 * spec.droop
+            radius: radius
+            most: (spec.reach / spec.length).max(0.0001)
+            tip: .Some(spec.length)
+            down: .Some(spec.down)
+            collide: collide
+            inside: true
+        })
+    }
+    let springs = try { artery.animate.Springs.new(s, strands, capsules)? } catch { artery.animate.Broken { reason } => fail bad(reason) }
+    Bounce { skeleton: s, springs: move springs }
+}
+
+/// Lets `seconds` pass and turns or shifts the swinging joints of the character's pose.
+/// `poses` are freshly animated and `place` is where the figure stands in the world.
+pub fn Bounce.swing(mut b: Bounce, mut poses: [artery.world.Pose], place: artery.world.Pose, seconds: f32) {
+    let s = b.skeleton.clone()
+    artery.animate.Springs.swing(mut b.springs, s, mut poses, place, seconds)
+}
+
+/// Puts the swinging joints to rest at the next picture, as after a figure was moved elsewhere at once.
+pub fn Bounce.rest(mut b: Bounce) {
+    artery.animate.Springs.rest(mut b.springs)
+}
