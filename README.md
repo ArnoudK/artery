@@ -36,6 +36,109 @@ blood build gallery_web --release --emit cdylib --target wasm32-unknown-unknown 
 
 In the browser the files are in `assets`, beside the page.
 
+## The editor
+
+`artery.editor` is a studio editor for a game whose state is an `artery.engine.Game` and is `std.Storable`. The demo program is `demos/studio`, a small valley game. Build and start it on the desktop from the repository root:
+
+```sh
+blood build studio_demo.main --release -o build/studio
+build/studio --assets demos/studio/assets --edit
+```
+
+`--assets FOLDER` names the project folder. It holds the level file (`level.json` to begin), the project's models, pictures and sounds, and its interface fonts under `fonts/`: `AlegreyaSans-Regular.ttf`, `AlegreyaSans-Bold.ttf` and `BarlowCondensed-SemiBold.ttf`. `--edit` lets the editor list, write, move, remove and watch the project's files; without it the editor can only read them.
+
+For the browser, build the web library and serve a folder beside its `assets`:
+
+```sh
+blood build studio_web --release --emit cdylib --target wasm32-unknown-unknown -o build/studio_web/program.wasm
+cp web/index.html web/host.js web/play.js web/input.js web/sound.js web/helper.js build/studio_web/
+cp -r demos/studio/assets build/studio_web/assets
+```
+
+Serve `build/studio_web` with any static file server that sends `.wasm` as `application/wasm`, and open `index.html` in a browser with WebGPU. A project in the browser lives in the page's private store, first filled from `assets/project.zip`; the Files panel shows that mode and can export or import a zip. Browsers that offer the File System Access API also let the Files panel pick a real folder. The desktop and browser draw the same picture; `?shot=...` and `--shot` can be compared pixel for pixel.
+
+### Your own game
+
+Write an `artery.engine.Game`: `want` asks for the files it needs, `begin` makes its state, `step` advances one fixed step, `draw` sets the camera and adds to the scene, and `over` draws anything over the finished picture. Then make the program `artery.editor.Editor<YourGame>`:
+
+```blood
+namespace my_studio
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+} {
+    provide { artery.desktop.Player } { artery.desktop.run<artery.editor.Editor<my_game.Game>>("My Studio") }
+}
+```
+
+Its web exports are the four calls in `demos/studio/web/exports.blood`. The editor opens `level.json` from the assets folder; set the game's level there. The game adds its own part kinds by returning a `artery.level.Kinds` with them added; the inspector builds its fields from those kinds, including lists, groups, numbers, text, choices, colours, files, item references, flags and maybes. Put your game's folder in place of `demos/studio/assets` in the commands above. The editor itself never draws the game's interface in edit mode: it shows the level through `artery.play`, and `Play` starts your `Game` on its own stage, with its own camera and sound, and `Stop` gives back the edited level untouched.
+
+### Moving around the editor
+
+The top bar has the menus (`File`, `Edit`, `View`, `Tools`, `Play`, `Help`), the open file name with an `Unsaved` mark when it differs from the disk, on/off buttons for snapping, local axes and the grid, the four tools, and Play, Pause, Step and Stop. The left side holds the item tree over the project files. The right side holds `Parts` and `History`; drag the dividers between the panels to resize them, or fold a panel with its arrow. Folders and positions are remembered between runs. The status bar at the bottom shows the selection count, camera, the last message, and the reason for any fault. A fault of the level or of a part shows a count in the bar; click it to open the list and jump to the item. While files or a game are still being made the bar says how many are still loading, and `Ready` means the view is complete.
+
+The view is the large middle panel. The mouse selects and edits the world through the editor's camera:
+
+- **Select**: with the Select tool (`Q`), click an item, drag a box round several, or click empty space to clear. `Shift` adds to the selection and `Ctrl` toggles an item. Selected items get a thin blue box in the view; their rows stay selected in the tree.
+- **Look around**: hold the right mouse button and fly with `W` `A` `S` `D`, `Q`/`E` down and up, `Shift` to go faster, and the wheel to change speed. Hold the middle mouse button (or `Alt` and the left button) and drag to orbit; hold `Shift` with that to pan. The wheel zooms. `F` frames the selection so all of it fits in the view.
+- **Axis views**: `1` front, `3` right side, `5` angled perspective, `7` top.
+- **Move, turn, scale**: choose `W` (Move), `E` (Rotate) or `R` (Scale); handles are drawn over everything at full strength from the middle of the selection. Drag an axis handle, a rotation ring, or the centre handle. `Ctrl` while dragging ignores snapping for that drag; `Esc` cancels the drag and puts every item back. Every drag is one undo step. `G` toggles the grid, `Shift+G` snapping, and `L` local axes.
+- **Tree**: click a row to select. Click its arrow to fold children. Drag a row onto another item to make it a child without moving it in the world. `F2` renames in the tree. The eye and lock icons appear on hover or when set: an eye hides an item from the view and picking without deleting it; a lock keeps it from being moved or edited in the editor. The search field finds items by name, kind or id; `+` adds a default item.
+- **Parts**: the inspector shows the pose first: `Place`, `Turn` in degrees, and `Scale`, each with typed `X`, `Y`, `Z` fields. Drag a number to scrub it, or type an exact number and press Enter. Then come the item's parts. Each part has a header with `Copy` and `×` to remove it; `Add part…` adds one from the game's kinds. Dropdown fields start with `None` where empty is allowed, and a value that is not in the list is shown as it is with `(missing)`. Numeric fields near their range also have a slider. Colour fields open a picker with typed channels and sliders that go above 1 for HDR light. Edits reach every selected item. `Undo` and `Redo` are in `Edit`, and the `History` tab lists every step and marks the saved one.
+- **Models and figures**: drag a model file (`.glb` or `.gltf`) from the project files into the view, or place it through the files panel. A rigged model offers `Model` or `Figure` when placed. A selected model part has a `Real size` action: it asks for a height in metres and sets a uniform scale from the model's own size, without touching anything until you confirm. A figure has a clip list read from its file, morph weight sliders by name with a search field even for hundreds of morphs, and preview controls over the top of the view: choose a clip, `Play` or `Pause`, drag the time slider, and toggle `Bones` to see the skeleton. Previewing never changes the level. When the model or rig file changes on disk, the view reloads it at once and keeps the preview clip and time, the morph sliders, the bones setting and the camera.
+- **Files**: the Files panel at the bottom left shows the project's files. Drag one into the view to place it: a model as above, a picture, a sound, or a `.level.json` as a nested level. In the browser, a chosen folder or the private store is shown with its mode. In a folder mode the panel can also rename, move and remove files, with a question before removing or replacing; the full files workflow is described below.
+- **Play**: `F5` starts the game from the level as it is being edited; `F6` pauses and resumes, `F7` takes one step while paused, and `Shift+F5` stops and returns to editing with camera and selection as they were. What is wrong with the level or its files is listed in a `Problems` panel in the view.
+
+### Keys
+
+Every command is in the menus, the `F1` help panel and the `Ctrl+Shift+P` command search. The keys are:
+
+| Key | Does |
+| --- | --- |
+| `Ctrl+Z`, `Ctrl+Shift+Z` | Undo, Redo |
+| `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+D` | Copy, Cut, Paste, Duplicate the selection |
+| `Delete` | Delete selected items and those below them |
+| `Ctrl+G` | Group selected items under a new parent |
+| `End` | Drop selected items to the ground |
+| `Ctrl+A` | Select all visible items |
+| `Esc` | Clear selection, cancel a drag, or close a dialog or field |
+| `F2` | Rename the selected item |
+| `Q`, `W`, `E`, `R` | Select, Move, Rotate, Scale tool |
+| `F` | Frame the selection |
+| `1`, `3`, `5`, `7` | Front, Side, Perspective, Top view |
+| `G`, `Shift+G`, `L` | Toggle grid, snapping, local axes |
+| `Ctrl+S`, `Ctrl+Shift+S` | Save, Save As |
+| `Ctrl+N`, `Ctrl+O`, `Ctrl+Q` | New level, Open level, Quit |
+| `Ctrl+Shift+P` | Search commands, items and files |
+| `F1` | Shortcuts and commands |
+| `F5`, `F6`, `F7`, `Shift+F5` | Play, Pause, Step, Stop |
+
+In text fields the usual editing keys work: arrows, `Home`, `End`, `Backspace`, `Delete`, `Shift` selections, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Enter` and `Esc`. In a dialog `Enter` confirms the default action and `Esc` cancels. In the item tree `Shift` and `Ctrl` when clicking extend or toggle the selection.
+
+### Saving and working with another program
+
+The open level is `level.json` (or whatever path is in the File dialog) below the project folder. `Ctrl+S` asks the host to write it atomically: a whole new file is written beside it and renamed into place, so another program never sees half a level. On the desktop this needs `--edit`. A save from the editor is exact, and undoing every step gives back the first level text bit for bit.
+
+While you edit, the editor keeps a recovery copy of unsaved changes in the host's store every ten seconds. If it starts and finds one, it offers `Recover unsaved edits` with `Restore` or `Discard`. The layout of panels is kept in the same store. Closing a dirty level asks whether to save, discard or cancel.
+
+The editor watches the open level and the model files it uses. To change a level from an agent, script or another editor while the editor is open, simply write the level file atomically; the editor reloads it as soon as the host says it changed if you have no unsaved edits. If you do have unsaved edits, it asks whether to `Keep mine` or `Take theirs` in `The level changed on disk`. If a write from the editor finds that the file changed since it was read, it refuses and offers to overwrite. Editing a level file directly needs no editor call at all: it is plain JSON text with one item per entry and its parts; keep item ids 16 hex digits and never use `0` as an id. Model and rig files are watched the same way; a changed model reloads in place while the figure preview keeps its clip, time, morphs, bones and camera.
+
+To inspect a level without opening a window, give the editor a level, a camera and an item to frame with `--shot`. Without those options the demo `--shot` still runs its scripted tour. With `--level PATH` (below the assets folder), `--camera EYE_X EYE_Y EYE_Z TARGET_X TARGET_Y TARGET_Z [FOV]`, and `--frame ITEM` (the item's name or 16-digit id), it opens that level, selects and frames the item, and saves the editor picture at the requested seconds and size:
+
+```sh
+build/studio --assets demos/studio/assets --edit \
+  --shot build/studio_shots/level.png 3 1280 720 \
+  --level level.json --camera 6 4.4 8 0 0.5 0 0.75 --frame Pillar
+```
+
+`--frame` without `--camera` keeps the current viewing direction and moves the camera to fit the item, so it also works for a character or model whose feet must be in the picture. `--shot FILE [SECONDS [WIDTH HEIGHT]]` runs that many seconds at 60 steps a second (one second if omitted) and writes a PNG; the defaults are 1280 by 720. Files are read from `--assets`; `--edit` allows the Files panel to list and watch the project during the shot. The same picture is available in a browser from the query string on the page, for example:
+
+```text
+index.html?shot=3&width=1280&height=720&level=level.json&frame=Pillar&camera=6,4.4,8,0,0.5,0,0.75
+```
+
+The browser uses the same `level`, `frame` and comma-separated `camera` (seven numbers, or six with the default 0.75 fov) and stops after `shot` seconds. Both hosts draw the same picture for the same options and assets.
+
 ## How it fits together
 
 | Folder | What it does |
@@ -92,7 +195,7 @@ In the browser the files are in `assets`, beside the page.
 | `demos/water` | A coast, lake, pond and river with foam, reflections, refraction and an underwater view |
 | `demos/fx` | A stone court at dusk with fire, smoke, sparks, lightning, rain and a timed blast |
 | `demos/levels` | One level file with every kind of part on a stage, on both hosts (`levels.main`, `levels_web`) |
-| `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour, `--edit` lets it change project files |
+| `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour or a level with a camera and an item to frame, `--edit` lets it change project files |
 | `demos/toon` | A toon look with ink: shapes, a walking fox, a lamp, day and dusk (`toon.main`, `toon_web`) |
 
 [docs/design.md](docs/design.md) has the rules the packages follow, [docs/characters.md](docs/characters.md) how to make and look at bodies and garments, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.

@@ -104,6 +104,15 @@ fn layout_text(l: Layout) -> str {
     "left_w=${l.left_w}\nright_w=${l.right_w}\nfiles_h=${l.files_h}\nleft_fold=${if l.left_fold { "1" } else { "0" }}\nright_fold=${if l.right_fold { "1" } else { "0" }}\nfiles_fold=${if l.files_fold { "1" } else { "0" }}\ntab=${l.tab}\n"
 }
 
+struct Shot {
+    active: bool = false,
+    level: str = "",
+    has_camera: bool = false,
+    camera: [f32; 7] = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75],
+    frame: str = "",
+    applied_camera: bool = false,
+}
+
 struct Studio {
     core: Core,
     ui: artery.ui.Ui,
@@ -151,6 +160,7 @@ struct Studio {
     file_dragging: bool = false
     tour: bool = false
     tour_time: f32 = 0.0
+    shot_cfg: Shot = Shot {}
     host: artery.app.Host
     shot: bool = false
     left_down: bool = false,
@@ -224,7 +234,7 @@ fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
         palette_open: false, palette_query: "", palette_sel: 0, palette_hits: [], help_open: false, menu: -1, typing: false
         notes: [], status: "", pending_all: true, pending_sync: [], never_saved: false, autosave_wait: 0.0, view_rect: artery.paint.Rect.empty()
         playing: 0, play_request: false, play_step: false, play_problems: [], problems_open: true, file_drag: "", file_dragging: false
-        tour: host.shot, tour_time: 0.0, host: host, shot: host.shot, left_down: false, history_show_all: false, tour_seg: 999,
+        tour: host.shot, tour_time: 0.0, shot_cfg: Shot {}, host: host, shot: host.shot, left_down: false, history_show_all: false, tour_seg: 999,
         gizmo: Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false }, gizmo_hover: 0, pick: PickRequest {}, layout_save: false, font_missing: false, disk_change: .None, write_why: "", save_target: "level.json", list_retry: 0, nums: [], color_pick: ColorPick {}
         figure: FigureView {}, assets_watch: false, place_req: 0, place_path: "", place_at: math.Vec3.ZERO
     }
@@ -507,7 +517,66 @@ fn sync_view(mut s: Studio, mut out: artery.app.Output) {
 }
 
 /// What a frame does before it draws: files, keys, camera and dragging.
+fn Studio.handle_option(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if input.option.len == 0 { return }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(input.option.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = parsed else { note(mut s, "Shot options are not JSON"); return }
+    if root.get_view("level") is .Some(v) && v.as_str() is .Some(path) && path.len > 0 {
+        s.shot_cfg.active = true
+        s.shot_cfg.level = path.clone()
+        s.files.path = path.clone()
+        s.files.open(mut out, path.clone())
+    }
+    if root.get_view("camera") is .Some(arr) && arr.is_array() && (arr.len() == 6 || arr.len() == 7) {
+        let vals: [f32; 7] = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75]
+        let ok = true
+        for i in 0..arr.len() {
+            let .Some(x) = arr.at_view(i) else { ok = false; continue }
+            let .Some(n) = x.as_f64() else { ok = false; continue }
+            if !n.is_finite() { ok = false } else { vals[i] = n.to_f32() }
+        }
+        if ok {
+            s.shot_cfg.active = true
+            s.shot_cfg.has_camera = true
+            s.shot_cfg.camera = vals
+        }
+    }
+    if root.get_view("frame") is .Some(v) && v.as_str() is .Some(name) && name.len > 0 {
+        s.shot_cfg.active = true
+        s.shot_cfg.frame = name.clone()
+    }
+    if s.shot_cfg.active {
+        s.tour = false
+        s.tour_seg = 999
+        s.tour_time = 0.0
+    }
+}
+
+fn Studio.apply_shot(mut s: Studio) {
+    if !s.shot_cfg.active || s.playing > 0 || s.dialog != .None { return }
+    if s.shot_cfg.has_camera && !s.shot_cfg.applied_camera {
+        s.core.camera.eye = v3(s.shot_cfg.camera[0], s.shot_cfg.camera[1], s.shot_cfg.camera[2])
+        s.core.camera.target = v3(s.shot_cfg.camera[3], s.shot_cfg.camera[4], s.shot_cfg.camera[5])
+        s.core.camera.fov = s.shot_cfg.camera[6].max(0.01).min(3.1)
+        s.core.camera.up = math.Vec3.Y
+        s.core.camera.axis = .Free
+        s.shot_cfg.applied_camera = true
+    }
+    if s.shot_cfg.frame.len > 0 {
+        let l = s.core.editing.look()
+        let want: u64 = 0
+        for x in l.items() {
+            if x.name == s.shot_cfg.frame || artery.level.id_text(x.id) == s.shot_cfg.frame { want = x.id; break }
+        }
+        if want != 0 {
+            if s.core.selected.len() != 1 || s.core.selected[0] != want { s.core.select_only(want) }
+            if !s.shot_cfg.has_camera { frame_selection(mut s) }
+        }
+    }
+}
+
 fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    s.handle_option(input, mut out)
     s.tour_time += input.seconds
     if s.tour { s.run_tour(mut out) }
     s.ui.begin(input)
@@ -653,6 +722,7 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
         s.handle_file_drop(input, mut out, rects)
     }
     sync_view(mut s, mut out)
+    s.apply_shot()
     s.tree.dirty = s.tree.dirty || s.pending_all
 }
 

@@ -175,7 +175,7 @@ const NO_GPU = "This browser cannot draw it yet.\n\nIt needs WebGPU, which curre
 // frame's files before the next, and stops; nothing is recalled or stored. `replay` is the address
 // of a recording to play instead of what the player does. With `record`, `run.recording()` gives
 // what has been played so far, for a file.
-export async function run(url, canvas, { shown = () => {}, progress = () => {}, shot = null, replay = null, record = false } = {}) {
+export async function run(url, canvas, { shown = () => {}, progress = () => {}, shot = null, replay = null, record = false, option = "" } = {}) {
     if (!navigator.gpu) throw new Trouble(isSecureContext ? NO_GPU : "Browsers let pages draw only when they come over https, or from this machine as localhost.");
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) throw new Trouble(NO_GPU);
@@ -234,10 +234,21 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
 
     if (shot !== null) {
         const wait = () => new Promise(done => setTimeout(done, 1));
+        const encoder = new TextEncoder();
+        const with_option = (all, text) => {
+            const bytes = encoder.encode(text), words = [];
+            for (let at = 0; at < bytes.length; at += 4) {
+                let word = 0;
+                for (let k = 0; k < 4 && at + k < bytes.length; k++) word |= bytes[at + k] << (k * 8);
+                words.push(word >>> 0);
+            }
+            return [...all, 26, 1 + words.length, bytes.length, ...words];
+        };
         for (let i = 0; i <= shot * 60 && !helper.quit; i++) {
             hearGpu();
-            const all = await gather(i === 0 ? 0 : 1 / 60, wait);
+            let all = await gather(i === 0 ? 0 : 1 / 60, wait);
             if (!all) break;
+            if (i === 0 && option) all = with_option(all, option);
             step(performance.now(), all);
             while (helper.waiting) await wait();
             if (!played) helper.deliver();
