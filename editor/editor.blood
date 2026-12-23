@@ -1,0 +1,167 @@
+/// A studio program for one game: the editor and its Play on a stage of its own.
+namespace artery.editor
+
+pub struct Editor<G> {
+    s: Studio,
+    game: Option<G> = .None,
+}
+
+fn push_problem(mut s: Studio, item: u64, part: str, why: str) {
+    for p in s.play_problems {
+        if p.item == item && p.part == part && p.why == why { return }
+    }
+    s.play_problems.push(Problem { item: item, part: part.clone(), why: why.clone() })
+}
+
+fn abort_play<G: artery.engine.Game + std.Storable>(mut p: Editor<G>) {
+    p.s.playing = 0
+    p.s.play_level = .None
+    p.s.play_set = artery.play.Set.new()
+    p.s.play_stage.reset()
+    p.game = .None
+    p.s.problems_open = true
+}
+
+fn start_play<G: artery.engine.Game + std.Storable>(mut p: Editor<G>, mut out: artery.app.Output) {
+    start_play_studio(mut p.s, mut out)
+    if p.s.playing == 1 {
+        p.s.play_problems.clear()
+        artery.engine.Game.want<G>(mut p.s.play_stage, mut out)
+    }
+}
+
+/// Studio.start_play as a free function; the same name is used by the program below.
+fn start_play_studio(mut s: Studio, mut out: artery.app.Output) {
+    if s.playing != 0 { return }
+    s.play_problems.clear()
+    let faults = s.core.editing.look().faults(s.core.kinds)
+    if faults.len() > 0 {
+        for f in faults { push_problem(mut s, f.item, f.part.clone(), f.why.clone()) }
+        s.problems_open = true
+        note(mut s, "Cannot play: the level has ${s.play_problems.len()} faults")
+        return
+    }
+    let text = s.core.editing.look().text()
+    let snap: Option<artery.level.Level> = try { .Some(artery.level.Level.read(text)?) } catch { artery.level.Bad { .. } => .None }
+    if snap is .None { s.problems_open = true; note(mut s, "Cannot play: the level cannot be copied"); return }
+    let level = snap ?? artery.level.Level.new()
+    s.play_stage.reset()
+    s.play_set = artery.play.Set.new()
+    s.play_set.want(level, s.core.kinds.clone(), [], mut s.play_stage, mut out)
+    s.play_level = .Some(level)
+    s.playing = 1
+    s.status = "Preparing play…"
+}
+
+fn feed_play<G: artery.engine.Game + std.Storable>(mut p: Editor<G>, input: artery.app.Input, mut out: artery.app.Output) {
+    p.s.play_stage.assets.step(input.files, mut out.ask, p.s.play_stage.work)
+    for f in p.s.play_stage.assets.failures() { push_problem(mut p.s, 0, "", "${f.0}: ${f.1}") }
+    if p.s.play_stage.assets.waiting() > 0 { return }
+    if !p.s.play_set.ready(p.s.play_stage) {
+        for f in p.s.play_set.problems() { push_problem(mut p.s, f.item, f.part.clone(), f.why.clone()) }
+        if p.s.play_problems.len() == 0 { push_problem(mut p.s, 0, "", "a model did not finish loading") }
+        abort_play(mut p)
+        return
+    }
+    let level = std.mem.take(mut p.s.play_level)
+    if level is .Some(l) {
+        p.s.play_set.follow(l, [], mut p.s.play_stage, mut out)
+    }
+    p.s.play_level = move level
+    for f in p.s.play_set.problems() { push_problem(mut p.s, f.item, f.part.clone(), f.why.clone()) }
+    if p.s.play_problems.len() > 0 {
+        p.s.problems_open = true
+        note(mut p.s, "Cannot play: ${p.s.play_problems.len()} problems")
+        abort_play(mut p)
+        return
+    }
+    let begun: Option<G> = try { .Some(artery.engine.Game.begin<G>(mut p.s.play_stage, mut out)?) } catch { artery.engine.Broken { why } => { push_problem(mut p.s, 0, "", why.clone()); .None } }
+    if begun is .None {
+        p.s.problems_open = true
+        note(mut p.s, "Cannot play: the game did not begin")
+        abort_play(mut p)
+        return
+    }
+    p.game = begun
+    p.s.playing = 2
+    p.s.status = "Playing"
+}
+
+fn step_once<G: artery.engine.Game + std.Storable>(mut p: Editor<G>, mut out: artery.app.Output) {
+    let taken = std.mem.take(mut p.game)
+    if taken is .Some(g) {
+        p.s.play_stage.places.begin_step()
+        artery.engine.Game.step<G>(mut g, mut p.s.play_stage, mut out)
+        p.s.play_stage.move_all()
+        let gone = p.s.play_stage.entities.gone()
+        if gone.len > 0 {
+            artery.engine.Game.ended<G>(mut g, gone)
+            p.s.play_stage.sweep()
+        }
+        p.s.play_stage.clock.count()
+        p.game = .Some(move g)
+    }
+}
+
+fn draw_play<G: artery.engine.Game + std.Storable>(mut p: Editor<G>, input: artery.app.Input, mut out: artery.app.Output) {
+    let rects = layout_rects(p.s)
+    let w = p.s.ui.width.max(1.0)
+    let h = p.s.ui.height.max(1.0)
+    let area: [f32; 4] = [rects.view.x / w, rects.view.y / h, rects.view.w / w, rects.view.h / h]
+    p.s.play_stage.pictures[0].into = .Screen { area: area }
+    let between = p.s.play_stage.clock.between()
+    p.s.play_stage.places.settle(between)
+    let taken = std.mem.take(mut p.game)
+    if taken is .Some(g) { artery.engine.pose_all<G>(mut g, mut p.s.play_stage, between) }
+    p.s.play_stage.gather(input.seconds)
+    if taken is .Some(g) {
+        artery.engine.Game.draw<G>(mut g, mut p.s.play_stage, input, mut out)
+        let cam = p.s.play_stage.pictures[0].camera
+        p.s.play_set.draw(mut p.s.play_stage, cam, input.seconds, mut out)
+        p.game = move taken
+    } else {
+        p.game = move taken
+    }
+    p.s.play_stage.paint(input, mut out)
+    let taken2 = std.mem.take(mut p.game)
+    if taken2 is .Some(g) {
+        artery.engine.Game.over<G>(mut g, mut p.s.play_stage, input, mut out)
+    }
+    p.game = move taken2
+}
+
+impl<G: artery.engine.Game + std.Storable> artery.app.Program for Editor<G> {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self {
+        Editor { s: Studio.new(host, mut out), game: .None }
+    }
+
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {
+        p.s.prepare(input, mut out)
+        if p.s.play_request {
+            p.s.play_request = false
+            start_play<G>(mut p, mut out)
+        }
+        if p.s.playing == 1 { feed_play<G>(mut p, input, mut out) }
+        if p.s.playing == 2 {
+            p.s.play_stage.controls.step(input)
+            let steps = p.s.play_stage.clock.advance(input.seconds.max(0.0))
+            for _ in 0..steps { step_once<G>(mut p, mut out) }
+        } else if p.s.playing == 3 {
+            p.s.play_stage.controls.step(input)
+            if p.s.play_step {
+                p.s.play_step = false
+                step_once<G>(mut p, mut out)
+            }
+        }
+        p.s.play_step = false
+        if p.s.playing >= 2 { draw_play<G>(mut p, input, mut out) }
+        else { p.s.draw_edit_scene(input, mut out) }
+        p.s.draw_ui(input, mut out)
+        p.s.ui.finish(mut out, .None)
+    }
+
+    fn sound(mut p: Self, mut samples: [f32]) {
+        if p.s.playing >= 2 { p.s.play_stage.mixer.fill(mut samples) }
+        else { p.s.stage.mixer.fill(mut samples) }
+    }
+}

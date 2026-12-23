@@ -1,0 +1,220 @@
+/// The move, turn and scale handles, and dragging them.
+namespace artery.editor
+
+
+@derive(Copy) pub struct Gizmo {
+    pub pivot: math.Vec3,
+    pub axes: [math.Vec3; 3],
+    pub len: f32,
+    pub valid: bool,
+}
+
+pub fn Gizmo.none() -> Gizmo { Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false } }
+
+fn any_perp(axis: math.Vec3) -> math.Vec3 {
+    let a = if axis.x.abs() < 0.8 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    let p = axis.cross(a).normalize_or_zero()
+    if p.length_sq() < 0.1 { axis.cross(math.Vec3.Y).normalize_or_zero() } else { p }
+}
+
+/// The handles for the selection, if there is one.
+pub fn gizmo_of(c: Core, boxes: [(u64, math.Vec3, math.Vec3)]) -> Gizmo {
+    if c.selected.is_empty() { return Gizmo.none() }
+    let .Some((low, high)) = c.selection_bounds(boxes) else { return Gizmo.none() }
+    let pivot = low.add(high).scale(0.5)
+    let primary = c.selected[c.selected.len() - 1]
+    let l = c.editing.look()
+    let turn = world_pose_of(l, primary).turn
+    let local_axes = [turn.mul_vec3(math.Vec3.X).normalize_or_zero(), turn.mul_vec3(math.Vec3.Y).normalize_or_zero(), turn.mul_vec3(math.Vec3.Z).normalize_or_zero()]
+    let diag = high.sub(low).length()
+    let len = (diag * 0.45).max(0.5).min(8.0)
+    Gizmo { pivot: pivot, axes: if c.local { local_axes } else { [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] }, len: len, valid: true }
+}
+
+/// Which handle is under the pointer: 1 to 3 axes or rings, 4 the centre, 0 none.
+pub fn Gizmo.handle_at(g: Gizmo, tool: Tool, c: CameraRig, w: f32, h: f32, p: math.Vec2) -> u8 {
+    if !g.valid { return 0 }
+    let .Some(origin) = project(c, w, h, g.pivot) else { return 0 }
+    let origin_pt = origin.0
+    if origin_pt.distance(p) <= 13.0 && tool != .Rotate { return 4 }
+    if tool == .Rotate {
+        let radius = g.len * 0.85
+        let best: u8 = 0
+        let best_d: f32 = 9.0
+        for ax in 0..3u64 {
+            let axis = g.axes[ax]
+            let e1 = any_perp(axis)
+            let e2 = axis.cross(e1).normalize_or_zero()
+            let last = origin_pt
+            let have = false
+            for i in 0..33u64 {
+                let a = std.f32.TAU * (i % 32).to_f32() / 32.0
+                let pt = g.pivot.add(e1.scale(a.cos() * radius)).add(e2.scale(a.sin() * radius))
+                let .Some(q) = project(c, w, h, pt) else { have = false; continue }
+                if have {
+                    let d = near_segment(p, last, q.0)
+                    if d < best_d { best_d = d; best = (ax + 1).to_u8() }
+                }
+                last = q.0
+                have = true
+            }
+        }
+        return best
+    }
+    let best: u8 = 0
+    let best_d: f32 = 10.0
+    for ax in 0..3u64 {
+        let tip = g.pivot.add(g.axes[ax].scale(g.len))
+        let .Some(q) = project(c, w, h, tip) else { continue }
+        let d = near_segment(p, origin_pt, q.0)
+        if d < best_d { best_d = d; best = (ax + 1).to_u8() }
+    }
+    best
+}
+
+fn axis_scale(axis: math.Vec3, factor: f32) -> math.Transform {
+    let k = factor - 1.0
+    let ax = axis.scale(k)
+    let x = v3(1.0, 0.0, 0.0).add(ax.scale(axis.x))
+    let y = v3(0.0, 1.0, 0.0).add(ax.scale(axis.y))
+    let z = v3(0.0, 0.0, 1.0).add(ax.scale(axis.z))
+    math.Transform.from_cols(x, y, z, math.Vec3.ZERO)
+}
+
+fn around(pivot: math.Vec3, m: math.Transform) -> math.Transform {
+    let t = math.Transform.from_translation(pivot)
+    let inv = math.Transform.from_translation(pivot.neg())
+    t.mul(m).mul(inv)
+}
+
+fn ring_angle(c: CameraRig, w: f32, h: f32, pixel: math.Vec2, pivot: math.Vec3, axis: math.Vec3) -> Option<f32> {
+    let dir = ray_at(c, w, h, pixel)
+    let .Some(t) = ray_plane(c.eye, dir, pivot, axis) else { return .None }
+    let point = c.eye.add(dir.scale(t))
+    let rel = point.sub(pivot)
+    let e1 = any_perp(axis)
+    let e2 = axis.cross(e1).normalize_or_zero()
+    .Some(rel.dot(e2).atan2(rel.dot(e1)))
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let r = a
+    while r > std.f32.PI { r -= std.f32.TAU }
+    while r < -std.f32.PI { r += std.f32.TAU }
+    r
+}
+
+fn snap_to(v: f32, step: f32) -> f32 {
+    if step <= 0.0 { return v }
+    (v / step).round() * step
+}
+
+/// Starts a handle drag at a pixel of the view. Answers whether it started.
+pub fn begin_gizmo(mut c: Core, g: Gizmo, handle: u8, pixel: math.Vec2, cam: CameraRig, w: f32, h: f32) -> bool {
+    if !g.valid || handle == 0 { return false }
+    let kind: u8 = match c.tool { .Move => 2, .Rotate => 3, .Scale => 4, _ => return false }
+    let roots = c.selected_roots()
+    let l = c.editing.look()
+    let before: Vec<artery.level.Item> = []
+    let worlds: Vec<math.Transform> = []
+    for id in roots {
+        if c.locked.contains(id) { continue }
+        let .Some(row) = l.row(id) else { continue }
+        before.push(l.items()[row].clone())
+        worlds.push(l.placed(id))
+    }
+    if before.is_empty() { return false }
+    c.join_next += 1
+    let dir = ray_at(cam, w, h, pixel)
+    let drag = Drag {
+        active: true, kind: kind, handle: handle, start: pixel, now: pixel, pivot: g.pivot, axes: g.axes, len: g.len
+        before: before, worlds: worlds, join: c.join_next
+    }
+    if kind == 2 {
+        if handle == 4 {
+            let t = ray_plane(cam.eye, dir, g.pivot, cam.forward()) ?? 0.0
+            drag.start_point = cam.eye.add(dir.scale(t))
+        } else {
+            drag.start_t = ray_axis(cam.eye, dir, g.pivot, g.axes[handle - 1]) ?? 0.0
+        }
+    } else if kind == 3 {
+        drag.start_angle = ring_angle(cam, w, h, pixel, g.pivot, g.axes[handle - 1]) ?? 0.0
+    } else if kind == 4 {
+        if handle == 4 { drag.start_t = pixel.x } else { drag.start_t = ray_axis(cam.eye, dir, g.pivot, g.axes[handle - 1]) ?? 0.0 }
+    }
+    c.drag = drag
+    true
+}
+
+/// Moves the drag's items to where the pointer is now.
+pub fn apply_gizmo(mut c: Core, cam: CameraRig, w: f32, h: f32, pixel: math.Vec2, ctrl: bool, name_hint: str) -> bool {
+    if !c.drag.active || c.drag.kind < 2 || c.drag.kind > 4 { return false }
+    c.drag.now = pixel
+    let d = c.drag
+    let dir = ray_at(cam, w, h, pixel)
+    let snapping = c.snap && !ctrl
+    let delta = math.Transform.IDENTITY
+    match d.kind {
+        2 => {
+            if d.handle == 4 {
+                let t = ray_plane(cam.eye, dir, d.pivot, cam.forward()) ?? 0.0
+                let now_p = cam.eye.add(dir.scale(t))
+                let delta_v = now_p.sub(d.start_point)
+                let x = if snapping { snap_to(delta_v.x, c.snap_move) } else { delta_v.x }
+                let y = if snapping { snap_to(delta_v.y, c.snap_move) } else { delta_v.y }
+                let z = if snapping { snap_to(delta_v.z, c.snap_move) } else { delta_v.z }
+                delta = math.Transform.from_translation(v3(x, y, z))
+            } else {
+                let axis = d.axes[d.handle - 1]
+                let t = ray_axis(cam.eye, dir, d.pivot, axis) ?? 0.0
+                let diff = t - d.start_t
+                let diff2 = if snapping { snap_to(diff, c.snap_move) } else { diff }
+                delta = math.Transform.from_translation(axis.scale(diff2))
+            }
+        }
+        3 => {
+            let axis = d.axes[d.handle - 1]
+            let .Some(a) = ring_angle(cam, w, h, pixel, d.pivot, axis) else { return false }
+            let diff = wrap_angle(a - d.start_angle)
+            let diff2 = if snapping { snap_to(diff, c.snap_turn) } else { diff }
+            delta = around(d.pivot, math.Transform.from_quat(math.Quat.from_axis_angle(axis, diff2)))
+        }
+        _ => {
+            if d.handle == 4 {
+                let raw = 1.0 + (pixel.x - d.start.x) / 140.0
+                let f = if snapping { snap_to(raw, c.snap_scale) } else { raw }
+                let factor = f.max(0.01).min(1000.0)
+                delta = around(d.pivot, math.Transform.from_scale(v3(factor, factor, factor)))
+            } else {
+                let axis = d.axes[d.handle - 1]
+                let t = ray_axis(cam.eye, dir, d.pivot, axis) ?? 0.0
+                let raw = 1.0 + (t - d.start_t) / d.len.max(0.05)
+                let f = if snapping { snap_to(raw, c.snap_scale) } else { raw }
+                let factor = f.max(0.01).min(1000.0)
+                delta = around(d.pivot, axis_scale(axis, factor))
+            }
+        }
+    }
+    let l = c.editing.look()
+    let put: Vec<artery.level.Item> = []
+    for i in 0..d.before.len() {
+        let item = d.before[i].clone()
+        let new_world = delta.mul(d.worlds[i])
+        let parent_world = if item.parent == artery.level.NOTHING { math.Transform.IDENTITY } else { l.placed(item.parent) }
+        let .Some(inv) = parent_world.try_inverse() else { continue }
+        let changed = item
+        changed.pose = pose_from_transform(inv.mul(new_world))
+        put.push(changed)
+    }
+    let name = if d.kind == 2 { if name_hint.len > 0 { name_hint.clone() } else { "Move" } } else if d.kind == 3 { "Rotate" } else { "Scale" }
+    c.apply(name, put, [], d.join)
+}
+
+/// Ends a drag, keeping what it did.
+pub fn end_drag(mut c: Core) { c.drag = Drag.new() }
+
+/// Cancels a drag, putting back what it started with.
+pub fn cancel_drag(mut c: Core) {
+    if c.drag.active { let _ = c.editing.cancel(c.drag.join) }
+    c.drag = Drag.new()
+}

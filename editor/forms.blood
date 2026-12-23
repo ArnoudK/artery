@@ -1,0 +1,491 @@
+/// The inspector's fields, drawn from a `Kind` and edited on the selected items.
+namespace artery.editor
+
+/// One step in a part's value tree.
+pub enum PathStep { Key { name: str }, Index { at: u64 } }
+
+pub struct Edit { pub path: Vec<PathStep>, pub value: Option<std.json.Value>, pub join: u64 }
+
+@overflow(wrap) fn fnv_str(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len { h = (h ^ s.byte(i).to_u64()) * 0x100000001b3 }
+    h
+}
+
+@overflow(wrap) fn id_of(base: u64, path: [PathStep], salt: u64) -> u64 {
+    let h = base ^ salt * 0x9E3779B97F4A7C15
+    let x = h
+    for p in path {
+        match p {
+            .Key { name } => { x = (x ^ fnv_str(name)) * 0x100000001b3 }
+            .Index { at } => { x = (x ^ at) * 0x9E3779B97F4A7C15 }
+        }
+    }
+    if x == 0 { 1 } else { x }
+}
+
+fn path_text(path: [PathStep]) -> str {
+    let out = std.text.Builder.new()
+    for p in path {
+        match p {
+            .Key { name } => { out.push_str("."); out.push_str(name) }
+            .Index { at } => { out.push_str("["); out.push_str("${at}"); out.push_str("]") }
+        }
+    }
+    out.finish()
+}
+
+fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_null() && b.is_null() { return true }
+    if a.is_bool() && b.is_bool() { return (a.as_bool() ?? false) == (b.as_bool() ?? false) }
+    if a.is_number() && b.is_number() { return (a.as_f64() ?? 0.0).to_bits() == (b.as_f64() ?? 0.0).to_bits() }
+    if a.is_str() && b.is_str() { return (a.as_str() ?? "") == (b.as_str() ?? "") }
+    a.encode() == b.encode()
+}
+
+fn any_differs(value: std.json.Value, all: [std.json.Value]) -> bool {
+    for x in all { if !same_value(value, x) { return true } }
+    false
+}
+
+pub fn form_first(form: artery.level.Form) -> std.json.Value {
+    match form {
+        .Flag => artery.store.flag(false)
+        .Number { low, .. } => artery.store.number_f(low)
+        .Whole { low, .. } => artery.store.number_i(low)
+        .Text => artery.store.text("")
+        .Choice { of } => if of.len() > 0 { artery.store.text(of[0]) } else { artery.store.text("") }
+        .Numbers { count, .. } => {
+            let items: Vec<std.json.Value> = []
+            for _ in 0..count { items.push(artery.store.number_f(0.0)) }
+            artery.store.list(items)
+        }
+        .Color => artery.store.list([artery.store.number_f(0.5), artery.store.number_f(0.5), artery.store.number_f(0.5)])
+        .File { ends } => if ends.len() > 0 { artery.store.text("file${ends[0]}") } else { artery.store.text("file") }
+        .Item => artery.store.text(artery.level.id_text(1))
+        .Maybe { .. } => .Null
+        .List { .. } => artery.store.list([])
+        .Group { fields } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for f in fields { pairs.push((f.name.clone(), form_first(f.form))) }
+            artery.store.object(pairs)
+        }
+    }
+}
+
+fn label_h() -> f32 { 18.0 }
+fn help_h(f: artery.level.Field) -> f32 { if f.help.len > 0 { 15.0 } else { 0.0 } }
+fn gap_h() -> f32 { 7.0 }
+
+pub fn field_height(field: artery.level.Field, value: std.json.Value) -> f32 {
+    let body: f32 = match field.form {
+        .Flag => 28.0
+        .Number { .. } => 44.0
+        .Whole { .. } => 30.0
+        .Text => 44.0
+        .Choice { .. } => 46.0
+        .Numbers { count, .. } => 20.0 + count.to_f32() * 34.0
+        .Color => 152.0
+        .File { .. } => 46.0
+        .Item => 46.0
+        .Maybe { of } => 28.0 + if value.is_null() { 0.0 } else { form_height(of[0], value.clone()) }
+        .List { of } => {
+            let total = 48.0
+            if value.is_array() {
+                for i in 0..value.len() {
+                    if value.at_view(i) is .Some(x) { total += form_height(of[0], x.to_owned()) + 6.0 }
+                }
+            }
+            total
+        }
+        .Group { fields } => {
+            let total = 8.0
+            for k in 0..fields.len() {
+                let v = if value.get_view(fields[k].name) is .Some(x) { x.to_owned() } else { form_first(fields[k].form) }
+                total += field_height(fields[k], v)
+            }
+            total
+        }
+    }
+    body + help_h(field) + gap_h()
+}
+
+pub fn form_height(form: artery.level.Form, move value: std.json.Value) -> f32 {
+    let f = artery.level.Field { name: "", help: "", form: form.clone(), first: .Null }
+    match form {
+        .Group { fields } => {
+            let total = 8.0
+            for k in 0..fields.len() {
+                let v = if value.get_view(fields[k].name) is .Some(x) { x.to_owned() } else { form_first(fields[k].form) }
+                total += field_height(fields[k], v)
+            }
+            total
+        }
+        .List { of } => {
+            let total = 20.0
+            if value.is_array() {
+                for i in 0..value.len() {
+                    if value.at_view(i) is .Some(x) { total += form_height(of[0], x.to_owned()) + 6.0 }
+                }
+            }
+            total + 28.0
+        }
+        _ => field_height(f, value)
+    }
+}
+
+fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+}
+
+fn color_at(value: std.json.Value, i: u64) -> f32 {
+    if value.at_view(i) is .Some(x) { (x.as_f64() ?? 0.0).to_f32() } else { 0.0 }
+}
+
+fn nums_at(value: std.json.Value, i: u64) -> f32 { color_at(value, i) }
+
+fn fault_here(faults: [artery.level.Fault], kind: str, path: [PathStep]) -> Option<str> {
+    let prefix = path_text(path)
+    for f in faults {
+        if f.part == kind && prefix.len > 0 && f.why.starts_with(prefix) { return .Some(f.why.clone()) }
+    }
+    .None
+}
+
+/// Draws a field and adds edits. `all` holds this node's value in each selected item that has it.
+pub fn draw_form(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, field: artery.level.Field, value: std.json.Value, all: [std.json.Value], path: Vec<PathStep>, mut edits: Vec<Edit>, files: [str], items: [(u64, str)], faults: [artery.level.Fault]) {
+    let t = ui.theme.clone()
+    let mixed = any_differs(value, all)
+    let help = field.help
+    let id = id_of(base, path, 1)
+    let fault = fault_here(faults, kind, path)
+    let row = artery.paint.Rect.new(r.x, r.y, r.w, r.h)
+    let y = row.y
+    match field.form {
+        .Flag => {
+            let on = if value.is_bool() { value.as_bool() ?? false } else { false }
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 28.0)
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let resp = ui.toggle(id, rr, label, mut on)
+            if resp.changed {
+                let edit = Edit { path: path.clone(), value: .Some(artery.store.flag(on)), join: 0 }
+                edits.push(edit)
+            }
+        }
+        .Number { low, high, unit } => {
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 44.0)
+            let n = if value.is_number() { (value.as_f64() ?? low).to_f32() } else { low.to_f32() }
+            let label = if mixed { "${field.name} · mixed" } else if unit.len > 0 { "${field.name} (${unit})" } else { field.name.clone() }
+            let resp = ui.slider(id, rr, label, mut n, low.to_f32(), high.to_f32())
+            if resp.changed {
+                let edit = Edit { path: path.clone(), value: .Some(artery.store.number_f(n.to_f64())), join: if resp.held || resp.focused { id | 1 } else { 0 } }
+                edits.push(edit)
+            }
+        }
+        .Whole { low, high } => {
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 30.0)
+            let cur = if value.as_i64() is .Some(v) { v } else { low }
+            let label = if mixed { "${field.name} · mixed" } else { "${field.name} (${low}…${high})" }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(rr.x, rr.y + 4.0, rr.w - 120.0, 22.0), label, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
+            let count_raw = high - low + 1
+            let count = if count_raw < 1 { 1 } else if count_raw > 1000000 { 1000000 } else { count_raw }
+            if count <= 2048 {
+                let raw_idx = cur - low
+                let clamped = if raw_idx < 0 { 0 } else if raw_idx > count - 1 { count - 1 } else { raw_idx }
+                let idx = clamped.to_u32()
+                let shown = "${cur}"
+                let resp2 = ui.stepper(id, artery.paint.Rect.new(rr.x + rr.w - 128.0, rr.y, 128.0, 28.0), "", mut idx, count.to_u32(), shown)
+                if resp2.changed {
+                    let next = low + idx.to_i64()
+                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.number_i(next)), join: 0 })
+                }
+            } else {
+                let n = cur.to_f32()
+                let resp2 = ui.slider(id, artery.paint.Rect.new(rr.x, rr.y, rr.w, 30.0), "", mut n, low.to_f32(), high.to_f32())
+                if resp2.changed {
+                    let raw = (n + 0.5).floor().to_i64()
+                    let next = if raw < low { low } else if raw > high { high } else { raw }
+                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.number_i(next)), join: if resp2.held { id | 1 } else { 0 } })
+                }
+            }
+        }
+        .Text => {
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 16.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+            y += 16.0
+            let text = if value.is_str() { value.as_str() ?? "" } else { "" }
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 28.0)
+            let resp = ui.text_field(id, rr, mut text, "text")
+            if resp.changed {
+                edits.push(Edit { path: path.clone(), value: .Some(artery.store.text(text.clone())), join: if resp.focused { id | 1 } else { 0 } })
+            }
+            y += 28.0
+        }
+        .Choice { of } => {
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 16.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+            y += 16.0
+            let cur = if value.as_str() is .Some(s) { s.clone() } else if of.len() > 0 { of[0].clone() } else { "" }
+            let sel = 0u32
+            for i in 0..of.len() { if of[i] == cur { sel = i.to_u32() } }
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 30.0)
+            let resp = ui.dropdown(id, rr, of, mut sel)
+            if resp.changed && of.len() > 0 && sel.to_u64() < of.len() {
+                edits.push(Edit { path: path.clone(), value: .Some(artery.store.text(of[sel.to_u64()].clone())), join: 0 })
+            }
+            y += 30.0
+        }
+        .Numbers { count, unit } => {
+            let label = if mixed { "${field.name} · mixed" } else if unit.len > 0 { "${field.name} (${unit})" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 18.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+            y += 20.0
+            let names: [str; 4] = ["X", "Y", "Z", "W"]
+            let vals: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            for i in 0..4u64 { vals[i] = nums_at(value, i) }
+            let span: f32 = 8.0
+            for i in 0..4u64 { span = span.max(vals[i].abs() * 2.0) }
+            for i in 0..count {
+                let rr = artery.paint.Rect.new(row.x, y, row.w, 34.0)
+                let v = vals[i]
+                let resp = ui.slider(id_of(base, path, 10 + i), rr, names[i], mut v, -span, span)
+                if resp.changed {
+                    let next: Vec<std.json.Value> = []
+                    for k in 0..count {
+                        let nv = if k == i { v } else { vals[k] }
+                        next.push(artery.store.number_f(nv.to_f64()))
+                    }
+                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.list(next)), join: if resp.held || resp.focused { id_of(base, path, 10 + i) | 1 } else { 0 } })
+                }
+                y += 34.0
+            }
+        }
+        .Color => {
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 18.0), label, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
+            y += 20.0
+            let c = [0.0f32, 0.0, 0.0]
+            for i in 0..3u64 { c[i] = color_at(value, i) }
+            let sw = artery.paint.Rect.new(row.x, y, 42.0, 26.0)
+            ui.painter.round(sw, 5.0, artery.paint.Ink.rgb(linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2])))
+            ui.painter.border(sw, [5.0, 5.0, 5.0, 5.0], artery.paint.CLEAR, t.line, 1.0)
+            let names: [str; 3] = ["R", "G", "B"]
+            let hi: f32 = 4.0
+            for i in 0..3u64 { hi = hi.max(c[i] * 1.5) }
+            let changed = false
+            for i in 0..3u64 {
+                let rr = artery.paint.Rect.new(row.x, y + 30.0 + i.to_f32() * 34.0, row.w, 32.0)
+                let v = c[i]
+                let resp = ui.slider(id_of(base, path, 20 + i), rr, names[i], mut v, 0.0, hi)
+                if resp.changed {
+                    c[i] = v
+                    changed = true
+                    let next = [artery.store.number_f(c[0].to_f64()), artery.store.number_f(c[1].to_f64()), artery.store.number_f(c[2].to_f64())]
+                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.list(next.to_vec())), join: if resp.held || resp.focused { id_of(base, path, 20 + i) | 1 } else { 0 } })
+                }
+            }
+            let _ = changed
+            y += 152.0
+        }
+        .File { ends } => {
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 16.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+            y += 16.0
+            let cur = if value.as_str() is .Some(s) { s.clone() } else { "" }
+            let opts: Vec<str> = []
+            for p in files { for e in ends { if p.ends_with(e) && !opts.contains(p) { opts.push(p.clone()) } } }
+            if !opts.contains(cur) && cur.len > 0 { opts.push(cur.clone()) }
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 30.0)
+            if opts.len() > 0 {
+                let sel = 0u32
+                for i in 0..opts.len() { if opts[i] == cur { sel = i.to_u32() } }
+                let resp = ui.dropdown(id, rr, opts, mut sel)
+                if resp.changed && sel.to_u64() < opts.len() {
+                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.text(opts[sel.to_u64()].clone())), join: 0 })
+                }
+            } else {
+                let text = cur
+                let resp = ui.text_field(id, rr, mut text, "file path")
+                if resp.changed { edits.push(Edit { path: path.clone(), value: .Some(artery.store.text(text.clone())), join: if resp.focused { id | 1 } else { 0 } }) }
+            }
+            y += 30.0
+        }
+        .Item => {
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 16.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+            y += 16.0
+            let cur = if value.as_str() is .Some(s) { s.clone() } else { "" }
+            let opts: Vec<str> = []
+            let ids: Vec<str> = []
+            for x in items {
+                let idt = artery.level.id_text(x.0)
+                opts.push(if x.1.len > 0 { "${x.1}  ${idt}" } else { idt.clone() })
+                ids.push(idt)
+            }
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 30.0)
+            if opts.len() > 0 {
+                let sel = 0u32
+                for i in 0..ids.len() { if ids[i] == cur { sel = i.to_u32() } }
+                let resp = ui.dropdown(id, rr, opts, mut sel)
+                if resp.changed && sel.to_u64() < ids.len() {
+                    edits.push(Edit { path: path.clone(), value: .Some(artery.store.text(ids[sel.to_u64()].clone())), join: 0 })
+                }
+            } else {
+                let _ = ui.label(id_of(base, path, 3), rr, "no items", artery.ui.Theme.body(t, t.faint), .Start, 1, false, 1)
+            }
+            y += 30.0
+        }
+        .Maybe { of } => {
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let is_set = !value.is_null()
+            let rr = artery.paint.Rect.new(row.x, y, row.w, 28.0)
+            let resp = ui.toggle(id_of(base, path, 4), rr, "${label} set", mut is_set)
+            if resp.changed {
+                let next = if is_set { std.json.Value.Null } else { form_first(of[0]) }
+                edits.push(Edit { path: path.clone(), value: .Some(next), join: 0 })
+                return
+            }
+            y += 28.0
+            if is_set {
+                let inner_all: Vec<std.json.Value> = []
+                for x in all { inner_all.push(x.clone()) }
+                let h = form_height(of[0], value.clone())
+                let sub = artery.paint.Rect.new(row.x + 10.0, y, row.w - 10.0, h)
+                let _ = ui.painter.round(sub.inset(-4.0), 5.0, t.field)
+                draw_form(mut ui, base, kind, sub, artery.level.Field { name: "", help: "", form: of[0].clone(), first: .Null }, value, inner_all, path.clone(), mut edits, files, items, faults)
+                y += h
+            }
+        }
+        .List { of } => {
+            let label = if mixed { "${field.name} · mixed" } else { field.name.clone() }
+            let _ = ui.label(id_of(base, path, 2), artery.paint.Rect.new(row.x, y, row.w, 18.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+            y += 20.0
+            let start_y = y
+            let count = if value.is_array() { value.len() } else { 0 }
+            let i = 0u64
+            while i < count {
+                let item_val = if value.at_view(i) is .Some(v) { v.to_owned() } else { form_first(of[0]) }
+                let h = form_height(of[0], item_val.clone())
+                let sub = artery.paint.Rect.new(row.x + 10.0, y, row.w - 38.0, h)
+                let _ = ui.painter.round(sub.inset(-5.0), 5.0, t.field)
+                let all_i: Vec<std.json.Value> = []
+                for x in all {
+                    if x.is_array() && i < x.len() { if x.at_view(i) is .Some(v) { all_i.push(v.to_owned()) } } else { all_i.push(item_val.clone()) }
+                }
+                let sub_path = path.clone()
+                sub_path.push(.Index { at: i })
+                draw_form(mut ui, base, kind, sub, artery.level.Field { name: "", help: "", form: of[0].clone(), first: .Null }, item_val, all_i, sub_path, mut edits, files, items, faults)
+                let del = artery.paint.Rect.new(row.x + row.w - 24.0, y, 22.0, 22.0)
+                let del_id = id_of(base, sub_path, 0x91)
+                let resp = ui.button_at(del_id, del, "×", .Quiet)
+                if resp.changed {
+                    let p = path.clone()
+                    p.push(.Index { at: i })
+                    edits.push(Edit { path: p, value: .None, join: 0 })
+                }
+                y += h + 6.0
+                i += 1
+            }
+            let add = artery.paint.Rect.new(row.x, y, 92.0, 26.0)
+            let resp2 = ui.button_at(id_of(base, path, 0x92), add, "Add", .Ghost)
+            if resp2.changed {
+                let p = path.clone()
+                p.push(.Index { at: count })
+                edits.push(Edit { path: p, value: .Some(form_first(of[0])), join: 0 })
+            }
+            y += 28.0
+            let _ = start_y
+        }
+        .Group { fields } => {
+            let start = y
+            let _ = ui.painter.round(artery.paint.Rect.new(row.x, y, row.w, form_height(field.form, value.clone())), 5.0, t.field)
+            y += 4.0
+            for k in 0..fields.len() {
+                let sub = fields[k]
+                let fv = if value.get_view(sub.name) is .Some(v) { v.to_owned() } else { form_first(sub.form) }
+                let all_f: Vec<std.json.Value> = []
+                for x in all {
+                    if x.get_view(sub.name) is .Some(v) { all_f.push(v.to_owned()) } else { all_f.push(form_first(sub.form)) }
+                }
+                let p = path.clone()
+                p.push(.Key { name: sub.name.clone() })
+                let fh = field_height(sub, fv.clone())
+                draw_form(mut ui, base, kind, artery.paint.Rect.new(row.x + 6.0, y, row.w - 12.0, fh), sub, fv, all_f, p, mut edits, files, items, faults)
+                y += fh
+            }
+            y += 4.0
+        }
+    }
+    if help.len > 0 {
+        let _ = ui.label(id_of(base, path, 5), artery.paint.Rect.new(row.x, y, row.w, 14.0), help, artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+    }
+    if fault is .Some(why) {
+        let inner = r.w.min(r.w)
+        let _ = ui.label(id_of(base, path, 6), artery.paint.Rect.new(row.x, y + (if help.len > 0 { 15.0 } else { 0.0 }), inner, 14.0), why, artery.ui.Theme.small(t, t.danger), .Start, 1, false, 1)
+    }
+}
+
+/// Applies a path to a fresh tree, returning the changed tree.
+pub fn change_at(move root: std.json.Value, path: [PathStep], at: u64, value: Option<std.json.Value>) -> std.json.Value {
+    if at >= path.len() { if value is .Some(v) { return v.clone() } else { return root } }
+    match path[at] {
+        .Key { name } => {
+            let child = if root.get_view(name) is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+            let next = change_at(move child, path, at + 1, value)
+            if next.is_null() && value is .None { artery.store.remove(move root, name) } else { artery.store.put(move root, name, move next) }
+        }
+        .Index { at: i } => {
+            if !root.is_array() { return root }
+            let len = root.len()
+            if value is .None && at + 1 == path.len() {
+                if i >= len { return root }
+                let kept: Vec<std.json.Value> = []
+                for k in 0..len { if k != i { if root.at_view(k) is .Some(v) { kept.push(v.to_owned()) } } }
+                return artery.store.list(kept)
+            }
+            if i >= len {
+                if value is .None { return root }
+                let items: Vec<std.json.Value> = []
+                for k in 0..len { if root.at_view(k) is .Some(v) { items.push(v.to_owned()) } }
+                let next_items = items
+                while next_items.len() < i { next_items.push(.Null) }
+                let sub = change_at(std.json.Value.Null, path, at + 1, value)
+                next_items.push(sub.clone())
+                return artery.store.list(next_items)
+            }
+            let child = if root.at_view(i) is .Some(v) { v.to_owned() } else { std.json.Value.Null }
+            let next = change_at(move child, path, at + 1, value)
+            let items: Vec<std.json.Value> = []
+            for k in 0..len { if k == i { items.push(next.clone()) } else if root.at_view(k) is .Some(v) { items.push(v.to_owned()) } }
+            artery.store.list(items)
+        }
+    }
+}
+
+/// Applies the inspector's edits to the selected items in one undo step each, joining drags.
+pub fn apply_edits(mut c: Core, kind: str, edits: [Edit]) -> bool {
+    if edits.is_empty() { return false }
+    let changed: Vec<artery.level.Item> = []
+    let l = c.editing.look()
+    for id in c.selected {
+        if c.locked.contains(id) { continue }
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row].clone()
+        let has = false
+        for p in item.parts { if p.kind == kind { has = true } }
+        if !has { continue }
+        for i in 0..item.parts.len() {
+            if item.parts[i].kind == kind {
+                let tree = item.parts[i].value.clone()
+                for e in edits {
+                    if e.value is .Some(v) { tree = change_at(tree, e.path, 0, .Some(v.clone())) } else { tree = change_at(tree, e.path, 0, .None) }
+                }
+                item.parts[i].value = tree
+            }
+        }
+        changed.push(item)
+    }
+    if changed.is_empty() { return false }
+    let join = if edits.len() == 1 && edits[0].join != 0 { edits[0].join } else { 0 }
+    let name = "Edit $kind"
+    c.apply(name, changed, [], join)
+}

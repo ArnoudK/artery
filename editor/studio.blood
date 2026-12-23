@@ -1,0 +1,913 @@
+/// What the editor holds between frames, and what a frame does before it draws.
+namespace artery.editor
+
+@derive(Copy, Eq) pub enum DialogKind { None, Confirm, SaveAs, Open, Recover }
+
+pub struct Layout {
+    pub left_w: f32 = 252.0
+    pub right_w: f32 = 316.0
+    pub files_h: f32 = 166.0
+    pub left_fold: bool = false
+    pub right_fold: bool = false
+    pub files_fold: bool = false
+    pub tab: u8 = 0
+    pub dragging: u8 = 0
+}
+
+pub struct TreeRow {
+    pub id: u64
+    pub depth: u32
+    pub name: str
+    pub has_kids: bool
+    pub folded: bool
+    pub hidden: bool
+    pub locked: bool
+    pub kinds: str
+}
+
+pub struct TreeState {
+    pub rows: Vec<TreeRow> = []
+    pub query: str = ""
+    pub dirty: bool = true
+    pub renaming: Option<(u64, str)> = .None
+    pub rename_focus: bool = false
+    pub drag_from: u64 = 0
+    pub dragging: bool = false
+    pub drag_start: math.Vec2 = math.Vec2.ZERO
+    pub drop_on: u64 = 0
+    pub list_rect: artery.paint.Rect = artery.paint.Rect.empty()
+    pub scroll_off: f32 = 0.0
+}
+
+pub struct PaletteHit {
+    pub kind: u8
+    pub cmd: Command
+    pub id: u64
+    pub title: str
+    pub sub: str
+}
+
+pub struct Problem { pub item: u64, pub part: str, pub why: str }
+
+pub struct Rects {
+    pub top: artery.paint.Rect
+    pub bottom: artery.paint.Rect
+    pub left: artery.paint.Rect
+    pub right: artery.paint.Rect
+    pub tree: artery.paint.Rect
+    pub files: artery.paint.Rect
+    pub view: artery.paint.Rect
+}
+
+pub fn layout_rects(s: Studio) -> Rects {
+    let w = s.ui.width
+    let h = s.ui.height
+    let top = artery.paint.Rect.new(0.0, 0.0, w, 40.0)
+    let bottom = artery.paint.Rect.new(0.0, (h - 24.0).max(0.0), w, 24.0)
+    let cy = 40.0
+    let ch = (h - 64.0).max(0.0)
+    let lw = if s.layout.left_fold { 26.0 } else { s.layout.left_w }
+    let rw = if s.layout.right_fold { 26.0 } else { s.layout.right_w }
+    let left = artery.paint.Rect.new(0.0, cy, lw, ch)
+    let right = artery.paint.Rect.new((w - rw).max(lw), cy, rw, ch)
+    let view = artery.paint.Rect.new(lw, cy, (w - lw - rw).max(0.0), ch)
+    let fh = if s.layout.files_fold { 26.0 } else { s.layout.files_h.min((ch - 100.0).max(26.0)) }
+    let files = artery.paint.Rect.new(left.x, cy + ch - fh, lw, fh)
+    let tree = artery.paint.Rect.new(left.x, cy, lw, (ch - fh).max(0.0))
+    Rects { top: top, bottom: bottom, left: left, right: right, tree: tree, files: files, view: view }
+}
+
+fn parse_f32(v: str, fallback: f32) -> f32 {
+    let out: Option<f32> = try { .Some(std.num.parse_f64(v)?.to_f32()) } catch { std.Malformed { .. } => .None }
+    out ?? fallback
+}
+fn parse_bool(v: str) -> bool { v == "1" || v == "true" }
+
+pub fn read_layout(mut l: Layout, text: str) {
+    for line in text.lines() {
+        let kv = line.split("=")
+        if kv.len() < 2 { continue }
+        let key = kv[0].trim()
+        let v = kv[1].trim()
+        if key == "left_w" { l.left_w = parse_f32(v, l.left_w).max(150.0).min(800.0) }
+        else if key == "right_w" { l.right_w = parse_f32(v, l.right_w).max(180.0).min(800.0) }
+        else if key == "files_h" { l.files_h = parse_f32(v, l.files_h).max(60.0).min(800.0) }
+        else if key == "left_fold" { l.left_fold = parse_bool(v) }
+        else if key == "right_fold" { l.right_fold = parse_bool(v) }
+        else if key == "files_fold" { l.files_fold = parse_bool(v) }
+        else if key == "tab" { l.tab = parse_f32(v, l.tab.to_f32()).to_u8() }
+    }
+}
+
+pub fn layout_text(l: Layout) -> str {
+    "left_w=${l.left_w}\nright_w=${l.right_w}\nfiles_h=${l.files_h}\nleft_fold=${if l.left_fold { "1" } else { "0" }}\nright_fold=${if l.right_fold { "1" } else { "0" }}\nfiles_fold=${if l.files_fold { "1" } else { "0" }}\ntab=${l.tab}\n"
+}
+
+pub struct Studio {
+    pub core: Core,
+    pub ui: artery.ui.Ui,
+    pub stage: artery.engine.Stage,
+    pub play_stage: artery.engine.Stage,
+    pub view_set: artery.play.Set,
+    pub play_set: artery.play.Set,
+    pub play_level: Option<artery.level.Level> = .None,
+    pub files: Files,
+    pub rows: Vec<KeyRow>,
+    pub fonts: [artery.text.FontId; 3] = [artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }]
+    pub font_reqs: [u32; 3] = [0, 0, 0]
+    pub fonts_got: [bool; 3] = [false, false, false]
+    pub fonts_ready: bool = false,
+    pub theme: artery.ui.Theme = artery.ui.Theme.dark(artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 })
+    pub layout: Layout = Layout {}
+    pub layout_loaded: bool = false
+    pub tree: TreeState = TreeState {}
+    pub dialog: DialogKind = .None
+    pub dialog_buf: str = ""
+    pub pending_action: u8 = 0
+    pub pending_path: str = ""
+    pub recover_offered: bool = false
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub palette_sel: u32 = 0
+    pub palette_hits: Vec<PaletteHit> = []
+    pub help_open: bool = false
+    pub menu: i32 = -1
+    pub typing: bool = false
+    pub notes: Vec<str> = []
+    pub status: str = ""
+    pub pending_all: bool = true
+    pub pending_sync: Vec<u64> = []
+    pub never_saved: bool = false
+    pub autosave_wait: f32 = 0.0
+    pub view_rect: artery.paint.Rect = artery.paint.Rect.empty()
+    pub playing: u8 = 0
+    pub play_request: bool = false
+    pub play_step: bool = false
+    pub play_problems: Vec<Problem> = []
+    pub problems_open: bool = true
+    pub file_drag: str = ""
+    pub file_dragging: bool = false
+    pub tour: bool = false
+    pub tour_time: f32 = 0.0
+    pub host: artery.app.Host
+    pub shot: bool = false
+    pub left_down: bool = false,
+    pub history_show_all: bool = false,
+    pub tour_seg: u64 = 999,
+    pub gizmo: Gizmo = Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false },
+    pub gizmo_hover: u8 = 0,
+}
+
+fn studio_theme(a: artery.text.FontId, b: artery.text.FontId, d: artery.text.FontId) -> artery.ui.Theme {
+    let t = artery.ui.Theme.dark(a, b, d)
+    t.accent = artery.paint.Ink.hex(0x7CB7E8)
+    t.accent_text = artery.paint.Ink.hex(0x0B141C)
+    t.focus = artery.paint.Ink.hex(0x9CCBF2)
+    t.bg = artery.paint.Ink.hex(0x0D1015)
+    t.panel = artery.paint.Ink.rgba(0.075, 0.09, 0.115, 0.96)
+    t.panel_high = artery.paint.Ink.rgba(0.11, 0.135, 0.17, 0.98)
+    t.field = artery.paint.Ink.rgba(0.0, 0.0, 0.0, 0.24)
+    t.line = artery.paint.Ink.rgba(0.72, 0.82, 0.95, 0.14)
+    t.selected = artery.paint.Ink.rgba(0.49, 0.72, 0.91, 0.18)
+    t.shadow_alpha = 0.28
+    t.radius = 6.0
+    t.radius_small = 4.0
+    t.panel_radius = 8.0
+    t.button_radius = 5.0
+    t.body_size = 13.0
+    t.small_size = 10.5
+    t.title_size = 17.0
+    t.row = 30.0
+    t.pad = 10.0
+    t.gap = 6.0
+    t.glass = false
+    t
+}
+
+pub fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
+    let ui = artery.ui.Ui.new(mut out.gpu)
+    let f0 = out.ask.read("fonts/AlegreyaSans-Regular.ttf")
+    let f1 = out.ask.read("fonts/AlegreyaSans-Bold.ttf")
+    let f2 = out.ask.read("fonts/BarlowCondensed-SemiBold.ttf")
+    let stage = artery.engine.Stage.new(host, mut out)
+    let play_stage = artery.engine.Stage.new(host, mut out)
+    let kinds = artery.play.kinds()
+    let core = Core.new(artery.level.Level.new(), move kinds)
+    let files = Files.new()
+    files.start(mut out)
+    let theme = studio_theme(artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 })
+    Studio {
+        core: core, ui: ui, stage: move stage, play_stage: move play_stage, view_set: artery.play.Set.new(), play_set: artery.play.Set.new()
+        play_level: .None, files: files, rows: key_table(), fonts: [artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }]
+        font_reqs: [f0, f1, f2], fonts_got: [false, false, false], fonts_ready: false, theme: theme, layout: Layout {}, layout_loaded: false
+        tree: TreeState { rows: [], query: "", dirty: true, renaming: .None, rename_focus: false, drag_from: 0, dragging: false, drag_start: math.Vec2.ZERO, drop_on: 0, list_rect: artery.paint.Rect.empty(), scroll_off: 0.0 }, dialog: .None, dialog_buf: "", pending_action: 0, pending_path: "", recover_offered: false
+        palette_open: false, palette_query: "", palette_sel: 0, palette_hits: [], help_open: false, menu: -1, typing: false
+        notes: [], status: "", pending_all: true, pending_sync: [], never_saved: false, autosave_wait: 0.0, view_rect: artery.paint.Rect.empty()
+        playing: 0, play_request: false, play_step: false, play_problems: [], problems_open: true, file_drag: "", file_dragging: false
+        tour: host.shot, tour_time: 0.0, host: host, shot: host.shot, left_down: false, history_show_all: false, tour_seg: 999,
+        gizmo: Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false }, gizmo_hover: 0
+    }
+}
+
+pub fn is_dirty(s: Studio) -> bool { s.never_saved || !s.core.editing.is_saved() }
+
+fn note(mut s: Studio, text: str) {
+    s.status = text.clone()
+    s.notes.push(text.clone())
+    if s.notes.len() > 200 { let _ = try { s.notes.remove(0)? } catch { std.NotFound { .. } => "" } }
+}
+
+pub fn format_id(id: u64) -> str { artery.level.id_text(id) }
+
+fn shift_down(input: artery.app.Input) -> bool { input.key(artery.app.KEY_LEFT_SHIFT) || input.key(artery.app.KEY_RIGHT_SHIFT) }
+fn ctrl_down(input: artery.app.Input) -> bool { input.key(artery.app.KEY_LEFT_CONTROL) || input.key(artery.app.KEY_RIGHT_CONTROL) }
+
+/// What the editor does with a file open: ask the question first if there is work to lose.
+pub fn request_open(mut s: Studio, mut out: artery.app.Output, path: str) {
+    if is_dirty(s) {
+        s.pending_action = 2
+        s.pending_path = path.clone()
+        s.dialog = .Confirm
+    } else {
+        s.files.open(mut out, path)
+        s.status = "Opening ${path}…"
+        s.dialog = .None
+    }
+}
+
+fn do_new_level(mut s: Studio) {
+    s.core.load(artery.level.Level.new())
+    s.files.path = "level.json"
+    s.never_saved = true
+    s.pending_all = true
+    s.tree.dirty = true
+    s.dialog = .None
+    s.status = "New level"
+}
+
+pub fn save_now(mut s: Studio, mut out: artery.app.Output) {
+    let text = s.core.editing.look().text()
+    s.files.save(mut out, s.files.path.clone(), text)
+    s.core.editing.mark_saved()
+    s.never_saved = false
+    s.autosave_wait = 0.0
+    note(mut s, "Saved ${s.files.path}")
+}
+
+fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
+    let action = s.pending_action
+    s.pending_action = 0
+    s.dialog = .None
+    match action {
+        1 => do_new_level(mut s)
+        2 => {
+            let p = s.pending_path.clone()
+            s.pending_path = ""
+            s.files.open(mut out, p.clone())
+            s.status = "Opening ${p}…"
+        }
+        3 => out.ask.quit()
+        _ => {}
+    }
+}
+
+pub fn refresh_palette(mut s: Studio) {
+    let hits: Vec<PaletteHit> = []
+    let q = s.palette_query.clone()
+    for r in s.rows {
+        if command_matches(q, r) {
+            let sub = if r.label.len > 0 { "${r.group} · ${r.label}" } else { r.group.clone() }
+            hits.push(PaletteHit { kind: 0, cmd: r.cmd, id: 0, title: r.name.clone(), sub: sub })
+        }
+    }
+    if q.len > 0 {
+        let l = s.core.editing.look()
+        for x in l.items() {
+            if hits.len() >= 80 { break }
+            let kinds = ""
+            for p in x.parts { kinds = if kinds.len == 0 { p.kind.clone() } else { "${kinds}, ${p.kind}" } }
+            let idt = artery.level.id_text(x.id)
+            if contains_fold(x.name, q) || contains_fold(kinds, q) || contains_fold(idt, q) {
+                hits.push(PaletteHit { kind: 1, cmd: .EditName, id: x.id, title: if x.name.len > 0 { x.name.clone() } else { "(unnamed)" }, sub: "Item ${idt} · ${kinds}" })
+            }
+        }
+        for p in s.files.known {
+            if hits.len() >= 120 { break }
+            if contains_fold(p, q) {
+                hits.push(PaletteHit { kind: 2, cmd: .Open, id: 0, title: p.clone(), sub: "File" })
+            }
+        }
+    }
+    s.palette_hits = hits
+    let n = s.palette_hits.len().to_u32()
+    if n == 0 { s.palette_sel = 0 } else if s.palette_sel >= n { s.palette_sel = n - 1 }
+}
+
+pub fn execute_palette(mut s: Studio, mut out: artery.app.Output) {
+    if s.palette_hits.len() == 0 { s.palette_open = false; return }
+    let hit = s.palette_hits[s.palette_sel.to_u64()]
+    let (kind, cmd, id, path) = (hit.kind, hit.cmd, hit.id, if hit.kind == 2 { hit.title.clone() } else { "" })
+    s.palette_open = false
+    s.palette_query.clear()
+    if kind == 0 {
+        execute(mut s, cmd, mut out)
+    } else if kind == 1 {
+        s.core.select_only(id)
+        frame_selection(mut s)
+    } else if kind == 2 {
+        request_open(mut s, mut out, path)
+    }
+}
+
+pub fn selected_boxes(s: Studio) -> Vec<(u64, math.Vec3, math.Vec3)> {
+    let out: Vec<(u64, math.Vec3, math.Vec3)> = []
+    for id in s.core.selected {
+        if s.view_set.bounds(id) is .Some(b) { out.push((id, b.0, b.1)) }
+    }
+    out
+}
+
+pub fn frame_selection(mut s: Studio) {
+    let boxes = selected_boxes(s)
+    let bx = s.core.selection_bounds(boxes)
+    if bx is .Some(b) { s.core.camera.frame(b.0, b.1) }
+}
+
+/// Runs a command. The one table of keys drives menus, help, the search box and shortcuts.
+pub fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
+    match cmd {
+        .Undo => { if s.core.undo() { note(mut s, "Undo") } }
+        .Redo => { if s.core.redo() { note(mut s, "Redo") } }
+        .Duplicate => { if s.core.duplicate() { note(mut s, "Duplicate") } }
+        .Copy => { s.core.copy_selected(); s.status = "Copied ${s.core.clipboard.len()} items" }
+        .Cut => { if s.core.cut_selected() { note(mut s, "Cut") } }
+        .Paste => { if s.core.paste() { note(mut s, "Pasted") } }
+        .Delete => { if s.core.delete_selected() { note(mut s, "Deleted") } }
+        .Group => {
+            let boxes = selected_boxes(s)
+            let bx = s.core.selection_bounds(boxes)
+            let (lo, hi) = match bx { .Some(b) => b, .None => (math.Vec3.ZERO, math.Vec3.ZERO) }
+            if s.core.group_selected(lo, hi) { note(mut s, "Grouped") }
+        }
+        .DropToGround => { let boxes = selected_boxes(s); let ok = s.core.drop_to_ground(boxes); if ok { note(mut s, "Dropped to ground") } }
+        .SelectAll => { s.core.select_all(); s.status = "Selected ${s.core.selected.len()} items" }
+        .Deselect => {
+            if s.core.drag.active { cancel_drag(mut s.core) }
+            else { s.core.clear_selection() }
+        }
+        .Save => save_now(mut s, mut out)
+        .SaveAs => { s.dialog = .SaveAs; s.dialog_buf = s.files.path.clone() }
+        .New => { if is_dirty(s) { s.pending_action = 1; s.dialog = .Confirm } else { do_new_level(mut s) } }
+        .Open => { s.dialog = .Open }
+        .Quit => { if is_dirty(s) { s.pending_action = 3; s.dialog = .Confirm } else { out.ask.quit() } }
+        .Play => {
+            if s.playing == 0 { s.play_request = true }
+            else if s.playing == 3 { s.playing = 2; s.status = "Playing" }
+        }
+        .Pause => { if s.playing == 2 { s.playing = 3; s.status = "Paused" } }
+        .Step => { if s.playing == 2 { s.playing = 3 }; if s.playing == 3 { s.play_step = true } }
+        .Stop => { stop_play(mut s); note(mut s, "Stopped") }
+        .Frame => frame_selection(mut s)
+        .ViewTop => s.core.camera.look_axis(.Top)
+        .ViewFront => s.core.camera.look_axis(.Front)
+        .ViewSide => s.core.camera.look_axis(.Side)
+        .ViewPerspective => s.core.camera.look_axis(.Free)
+        .ToggleGrid => s.core.toggle_grid()
+        .ToggleSnap => s.core.toggle_snap()
+        .ToggleLocal => s.core.toggle_local()
+        .SelectTool => s.core.tool = .Select
+        .MoveTool => s.core.tool = .Move
+        .RotateTool => s.core.tool = .Rotate
+        .ScaleTool => s.core.tool = .Scale
+        .Rename => {
+            if s.core.selected.len() > 0 {
+                let id = s.core.selected[s.core.selected.len() - 1]
+                if s.core.item(id) is .Some(item) {
+                    s.tree.renaming = .Some((id, item.name.clone()))
+                    s.tree.rename_focus = true
+                    s.tree.dirty = true
+                }
+            }
+        }
+        .CommandSearch => {
+            s.palette_open = true
+            s.palette_query.clear()
+            s.palette_sel = 0
+            refresh_palette(mut s)
+        }
+        .Help => s.help_open = !s.help_open
+        .EditName => {}
+    }
+}
+
+pub fn stop_play(mut s: Studio) {
+    s.playing = 0
+    s.play_level = .None
+    s.play_problems.clear()
+    s.play_set = artery.play.Set.new()
+    s.play_stage.reset()
+    s.status = "Stopped"
+}
+
+fn mark_touched(mut s: Studio, touched: Vec<u64>) {
+    if touched.len() > 0 { s.tree.dirty = true }
+    for id in touched { if !s.pending_sync.contains(id) { s.pending_sync.push(id) } }
+}
+
+/// Brings the editor's view of the level in line with its edits.
+fn sync_view(mut s: Studio, mut out: artery.app.Output) {
+    let touched = s.core.editing.take_touched()
+    if touched.len() > 0 { s.tree.dirty = true }
+    if s.pending_all {
+        s.pending_sync.clear()
+        let l = s.core.editing.look()
+        s.view_set.want(l, s.core.kinds.clone(), [], mut s.stage, mut out)
+        s.view_set.follow(l, [], mut s.stage, mut out)
+        s.pending_all = false
+        return
+    }
+    for id in touched { if !s.pending_sync.contains(id) { s.pending_sync.push(id) } }
+    if s.pending_sync.len() == 0 { return }
+    let ids = std.mem.take(mut s.pending_sync)
+    let l = s.core.editing.look()
+    s.view_set.want(l, s.core.kinds.clone(), ids, mut s.stage, mut out)
+    s.view_set.follow(l, ids, mut s.stage, mut out)
+}
+
+/// What a frame does before it draws: files, keys, camera and dragging.
+pub fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    s.tour_time += input.seconds
+    if s.tour { s.run_tour(mut out) }
+    s.ui.begin(input)
+    s.typing = s.ui.typing()
+    s.files.arrive(input, mut out)
+    for n in s.files.take_notes() { note(mut s, n) }
+    if s.files.take_opened() is .Some(op) {
+        if op.level is .Some(level) {
+            s.core.load(level)
+            s.files.path = op.path.clone()
+            s.never_saved = false
+            s.pending_all = true
+            s.tree.dirty = true
+            s.autosave_wait = 0.0
+            if s.tour { s.tour_seg = 999 }
+            note(mut s, "Opened ${op.path}")
+        } else {
+            note(mut s, op.why)
+        }
+    }
+    if s.files.layout_ready && !s.layout_loaded {
+        read_layout(mut s.layout, s.files.layout.clone())
+        s.layout_loaded = true
+    }
+    if !s.fonts_ready {
+        for f in input.files {
+            for i in 0..3u64 {
+                if f.request == s.font_reqs[i] && !s.fonts_got[i] {
+                    if f.bytes is .Some(bytes) {
+                        let id: Option<artery.text.FontId> = try { .Some(s.ui.fonts.add(bytes.clone())?) } catch { artery.text.BadFont { .. } => .None }
+                        if id is .Some(fid) {
+                            s.fonts[i] = fid
+                            s.fonts_got[i] = true
+                        }
+                    }
+                }
+            }
+        }
+        if s.fonts_got[0] && s.fonts_got[1] && s.fonts_got[2] {
+            s.ui.fonts.fall_back(s.fonts[1], s.fonts[0])
+            s.ui.fonts.fall_back(s.fonts[2], s.fonts[0])
+            let th = studio_theme(s.fonts[0], s.fonts[1], s.fonts[2])
+            s.theme = th.clone()
+            s.ui.set_theme(th)
+            s.fonts_ready = true
+            note(mut s, "Ready")
+        }
+    }
+    if s.dialog == .None && !s.recover_offered && s.files.recovered is .Some(_) {
+        s.dialog = .Recover
+        s.recover_offered = true
+    }
+    if is_dirty(s) {
+        s.autosave_wait += input.seconds
+        if s.autosave_wait >= 10.0 {
+            s.autosave_wait -= 10.0
+            let text = s.core.editing.look().text()
+            s.files.autosave(mut out, s.files.path.clone(), text)
+        }
+    } else { s.autosave_wait = 0.0 }
+
+    s.stage.assets.step(input.files, mut out.ask, s.stage.work)
+    let rects = layout_rects(s)
+    s.view_rect = rects.view
+
+    if s.fonts_ready {
+        s.handle_layout_mouse(input, mut out, rects)
+        s.handle_keys(input, mut out)
+        if s.dialog == .None && !s.palette_open && !s.help_open { s.handle_view(input, mut out, rects) }
+        s.handle_tree_drag(input)
+        s.handle_file_drop(input, mut out, rects)
+    }
+    sync_view(mut s, mut out)
+    s.tree.dirty = s.tree.dirty || s.pending_all
+}
+
+fn Studio.handle_layout_mouse(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, rects: Rects) {
+    let p = s.ui.pointer
+    let cy = 40.0
+    let ch = (s.ui.height - 64.0).max(0.0)
+    if s.layout.dragging == 0 {
+        if input.button_down(.Left) {
+            let lx = if s.layout.left_fold { 26.0 } else { s.layout.left_w }
+            let rx = s.ui.width - (if s.layout.right_fold { 26.0 } else { s.layout.right_w })
+            if p.y >= cy && p.y <= cy + ch {
+                if (p.x - lx).abs() <= 4.0 { s.layout.dragging = 1; return }
+                if (p.x - rx).abs() <= 4.0 { s.layout.dragging = 2; return }
+                if !s.layout.left_fold && !s.layout.files_fold && p.x <= lx && (p.y - rects.files.y).abs() <= 4.0 { s.layout.dragging = 3; return }
+            }
+        }
+        return
+    }
+    if !input.button(.Left) {
+        s.layout.dragging = 0
+        s.files.save_layout(mut out, layout_text(s.layout))
+        return
+    }
+    if s.layout.dragging == 1 {
+        s.layout.left_w = p.x.max(160.0).min((s.ui.width * 0.42).max(160.0))
+        s.layout.left_fold = false
+    } else if s.layout.dragging == 2 {
+        s.layout.right_w = (s.ui.width - p.x).max(200.0).min((s.ui.width * 0.5).max(200.0))
+        s.layout.right_fold = false
+    } else if s.layout.dragging == 3 {
+        s.layout.files_h = (rects.files.y + rects.files.h - p.y).max(70.0).min((ch * 0.65).max(70.0))
+        s.layout.files_fold = false
+    }
+}
+
+fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if s.palette_open {
+        if input.key_down(artery.app.KEY_ESCAPE) { s.palette_open = false; return }
+        if input.key_down(artery.app.KEY_DOWN) { if s.palette_sel + 1 < s.palette_hits.len().to_u32() { s.palette_sel += 1 } }
+        if input.key_down(artery.app.KEY_UP) { if s.palette_sel > 0 { s.palette_sel -= 1 } }
+        if input.key_down(artery.app.KEY_ENTER) { execute_palette(mut s, mut out); return }
+        return
+    }
+    if s.dialog != .None {
+        if input.key_down(artery.app.KEY_ESCAPE) {
+            if s.dialog == .Recover { return }
+            s.dialog = .None
+            s.pending_action = 0
+            s.pending_path = ""
+            return
+        }
+        if s.dialog == .Confirm {
+            if input.key_down(artery.app.KEY_ENTER) {
+                save_now(mut s, mut out)
+                perform_pending(mut s, mut out)
+            }
+        } else if s.dialog == .SaveAs {
+            if input.key_down(artery.app.KEY_ENTER) { confirm_save_as(mut s, mut out) }
+        }
+        return
+    }
+    if s.help_open {
+        if input.key_down(artery.app.KEY_ESCAPE) || input.key_down(58u32) { s.help_open = false }
+        return
+    }
+    if s.core.drag.active && input.key_down(artery.app.KEY_ESCAPE) {
+        cancel_drag(mut s.core)
+        return
+    }
+    if s.typing || s.tree.renaming is .Some(_) { return }
+    if command_pressed(s.rows, input) is .Some(cmd) {
+        execute(mut s, cmd, mut out)
+    }
+}
+
+pub fn confirm_save_as(mut s: Studio, mut out: artery.app.Output) {
+    let path = s.dialog_buf.trim()
+    if !artery.level.is_path(path) {
+        s.status = "That is not a path within the project"
+        return
+    }
+    s.files.path = path.clone()
+    s.dialog = .None
+    save_now(mut s, mut out)
+}
+
+fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, rects: Rects) {
+    if s.layout.dragging != 0 { return }
+    let scale = s.ui.scale.max(0.1)
+    let vw = (rects.view.w * scale).max(1.0)
+    let vh = (rects.view.h * scale).max(1.0)
+    let pointer_px = math.Vec2.new(s.ui.pointer.x * scale, s.ui.pointer.y * scale)
+    let local = math.Vec2.new(pointer_px.x - rects.view.x * scale, pointer_px.y - rects.view.y * scale)
+    let inside = rects.view.contains(s.ui.pointer) && s.ui.hover == 0
+    let right = input.button(.Right)
+    // Fly with the right button held.
+    if right {
+        let fwd = (if input.key(artery.app.KEY_W) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_S) { 1.0 } else { 0.0 })
+        let side = (if input.key(artery.app.KEY_D) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_A) { 1.0 } else { 0.0 })
+        let up = (if input.key(artery.app.KEY_E) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_Q) { 1.0 } else { 0.0 })
+        let fast = input.key(artery.app.KEY_LEFT_SHIFT) || input.key(artery.app.KEY_RIGHT_SHIFT)
+        s.core.camera.fly(fwd, side, up, input.seconds.max(0.0), fast)
+        if input.wheel.y != 0.0 {
+            s.core.camera.fly_speed = (s.core.camera.fly_speed * (1.0 + input.wheel.y * 0.15)).max(0.1).min(500.0)
+        }
+    }
+    let alt = input.key(artery.app.KEY_LEFT_ALT) || input.key(artery.app.KEY_RIGHT_ALT)
+    let orbit_btn = input.button(.Middle) || (input.button(.Left) && alt)
+    if orbit_btn && (input.moved.x != 0.0 || input.moved.y != 0.0) {
+        if shift_down(input) { s.core.camera.pan(input.moved.x, input.moved.y) }
+        else { s.core.camera.orbit(input.moved.x, input.moved.y) }
+    }
+    if !right && inside && input.wheel.y != 0.0 {
+        s.core.camera.zoom(input.wheel.y)
+    }
+    // Handles under the pointer.
+    let boxes = selected_boxes(s)
+    s.gizmo = gizmo_of(s.core, boxes)
+    s.gizmo_hover = 0
+    if inside && !right && s.core.tool != .Select {
+        s.gizmo_hover = s.gizmo.handle_at(s.core.tool, s.core.camera, vw, vh, local)
+    }
+    let down = input.button(.Left);
+    let pressed = down && !s.left_down
+    let released = !down && s.left_down
+    s.left_down = down
+    if pressed && inside && !right && !alt {
+        if s.core.tool != .Select && s.gizmo_hover != 0 {
+            begin_gizmo(mut s.core, s.gizmo, s.gizmo_hover, local, s.core.camera, vw, vh)
+        } else {
+            let dir = ray_at(s.core.camera, vw, vh, local)
+            let hit = s.view_set.pick(s.stage, s.core.camera.eye, dir)
+            if hit is .Some(h) {
+                if !s.core.is_hidden(h.0) && !s.core.is_locked(h.0) {
+                    if shift_down(input) { s.core.select_add(h.0) }
+                    else if ctrl_down(input) { s.core.select_toggle(h.0) }
+                    else { s.core.select_only(h.0) }
+                } else {
+                    if !shift_down(input) && !ctrl_down(input) { s.core.clear_selection() }
+                }
+            } else {
+                if !shift_down(input) && !ctrl_down(input) { s.core.clear_selection() }
+                s.core.drag = Drag.new()
+                s.core.drag.active = true
+                s.core.drag.kind = 1
+                s.core.drag.start = local
+                s.core.drag.now = local
+            }
+        }
+    }
+    if s.core.drag.active && s.core.drag.kind == 1 {
+        s.core.drag.now = local
+        if released { s.finish_box_select(input, vw, vh) }
+    } else if s.core.drag.active && s.core.drag.kind >= 2 && s.core.drag.kind <= 4 {
+        if released {
+            end_drag(mut s.core)
+            s.tree.dirty = true
+        } else {
+            apply_gizmo(mut s.core, s.core.camera, vw, vh, local, ctrl_down(input), "")
+        }
+    }
+    let _ = out
+}
+
+fn Studio.finish_box_select(mut s: Studio, input: artery.app.Input, vw: f32, vh: f32) {
+    let x0 = s.core.drag.start.x.min(s.core.drag.now.x)
+    let x1 = s.core.drag.start.x.max(s.core.drag.now.x)
+    let y0 = s.core.drag.start.y.min(s.core.drag.now.y)
+    let y1 = s.core.drag.start.y.max(s.core.drag.now.y)
+    let hits: Vec<u64> = []
+    s.core.drag = Drag.new()
+    if (x1 - x0).abs() < 3.0 || (y1 - y0).abs() < 3.0 { return }
+    let l = s.core.editing.look()
+    for x in l.items() {
+        if s.core.is_hidden(x.id) || s.core.is_locked(x.id) { continue }
+        let .Some((lo, hi)) = s.view_set.bounds(x.id) else { continue }
+        let at = l.placed(x.id)
+        let corners: [math.Vec3; 8] = [
+            v3(lo.x, lo.y, lo.z), v3(lo.x, lo.y, hi.z), v3(lo.x, hi.y, lo.z), v3(lo.x, hi.y, hi.z),
+            v3(hi.x, lo.y, lo.z), v3(hi.x, lo.y, hi.z), v3(hi.x, hi.y, lo.z), v3(hi.x, hi.y, hi.z)
+        ]
+        let (mut_minx, mut_miny, mut_maxx, mut_maxy) = (std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+        let any = false
+        for p in corners {
+            if project(s.core.camera, vw, vh, at.transform_point3(p)) is .Some(v) {
+                mut_minx = mut_minx.min(v.0.x); mut_maxx = mut_maxx.max(v.0.x)
+                mut_miny = mut_miny.min(v.0.y); mut_maxy = mut_maxy.max(v.0.y)
+                any = true
+            }
+        }
+        if !any { continue }
+        if mut_maxx >= x0 && mut_minx <= x1 && mut_maxy >= y0 && mut_miny <= y1 { hits.push(x.id) }
+        let _ = (mut_minx, mut_miny, mut_maxx, mut_maxy, any)
+    }
+    if hits.is_empty() { return }
+    if shift_down(input) { for id in hits { s.core.select_add(id) } }
+    else if ctrl_down(input) { for id in hits { s.core.select_remove(id) } }
+    else { s.core.selected.clear(); for id in hits { s.core.select_add(id) } }
+}
+
+fn Studio.handle_tree_drag(mut s: Studio, input: artery.app.Input) {
+    if s.tree.drag_from == 0 { return }
+    let held = input.button(.Left)
+    if !held {
+        if s.tree.dragging {
+            let target = s.tree.drop_on
+            let source = s.tree.drag_from
+            s.tree.drag_from = 0
+            s.tree.dragging = false
+            s.tree.drop_on = 0
+            s.reparent_drag(source, target)
+        } else {
+            s.tree.drag_from = 0
+            s.tree.drop_on = 0
+        }
+        return
+    }
+    let dist = s.ui.pointer.distance(s.tree.drag_start)
+    if dist > 4.0 { s.tree.dragging = true }
+    if s.tree.dragging {
+        let p = s.ui.pointer
+        if s.tree.list_rect.contains(p) {
+            let ry = p.y - s.tree.list_rect.y + s.tree.scroll_off
+            let idx = (ry / 28.0).floor().max(0.0).to_u64()
+            if idx < s.tree.rows.len() { s.tree.drop_on = s.tree.rows[idx].id } else { s.tree.drop_on = 0 }
+        } else {
+            s.tree.drop_on = 0
+        }
+    }
+}
+
+fn Studio.reparent_drag(mut s: Studio, source: u64, target: u64) {
+    if s.core.is_locked(source) { return }
+    let ids: Vec<u64> = if s.core.is_selected(source) { s.core.selected_roots() } else { [source] }
+    let l = s.core.editing.look()
+    if !l.has(source) { return }
+    let put: Vec<artery.level.Item> = []
+    for id in ids {
+        if s.core.is_locked(id) { continue }
+        if id == target { continue }
+        if target != artery.level.NOTHING && (l.within(target, id) || l.within(id, target)) { continue }
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row].clone()
+        if item.parent == target { continue }
+        let world = l.placed(id)
+        let parent_world = if target == artery.level.NOTHING { math.Transform.IDENTITY } else { l.placed(target) }
+        let .Some(inv) = parent_world.try_inverse() else { continue }
+        let changed = item
+        changed.parent = target
+        changed.pose = pose_from_transform(inv.mul(world))
+        put.push(changed)
+    }
+    if put.len() > 0 { let _ = s.core.apply("Reparent", put, [], 0) }
+}
+
+fn Studio.handle_file_drop(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, rects: Rects) {
+    if !s.file_dragging { return }
+    if input.button(.Left) { return }
+    let path = s.file_drag.clone()
+    s.file_dragging = false
+    s.file_drag.clear()
+    if !rects.view.contains(s.ui.pointer) { return }
+    let scale = s.ui.scale.max(0.1)
+    let vw = (rects.view.w * scale).max(1.0)
+    let vh = (rects.view.h * scale).max(1.0)
+    let local = math.Vec2.new((s.ui.pointer.x - rects.view.x) * scale, (s.ui.pointer.y - rects.view.y) * scale)
+    let dir = ray_at(s.core.camera, vw, vh, local)
+    let .Some(t) = ray_plane(s.core.camera.eye, dir, math.Vec3.ZERO, math.Vec3.Y) else { return }
+    let at = s.core.camera.eye.add(dir.scale(t))
+    s.place_file(mut out, path, at);
+}
+
+fn kind_for_file(kinds: artery.level.Kinds, path: str) -> str {
+    if path.ends_with(".glb") || path.ends_with(".gltf") {
+        if kinds.find("model") is .Some(_) { return "model".clone() }
+    }
+    if path.ends_with(".level.json") || path.ends_with(".json") {
+        if kinds.find("level") is .Some(_) { return "level".clone() }
+    }
+    if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") || path.ends_with(".webp") || path.ends_with(".ktx2") {
+        if kinds.find("picture") is .Some(_) { return "picture".clone() }
+    }
+    if path.ends_with(".wav") || path.ends_with(".ogg") || path.ends_with(".mp3") || path.ends_with(".flac") {
+        if kinds.find("sound") is .Some(_) { return "sound".clone() }
+    }
+    ""
+}
+
+fn Studio.place_file(mut s: Studio, mut out: artery.app.Output, path: str, at: math.Vec3) {
+    let kind_name = kind_for_file(s.core.kinds, path)
+    if kind_name.len == 0 {
+        note(mut s, "No kind can hold ${path} yet")
+        return
+    }
+    let .Some(ki) = s.core.kinds.find(kind_name) else { return }
+    let part = s.core.kinds.list[ki].fresh()
+    let mut_part = part
+    mut_part.value = artery.store.put(mut_part.value, "file", artery.store.text(path))
+    let id = s.core.fresh_id()
+    let name = path.split("/")[path.split("/").len() - 1].clone()
+    let item = artery.level.Item { id: id, name: name.clone(), parent: artery.level.NOTHING, pose: artery.world.Pose { at: at }, parts: [mut_part] }
+    if s.core.apply("Place ${name}", [item], [], 0) {
+        s.core.select_only(id)
+        note(mut s, "Placed ${name} at ${at.x.floor()} ${at.z.floor()}")
+    }
+    let _ = out
+}
+
+fn tour_pick(s: Studio) -> u64 {
+    let l = s.core.editing.look()
+    let first = 0u64
+    let not_ground = 0u64
+    for x in l.items() {
+        if first == 0 { first = x.id }
+        if x.name != "Ground" && not_ground == 0 { not_ground = x.id }
+    }
+    if not_ground != 0 { not_ground } else { first }
+}
+
+/// The scripted tour that `--shot` plays: each part of the editor in turn.
+fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
+    let seg = (s.tour_time / 3.0).floor().to_u64() % 8
+    if seg == s.tour_seg { return }
+    s.tour_seg = seg
+    let l = s.core.editing.look()
+    let ids: Vec<u64> = []
+    for x in l.items() { ids.push(x.id) }
+    s.layout.left_fold = false
+    s.layout.right_fold = false
+    s.layout.files_fold = false
+    s.help_open = false
+    s.palette_open = false
+    s.dialog = .None
+    s.tree.query.clear()
+    s.tree.dirty = true
+    s.core.clear_selection()
+    match seg {
+        0 => {
+            let pick = tour_pick(s)
+            if pick != 0 { s.core.select_only(pick) }
+            s.core.tool = .Move
+            s.layout.tab = 0
+            s.core.camera.look_axis(.Free)
+            let boxes = selected_boxes(s)
+            let bx = s.core.selection_bounds(boxes)
+            if bx is .Some(b) { s.core.camera.frame(b.0, b.1) }
+        }
+        1 => {
+            let pick = tour_pick(s)
+            if pick != 0 { s.core.select_only(pick) }
+            s.core.tool = .Rotate
+            s.core.snap = true
+            s.layout.tab = 0
+            s.core.camera.orbit(140.0, 20.0)
+        }
+        2 => {
+            s.tree.query = "shape"
+            s.tree.dirty = true
+            s.core.tool = .Scale
+            let pick = tour_pick(s)
+            if pick != 0 { s.core.select_only(pick) }
+            s.layout.tab = 0
+        }
+        3 => {
+            s.layout.tab = 1
+            s.core.tool = .Move
+            let pick = tour_pick(s)
+            if pick != 0 { s.core.select_only(pick) }
+            s.core.camera.look_axis(.Top)
+        }
+        4 => {
+            s.help_open = true
+            s.core.tool = .Select
+        }
+        5 => {
+            s.palette_open = true
+            s.palette_query = "move"
+            s.palette_sel = 0
+            refresh_palette(mut s)
+        }
+        6 => {
+            s.layout.tab = 0
+            s.core.tool = .Move
+            let pick = tour_pick(s)
+            if pick != 0 { s.core.select_only(pick) }
+            s.core.camera.look_axis(.Free)
+            let _ = s.core.camera.eye
+        }
+        _ => {
+            s.layout.tab = 0
+            s.core.tool = .Move
+            let pick = tour_pick(s)
+            if pick != 0 { s.core.select_only(pick) }
+            s.core.snap = true
+            let boxes = selected_boxes(s)
+            let bx = s.core.selection_bounds(boxes)
+            if bx is .Some(b) { s.core.camera.frame(b.0, b.1) }
+        }
+    }
+    let _ = out
+}

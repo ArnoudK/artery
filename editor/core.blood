@@ -1,0 +1,509 @@
+/// What the editor holds about a level: the way back through edits, what is picked, what is
+/// hidden or locked, the tool, and the drag in progress.
+namespace artery.editor
+
+@derive(Copy, Eq) pub enum Tool { Select, Move, Rotate, Scale }
+
+pub struct Drag {
+    pub active: bool = false,
+    /// 0 none, 1 box select, 2 move, 3 rotate, 4 scale, 5 tree item, 6 file.
+    pub kind: u8 = 0,
+    pub start: math.Vec2 = math.Vec2.ZERO,
+    pub now: math.Vec2 = math.Vec2.ZERO,
+    pub handle: u8 = 0,
+    pub pivot: math.Vec3 = math.Vec3.ZERO,
+    pub axes: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z],
+    pub before: Vec<artery.level.Item> = [],
+    pub worlds: Vec<math.Transform> = [],
+    pub start_t: f32 = 0.0,
+    pub start_angle: f32 = 0.0,
+    pub join: u64 = 0,
+    pub target: u64 = 0,
+    pub from_id: u64 = 0,
+    pub from_kind: u8 = 0,
+    pub from_path: str = "",
+    pub start_point: math.Vec3 = math.Vec3.ZERO,
+    pub len: f32 = 1.0,
+}
+
+pub fn Drag.new() -> Drag { Drag { active: false, kind: 0, start: math.Vec2.ZERO, now: math.Vec2.ZERO, handle: 0, pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], before: [], worlds: [], start_t: 0.0, start_angle: 0.0, join: 0, target: 0, from_id: 0, from_kind: 0, from_path: "", start_point: math.Vec3.ZERO, len: 1.0 } }
+
+pub struct Core {
+    pub editing: artery.level.Editing
+    pub kinds: artery.level.Kinds
+    pub selected: Vec<u64>,
+    pub folded: Map<u64, bool>,
+    pub hidden: Map<u64, bool>,
+    pub locked: Map<u64, bool>,
+    pub tool: Tool = .Move,
+    pub local: bool = false,
+    pub snap: bool = true,
+    pub snap_move: f32 = 0.25
+    pub snap_turn: f32 = 0.2617993878
+    pub snap_scale: f32 = 0.1
+    pub camera: CameraRig = CameraRig {}
+    pub grid: bool = true
+    pub drag: Drag = Drag {}
+    pub clipboard: Vec<artery.level.Item> = []
+    pub clip_parts: Vec<artery.level.Part> = []
+    pub dice: artery.world.Dice = artery.world.Dice { state: 0x9E3779B97F4A7C15 }
+    pub join_next: u64 = 1
+    pub last_error: str = ""
+    pub focus_next: u64 = 0
+}
+
+pub fn Core.new(move level: artery.level.Level, move kinds: artery.level.Kinds) -> Core {
+    Core {
+        editing: artery.level.Editing.new(move level, 4000), kinds: move kinds, selected: [], folded: Map.new(), hidden: Map.new(), locked: Map.new(),
+        tool: .Move, local: false, snap: true, snap_move: 0.25, snap_turn: 0.2617993878, snap_scale: 0.1, camera: CameraRig {}, grid: true,
+        drag: Drag.new(), clipboard: [], clip_parts: [], dice: artery.world.Dice { state: 0x9E3779B97F4A7C15 }, join_next: 1, last_error: "", focus_next: 0
+    }
+}
+
+pub fn quat_from_mat3(m: math.Mat3) -> math.Quat {
+    let (m00, m01, m02) = (m.x_axis.x, m.y_axis.x, m.z_axis.x)
+    let (m10, m11, m12) = (m.x_axis.y, m.y_axis.y, m.z_axis.y)
+    let (m20, m21, m22) = (m.x_axis.z, m.y_axis.z, m.z_axis.z)
+    let trace = m00 + m11 + m22
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        math.Quat { x: (m21 - m12) / s, y: (m02 - m20) / s, z: (m10 - m01) / s, w: 0.25 * s }.normalize_or_identity()
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0
+        math.Quat { x: 0.25 * s, y: (m01 + m10) / s, z: (m02 + m20) / s, w: (m21 - m12) / s }.normalize_or_identity()
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0
+        math.Quat { x: (m01 + m10) / s, y: 0.25 * s, z: (m12 + m21) / s, w: (m02 - m20) / s }.normalize_or_identity()
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0
+        math.Quat { x: (m02 + m20) / s, y: (m12 + m21) / s, z: 0.25 * s, w: (m10 - m01) / s }.normalize_or_identity()
+    }
+}
+
+pub fn pose_from_transform(t: math.Transform) -> artery.world.Pose {
+    let sx = t.x_axis.length()
+    let sy = t.y_axis.length()
+    let sz = t.z_axis.length()
+    let inv = math.Vec3.new(1.0 / sx.max(1e-6), 1.0 / sy.max(1e-6), 1.0 / sz.max(1e-6))
+    let m = math.Mat3.from_cols(t.x_axis.scale(inv.x), t.y_axis.scale(inv.y), t.z_axis.scale(inv.z))
+    artery.world.Pose { at: t.translation, turn: quat_from_mat3(m), scale: v3(sx, sy, sz) }
+}
+
+pub fn world_pose_of(l: artery.level.Level, id: u64) -> artery.world.Pose {
+    let chain: Vec<u64> = []
+    let at = id
+    for _ in 0..l.items().len() + 1 {
+        let .Some(row) = l.row(at) else { break }
+        chain.push(row)
+        let p = l.items()[row].parent
+        if p == artery.level.NOTHING { break }
+        at = p
+    }
+    let out = artery.world.Pose { at: math.Vec3.ZERO, turn: math.Quat.IDENTITY, scale: math.Vec3.ONE }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let p = l.items()[chain[i]].pose
+        let at = out.at.add(out.turn.mul_vec3(p.at.mul(out.scale)))
+        let turn = out.turn.mul(p.turn).normalize_or_identity()
+        let scale = out.scale.mul(p.scale)
+        out = artery.world.Pose { at: at, turn: turn, scale: scale }
+    }
+    out
+}
+
+pub fn transform_of_pose(p: artery.world.Pose) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(p.scale, p.turn, p.at)
+}
+
+pub fn Core.item(c: Core, id: u64) -> Option<artery.level.Item> {
+    let l = c.editing.look()
+    let .Some(row) = l.row(id) else { return .None }
+    .Some(l.items()[row].clone())
+}
+
+/// Takes in a level as it is in its file, with a fresh history and no selection.
+pub fn Core.load(mut c: Core, move level: artery.level.Level) {
+    c.editing = artery.level.Editing.new(move level, 4000)
+    c.selected.clear()
+    c.folded = Map.new()
+    c.hidden = Map.new()
+    c.locked = Map.new()
+    c.drag = Drag.new()
+    c.clipboard.clear()
+    c.clip_parts.clear()
+    c.last_error = ""
+}
+
+pub fn Core.fresh_id(mut c: Core) -> u64 {
+    let d = c.dice
+    let id = c.editing.look().fresh(mut d)
+    c.dice = d
+    id
+}
+
+pub fn Core.is_selected(c: Core, id: u64) -> bool { c.selected.contains(id) }
+
+pub fn Core.prune(mut c: Core) {
+    let l = c.editing.look()
+    let kept: Vec<u64> = []
+    for id in c.selected { if l.has(id) { kept.push(id) } }
+    c.selected = kept
+}
+
+pub fn Core.select_only(mut c: Core, id: u64) {
+    c.selected.clear()
+    if c.editing.look().has(id) { c.selected.push(id) }
+}
+
+pub fn Core.select_add(mut c: Core, id: u64) {
+    if c.editing.look().has(id) && !c.selected.contains(id) { c.selected.push(id) }
+}
+
+pub fn Core.select_remove(mut c: Core, id: u64) {
+    c.selected.retain({ x => x != id })
+}
+
+pub fn Core.select_toggle(mut c: Core, id: u64) {
+    if c.selected.contains(id) { c.select_remove(id) } else { c.select_add(id) }
+}
+
+pub fn Core.clear_selection(mut c: Core) { c.selected.clear() }
+
+pub fn Core.select_all(mut c: Core) {
+    c.selected.clear()
+    let l = c.editing.look()
+    for x in l.items() { if !c.locked.contains(x.id) && !c.hidden.contains(x.id) { c.selected.push(x.id) } }
+}
+
+pub fn Core.is_hidden(c: Core, id: u64) -> bool { c.hidden.contains(id) }
+pub fn Core.is_locked(c: Core, id: u64) -> bool { c.locked.contains(id) }
+
+pub fn Core.toggle_hidden(mut c: Core, id: u64) {
+    if c.hidden.contains(id) { let _ = c.hidden.remove(id) } else { c.hidden.insert(id, true) }
+}
+
+pub fn Core.toggle_locked(mut c: Core, id: u64) {
+    if c.locked.contains(id) { let _ = c.locked.remove(id) } else { c.locked.insert(id, true) }
+}
+
+pub fn Core.toggle_fold(mut c: Core, id: u64) {
+    if c.folded.contains(id) { let _ = c.folded.remove(id) } else { c.folded.insert(id, true) }
+}
+
+pub fn Core.is_folded(c: Core, id: u64) -> bool { c.folded.contains(id) }
+
+/// Selected items whose parents are not selected: moving these moves all the rest through them.
+pub fn Core.selected_roots(c: Core) -> Vec<u64> {
+    let l = c.editing.look()
+    let out: Vec<u64> = []
+    for id in c.selected {
+        let covered = false
+        for other in c.selected {
+            if other != id && l.within(id, other) { covered = true; break }
+        }
+        if !covered { out.push(id) }
+    }
+    out
+}
+
+pub fn Core.descendants(c: Core, id: u64) -> Vec<u64> {
+    let l = c.editing.look()
+    let out: Vec<u64> = []
+    for x in l.items() { if l.within(x.id, id) { out.push(x.id) } }
+    out
+}
+
+pub fn Core.apply(mut c: Core, name: str, put: Vec<artery.level.Item>, gone: Vec<u64>, join: u64) -> bool {
+    c.last_error = ""
+    let refused = false
+    try {
+        c.editing.change(name, put, gone, join)?
+    } catch { artery.level.Bad { why } => { c.last_error = why; refused = true } }
+    if !refused { c.prune() }
+    !refused
+}
+
+pub fn Core.undo(mut c: Core) -> bool {
+    let name = c.editing.undo()
+    if name is .None { return false }
+    c.drag = Drag.new()
+    c.prune()
+    true
+}
+
+pub fn Core.redo(mut c: Core) -> bool {
+    let name = c.editing.redo()
+    if name is .None { return false }
+    c.drag = Drag.new()
+    c.prune()
+    true
+}
+
+/// How many steps have been done, and how many are ahead.
+pub fn Core.history_len(c: Core) -> u64 { c.editing.steps().len() + c.editing.steps_ahead().len() }
+
+/// Jumps to the state after `target` steps, where 0 is where the level began.
+pub fn Core.jump_history(mut c: Core, target: u64) -> bool {
+    let done = c.editing.steps().len()
+    let end = c.history_len()
+    let to = std.num.min(target, end)
+    while c.editing.steps().len() > to { if c.editing.undo() is .None { break } }
+    while c.editing.steps().len() < to {
+        if c.editing.redo() is .None { break }
+    }
+    let _ = done
+    c.drag = Drag.new()
+    c.prune()
+    true
+}
+
+/// Puts one item back with new fields.
+pub fn Core.put_item(mut c: Core, name: str, item: artery.level.Item, join: u64) -> bool {
+    c.apply(name, [item.clone()], [], join)
+}
+
+pub fn Core.rename(mut c: Core, id: u64, name: str) -> bool {
+    let .Some(item) = c.item(id) else { return false }
+    if item.name == name { return true }
+    item.name = name.clone()
+    c.put_item("Rename", item, 0)
+}
+
+pub fn Core.set_parent(mut c: Core, id: u64, parent: u64) -> bool {
+    let .Some(item) = c.item(id) else { return false }
+    if item.parent == parent { return false }
+    let l = c.editing.look()
+    if parent != artery.level.NOTHING && !l.has(parent) { c.last_error = "the parent is not there"; return false }
+    let world = l.placed(id)
+    let parent_world = if parent == artery.level.NOTHING { math.Transform.IDENTITY } else { l.placed(parent) }
+    let .Some(local) = parent_world.try_inverse() else { c.last_error = "the parent cannot be turned round"; return false }
+    item.parent = parent
+    item.pose = pose_from_transform(local.mul(world))
+    c.put_item("Reparent", item, 0)
+}
+
+pub fn Core.delete_selected(mut c: Core) -> bool {
+    if c.selected.is_empty() { return false }
+    let l = c.editing.look()
+    let gone: Vec<u64> = []
+    for id in c.selected {
+        if !c.locked.contains(id) {
+            for x in l.items() { if l.within(x.id, id) && !gone.contains(x.id) { gone.push(x.id) } }
+        }
+    }
+    if gone.is_empty() { return false }
+    let ok = c.apply("Delete", [], gone, 0)
+    if ok { c.selected.clear() }
+    ok
+}
+
+/// Copies the selected items and all below them into the item clipboard.
+pub fn Core.copy_selected(mut c: Core) {
+    let l = c.editing.look()
+    let roots = c.selected_roots()
+    let out: Vec<artery.level.Item> = []
+    for x in l.items() {
+        let keep = false
+        for r in roots { if l.within(x.id, r) { keep = true; break } }
+        if keep { out.push(x.clone()) }
+    }
+    c.clipboard = out
+}
+
+pub fn Core.cut_selected(mut c: Core) -> bool {
+    if c.selected.is_empty() { return false }
+    c.copy_selected()
+    c.delete_selected()
+}
+
+pub fn Core.paste(mut c: Core) -> bool {
+    if c.clipboard.is_empty() { return false }
+    let source = c.clipboard.clone()
+    let d = c.dice
+    let refreshed: Vec<artery.level.Item> = []
+    let top_ids: Vec<u64> = []
+    {
+        let l = c.editing.look()
+        let map = Map.new<u64, u64>()
+        for x in source {
+            let id = l.fresh(mut d)
+            map.insert(x.id, id)
+        }
+        for x in source {
+            let copy_item = x.clone()
+            copy_item.id = map.lookup(x.id) ?? x.id
+            copy_item.parent = if map.lookup(x.parent) is .Some(p) { p } else if l.has(x.parent) { x.parent } else { artery.level.NOTHING }
+            refreshed.push(copy_item)
+        }
+        for x in refreshed { if x.parent == artery.level.NOTHING || l.has(x.parent) { top_ids.push(x.id) } }
+    }
+    c.dice = d
+    let ok = c.apply("Paste", refreshed, [], 0)
+    if ok {
+        c.selected.clear()
+        for id in top_ids { c.select_add(id) }
+    }
+    ok
+}
+
+pub fn Core.duplicate(mut c: Core) -> bool {
+    let saved = c.clipboard.clone()
+    c.copy_selected()
+    let ok = c.paste()
+    c.clipboard = saved
+    ok
+}
+
+/// Wraps the selected items in a new parent at the middle of what they show.
+pub fn Core.group_selected(mut c: Core, low: math.Vec3, high: math.Vec3) -> bool {
+    let roots = c.selected_roots()
+    if roots.is_empty() { return false }
+    let group_id = c.fresh_id()
+    let center = low.add(high).scale(0.5)
+    let group_world = artery.world.Pose { at: center, turn: math.Quat.IDENTITY, scale: math.Vec3.ONE }
+    let l = c.editing.look()
+    let group_t = transform_of_pose(group_world)
+    let inv = group_t.inverse()
+    let put: Vec<artery.level.Item> = []
+    for id in roots {
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row].clone()
+        let world = l.placed(id)
+        item.parent = group_id
+        item.pose = pose_from_transform(inv.mul(world))
+        put.push(item)
+    }
+    let group = artery.level.Item { id: group_id, name: "Group", parent: artery.level.NOTHING, pose: group_world, parts: [] }
+    put.push(group)
+    if c.apply("Group", put, [], 0) {
+        c.select_only(group_id)
+        true
+    } else { false }
+}
+
+/// Lowers the selected items so that the bottom of what they show rests on the ground at y = 0.
+pub fn Core.drop_to_ground(mut c: Core, boxes: [(u64, math.Vec3, math.Vec3)]) -> bool {
+    let roots = c.selected_roots()
+    if roots.is_empty() { return false }
+    let l = c.editing.look()
+    let put: Vec<artery.level.Item> = []
+    for id in roots {
+        if c.locked.contains(id) { continue }
+        let (lo, hi) = (math.Vec3.ZERO, math.Vec3.ZERO)
+        let found = false
+        for b in boxes { if b.0 == id { lo = b.1; hi = b.2; found = true; break } }
+        if !found { continue }
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row].clone()
+        let world = l.placed(id)
+        let mut_min_y = std.f32.INFINITY
+        let corners: [math.Vec3; 8] = [
+            v3(lo.x, lo.y, lo.z), v3(lo.x, lo.y, hi.z), v3(lo.x, hi.y, lo.z), v3(lo.x, hi.y, hi.z),
+            v3(hi.x, lo.y, lo.z), v3(hi.x, lo.y, hi.z), v3(hi.x, hi.y, lo.z), v3(hi.x, hi.y, hi.z)
+        ]
+        for p in corners { mut_min_y = mut_min_y.min(world.transform_point3(p).y) }
+        if mut_min_y.is_nan() || mut_min_y.abs() < 0.00001 { continue }
+        let moved = math.Transform { translation: world.translation.sub(v3(0.0, mut_min_y, 0.0)), ..world }
+        let parent_world = if item.parent == artery.level.NOTHING { math.Transform.IDENTITY } else { l.placed(item.parent) }
+        let .Some(local) = parent_world.try_inverse() else { continue }
+        let changed = item
+        changed.pose = pose_from_transform(local.mul(moved))
+        put.push(changed)
+    }
+    if put.is_empty() { return false }
+    c.apply("Drop to ground", put, [], 0)
+}
+
+pub fn Core.add_part(mut c: Core, part: artery.level.Part) -> bool {
+    if c.selected.is_empty() { return false }
+    let l = c.editing.look()
+    let put: Vec<artery.level.Item> = []
+    for id in c.selected {
+        if c.locked.contains(id) { continue }
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row].clone()
+        let replaced = false
+        for i in 0..item.parts.len() { if item.parts[i].kind == part.kind { item.parts[i] = part.clone(); replaced = true } }
+        if !replaced { item.parts.push(part.clone()) }
+        put.push(item)
+    }
+    if put.is_empty() { return false }
+    c.apply("Add ${part.kind}", put, [], 0)
+}
+
+pub fn Core.remove_part(mut c: Core, kind: str) -> bool {
+    if c.selected.is_empty() { return false }
+    let l = c.editing.look()
+    let put: Vec<artery.level.Item> = []
+    for id in c.selected {
+        if c.locked.contains(id) { continue }
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row].clone()
+        let before = item.parts.len()
+        item.parts.retain({ p => p.kind != kind })
+        if item.parts.len() != before { put.push(item) }
+    }
+    if put.is_empty() { return false }
+    c.apply("Remove $kind", put, [], 0)
+}
+
+pub fn Core.copy_part(mut c: Core, kind: str) {
+    if c.selected.is_empty() { return }
+    if c.item(c.selected[0]) is .Some(item) {
+        for p in item.parts { if p.kind == kind { c.clip_parts = [p.clone()]; return } }
+    }
+}
+
+pub fn Core.paste_parts(mut c: Core) -> bool {
+    if c.selected.is_empty() || c.clip_parts.is_empty() { return false }
+    let l = c.editing.look()
+    let put: Vec<artery.level.Item> = []
+    for id in c.selected {
+        if c.locked.contains(id) { continue }
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row].clone()
+        for p in c.clip_parts {
+            let found = false
+            for i in 0..item.parts.len() { if item.parts[i].kind == p.kind { item.parts[i] = p.clone(); found = true } }
+            if !found { item.parts.push(p.clone()) }
+        }
+        put.push(item)
+    }
+    if put.is_empty() { return false }
+    c.apply("Paste parts", put, [], 0)
+}
+
+/// The bounds around everything selected, in the world, using the boxes of what selected items
+/// show in their own space.
+pub fn Core.selection_bounds(c: Core, boxes: [(u64, math.Vec3, math.Vec3)]) -> Option<(math.Vec3, math.Vec3)> {
+    let l = c.editing.look()
+    let low = v3(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let high = v3(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    let any = false
+    for id in c.selected {
+        let lo = math.Vec3.ZERO
+        let hi = math.Vec3.ZERO
+        let found = false
+        for b in boxes { if b.0 == id { lo = b.1; hi = b.2; found = true; break } }
+        if !found { continue }
+        let .Some(row) = l.row(id) else { continue }
+        let world = l.placed(id)
+        let corners: [math.Vec3; 8] = [
+            v3(lo.x, lo.y, lo.z), v3(lo.x, lo.y, hi.z), v3(lo.x, hi.y, lo.z), v3(lo.x, hi.y, hi.z),
+            v3(hi.x, lo.y, lo.z), v3(hi.x, lo.y, hi.z), v3(hi.x, hi.y, lo.z), v3(hi.x, hi.y, hi.z)
+        ]
+        for p in corners {
+            let w = world.transform_point3(p)
+            low = low.min(w)
+            high = high.max(w)
+        }
+        any = true
+    }
+    if !any { .None } else { .Some((low, high)) }
+}
+
+pub fn Core.set_snap(mut c: Core, on: bool) { c.snap = on }
+pub fn Core.toggle_snap(mut c: Core) { c.snap = !c.snap }
+pub fn Core.toggle_local(mut c: Core) { c.local = !c.local }
+pub fn Core.toggle_grid(mut c: Core) { c.grid = !c.grid }

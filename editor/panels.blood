@@ -1,0 +1,593 @@
+/// Drawing the studio: panels, tree, files, menu, dialogs, help and the command search.
+namespace artery.editor
+
+@overflow(wrap) fn mix_id(a: u64, b: u64) -> u64 {
+    let x = a ^ (b * 0x9E3779B97F4A7C15)
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    (x ^ (x >> 27)) * 0x94D049BB133111EB
+}
+
+fn tree_add(l: artery.level.Level, children: Map<u64, Vec<u64>>, id: u64, depth: u32, folded: Map<u64, bool>, hidden: Map<u64, bool>, locked: Map<u64, bool>, mut rows: Vec<TreeRow>) {
+    let .Some(row) = l.row(id) else { return }
+    let x = l.items()[row]
+    let .Some(kids) = children.lookup(id) else {
+        let kinds_text = kinds_text_of(x)
+        rows.push(TreeRow { id: id, depth: depth, name: x.name.clone(), has_kids: false, folded: false, hidden: hidden.contains(id), locked: locked.contains(id), kinds: kinds_text })
+        return
+    }
+    let has = kids.len() > 0
+    let is_folded = folded.contains(id)
+    let kinds_text = kinds_text_of(x)
+    rows.push(TreeRow { id: id, depth: depth, name: x.name.clone(), has_kids: has, folded: is_folded, hidden: hidden.contains(id), locked: locked.contains(id), kinds: kinds_text })
+    if has && !is_folded {
+        for k in kids { tree_add(l, children, k, depth + 1, folded, hidden, locked, mut rows) }
+    }
+}
+
+fn kinds_text_of(x: artery.level.Item) -> str {
+    let out = std.text.Builder.new()
+    let first = true
+    for p in x.parts {
+        if !first { out.push_str(" · ") }
+        out.push_str(p.kind)
+        first = false
+    }
+    out.finish()
+}
+
+fn item_matches(x: artery.level.Item, kinds_text: str, q: str) -> bool {
+    if contains_fold(x.name, q) { return true }
+    if contains_fold(kinds_text, q) { return true }
+    if contains_fold(artery.level.id_text(x.id), q) { return true }
+    false
+}
+
+pub fn rebuild_tree(mut s: Studio) {
+    let rows: Vec<TreeRow> = []
+    let q = s.tree.query.trim()
+    {
+        let l = s.core.editing.look()
+        if q.len > 0 {
+            for x in l.items() {
+                let kt = kinds_text_of(x)
+                if item_matches(x, kt, q) {
+                    rows.push(TreeRow { id: x.id, depth: 0, name: x.name.clone(), has_kids: false, folded: false, hidden: s.core.hidden.contains(x.id), locked: s.core.locked.contains(x.id), kinds: kt })
+                }
+            }
+        } else {
+            let children: Map<u64, Vec<u64>> = Map.new()
+            let roots: Vec<u64> = []
+            for x in l.items() {
+                if x.parent == artery.level.NOTHING { roots.push(x.id) }
+                else if children.lookup(x.parent) is .Some(list) {
+                    list.push(x.id)
+                    let _ = children.insert(x.parent, move list)
+                } else {
+                    let list: Vec<u64> = [x.id]
+                    let _ = children.insert(x.parent, move list)
+                }
+            }
+            for r in roots { tree_add(l, children, r, 0, s.core.folded, s.core.hidden, s.core.locked, mut rows) }
+        }
+    }
+    s.tree.rows = rows
+    s.tree.dirty = false
+}
+
+fn draw_top_bar(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, r: artery.paint.Rect) {
+    let t = s.theme.clone()
+    s.ui.painter.rect(r, t.panel)
+    s.ui.painter.rect(artery.paint.Rect.new(r.x, r.y + r.h - 1.0, r.w, 1.0), t.line)
+    let groups: [str; 6] = ["File", "Edit", "View", "Tools", "Play", "Help"]
+    let mut_x = r.x + 8.0
+    for gi in 0..6u64 {
+        let name = groups[gi]
+        let br = artery.paint.Rect.new(mut_x, r.y + 6.0, 48.0, 28.0)
+        let active = s.menu == gi.to_i32()
+        let kind: artery.ui.ButtonKind = if active { .Primary } else { .Ghost }
+        let resp = s.ui.button_at(0xED6000 + gi, br, name, kind)
+        if resp.clicked {
+            s.menu = if active { -1 } else { gi.to_i32() }
+        }
+        mut_x += 48.0
+    }
+    // The file name and unsaved mark.
+    let title = if s.files.path.len > 0 { s.files.path.clone() } else { "Untitled".clone() }
+    let mark = if is_dirty(s) { " •" } else { "" }
+    let title_x = mut_x + 10.0
+    let _ = s.ui.label(0xED6040, artery.paint.Rect.new(title_x, r.y, 300.0, r.h), "${title}${mark}", artery.ui.Theme.body(t, if is_dirty(s) { t.text } else { t.dim }), .Start, 1, false, 1)
+    // Tools and snapping on the right, then play controls.
+    let rx = r.x + r.w - 8.0
+    let play_w = 34.0
+    rx -= play_w
+    if s.ui.icon_button_at(0xED6104, artery.paint.Rect.new(rx, r.y + 5.0, 34.0, 30.0), .Cross, if s.playing > 0 { .Danger } else { .Quiet }, t.dim).changed { stop_play(mut s) }
+    rx -= 6.0 + play_w
+    if s.ui.icon_button_at(0xED6103, artery.paint.Rect.new(rx, r.y + 5.0, 34.0, 30.0), .ArrowRight, .Quiet, t.text).changed { execute(mut s, .Step, mut out) }
+    rx -= 6.0 + play_w
+    if s.ui.icon_button_at(0xED6102, artery.paint.Rect.new(rx, r.y + 5.0, 34.0, 30.0), .Pause, if s.playing == 3 { .Primary } else { .Quiet }, t.text).changed { execute(mut s, .Pause, mut out) }
+    rx -= 6.0 + play_w
+    if s.ui.icon_button_at(0xED6101, artery.paint.Rect.new(rx, r.y + 5.0, 34.0, 30.0), .Play, if s.playing == 2 { .Primary } else { .Quiet }, t.text).changed { execute(mut s, .Play, mut out) }
+    rx -= 18.0
+    // Snap, local axes and grid toggles.
+    let toggles: [str; 3] = ["Snap", "Local", "Grid"]
+    let on: [bool; 3] = [s.core.snap, s.core.local, s.core.grid]
+    for i in 0..3u64 {
+        let tr = artery.paint.Rect.new(rx - 44.0, r.y + 5.0, 44.0, 30.0)
+        rx -= 48.0
+        if s.ui.button_at(0xED6200 + i, tr, toggles[i], if on[i] { .Primary } else { .Quiet }).changed {
+            if i == 0 { s.core.toggle_snap() } else if i == 1 { s.core.toggle_local() } else { s.core.toggle_grid() }
+        }
+    }
+    rx -= 8.0
+    // Tools.
+    let tools: [str; 4] = ["Select Q", "Move W", "Rotate E", "Scale R"]
+    let tool_ids: [u8; 4] = [0, 1, 2, 3]
+    let cur_tool: u8 = match s.core.tool { .Select => 0, .Move => 1, .Rotate => 2, .Scale => 3 }
+    for i in 0..4u64 {
+        let k = 3u64 - i
+        let tr = artery.paint.Rect.new(rx - 74.0, r.y + 5.0, 74.0, 30.0)
+        rx -= 78.0
+        let _ = s.ui.button_at(0xED6300 + k, tr, tools[k], if cur_tool == tool_ids[k] { .Primary } else { .Ghost });
+    }
+    if s.menu >= 0 {
+        let g = groups[s.menu.to_u64()]
+        let items: Vec<KeyRow> = []
+        for row in s.rows { if row.group == g { items.push(row.clone()) } }
+        let h = items.len().to_f32() * 26.0 + 10.0
+        let panel = artery.paint.Rect.new(r.x + 8.0 + s.menu.to_f32() * 48.0, r.y + 38.0, 280.0, h)
+        draw_menu(mut s, input, mut out, panel, items)
+    }
+}
+
+fn draw_menu(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, panel: artery.paint.Rect, items: Vec<KeyRow>) {
+    let t = s.theme.clone()
+    s.ui.painter.shadow(panel, 6.0, artery.paint.Ink.fade(t.shadow, 0.3), math.Vec2.new(0.0, 4.0), 14.0, 0.0)
+    s.ui.painter.round(panel, 7.0, t.panel_high)
+    s.ui.painter.border(panel, [7.0, 7.0, 7.0, 7.0], artery.paint.CLEAR, t.line, 1.0)
+    for i in 0..items.len() {
+        let row = items[i]
+        let rr = artery.paint.Rect.new(panel.x + 4.0, panel.y + 5.0 + i.to_f32() * 26.0, panel.w - 8.0, 26.0)
+        let resp = s.ui.button_at(0xED6400 + i, rr, "", .Ghost)
+        let _ = s.ui.label(0xED6500 + i, artery.paint.Rect.new(rr.x + 10.0, rr.y, rr.w - 90.0, rr.h), row.name.clone(), artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
+        if row.label.len > 0 {
+            let _ = s.ui.label(0xED6600 + i, artery.paint.Rect.new(rr.x + rr.w - 84.0, rr.y, 76.0, rr.h), row.label.clone(), artery.ui.Theme.small(t, t.dim), .End, 1, false, 1)
+        }
+        if resp.clicked {
+            s.menu = -1
+            execute(mut s, row.cmd, mut out)
+            return
+        }
+    }
+    if input.button_down(.Left) && !panel.contains(s.ui.pointer) { s.menu = -1 }
+}
+
+fn draw_status(mut s: Studio, r: artery.paint.Rect) {
+    let t = s.theme.clone()
+    s.ui.painter.rect(r, t.panel)
+    s.ui.painter.rect(artery.paint.Rect.new(r.x, r.y, r.w, 1.0), t.line)
+    let style = artery.ui.Theme.small(t, t.dim)
+    let _ = s.ui.label(0xED7001, artery.paint.Rect.new(r.x + 10.0, r.y, 230.0, r.h), "${s.core.selected.len()} selected", style, .Start, 1, false, 1)
+    let axis = match s.core.camera.axis { .Top => "Top", .Front => "Front", .Side => "Side", _ => "Perspective" }
+    let _ = s.ui.label(0xED7002, artery.paint.Rect.new(r.x + 150.0, r.y, 240.0, r.h), "${axis} · fly ${s.core.camera.fly_speed} m/s", style, .Start, 1, false, 1)
+    let mode = if s.playing == 2 { "Playing" } else if s.playing == 3 { "Paused" } else if s.playing == 1 { "Preparing play…" } else { "" }
+    let show = if mode.len > 0 && s.status.len == 0 { mode } else { s.status.clone() }
+    let _ = s.ui.label(0xED7003, artery.paint.Rect.new(r.x + 330.0, r.y, (r.w - 660.0).max(80.0), r.h), show, artery.ui.Theme.small(t, if s.playing > 0 { t.accent } else { t.text }), .Center, 1, false, 1)
+    let hint = "Right drag: fly · Middle: orbit · F: frame · F1: help"
+    let _ = s.ui.label(0xED7004, artery.paint.Rect.new(r.x + r.w - 340.0, r.y, 330.0, r.h), hint, artery.ui.Theme.small(t, t.faint), .End, 1, false, 1)
+}
+
+fn draw_tree_panel(mut s: Studio, input: artery.app.Input, rects: Rects) {
+    let t = s.theme.clone()
+    let r = rects.tree
+    s.ui.painter.rect(r, t.panel)
+    s.ui.painter.rect(artery.paint.Rect.new(r.x + r.w - 1.0, r.y, 1.0, r.h), t.line)
+    if s.layout.left_fold {
+        if s.ui.icon_button_at(0xED8001, artery.paint.Rect.new(r.x + 2.0, r.y + 6.0, 22.0, 24.0), .ArrowRight, .Ghost, t.dim).changed {
+            s.layout.left_fold = false
+        }
+        return
+    }
+    if s.tree.dirty { rebuild_tree(mut s) }
+    let head = artery.paint.Rect.new(r.x, r.y, r.w, 32.0)
+    let _ = s.ui.label(0xED8010, artery.paint.Rect.new(r.x + 10.0, r.y, 120.0, 32.0), "Items", artery.ui.Theme.strong(t, t.text), .Start, 1, false, 1)
+    let _ = s.ui.label(0xED8011, artery.paint.Rect.new(r.x + 54.0, r.y, 120.0, 32.0), "${s.tree.rows.len()}", artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+    if s.ui.icon_button_at(0xED8012, artery.paint.Rect.new(r.x + r.w - 58.0, r.y + 5.0, 24.0, 24.0), .Plus, .Ghost, t.dim).changed {
+        s.add_default_item()
+    }
+    if s.ui.icon_button_at(0xED8013, artery.paint.Rect.new(r.x + r.w - 32.0, r.y + 5.0, 24.0, 24.0), .ArrowLeft, .Ghost, t.dim).changed {
+        s.layout.left_fold = true
+    }
+    let sr = artery.paint.Rect.new(r.x + 8.0, r.y + 34.0, r.w - 16.0, 28.0)
+    let query = s.tree.query.clone()
+    let q_text = s.tree.query.clone()
+    let resp = s.ui.text_field(0xED8020, sr, mut q_text, "Find name, kind or id")
+    if resp.changed { s.tree.query = q_text; s.tree.dirty = true }
+    let list_r = artery.paint.Rect.new(r.x, r.y + 66.0, r.w, (r.h - 66.0).max(10.0))
+    let sc = s.ui.virtual_list(0xED8030, list_r, s.tree.rows.len(), 28.0)
+    s.tree.list_rect = list_r
+    s.tree.scroll_off = sc.offset
+    let row_h: f32 = 28.0
+    for i in sc.from..sc.to {
+        let row = s.tree.rows[i]
+        let y = list_r.y - sc.offset + i.to_f32() * row_h
+        let rr = artery.paint.Rect.new(list_r.x, y, list_r.w, row_h)
+        if s.core.is_selected(row.id) {
+            s.ui.painter.round(rr.inset(2.0), 4.0, t.selected)
+        }
+        let resp = s.ui.button_at(mix_id(0xED8100, row.id), rr, "", .Ghost)
+        let indent = row.depth.to_f32() * 14.0 + 8.0
+        // Fold arrow or dot.
+        let arrow_cx = rr.x + indent + 6.0
+        let arrow_cy = rr.y + row_h * 0.5
+        if row.has_kids {
+            let dir: f32 = if row.folded { 0.0 } else { std.f32.PI * 0.5 }
+            let c = t.dim
+            let p1 = math.Vec2.new(arrow_cx + dir.cos() * -2.0 - dir.sin() * 3.0, arrow_cy + dir.sin() * -2.0 + dir.cos() * 3.0)
+            let p2 = math.Vec2.new(arrow_cx + dir.cos() * 2.0, arrow_cy + dir.sin() * 2.0)
+            let p3 = math.Vec2.new(arrow_cx + dir.cos() * -2.0 + dir.sin() * 3.0, arrow_cy + dir.sin() * -2.0 - dir.cos() * 3.0)
+            s.ui.painter.line(p1, p2, 1.8, c, true)
+            s.ui.painter.line(p2, p3, 1.8, c, true)
+        }
+        let text_x = rr.x + indent + 18.0
+        let name_style = artery.ui.Theme.body(t, if row.hidden { t.faint } else if row.locked { t.warn } else { t.text })
+        let fitted = s.ui.fit(row.name.clone(), name_style, (rr.w - text_x - 52.0).max(20.0))
+        let _ = s.ui.label(mix_id(0xED8200, row.id), artery.paint.Rect.new(text_x, rr.y, (rr.w - text_x - 52.0).max(20.0), rr.h), fitted, name_style, .Start, 1, false, 1)
+        let _ = s.ui.label(mix_id(0xED8300, row.id), artery.paint.Rect.new(rr.x + 90.0, rr.y, 0.5, 0.5), "", name_style, .Start, 1, false, 1)
+        let hr = artery.paint.Rect.new(rr.x + rr.w - 48.0, rr.y + 3.0, 22.0, 22.0)
+        if s.ui.button_at(mix_id(0xED8400, row.id), hr, if row.hidden { "h" } else { "·" }, if row.hidden { .Normal } else { .Quiet }).changed {
+            s.core.toggle_hidden(row.id)
+            s.tree.dirty = true
+        }
+        let lr = artery.paint.Rect.new(rr.x + rr.w - 24.0, rr.y + 3.0, 22.0, 22.0)
+        if s.ui.button_at(mix_id(0xED8500, row.id), lr, if row.locked { "L" } else { "·" }, if row.locked { .Normal } else { .Quiet }).changed {
+            s.core.toggle_locked(row.id)
+            s.tree.dirty = true
+        }
+        // Rename in place.
+        if s.tree.renaming is .Some(ren) && ren.0 == row.id {
+            let name_text = ren.1.clone()
+            let field_r = artery.paint.Rect.new(text_x, rr.y + 2.0, (rr.w - text_x - 54.0).max(40.0), 24.0)
+            if s.tree.rename_focus { s.ui.focus[0] = 0xED8600 }
+            let fr = s.ui.text_field(0xED8600, field_r, mut name_text, "name")
+            if input.key_down(artery.app.KEY_ESCAPE) {
+                s.tree.renaming = .None
+            } else if input.key_down(artery.app.KEY_ENTER) || (!fr.focused && !s.tree.rename_focus) {
+                let _ = s.core.rename(row.id, name_text.clone())
+                s.tree.renaming = .None
+                s.tree.dirty = true
+            } else {
+                s.tree.renaming = .Some((row.id, name_text))
+            }
+            s.tree.rename_focus = false
+            continue
+        }
+        if resp.pressed && s.ui.pointer.x < rr.x + rr.w - 52.0 {
+            if row.has_kids && s.ui.pointer.x < text_x { s.core.toggle_fold(row.id); s.tree.dirty = true }
+            else {
+                if input.key(artery.app.KEY_LEFT_SHIFT) || input.key(artery.app.KEY_RIGHT_SHIFT) { s.core.select_add(row.id) }
+                else if input.key(artery.app.KEY_LEFT_CONTROL) || input.key(artery.app.KEY_RIGHT_CONTROL) { s.core.select_toggle(row.id) }
+                else { s.core.select_only(row.id) }
+                s.tree.drag_from = row.id
+                s.tree.drag_start = s.ui.pointer
+            }
+        }
+    }
+    if s.tree.drag_from != 0 && s.tree.dragging {
+        for row in s.tree.rows {
+            if row.id == s.tree.drop_on {
+                let idx = 0u64
+                let _ = idx
+            }
+        }
+    }
+    // Highlight the drop target row.
+    if s.tree.dragging && s.tree.drop_on != 0 {
+        for i in sc.from..sc.to {
+            let row = s.tree.rows[i]
+            if row.id == s.tree.drop_on {
+                let y = list_r.y - sc.offset + i.to_f32() * row_h
+                let rr = artery.paint.Rect.new(list_r.x + 4.0, y + 1.0, list_r.w - 8.0, row_h - 2.0)
+                s.ui.painter.border(rr, [4.0, 4.0, 4.0, 4.0], artery.paint.CLEAR, t.accent, 1.5)
+            }
+        }
+    }
+    let _ = input
+    s.ui.end_virtual()
+}
+
+fn Studio.add_default_item(mut s: Studio) {
+    let id = s.core.fresh_id()
+    let parts: Vec<artery.level.Part> = []
+    for name in ["shape", "paint"] {
+        if s.core.kinds.find(name) is .Some(ki) {
+            parts.push(s.core.kinds.list[ki].fresh())
+        }
+    }
+    let item = artery.level.Item { id: id, name: "Item".clone(), parent: artery.level.NOTHING, pose: artery.world.Pose { at: v3(0.0, 0.5, 0.0) }, parts: parts }
+    if s.core.apply("Add item", [item], [], 0) {
+        s.core.select_only(id)
+        s.tree.dirty = true
+    }
+}
+
+fn draw_files_panel(mut s: Studio, input: artery.app.Input, rects: Rects) {
+    let t = s.theme.clone()
+    let r = rects.files
+    s.ui.painter.rect(r, t.panel)
+    s.ui.painter.rect(artery.paint.Rect.new(r.x, r.y, r.w, 1.0), t.line)
+    let head = artery.paint.Rect.new(r.x, r.y, r.w, 26.0)
+    if s.ui.icon_button_at(0xED9001, artery.paint.Rect.new(r.x + 2.0, r.y + 2.0, 22.0, 22.0), if s.layout.files_fold { .ArrowRight } else { .ArrowDown }, .Ghost, t.dim).changed {
+        s.layout.files_fold = !s.layout.files_fold
+    }
+    let _ = s.ui.label(0xED9002, artery.paint.Rect.new(r.x + 28.0, r.y, 150.0, 26.0), "Project files", artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+    let _ = s.ui.label(0xED9003, artery.paint.Rect.new(r.x + r.w - 48.0, r.y, 42.0, 26.0), "${s.files.known.len()}", artery.ui.Theme.small(t, t.faint), .End, 1, false, 1)
+    if s.layout.files_fold { return }
+    let list_r = artery.paint.Rect.new(r.x, r.y + 26.0, r.w, (r.h - 26.0).max(10.0))
+    let sc = s.ui.begin_scroll(0xED9010, list_r, s.files.known.len().to_f32() * 24.0 + 6.0)
+    let _ = sc
+    for i in 0..s.files.known.len() {
+        let path = s.files.known[i].clone()
+        let row = s.ui.next(0.0, 24.0, false)
+        let resp = s.ui.button_at(0xED9020 + i, row, "", .Ghost)
+        let style = artery.ui.Theme.small(t, if path.ends_with(".json") { t.text } else { t.dim })
+        let fitted = s.ui.fit(path.clone(), style, row.w - 14.0)
+        let _ = s.ui.label(0xED9100 + i, artery.paint.Rect.new(row.x + 8.0, row.y, row.w - 12.0, row.h), fitted, style, .Start, 1, false, 1)
+        if resp.pressed {
+            s.file_drag = path.clone()
+            s.file_dragging = true
+        }
+    }
+    // Dragging out to the view: draw a ghost label beside the pointer.
+    if s.file_dragging && s.file_drag.len > 0 && input.button(.Left) {
+        let p = s.ui.pointer
+        let ghost = artery.paint.Rect.new(p.x + 12.0, p.y + 10.0, 200.0, 24.0)
+        s.ui.painter.round(ghost, 5.0, t.panel_high)
+        let gs = artery.ui.Theme.small(t, t.text)
+        let fitted = s.ui.fit(s.file_drag.clone(), gs, ghost.w - 16.0)
+        let _ = s.ui.label(0xED9200, artery.paint.Rect.new(ghost.x + 8.0, ghost.y, ghost.w - 16.0, ghost.h), fitted, gs, .Start, 1, false, 1)
+    }
+    s.ui.end_scroll()
+}
+
+fn draw_problems(mut s: Studio, rects: Rects) {
+    if s.play_problems.is_empty() || !s.problems_open { return }
+    let t = s.theme.clone()
+    let w = (rects.view.w - 28.0).min(460.0)
+    let h = (s.play_problems.len().to_f32() * 28.0 + 40.0).min(rects.view.h - 20.0)
+    let r = artery.paint.Rect.new(rects.view.x + 14.0, rects.view.y + rects.view.h - h - 14.0, w, h)
+    s.ui.painter.shadow(r, 8.0, artery.paint.Ink.fade(t.shadow, 0.3), math.Vec2.new(0.0, 4.0), 16.0, 0.0)
+    s.ui.painter.round(r, 8.0, t.panel_high)
+    s.ui.painter.border(r, [8.0, 8.0, 8.0, 8.0], artery.paint.CLEAR, t.line, 1.0)
+    let _ = s.ui.label(0xEDA001, artery.paint.Rect.new(r.x + 12.0, r.y + 4.0, w - 70.0, 26.0), "Problems", artery.ui.Theme.strong(t, t.danger), .Start, 1, false, 1)
+    if s.ui.button_at(0xEDA002, artery.paint.Rect.new(r.x + r.w - 56.0, r.y + 5.0, 46.0, 24.0), "Close", .Quiet).changed { s.problems_open = false }
+    for i in 0..s.play_problems.len() {
+        let p = s.play_problems[i]
+        let row = artery.paint.Rect.new(r.x + 8.0, r.y + 34.0 + i.to_f32() * 28.0, r.w - 16.0, 26.0)
+        let label = if p.item == 0 { p.why.clone() } else { "${format_id(p.item)} · ${p.why}" }
+        let resp = s.ui.button_at(0xEDA010 + i, row, "", .Ghost)
+        let style = artery.ui.Theme.small(t, t.text)
+        let fitted = s.ui.fit(label, style, row.w - 16.0)
+        let _ = s.ui.label(0xEDA100 + i, artery.paint.Rect.new(row.x + 8.0, row.y, row.w - 16.0, row.h), fitted, style, .Start, 1, false, 1)
+        if resp.clicked && p.item != 0 {
+            s.core.select_only(p.item)
+            frame_selection(mut s)
+        }
+    }
+}
+
+fn draw_dialog(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if s.dialog == .None { return }
+    let t = s.theme.clone()
+    let w = s.ui.width.min(520.0)
+    let h = s.ui.height.min(360.0)
+    let r = artery.paint.Rect.new((s.ui.width - w) * 0.5, (s.ui.height - h) * 0.42, w, h)
+    match s.dialog {
+        .Confirm => {
+            let d = s.ui.dialog(0xEDB001, r, "Unsaved changes")
+            if d.closed {
+                s.dialog = .None
+                s.pending_action = 0
+                s.pending_path = ""
+                return
+            }
+            let c = d.content
+            let what = match s.pending_action { 1 => "start a new level", 2 => "open another level", 3 => "quit", _ => "leave" }
+            let _ = s.ui.label(0xEDB002, artery.paint.Rect.new(c.x, c.y, c.w, 54.0), "Save your changes to ${s.files.path} before you ${what}?", artery.ui.Theme.body(t, t.text), .Start, 0, true, 0)
+            let by = c.y + c.h - 36.0
+            if s.ui.button_at(0xEDB003, artery.paint.Rect.new(c.x, by, 96.0, 34.0), "Cancel", .Quiet).changed { s.dialog = .None; s.pending_action = 0; s.pending_path = "" }
+            if s.ui.button_at(0xEDB004, artery.paint.Rect.new(c.x + c.w - 196.0, by, 96.0, 34.0), "Discard", .Danger).changed { perform_pending(mut s, mut out) }
+            if s.ui.button_at(0xEDB005, artery.paint.Rect.new(c.x + c.w - 94.0, by, 94.0, 34.0), "Save", .Primary).changed {
+                save_now(mut s, mut out)
+                perform_pending(mut s, mut out)
+            }
+        }
+        .SaveAs => {
+            let d = s.ui.dialog(0xEDB011, r, "Save level as")
+            if d.closed { s.dialog = .None; return }
+            let c = d.content
+            let _ = s.ui.label(0xEDB012, artery.paint.Rect.new(c.x, c.y, c.w, 20.0), "Path within the project", artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+            let path_text = s.dialog_buf.clone()
+            let fr = s.ui.text_field(0xEDB013, artery.paint.Rect.new(c.x, c.y + 24.0, c.w, 34.0), mut path_text, "levels/level.json")
+            if fr.changed { s.dialog_buf = path_text }
+            let by = c.y + c.h - 36.0
+            if s.ui.button_at(0xEDB014, artery.paint.Rect.new(c.x, by, 84.0, 34.0), "Cancel", .Quiet).changed { s.dialog = .None }
+            if s.ui.button_at(0xEDB015, artery.paint.Rect.new(c.x + c.w - 100.0, by, 100.0, 34.0), "Save", .Primary).changed { confirm_save_as(mut s, mut out) }
+        }
+        .Open => {
+            let d = s.ui.dialog(0xEDB021, r, "Open level")
+            if d.closed { s.dialog = .None; return }
+            let c = d.content
+            let files: Vec<str> = []
+            for p in s.files.known { if p.ends_with(".json") { files.push(p.clone()) } }
+            if files.len() == 0 {
+                let _ = s.ui.label(0xEDB022, artery.paint.Rect.new(c.x, c.y + 10.0, c.w, 24.0), "No level files are listed in project.json.", artery.ui.Theme.body(t, t.dim), .Start, 1, false, 1)
+            }
+            let sc = s.ui.begin_scroll(0xEDB023, c, files.len().to_f32() * 32.0 + 4.0)
+            let _ = sc
+            for i in 0..files.len() {
+                let row = s.ui.next(0.0, 32.0, false)
+                if s.ui.button_at(0xEDB030 + i, row, files[i].clone(), .Ghost).changed {
+                    s.dialog = .None
+                    request_open(mut s, mut out, files[i].clone())
+                }
+            }
+            s.ui.end_scroll()
+        }
+        .Recover => {
+            let d = s.ui.dialog(0xEDB041, r, "Recover unsaved edits")
+            if d.closed { return }
+            let c = d.content
+            let path = match s.files.recovered { .Some(r) => r.0.clone(), .None => "" }
+            let _ = s.ui.label(0xEDB042, artery.paint.Rect.new(c.x, c.y, c.w, 52.0), "There is a copy of unsaved changes to ${path}. Restore them, or discard the copy?", artery.ui.Theme.body(t, t.text), .Start, 0, true, 0)
+            let by = c.y + c.h - 36.0
+            if s.ui.button_at(0xEDB043, artery.paint.Rect.new(c.x + c.w - 210.0, by, 110.0, 34.0), "Discard", .Danger).changed {
+                s.files.forget_autosave(mut out)
+                s.files.recovered = .None
+                s.dialog = .None
+            }
+            if s.ui.button_at(0xEDB044, artery.paint.Rect.new(c.x + c.w - 94.0, by, 94.0, 34.0), "Restore", .Primary).changed {
+                if s.files.recovered is .Some(rec) {
+                    let (p, text) = (rec.0.clone(), rec.1.clone())
+                    try {
+                        let level = artery.level.Level.read(text)?
+                        s.core.load(level)
+                        s.files.path = p.clone()
+                        s.never_saved = true
+                        s.pending_all = true
+                        s.tree.dirty = true
+                        s.dialog = .None
+                        note(mut s, "Restored $p")
+                    } catch { artery.level.Bad { why } => { note(mut s, "The recovery copy cannot be read: $why") } }
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = input
+}
+
+fn draw_palette(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if !s.palette_open { return }
+    let t = s.theme.clone()
+    let w = s.ui.width.min(620.0)
+    let h = s.ui.height.min(470.0)
+    let r = artery.paint.Rect.new((s.ui.width - w) * 0.5, 68.0, w, h)
+    let d = s.ui.dialog(0xEDC001, r, "Search commands, items and files")
+    if d.closed { s.palette_open = false; return }
+    let c = d.content
+    let q_text = s.palette_query.clone()
+    let fr = s.ui.text_field(0xEDC002, artery.paint.Rect.new(c.x, c.y, c.w, 34.0), mut q_text, "Type a command, item name or file")
+    if fr.changed {
+        s.palette_query = q_text
+        s.palette_sel = 0
+        refresh_palette(mut s)
+    }
+    let list_r = artery.paint.Rect.new(c.x, c.y + 42.0, c.w, c.h - 42.0)
+    let row_h: f32 = 30.0
+    let sc = s.ui.begin_scroll(0xEDC003, list_r, s.palette_hits.len().to_f32() * row_h + 4.0)
+    let _ = sc
+    for i in 0..s.palette_hits.len() {
+        let hit = s.palette_hits[i]
+        let row = s.ui.next(0.0, row_h, false)
+        if i.to_u32() == s.palette_sel { s.ui.painter.round(row.inset(2.0), 4.0, t.selected) }
+        let resp = s.ui.button_at(0xEDC010 + i, row, "", .Ghost)
+        let title_style = artery.ui.Theme.body(t, t.text)
+        let t_fit = s.ui.fit(hit.title.clone(), title_style, row.w * 0.55)
+        let _ = s.ui.label(0xEDC100 + i, artery.paint.Rect.new(row.x + 8.0, row.y, row.w * 0.55, row.h), t_fit, title_style, .Start, 1, false, 1)
+        let sub_style = artery.ui.Theme.small(t, t.faint)
+        let s_fit = s.ui.fit(hit.sub.clone(), sub_style, row.w * 0.45 - 10.0)
+        let _ = s.ui.label(0xEDC200 + i, artery.paint.Rect.new(row.x + row.w * 0.55, row.y, row.w * 0.45 - 8.0, row.h), s_fit, sub_style, .End, 1, false, 1)
+        if resp.clicked {
+            s.palette_sel = i.to_u32()
+            execute_palette(mut s, mut out)
+            return
+        }
+    }
+    s.ui.end_scroll()
+    let _ = input
+}
+
+fn draw_help(mut s: Studio) {
+    if !s.help_open { return }
+    let t = s.theme.clone()
+    let w = s.ui.width.min(760.0)
+    let h = s.ui.height.min(600.0)
+    let r = artery.paint.Rect.new((s.ui.width - w) * 0.5, (s.ui.height - h) * 0.5, w, h)
+    let d = s.ui.dialog(0xEDD001, r, "Shortcuts and commands")
+    if d.closed { s.help_open = false; return }
+    let c = d.content
+    let rows = s.rows.clone()
+    let cols: [f32; 2] = [0.5, 0.5]
+    let halves = s.ui.columns(c, 16.0, cols)
+    let per = (rows.len() + 1) / 2
+    for col in 0..2u64 {
+        let col_r = halves[col]
+        let sc = s.ui.begin_scroll(0xEDD010 + col, col_r, per.to_f32() * 23.0)
+        let _ = sc
+        for k in 0..per {
+            let idx = col * per + k
+            if idx >= rows.len() { continue }
+            let row = rows[idx]
+            let rr = s.ui.next(0.0, 23.0, false)
+            let style = artery.ui.Theme.body(t, t.text)
+            let _ = s.ui.label(0xEDD100 + idx, artery.paint.Rect.new(rr.x, rr.y, rr.w - 90.0, rr.h), row.name.clone(), style, .Start, 1, false, 1)
+            let _ = s.ui.label(0xEDD200 + idx, artery.paint.Rect.new(rr.x + rr.w - 88.0, rr.y, 88.0, rr.h), row.label.clone(), artery.ui.Theme.small(t, t.dim), .End, 1, false, 1)
+        }
+        s.ui.end_scroll()
+    }
+}
+
+fn draw_loading_play(mut s: Studio, rects: Rects) {
+    if s.playing == 0 || s.playing == 2 { return }
+    let t = s.theme.clone()
+    let text = if s.playing == 1 { "Preparing the game…" } else { "Paused — F6 pauses and resumes, F7 steps, Shift+F5 stops" }
+    let w = (rects.view.w - 40.0).min(420.0)
+    let r = artery.paint.Rect.new(rects.view.x + (rects.view.w - w) * 0.5, rects.view.y + 18.0, w, 34.0)
+    s.ui.painter.round(r, 6.0, t.panel_high)
+    s.ui.painter.border(r, [6.0, 6.0, 6.0, 6.0], artery.paint.CLEAR, t.line, 1.0)
+    let _ = s.ui.label(0xEDE001, r, text, artery.ui.Theme.body(t, t.text), .Center, 1, false, 1)
+}
+
+/// Draws the whole interface over the picture.
+pub fn Studio.draw_ui(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if !s.fonts_ready { return }
+    let rects = layout_rects(s)
+    s.draw_box_select()
+    // Right panel.
+    if s.layout.right_fold {
+        let r = rects.right
+        s.ui.painter.rect(r, s.theme.panel)
+        s.ui.painter.rect(artery.paint.Rect.new(r.x, r.y, 1.0, r.h), s.theme.line)
+        if s.ui.icon_button_at(0xEDF001, artery.paint.Rect.new(r.x + 2.0, r.y + 6.0, 22.0, 24.0), .ArrowLeft, .Ghost, s.theme.dim).changed {
+            s.layout.right_fold = false
+        }
+    } else {
+        let r = rects.right
+        let t = s.theme.clone()
+        s.ui.painter.rect(r, t.panel)
+        s.ui.painter.rect(artery.paint.Rect.new(r.x, r.y, 1.0, r.h), t.line)
+        let head = artery.paint.Rect.new(r.x + 8.0, r.y + 6.0, r.w - 16.0, 30.0)
+        let labels: [str; 2] = ["Parts", "History"]
+        let tab = s.layout.tab.to_u32()
+        let resp = s.ui.tabs(0xEDF010, head, labels, mut tab)
+        if resp.changed { s.layout.tab = tab.to_u8() }
+        if s.ui.icon_button_at(0xEDF011, artery.paint.Rect.new(r.x + r.w - 30.0, r.y + 8.0, 24.0, 24.0), .ArrowRight, .Ghost, t.dim).changed {
+            s.layout.right_fold = true
+        }
+        let content = artery.paint.Rect.new(r.x + 12.0, r.y + 44.0, r.w - 24.0, r.h - 54.0)
+        if s.layout.tab == 1 { s.draw_history(content) }
+        else { s.draw_parts(input, mut out, content) }
+    }
+    draw_tree_panel(mut s, input, rects)
+    draw_files_panel(mut s, input, rects)
+    draw_top_bar(mut s, input, mut out, rects.top)
+    draw_status(mut s, rects.bottom)
+    draw_problems(mut s, rects)
+    draw_loading_play(mut s, rects)
+    draw_dialog(mut s, input, mut out)
+    draw_palette(mut s, input, mut out)
+    draw_help(mut s)
+    // Keep the pointer cursor for drags.
+    if s.core.drag.active || s.layout.dragging != 0 || s.file_dragging { s.ui.sounds.clear() }
+}
+
