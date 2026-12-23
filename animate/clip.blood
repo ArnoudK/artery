@@ -1,0 +1,343 @@
+/// Clips made ready for playing: poses at even times in whole numbers of 16 bits, with a stated error.
+///
+/// What holds still is kept once, so a pose costs two short stretches of memory that lie side by side.
+namespace artery.animate
+
+/// Something that happens at a time in a clip, such as a foot that comes down.
+pub struct Mark {
+    pub name: str
+    /// Seconds from the clip's start.
+    pub at: f32
+    /// Whether clips that play together meet here. Give each step of a gait one, on the foot's landing.
+    pub beat: bool = false
+}
+
+/// How a figure's way over the ground is taken out of a clip, for the character controller to go.
+pub struct Root {
+    /// The joint that goes the way, such as the hips.
+    pub joint: str
+    /// Goes at one even speed and leaves the sway in the pose, as walking should. Otherwise the
+    /// figure follows the joint to the letter, as a lunge or a dodge should.
+    pub even: bool = true
+    /// Whether the figure turns with the clip.
+    pub turns: bool = true
+}
+
+/// How to prepare a clip.
+pub struct ClipSpec {
+    pub loops: bool = false
+    /// Metres that any joint, and any point up to 10 cm from it, may be off.
+    pub tolerance: f32 = 0.002
+    pub marks: Vec<Mark> = []
+    pub root: Option<Root> = .None
+    /// Makes a clip of the differences from this pose, for layers that add.
+    pub against: Option<Still> = .None
+}
+
+/// A mark's name and its share of the clip.
+@derive(Copy) struct MarkAt { name: u64, at: f64, beat: bool }
+
+pub struct Clip {
+    pub name: str
+    pub seconds: f32
+    pub loops: bool
+    /// Whether it holds differences, for layers that add.
+    pub adds: bool
+    /// The most metres that a joint, or a point 10 cm from it, was off at three times between
+    /// every two samples.
+    pub error: f32
+    /// Samples a second.
+    pub rate: f32
+    /// Where the clip takes a figure in all, and the metres of the way.
+    pub stride: Stride
+    pub way: f32
+    pub root: Option<u32>
+    priv mark_names: Vec<str>
+    priv marks: Vec<MarkAt>
+    priv shape: Shape
+    priv spans: u64
+    /// For each row its middle and the size of a unit, and which rows move, in order.
+    priv middle: Vec<f32>
+    priv unit: Vec<f32>
+    priv moving: Vec<u32>
+    priv samples: Vec<i16>
+    /// Where the figure is at each sample, when the clip takes it anywhere.
+    priv ways: Vec<Stride>
+}
+
+const RATES: [f32; 5] = [15.0, 30.0, 60.0, 120.0, 240.0]
+/// How far from a joint the error is looked at.
+const REACH: f32 = 0.1
+
+/// Prepares a clip for playing. This takes a while, so do it while loading.
+pub fn Clip.new(c: artery.model.Clip, s: Skeleton, move spec: ClipSpec) -> Clip fails { Broken } {
+    if !(spec.tolerance > 0.0) { fail Broken { reason: "clip ${c.name} needs a tolerance above zero" } }
+    let source = Source.new(c, s, spec)?
+    let steps: Vec<f32> = []
+    for t in c.tracks { if t.curve is .Step { for x in t.times { if x > 0.0 { steps.push(x) } } } }
+    let error: f32 = 0.0
+    for rate in RATES {
+        if steps.len() > 0 && rate < 60.0 { continue }
+        let out = Clip.sampled(c, s, mut source, spec, rate)?
+        out.error = out.measure(s, mut source, steps, spec.tolerance)
+        if out.error <= spec.tolerance { return out }
+        error = out.error
+    }
+    fail Broken { reason: "clip ${c.name} moves too fast: at 240 samples a second it is off by $error m, over ${spec.tolerance} m" }
+}
+
+/// A clip as a function of time, with its way over the ground and any seam taken out.
+struct Source {
+    clip: artery.model.Clip
+    base: Still
+    seconds: f32
+    loops: bool
+    root: Option<u32>
+    even: bool
+    /// The way at `WAY_RATE` samples a second.
+    ways: Vec<Stride>
+    /// What is missing at the end to be as at the start.
+    seam: Still
+    poses: Vec<artery.world.Pose>
+    weights: Vec<f32>
+}
+
+const WAY_RATE: f32 = 240.0
+
+fn Source.new(c: artery.model.Clip, s: Skeleton, spec: ClipSpec) -> Source fails { Broken } {
+    check_clip(c, s)?
+    let base = if spec.against is .Some(b) { b.clone() } else { Still.rest(s) }
+    if base.poses.len() != s.len() || base.weights.len() != s.morph_rest.len() { fail Broken { reason: "clip ${c.name} is set against a pose of another figure" } }
+    // A clip without length is a pose that holds.
+    let seconds: f32 = if c.seconds > 0.0 { c.seconds } else { 1.0 }
+    let out = Source {
+        clip: c.clone(), base: base, seconds: seconds, loops: spec.loops, root: .None, even: true, ways: [], seam: Still { poses: [], weights: [] }, poses: [], weights: []
+    }
+    if spec.root is .Some(r) {
+        let joint = s.joint(r.joint)?
+        let count = (seconds * WAY_RATE).ceil().to_u64()
+        let (first, turn): (artery.world.Pose, f32) = (artery.world.Pose {}, 0.0)
+        for i in 0..count + 1 {
+            out.read(s, seconds * i.to_f32() / count.to_f32())
+            let p = s.model_pose(out.poses, joint)
+            if i == 0 { first = p }
+            if r.turns {
+                let d = p.turn.mul(first.turn.conjugate())
+                let now: f32 = 2.0 * d.y.atan2(d.w)
+                turn = now + std.f32.TAU * ((turn - now) / std.f32.TAU).round()
+            }
+            let from = about_y(first.at, turn)
+            out.ways.push(Stride { at: math.Vec3.new(p.at.x - from.x, 0.0, p.at.z - from.z), turn: turn })
+        }
+        out.root = .Some(joint)
+        out.even = r.even
+    }
+    if spec.loops {
+        out.read(s, 0.0)
+        let (first, weights) = (out.poses.clone(), out.weights.clone())
+        out.read(s, seconds)
+        let seam = Still { poses: [], weights: [] }
+        for i in 0..s.len() {
+            let (a, b) = (first[i], out.poses[i])
+            let turn = b.turn.conjugate().mul(a.turn)
+            seam.poses.push(artery.world.Pose { at: a.at.sub(b.at), turn: if turn.w < 0.0 { turn.neg() } else { turn }, scale: a.scale.sub(b.scale) })
+        }
+        for i in 0..weights.len() { seam.weights.push(weights[i] - out.weights[i]) }
+        out.seam = move seam
+    }
+    out
+}
+
+/// Where the clip has taken the figure by a time.
+fn Source.way(f: Source, seconds: f32) -> Stride {
+    if f.ways.len() == 0 { return Stride {} }
+    let share: f32 = seconds / f.seconds
+    let last = f.ways.len() - 1
+    if f.even { return f.ways[last].part(share) }
+    let x: f32 = share * last.to_f32()
+    let i = std.num.min(x.to_u64(), last - 1)
+    Stride { at: f.ways[i].at.lerp(f.ways[i + 1].at, x - i.to_f32()), turn: f.ways[i].turn + (f.ways[i + 1].turn - f.ways[i].turn) * (x - i.to_f32()) }
+}
+
+/// Reads the pose at a time.
+fn Source.read(mut f: Source, s: Skeleton, seconds: f32) {
+    read_clip(f.clip, s, f.base, seconds, mut f.poses, mut f.weights)
+    if f.root is .Some(joint) {
+        let back = f.way(seconds).back()
+        let p = s.model_pose(f.poses, joint)
+        let there = artery.world.Pose { at: about_y(p.at, back.turn).add(back.at), turn: math.Quat.from_rotation_y(back.turn).mul(p.turn), scale: p.scale }
+        f.poses[joint.to_u64()] = under(s.parent_pose(f.poses, joint), there)
+    }
+    if f.seam.poses.len() > 0 {
+        let share: f32 = seconds / f.seconds
+        for i in 0..f.poses.len() {
+            let (p, gap) = (f.poses[i], f.seam.poses[i])
+            f.poses[i] = artery.world.Pose {
+                at: p.at.add(gap.at.scale(share)), turn: p.turn.mul(math.Quat.IDENTITY.slerp(gap.turn, share)).normalize_or_identity(), scale: p.scale.add(gap.scale.scale(share))
+            }
+        }
+        for i in 0..f.weights.len() { f.weights[i] += f.seam.weights[i] * share }
+    }
+}
+
+fn Clip.sampled(c: artery.model.Clip, s: Skeleton, mut source: Source, spec: ClipSpec, rate: f32) -> Clip fails { Broken } {
+    let (shape, seconds) = (s.shape(), source.seconds)
+    let spans = std.num.max((seconds * rate).ceil().to_u64(), 1u64)
+    let width = shape.rows * 8
+    let all_rows: Vec<f32> = Vec.filled((spans + 1) * width, 0.0)
+    let ways: Vec<Stride> = []
+    let adds = spec.against is .Some(_)
+    for i in 0..spans + 1 {
+        let t: f32 = seconds * (i.to_f32() / spans.to_f32())
+        source.read(s, t)
+        if source.root is .Some(_) { ways.push(source.way(t)) }
+        if adds {
+            for j in 0..s.len() {
+                let (p, b) = (source.poses[j], source.base.poses[j])
+                source.poses[j] = artery.world.Pose { at: p.at.sub(b.at), turn: b.turn.conjugate().mul(p.turn), scale: p.scale.div(b.scale) }
+            }
+            for j in 0..source.weights.len() { source.weights[j] -= source.base.weights[j] }
+        }
+        for j in 0..s.len() {
+            // Neighbours lie on one side, so going from one to the next goes the short way.
+            let q = source.poses[j].turn
+            let at = (i - std.num.min(i, 1u64)) * width + j / 8 * GROUP * 8 + j % 8 + TURN * 8
+            let near = q.x * all_rows[at] + q.y * all_rows[at + 8] + q.z * all_rows[at + 16] + q.w * all_rows[at + 24]
+            if (i == 0 && q.w < 0.0) || (i > 0 && near < 0.0) { source.poses[j].turn = q.neg() }
+        }
+        write_rows(shape, source.poses, source.weights, mut all_rows[i * width..(i + 1) * width])
+    }
+    let out = Clip {
+        name: c.name.clone(), seconds: seconds, loops: spec.loops, adds: adds, error: 0.0, rate: spans.to_f32() / seconds, stride: Stride {}, way: 0.0
+        root: source.root, mark_names: [], marks: [], shape: shape, spans: spans, middle: Vec.filled(width, 0.0), unit: Vec.filled(width, 0.0), moving: []
+        samples: [], ways: move ways
+    }
+    if out.ways.len() > 0 {
+        out.stride = out.ways[spans]
+        for i in 0..spans { out.way += out.ways[i].at.distance(out.ways[i + 1].at) }
+    }
+    for row in 0..shape.rows {
+        let moves = false
+        for lane in row * 8..row * 8 + 8 {
+            let (low, high) = (all_rows[lane], all_rows[lane])
+            for i in 0..spans + 1 {
+                let v = all_rows[i * width + lane]
+                if !v.is_finite() { fail Broken { reason: "clip ${c.name} reaches a pose that is no number" } }
+                low = low.min(v)
+                high = high.max(v)
+            }
+            out.middle[lane] = (low + high) * 0.5
+            if high - low > 0.000001 {
+                out.unit[lane] = (high - low) * 0.5 / 32767.0
+                moves = true
+            }
+        }
+        if moves { out.moving.push(row.to_u32()) }
+    }
+    for i in 0..spans + 1 {
+        for row in out.moving {
+            for lane in row.to_u64() * 8..row.to_u64() * 8 + 8 {
+                let x: f32 = if out.unit[lane] > 0.0 { (all_rows[i * width + lane] - out.middle[lane]) / out.unit[lane] } else { 0.0 }
+                out.samples.push(x.round().max(-32767.0).min(32767.0).to_i32().to_i16())
+            }
+        }
+    }
+    for m in spec.marks {
+        if !(m.at >= 0.0 && m.at <= seconds) { fail Broken { reason: "clip ${c.name} has the mark ${m.name} at ${m.at} s, outside its $seconds s" } }
+        let share: f64 = m.at.to_f64() / seconds.to_f64()
+        // The end of a loop is its start. In a clip that ends, a mark there is passed on arriving.
+        if share >= 1.0 { share = if spec.loops { 0.0 } else { 0.999999 } }
+        out.marks.push(MarkAt { name: out.mark_names.len(), at: share, beat: m.beat })
+        out.mark_names.push(m.name.clone())
+    }
+    out.marks.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    let last: f64 = -1.0
+    for m in out.marks {
+        if !m.beat { continue }
+        if m.at == last { fail Broken { reason: "clip ${c.name} has two beats at one time" } }
+        last = m.at
+    }
+    out
+}
+
+/// Writes the pose at a share of the clip, 0 to 1, into rows. Turns are not whole until `unit_turns`.
+fn Clip.read(c: Clip, share: f32, mut out: [f32]) {
+    let width = c.moving.len() * 8
+    let x: f32 = share * c.spans.to_f32()
+    let i = std.num.min(x.to_u64(), c.spans - 1)
+    let along = all(x - i.to_f32())
+    for row in 0..c.shape.rows { put(mut out, row, get(c.middle, row)) }
+    let (from, to) = (i * width, (i + 1) * width)
+    let (one, two) = (c.samples[from..to], c.samples[to..to + width])
+    let at: u64 = 0
+    for r in c.moving {
+        let row = r.to_u64()
+        let a = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(one, at)))
+        let b = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(two, at)))
+        put(mut out, row, get(c.middle, row) + (a + (b - a) * along) * get(c.unit, row))
+        at += 8
+    }
+}
+
+/// Where the clip has taken the figure at a share of it.
+fn Clip.way_at(c: Clip, share: f32) -> Stride {
+    if c.ways.len() == 0 { return Stride {} }
+    let x: f32 = share * c.spans.to_f32()
+    let i = std.num.min(x.to_u64(), c.spans - 1)
+    let (a, b, t) = (c.ways[i], c.ways[i + 1], x - i.to_f32())
+    Stride { at: a.at.lerp(b.at, t), turn: a.turn + (b.turn - a.turn) * t }
+}
+
+/// The move from one share of the clip to another with whole rounds between, which may be fewer than none.
+fn Clip.way_between(c: Clip, from: f32, to: f32, rounds: i64) -> Stride {
+    if c.ways.len() == 0 { return Stride {} }
+    let out = c.way_at(from).back()
+    let round = if rounds < 0 { c.stride.back() } else { c.stride }
+    for _ in 0..rounds.abs() { out = out.then(round) }
+    out.then(c.way_at(to))
+}
+
+/// The worst distance between the clip and its source. Stops once over `enough`.
+fn Clip.measure(c: Clip, s: Skeleton, mut source: Source, steps: [f32], enough: f32) -> f32 {
+    let rows: Vec<f32> = Vec.filled(c.shape.rows * 8, 0.0)
+    let (poses, weights): (Vec<artery.world.Pose>, Vec<f32>) = (s.rest.clone(), s.morph_rest.clone())
+    let (ours, theirs): (Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], [])
+    let worst: f32 = 0.0
+    for i in 0..c.spans {
+        let leaps = false
+        for t in steps {
+            let x: f32 = t / c.seconds * c.spans.to_f32()
+            if x >= i.to_f32() && x <= (i + 1).to_f32() { leaps = true }
+        }
+        // A leap takes one sample, so between those two there is nothing to compare.
+        if leaps { continue }
+        for part in [0.25f32, 0.5, 0.75] {
+            let share: f32 = (i.to_f32() + part) / c.spans.to_f32()
+            c.read(share, mut rows)
+            unit_turns(c.shape, mut rows)
+            read_rows(c.shape, rows, mut poses, mut weights)
+            source.read(s, share * c.seconds)
+            if c.adds {
+                for j in 0..poses.len() {
+                    let (d, b) = (poses[j], source.base.poses[j])
+                    poses[j] = artery.world.Pose { at: b.at.add(d.at), turn: b.turn.mul(d.turn), scale: b.scale.mul(d.scale) }
+                }
+                for j in 0..weights.len() { weights[j] += source.base.weights[j] }
+            }
+            s.to_model(poses, mut ours)
+            s.to_model(source.poses, mut theirs)
+            for j in 0..poses.len() {
+                let (a, b) = (ours[j], theirs[j])
+                let side = if a.turn.dot(b.turn) < 0.0 { b.turn.neg() } else { b.turn }
+                let d = math.Vec4.new(a.turn.x - side.x, a.turn.y - side.y, a.turn.z - side.z, a.turn.w - side.w)
+                worst = worst.max(a.at.distance(b.at) + REACH * (2.0 * d.length() + a.scale.distance(b.scale)))
+            }
+            for j in 0..weights.len() { worst = worst.max(REACH * (weights[j] - source.weights[j]).abs()) }
+            if worst > enough { return worst }
+        }
+    }
+    worst
+}
+
+/// Bytes the clip's movement takes.
+pub fn Clip.bytes(c: Clip) -> u64 { c.samples.len() * 2 + c.middle.len() * 8 + c.moving.len() * 4 + c.ways.len() * 16 }

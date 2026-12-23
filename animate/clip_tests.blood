@@ -1,0 +1,214 @@
+namespace artery.animate
+
+test "a clip is no further from its source than it says"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = some_skeleton(mut d, 1 + d.below(12), d.below(9))?
+    let source = some_clip(mut d, s, "c", 0.2)
+    let adds = d.below(2) == 0
+    let ground = Still.of(some_clip(mut d, s, "ground", 0.3), s, 0.1)?
+    let base = if adds { ground.clone() } else { Still.rest(s) }
+    let c = Clip.new(source, s, ClipSpec { tolerance: 0.02, against: if adds { .Some(ground) } else { .None } })?
+    assert c.error <= 0.02 && c.adds == adds
+    let rows: Vec<f32> = Vec.filled(c.shape.rows * 8, 0.0)
+    let (ours, theirs) = (Still.rest(s), Still.rest(s))
+    let (a, b): (Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], [])
+    for _ in 0..100 {
+        let share: f32 = d.between(0.0, 1.0)
+        read_clip(source, s, base, share * source.seconds, mut theirs.poses, mut theirs.weights)
+        write_rows(c.shape, base.poses, base.weights, mut rows)
+        let read: Vec<f32> = Vec.filled(rows.len(), 0.0)
+        c.read(share, mut read)
+        unit_turns(c.shape, mut read)
+        let mask: Vec<f32> = Vec.filled(rows.len(), 1.0)
+        if adds { lay_onto(c.shape, mut rows, read, 1.0, mask) } else { rows = move read }
+        read_rows(c.shape, rows, mut ours.poses, mut ours.weights)
+        s.to_model(ours.poses, mut a)
+        s.to_model(theirs.poses, mut b)
+        // It was measured at three times between samples, so between those it may be a little more.
+        for i in 0..a.len() { assert a[i].at.distance(b[i].at) <= c.error * 1.5 + 0.0001 }
+        assert list_apart(ours.weights, theirs.weights) < 0.2
+    }
+}
+
+test "loops close, whatever their ends were"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = some_skeleton(mut d, 1 + d.below(12), d.below(9))?
+    let root: Option<Root> = if d.below(2) == 0 { .Some(Root { joint: "j0", even: d.below(2) == 0, turns: d.below(2) == 0 }) } else { .None }
+    let c = Clip.new(some_clip(mut d, s, "c", 0.3), s, ClipSpec { loops: true, tolerance: 0.05, root: root })?
+    let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(c.shape.rows * 8, 0.0), Vec.filled(c.shape.rows * 8, 0.0))
+    let (p, q) = (Still.rest(s), Still.rest(s))
+    c.read(0.0, mut a)
+    c.read(1.0, mut b)
+    unit_turns(c.shape, mut a)
+    unit_turns(c.shape, mut b)
+    read_rows(c.shape, a, mut p.poses, mut p.weights)
+    read_rows(c.shape, b, mut q.poses, mut q.weights)
+    assert apart(p.poses, q.poses) < 0.001 && list_apart(p.weights, q.weights) < 0.001
+}
+
+test "a move cut into parts comes out whole"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = Stride { at: math.Vec3.new(d.between(-3.0, 3.0), 0.0, d.between(-3.0, 3.0)), turn: d.between(-4.0, 4.0) }
+    let (n, sum) = (1 + d.below(9), Stride {})
+    // Even speed: every part is the same move.
+    for i in 0..n {
+        let part = s.part(i.to_f32() / n.to_f32()).back().then(s.part((i + 1).to_f32() / n.to_f32()))
+        assert part.at.distance(s.part(1.0 / n.to_f32()).at) < 0.001
+        sum = sum.then(part)
+    }
+    assert sum.at.distance(s.at) < 0.001 && (sum.turn - s.turn).abs() < 0.001
+    let nothing = s.then(s.back())
+    assert nothing.at.length() < 0.0001 && nothing.turn.abs() < 0.0001
+}
+
+/// A space whose points lie at random or, for the hard cases, on a grid or a circle.
+fn some_plane(mut d: artery.world.Dice) -> Space fails { Broken } {
+    let s = Space { points: [], x: 0, y: 1, line: [], triangles: [], edges: [], round: 1.0, names: [], loops: true, home: 0.0, passes: [], free_passes: [] }
+    let kind = d.below(3)
+    for i in 0..4 + d.below(9) {
+        let turn: f32 = i.to_f32() * 0.3 + 0.1
+        let (x, y) = if kind == 0 { (d.between(-2.0, 2.0), d.between(-9.0, 9.0)) } else if kind == 1 { ((i % 3).to_f32(), (i / 3).to_f32()) } else { (turn.sin(), turn.cos()) }
+        s.points.push(Point { clip: 0, x: x.to_f64(), y: y.to_f64(), free: false, beats: [0.0], shift: 0, rate: 1.0, way: 0.0 })
+    }
+    s.join_points("plane")?
+    s
+}
+
+test "blends share out exactly one, reach every clip, and never leap"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = some_plane(mut d)?
+    let area: f64 = 0.0
+    for t in s.triangles { area += cross(s.points[t[0]].flat(), s.points[t[1]].flat(), s.points[t[2]].flat()) }
+    // The edges go round all the points, so the area within them is that of all triangles.
+    let round: f64 = 0.0
+    for e in s.edges {
+        let (a, b) = (s.points[e[0]].flat(), s.points[e[1]].flat())
+        round += a.0 * b.1 - a.1 * b.0
+        for p in s.points { assert cross(a, b, p.flat()) > -0.0001 }
+    }
+    assert (area - round).abs() < 0.0001 * area
+    for i in 0..s.points.len() { assert s.shares(s.points[i].x, s.points[i].y).of(i) > 0.999 }
+    let (x, y) = (0.0f64, 0.0f64)
+    let old = s.shares(x, y)
+    for _ in 0..2000 {
+        let (nx, ny) = (d.between(-0.002, 0.002).to_f64(), d.between(-0.009, 0.009).to_f64())
+        x = (x + nx * 8.0).max(-3.0).min(3.0)
+        y = (y + ny * 8.0).max(-12.0).min(12.0)
+        let now = s.shares(x, y)
+        assert (now.weight[0] + now.weight[1] + now.weight[2] - 1.0).abs() < 0.00001
+        for w in now.weight { assert w >= 0.0 }
+        old = now
+    }
+    // Close points give close weights, across triangles and the outer edge alike, as far as the
+    // thinnest triangle allows.
+    let thin: f64 = 1000.0
+    for t in s.triangles { thin = thin.min(cross(s.points[t[0]].flat(), s.points[t[1]].flat(), s.points[t[2]].flat())) }
+    if thin > 0.2 {
+        for _ in 0..200 {
+            let (px, py) = (d.between(-3.0, 3.0).to_f64(), d.between(-10.0, 10.0).to_f64())
+            let (a, b) = (s.shares(px, py), s.shares(px + 0.0001, py - 0.0001))
+            for i in 0..s.points.len() { assert (a.of(i) - b.of(i)).abs() < 0.05 }
+        }
+    }
+}
+
+/// A figure of one joint that goes ahead by `speed` metres a second.
+fn goer(s: Skeleton, name: str, speed: f32, seconds: f32) -> Clip fails { Broken } {
+    let t = artery.model.Track { node: 0, channel: .At, curve: .Linear, times: [0.0, seconds], values: [0.0, 1.0, 0.0, 0.0, 1.0, speed * seconds] }
+    Clip.new(artery.model.Clip { name: name.clone(), seconds: seconds, tracks: [t] }, s, ClipSpec {
+        loops: true, root: .Some(Root { joint: "hips" }), marks: [Mark { name: "left", at: 0.0, beat: true }, Mark { name: "right", at: seconds * 0.5, beat: true }]
+    })?
+}
+
+test "between two gaits a figure goes at the speed asked for"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = Skeleton.new(["hips"], [NO_JOINT], [artery.world.Pose { at: math.Vec3.Y }])?
+    let (slow, fast) = (d.between(0.5, 2.0), d.between(2.5, 7.0))
+    let still = Clip.new(artery.model.Clip { name: "stand", seconds: 3.0, tracks: [] }, s, ClipSpec { loops: true })?
+    let points: Vec<SpacePoint> = [SpacePoint { clip: "stand", x: 0.0 }, SpacePoint { clip: "walk", x: slow }, SpacePoint { clip: "run", x: fast }]
+    let r = Rig.new(RigSpec {
+        skeleton: s.clone(), clips: [still, goer(s, "walk", slow, d.between(0.9, 1.4))?, goer(s, "run", fast, d.between(0.5, 0.8))?], parameters: [Parameter { name: "speed" }]
+        layers: [LayerSpec { name: "l", states: MachineSpec { first: "go", states: [StateSpec { name: "go", plays: .Space { it: SpaceSpec { points: points, x: "speed" } } }] } }]
+    })?
+    let (m, p) = (Motion.new(r), Poser.new(r))
+    for _ in 0..50 {
+        let speed: f32 = d.between(0.0, fast)
+        m.jump(r.parameter("speed")?, speed)
+        m.step(r, mut p, 0.01)
+        assert (m.stride.at.z / 0.01 - speed).abs() < 0.01 && m.stride.at.x.abs() < 0.0001
+    }
+}
+
+test "a change of state keeps the speed of every joint"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let s = Skeleton.new(["a", "b"], [NO_JOINT, 0], [artery.world.Pose {}, artery.world.Pose { at: math.Vec3.Y }])?
+    let clips: Vec<Clip> = []
+    let states: Vec<StateSpec> = []
+    let changes: Vec<ChangeSpec> = []
+    for i in 0..4u32 {
+        let c = artery.model.Clip { name: "c$i", seconds: d.between(0.8, 2.0), tracks: [] }
+        for j in 0..2u32 {
+            let t = artery.model.Track { node: j, channel: .Turn, curve: .Linear, times: [], values: [] }
+            let (axis, phase) = (some_vec(mut d, 1.0).normalize_or_zero(), d.between(0.0, 6.0))
+            for k in 0..65u32 {
+                t.times.push(c.seconds * k.to_f32() / 64.0)
+                let q = math.Quat.from_axis_angle(axis, 0.7 * (phase + std.f32.TAU * k.to_f32() / 64.0).sin())
+                for v in [q.x, q.y, q.z, q.w] { t.values.push(v) }
+            }
+            c.tracks.push(t)
+        }
+        clips.push(Clip.new(c, s, ClipSpec { loops: true, tolerance: 0.001 })?)
+        states.push(StateSpec { name: "s$i", plays: .Clip { name: "c$i" } })
+        changes.push(ChangeSpec { to: "s$i", when: [Condition { parameter: "go", is: .Above, value: i.to_f32() - 0.5 }, Condition { parameter: "go", is: .Below, value: i.to_f32() + 0.5 }], how: .Smooth { seconds: d.between(0.15, 0.6) } })
+    }
+    let r = Rig.new(RigSpec { skeleton: s, clips: clips, parameters: [Parameter { name: "go" }], layers: [LayerSpec { name: "l", states: MachineSpec { first: "s0", states: states, changes: changes } }] })?
+    let (m, p) = (Motion.new(r), Poser.new(r))
+    let (a, b, c): (Vec<artery.world.Pose>, Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], [], [])
+    let weights: Vec<f32> = []
+    m.step(r, mut p, 1.0 / 60.0)
+    for _ in 0..500 {
+        p.pose(r, m, 0.0, mut a, mut weights)
+        p.pose(r, m, 1.0, mut b, mut weights)
+        if d.below(6) == 0 { m.set(r.parameter("go")?, d.below(4).to_f32()) }
+        m.step(r, mut p, 1.0 / 60.0)
+        p.pose(r, m, 1.0, mut c, mut weights)
+        for i in 0..2u64 {
+            let (was, is) = (b[i].turn.mul(a[i].turn.conjugate()), c[i].turn.mul(b[i].turn.conjugate()))
+            let change: f32 = math.Vec3.new(was.x - is.x, was.y - is.y, was.z - is.z).length() * 2.0 * 60.0
+            // Radians a second gained in one step: at most what 2 rad gone in 0.15 s takes.
+            assert change < 25.0
+        }
+    }
+}
+
+fn reason(spec: RigSpec) -> str {
+    try {
+        let _ = Rig.new(spec.clone())?
+        ""
+    } catch { Broken { reason } => reason }
+}
+
+test "a rig that does not fit together says why" {
+    let s = Skeleton.new(["hips"], [NO_JOINT], [artery.world.Pose {}])?
+    let walk = goer(s, "walk", 1.0, 1.0)?
+    let fit = RigSpec {
+        skeleton: s.clone(), clips: [walk], parameters: [Parameter { name: "x" }]
+        layers: [LayerSpec { name: "body", states: MachineSpec { first: "go", states: [StateSpec { name: "go", plays: .Clip { name: "walk" } }] } }]
+    }
+    assert reason(fit) == ""
+    let a = fit.clone()
+    a.layers[0].states.first = "stop"
+    assert reason(a) == "body has no state stop"
+    let b = fit.clone()
+    b.layers[0].states.states[0].plays = .Clip { name: "run" }
+    assert reason(b) == "body.go plays the clip run, which the rig does not have"
+    let c = fit.clone()
+    c.layers[0].adds = true
+    assert reason(c) == "body.go adds, and its clip walk holds whole poses"
+    let e = fit.clone()
+    e.layers[0].states.changes = [ChangeSpec { to: "go" }]
+    assert reason(e) == "nothing holds back the change to body.go"
+    let f = fit.clone()
+    f.layers[0].weight = .Some("y")
+    assert reason(f) == "body asks for the parameter y, which the rig does not have"
+}

@@ -1,0 +1,99 @@
+/// Reading clips as files give them: keys at uneven times on curves of three kinds.
+namespace artery.animate
+
+/// A pose of a whole figure that does not move.
+pub struct Still { pub poses: Vec<artery.world.Pose>, pub weights: Vec<f32> }
+
+pub fn Still.rest(s: Skeleton) -> Still { Still { poses: s.rest.clone(), weights: s.morph_rest.clone() } }
+
+/// What a clip looks like at a time.
+pub fn Still.of(c: artery.model.Clip, s: Skeleton, seconds: f32) -> Still fails { Broken } {
+    check_clip(c, s)?
+    let (base, out) = (Still.rest(s), Still { poses: [], weights: [] })
+    read_clip(c, s, base, seconds, mut out.poses, mut out.weights)
+    out
+}
+
+/// Checks that a clip can be read, so that reading never fails.
+fn check_clip(c: artery.model.Clip, s: Skeleton) fails { Broken } {
+    if !(c.seconds >= 0.0 && c.seconds < 100000.0) { fail Broken { reason: "clip ${c.name} has no sound length" } }
+    for t in c.tracks {
+        if t.node.to_u64() >= s.len() { fail Broken { reason: "clip ${c.name} moves node ${t.node} of ${s.len()}" } }
+        let (keys, width) = (t.times.len(), track_width(t, s)?)
+        let each: u64 = if t.curve is .Cubic { 3 } else { 1 }
+        if keys == 0 || t.values.len() != keys * width * each { fail Broken { reason: "clip ${c.name} has a track of $keys keys with ${t.values.len()} values" } }
+        for i in 0..keys {
+            if !t.times[i].is_finite() || i > 0 && t.times[i] < t.times[i - 1] { fail Broken { reason: "clip ${c.name} has keys whose times go back" } }
+        }
+        for v in t.values { if !v.is_finite() { fail Broken { reason: "clip ${c.name} has a value that is no number" } } }
+    }
+}
+
+/// Values a key.
+fn track_width(t: artery.model.Track, s: Skeleton) -> u64 fails { Broken } {
+    match t.channel {
+        .At => 3, .Scale => 3, .Turn => 4
+        .Morphs => {
+            for m in s.morphs { if m.node == t.node { return m.count.to_u64() } }
+            fail Broken { reason: "a clip moves morphs of node ${t.node}, which has none" }
+        }
+    }
+}
+
+/// Reads four values or fewer from a track at a time.
+fn read_track(t: artery.model.Track, first: u64, count: u64, width: u64, seconds: f32) -> [f32; 4] {
+    // The last key that is not after the time.
+    let (low, high) = (0u64, t.times.len())
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if t.times[middle] <= seconds { low = middle } else { high = middle }
+    }
+    let out: [f32; 4] = [0.0; 4]
+    let cubic = t.curve is .Cubic
+    let next = std.num.min(low + 1, t.times.len() - 1)
+    let span: f32 = t.times[next] - t.times[low]
+    let share: f32 = if span > 0.0 { ((seconds - t.times[low]) / span).max(0.0).min(1.0) } else { 0.0 }
+    if t.channel is .Turn && t.curve is .Linear {
+        let (a, b) = (low * 4, next * 4)
+        let q = math.Quat.from_xyzw(t.values[a], t.values[a + 1], t.values[a + 2], t.values[a + 3]).normalize_or_identity()
+            .slerp(math.Quat.from_xyzw(t.values[b], t.values[b + 1], t.values[b + 2], t.values[b + 3]).normalize_or_identity(), share)
+        return [q.x, q.y, q.z, q.w]
+    }
+    for i in 0..count {
+        let v = first + i
+        out[i] = if cubic {
+            let (a, b, u) = (low * width * 3 + v, next * width * 3 + v, share)
+            let (u2, u3): (f32, f32) = (u * u, u * u * u)
+            (2.0 * u3 - 3.0 * u2 + 1.0) * t.values[a + width] + (u3 - 2.0 * u2 + u) * span * t.values[a + width * 2]
+                + (3.0 * u2 - 2.0 * u3) * t.values[b + width] + (u3 - u2) * span * t.values[b]
+        } else {
+            let a = t.values[low * width + v]
+            if t.curve is .Linear { a + (t.values[next * width + v] - a) * share } else { a }
+        }
+    }
+    out
+}
+
+/// The pose of a clip at a time. What it does not move stays as in `base`.
+fn read_clip(c: artery.model.Clip, s: Skeleton, base: Still, seconds: f32, mut poses: Vec<artery.world.Pose>, mut weights: Vec<f32>) {
+    fit(mut poses, s.len(), artery.world.Pose {})
+    fit(mut weights, s.morph_rest.len(), 0.0f32)
+    for i in 0..s.len() { poses[i] = base.poses[i] }
+    for i in 0..s.morph_rest.len() { weights[i] = base.weights[i] }
+    for t in c.tracks {
+        let i = t.node.to_u64()
+        if t.channel is .Morphs {
+            for m in s.morphs {
+                if m.node != t.node { continue }
+                for k in 0..m.count.to_u64() { weights[m.first.to_u64() + k] = read_track(t, k, 1, m.count.to_u64(), seconds)[0] }
+            }
+        } else if t.channel is .Turn {
+            let v = read_track(t, 0, 4, 4, seconds)
+            poses[i].turn = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity()
+        } else {
+            let v = read_track(t, 0, 3, 3, seconds)
+            let at = math.Vec3.new(v[0], v[1], v[2])
+            if t.channel is .At { poses[i].at = at } else { poses[i].scale = at }
+        }
+    }
+}

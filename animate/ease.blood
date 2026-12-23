@@ -1,0 +1,177 @@
+/// Smooth ways from here to there, for single numbers and for whole poses.
+///
+/// All of them follow one curve: a spring that settles as fast as it can without swinging back. It
+/// goes on from any place and speed, so it can be sent elsewhere at any moment without a jolt.
+namespace artery.animate
+
+/// How fast a spring must be to come within 1% in one second.
+const FAST: f32 = 6.64
+
+/// A number on its way.
+@derive(Copy) pub struct Eased { pub at: f32 = 0.0, pub speed: f32 = 0.0 }
+
+/// Moves on by `dt` seconds towards a goal that it nearly reaches in `seconds`, whatever the size of the steps.
+pub fn Eased.toward(mut e: Eased, goal: f32, seconds: f32, dt: f32) {
+    if seconds <= 0.0 {
+        e.at = goal
+        e.speed = 0.0
+        return
+    }
+    let rate = FAST / seconds
+    let (away, fall): (f32, f32) = (e.at - goal, (-rate * dt).exp())
+    let pull = e.speed + rate * away
+    e.at = goal + (away + pull * dt) * fall
+    e.speed = (e.speed - rate * dt * pull) * fall
+}
+
+/// The weight of a fade a share of the way through.
+fn smooth(share: f32) -> f32 {
+    let x: f32 = share.max(0.0).min(1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// What the joints of a figure are off by from what plays, on its way to nothing.
+///
+/// Turns are kept as an axis times the tangent of a quarter of the angle, which adds and scales
+/// well and turns back into a quaternion without a sine.
+struct Drift {
+    /// Rows as those of poses, but the turns have three and the fourth holds how fast the joints settle.
+    away: Vec<f32>
+    speed: Vec<f32>
+    /// How fast the rows of morphs settle.
+    morph_rate: Vec<f32>
+    on: bool
+}
+
+fn Drift.new(shape: Shape) -> Drift {
+    let zero: Vec<f32> = Vec.filled(shape.rows * 8, 0.0)
+    let d = Drift { away: zero.clone(), speed: zero, morph_rate: Vec.filled((shape.rows - shape.groups * GROUP) * 8, 1.0), on: false }
+    d.clear(shape)
+    d
+}
+
+const RATE: u64 = 6
+
+fn Drift.rate(d: Drift, shape: Shape, row: u64) -> simd<f32, 8> {
+    if row < shape.groups * GROUP { get(d.away, row / GROUP * GROUP + RATE) } else { get(d.morph_rate, row - shape.groups * GROUP) }
+}
+
+/// `exp(-x)` for x from 0, to 0.1% below 1 and never rising beyond.
+@inline(always) fn fall(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = all(1.0)
+    one / (one + x * (one + x * (all(0.5) + x * (all(0.16666667) + x * (all(0.041666667) + x * all(0.0083333333))))))
+}
+
+@inline(always) fn axis_of(t: Turns) -> Turns {
+    let k = all(1.0) / (all(1.0) + t.w)
+    Turns { x: t.x * k, y: t.y * k, z: t.z * k, w: all(0.0) }
+}
+
+@inline(always) fn turn_of(p: Turns) -> Turns {
+    let square = p.x * p.x + p.y * p.y + p.z * p.z
+    let k = all(1.0) / (all(1.0) + square)
+    Turns { x: p.x * k * all(2.0), y: p.y * k * all(2.0), z: p.z * k * all(2.0), w: (all(1.0) - square) * k }
+}
+
+/// Puts what is left after `seconds` on top of a pose.
+fn Drift.lay(d: Drift, shape: Shape, seconds: f32, mut rows: [f32]) {
+    if !d.on { return }
+    let t = all(seconds)
+    for g in 0..shape.groups {
+        let r = g * GROUP
+        let rate = get(d.away, r + RATE)
+        let k = fall(rate * t)
+        for i in [r, r + 1, r + 2, r + 7, r + 8, r + 9] {
+            let away = get(d.away, i)
+            put(mut rows, i, get(rows, i) + (away + (get(d.speed, i) + rate * away) * t) * k)
+        }
+        let (a, s) = (get_turns(d.away, r + TURN), get_turns(d.speed, r + TURN))
+        let left = Turns { x: (a.x + (s.x + rate * a.x) * t) * k, y: (a.y + (s.y + rate * a.y) * t) * k, z: (a.z + (s.z + rate * a.z) * t) * k, w: all(0.0) }
+        put_turns(mut rows, r + TURN, turn_of(left).mul(get_turns(rows, r + TURN)).unit())
+    }
+    for i in shape.groups * GROUP..shape.rows {
+        let (rate, away) = (d.rate(shape, i), get(d.away, i))
+        put(mut rows, i, get(rows, i) + (away + (get(d.speed, i) + rate * away) * t) * fall(rate * t))
+    }
+}
+
+/// Lets `seconds` pass.
+fn Drift.pass(mut d: Drift, shape: Shape, seconds: f32) {
+    if !d.on { return }
+    let t = all(seconds)
+    let most = all(0.0)
+    for i in 0..shape.rows {
+        if i < shape.groups * GROUP && i % GROUP == RATE { continue }
+        let (rate, away, speed) = (d.rate(shape, i), get(d.away, i), get(d.speed, i))
+        let (k, pull) = (fall(rate * t), speed + rate * away)
+        let left = (away + pull * t) * k
+        put(mut d.away, i, left)
+        speed = (speed - rate * t * pull) * k
+        put(mut d.speed, i, speed)
+        most = std.simd.f32x8.max(most, std.simd.f32x8.abs(left) + std.simd.f32x8.abs(speed) / rate)
+    }
+    if std.simd.f32x8.reduce_max(most) < 0.00001 { d.clear(shape) }
+}
+
+fn Drift.clear(mut d: Drift, shape: Shape) {
+    let rate = all(1.0)
+    for i in 0..shape.rows {
+        put(mut d.away, i, if i < shape.groups * GROUP && i % GROUP == RATE { rate } else { all(0.0) })
+        put(mut d.speed, i, all(0.0))
+    }
+    for i in 0..d.morph_rate.len() / 8 { put(mut d.morph_rate, i, rate) }
+    d.on = false
+}
+
+/// The poses round a change: what was shown a step before it and at it, what played then without
+/// any drift, and what plays from it on and a step later.
+struct Around { shown_before: Vec<f32>, shown: Vec<f32>, played: Vec<f32>, now: Vec<f32>, next: Vec<f32> }
+
+fn Around.new(shape: Shape) -> Around {
+    let zero: Vec<f32> = Vec.filled(shape.rows * 8, 0.0)
+    Around { shown_before: zero.clone(), shown: zero.clone(), played: zero.clone(), now: zero.clone(), next: zero }
+}
+
+/// Takes up the difference between what was shown and what plays now, in place and speed, for the
+/// joints whose movement has changed. `rates` says how fast each settles, in rows as a mask.
+fn Drift.take(mut d: Drift, shape: Shape, a: Around, seconds: f32, rates: [f32]) {
+    let (per, none, small) = (all(1.0 / seconds), all(0.0), all(0.00001))
+    d.on = true
+    for g in 0..shape.groups {
+        let r = g * GROUP
+        let changed = none
+        for i in [r, r + 1, r + 2, r + 7, r + 8, r + 9] { changed = changed + std.simd.f32x8.abs(get(a.played, i) - get(a.now, i)) }
+        let (now, next) = (get_turns(a.now, r + TURN), get_turns(a.next, r + TURN))
+        let between = get_turns(a.played, r + TURN).mul(now.back())
+        changed = changed + std.simd.f32x8.abs(between.x) + std.simd.f32x8.abs(between.y) + std.simd.f32x8.abs(between.z)
+        let new = changed > small
+        for i in [r, r + 1, r + 2, r + 7, r + 8, r + 9] {
+            // Where the new movement would have been a step ago is as far back as it goes ahead.
+            let away = get(a.shown, i) - get(a.now, i)
+            let before = get(a.shown_before, i) - (get(a.now, i) + get(a.now, i) - get(a.next, i))
+            let (old, kept) = (get(d.away, i), get(d.speed, i))
+            put(mut d.away, i, std.simd.f32x8.select(new, away, old))
+            put(mut d.speed, i, std.simd.f32x8.select(new, (away - before) * per, kept))
+        }
+        let away = get_turns(a.shown, r + TURN).mul(now.back())
+        away = away.times(std.simd.f32x8.select(away.w < none, all(-1.0), all(1.0)))
+        let was = next.mul(now.back()).back().mul(now)
+        let before = get_turns(a.shown_before, r + TURN).mul(was.back())
+        before = before.times(near(away, before, all(1.0)))
+        let (p, q) = (axis_of(away), axis_of(before))
+        let speed = Turns { x: (p.x - q.x) * per, y: (p.y - q.y) * per, z: (p.z - q.z) * per, w: none }
+        let (old, kept) = (get_turns(d.away, r + TURN), get_turns(d.speed, r + TURN))
+        put_turns(mut d.away, r + TURN, choose(new, Turns { x: p.x, y: p.y, z: p.z, w: get(rates, g) }, old))
+        put_turns(mut d.speed, r + TURN, choose(new, speed, kept))
+    }
+    for i in shape.groups * GROUP..shape.rows {
+        let m = i - shape.groups * GROUP
+        let new = std.simd.f32x8.abs(get(a.played, i) - get(a.now, i)) > small
+        let away = get(a.shown, i) - get(a.now, i)
+        let before = get(a.shown_before, i) - (get(a.now, i) + get(a.now, i) - get(a.next, i))
+        let (old, kept, rate) = (get(d.away, i), get(d.speed, i), get(d.morph_rate, m))
+        put(mut d.away, i, std.simd.f32x8.select(new, away, old))
+        put(mut d.speed, i, std.simd.f32x8.select(new, (away - before) * per, kept))
+        put(mut d.morph_rate, m, std.simd.f32x8.select(new, get(rates, shape.groups + m), rate))
+    }
+}

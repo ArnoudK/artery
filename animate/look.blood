@@ -1,0 +1,88 @@
+/// Heads that look at things, and arms and spines that aim.
+namespace artery.animate
+
+/// Joints that share in turning towards a target, from the body outwards.
+pub struct Gaze {
+    priv joints: Vec<u32>
+    priv shares: Vec<f32>
+    priv eye: u32
+    priv ahead: math.Vec3
+    /// How far it goes to the sides, up and down, in radians from where the joint before the first faces.
+    pub side: f32 = 1.2
+    pub up: f32 = 0.7
+    pub down: f32 = 0.7
+    /// Seconds to get there. Heads take some 0.4 and eyes 0.1.
+    pub seconds: f32 = 0.45
+}
+
+/// `parts` are joints with their shares of the turn, such as chest 1, neck 2, head 4. `eye` is the
+/// joint whose face ends up on the target: the last of them or one that hangs from it, such as a
+/// hand with a weapon. It faces along `ahead` at rest, in model space.
+pub fn Skeleton.gaze(s: Skeleton, parts: [(str, f32)], eye: str, ahead: math.Vec3) -> Gaze fails { Broken } {
+    let g = Gaze { joints: [], shares: [], eye: s.joint(eye)?, ahead: math.Vec3.Z }
+    let sum: f32 = 0.0
+    for p in parts {
+        let joint = s.joint(p.0)?
+        if g.joints.len() > 0 && !s.within(joint, g.joints[g.joints.len() - 1]) { fail Broken { reason: "${p.0} does not hang from the joint before it" } }
+        if !(p.1 > 0.0) { fail Broken { reason: "${p.0} has no share in the turn" } }
+        g.joints.push(joint)
+        g.shares.push(p.1)
+        sum += p.1
+    }
+    if g.joints.len() == 0 { fail Broken { reason: "nothing turns to look with $eye" } }
+    if !s.within(g.eye, g.joints[g.joints.len() - 1]) { fail Broken { reason: "$eye does not hang from the joints that turn it" } }
+    for x in mut g.shares { x = x / sum }
+    g.ahead = s.model_pose(s.rest, g.eye).turn.conjugate().mul_vec3(ahead.normalize_or_zero())
+    if !(g.ahead.length() > 0.5) { fail Broken { reason: "$eye is not told where it faces" } }
+    g
+}
+
+/// Where one figure looks.
+@derive(Copy) pub struct Look { side: Eased = Eased { at: 0.0, speed: 0.0 }, rise: Eased = Eased { at: 0.0, speed: 0.0 }, on: Eased = Eased { at: 0.0, speed: 0.0 }, seen: bool = false }
+
+/// Beyond the side limit by this much a target is given up, and taken up again at half of it.
+const LOST: f32 = 0.6
+
+fn ways(v: math.Vec3) -> (f32, f32) { (v.x.atan2(v.z), v.y.max(-1.0).min(1.0).asin()) }
+
+fn ahead_of(side: f32, rise: f32) -> math.Vec3 { math.Vec3.new(side.sin() * rise.cos(), rise.sin(), side.cos() * rise.cos()) }
+
+/// Turns the joints towards a target in model space, or eases back to the clip without one.
+pub fn Look.aim(mut l: Look, s: Skeleton, g: Gaze, mut poses: [artery.world.Pose], target: Option<math.Vec3>, seconds: f32) {
+    // The body the angles are counted from, as turned from its rest.
+    let first = g.joints[0]
+    let body = s.parent_pose(poses, first).turn.mul(s.parent_pose(s.rest, first).turn.conjugate())
+    let eye = s.model_pose(poses, g.eye)
+    let (side, rise) = ways(body.conjugate().mul_vec3(eye.turn.mul_vec3(g.ahead)).normalize_or_zero())
+    let (to_side, to_rise, wanted) = (side, rise, false)
+    if target is .Some(t) {
+        let way = body.conjugate().mul_vec3(t.sub(eye.at)).normalize_or_zero()
+        if way.length() > 0.5 {
+            let (x, y) = ways(way)
+            wanted = x.abs() < g.side + LOST * (if l.seen { 1.0 } else { 0.5 })
+            to_side = x.max(-g.side).min(g.side)
+            to_rise = y.max(-g.down).min(g.up)
+        }
+    }
+    l.seen = wanted
+    // It starts from where the clip looks.
+    if l.on.at < 0.001 {
+        l.side = Eased { at: side }
+        l.rise = Eased { at: rise }
+    }
+    if wanted {
+        l.side.toward(to_side, g.seconds, seconds)
+        l.rise.toward(to_rise, g.seconds, seconds)
+    }
+    l.on.toward(if wanted { 1.0 } else { 0.0 }, g.seconds, seconds)
+    let on: f32 = l.on.at.max(0.0).min(1.0)
+    if on < 0.0001 { return }
+    let (turn, lift) = ((l.side.at - side) * on, (l.rise.at - rise) * on)
+    for i in 0..g.joints.len() {
+        let part = math.Quat.from_rotation_y(side + turn * g.shares[i]).mul(math.Quat.from_rotation_x(-lift * g.shares[i])).mul(math.Quat.from_rotation_y(-side))
+        s.turn_by(mut poses, g.joints[i], body.mul(part).mul(body.conjugate()))
+    }
+    // Turns in parts do not add up exactly, so the last joint makes up what is missing.
+    let now = s.model_pose(poses, g.eye).turn.mul_vec3(g.ahead).normalize_or_zero()
+    s.turn_by(mut poses, g.joints[g.joints.len() - 1], math.Quat.from_rotation_arc(now, body.mul_vec3(ahead_of(side + turn, rise + lift))))
+}

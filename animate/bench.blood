@@ -1,0 +1,76 @@
+/// How fast it goes, on a figure of 60 joints.
+namespace artery.animate
+
+fn wave_clip(s: Skeleton, name: str, seconds: f32, speed: f32) -> artery.model.Clip {
+    let c = artery.model.Clip { name: name.clone(), seconds: seconds, tracks: [] }
+    for j in 0..s.len() {
+        let t = artery.model.Track { node: j.to_u32(), channel: .Turn, curve: .Linear, times: [], values: [] }
+        for k in 0..31u32 {
+            let q = math.Quat.from_rotation_x(0.4 * (j.to_f32() + std.f32.TAU * k.to_f32() / 30.0).sin())
+            t.times.push(seconds * k.to_f32() / 30.0)
+            for v in [q.x, q.y, q.z, q.w] { t.values.push(v) }
+        }
+        c.tracks.push(t)
+    }
+    c.tracks.push(artery.model.Track { node: 0, channel: .At, curve: .Linear, times: [0.0, seconds], values: [0.0, 1.0, 0.0, 0.0, 1.0, speed * seconds] })
+    c
+}
+
+/// Three gaits by speed, and with `full` an arm that waves and a breath on top.
+fn bench_rig(full: bool) -> Rig fails { Broken } {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = ([], [], [])
+    for i in 0..60u32 {
+        names.push("j$i")
+        parents.push(if i == 0 { NO_JOINT } else { i - 1 - (i - 1) % 5 })
+        rest.push(artery.world.Pose { at: math.Vec3.new(0.0, 0.1, 0.0) })
+    }
+    let s = Skeleton.new(names, parents, rest)?
+    let (clips, points): (Vec<Clip>, Vec<SpacePoint>) = ([], [])
+    for i in 0..3u32 {
+        let marks: Vec<Mark> = [Mark { name: "left", at: 0.0, beat: true }, Mark { name: "right", at: 0.4, beat: true }]
+        clips.push(Clip.new(wave_clip(s, "gait$i", 1.2 - i.to_f32() * 0.2, 1.0 + i.to_f32()), s, ClipSpec { loops: true, tolerance: 0.01, marks: marks, root: .Some(Root { joint: "j0" }) })?)
+        points.push(SpacePoint { clip: "gait$i", x: i.to_f32() })
+    }
+    clips.push(Clip.new(wave_clip(s, "wave", 1.0, 0.0), s, ClipSpec { loops: true, tolerance: 0.01 })?)
+    clips.push(Clip.new(wave_clip(s, "breath", 3.0, 0.0), s, ClipSpec { loops: true, tolerance: 0.01, against: .Some(Still.rest(s)) })?)
+    let layers: Vec<LayerSpec> = []
+    layers.push(LayerSpec { name: "body", states: MachineSpec {
+        first: "go", states: [StateSpec { name: "go", plays: .Space { it: SpaceSpec { points: points, x: "speed" } } }, StateSpec { name: "stop", plays: .Clip { name: "wave" } }]
+        changes: [ChangeSpec { from: .Some("go"), to: "stop", when: [Condition { parameter: "stop", is: .On }] }, ChangeSpec { from: .Some("stop"), to: "go", when: [Condition { parameter: "stop", is: .Off }] }]
+    } })
+    if full {
+        layers.push(LayerSpec { name: "arm", states: MachineSpec { first: "s", states: [StateSpec { name: "s", plays: .Clip { name: "wave" } }] }, mask: [MaskPart { joint: "j5", soft: 2 }] })
+        layers.push(LayerSpec { name: "breath", states: MachineSpec { first: "s", states: [StateSpec { name: "s", plays: .Clip { name: "breath" } }] }, adds: true })
+    }
+    Rig.new(RigSpec { skeleton: s, clips: clips, parameters: [Parameter { name: "speed", start: 0.5 }, Parameter { name: "stop" }], layers: layers })?
+}
+
+/// Runs `job` on a figure until the bencher has seen enough.
+fn bench_with(mut b: std.perf.Bencher, full: bool, speed: f32, steps: bool, poses: bool, changes: bool) -> u64 {
+    try {
+        let r = bench_rig(full)?
+        let (m, p) = (Motion.new(r), Poser.new(r))
+        m.jump(r.parameter("speed")?, speed)
+        let stop = r.parameter("stop")?
+        let (out, weights): (Vec<artery.world.Pose>, Vec<f32>) = ([], [])
+        m.step(r, mut p, 1.0 / 60.0)
+        let n: u64 = 0
+        while b.step() {
+            if changes { m.set(stop, 1.0 - m.get(stop)) }
+            if steps { m.step(r, mut p, 1.0 / 60.0) }
+            if poses { p.pose(r, m, 0.5, mut out, mut weights) }
+            n = n.wrapping_add(m.events.len())
+        }
+        if out.len() > 0 { n + out[7].turn.x.to_bits().to_u64() } else { n }
+    } catch { Broken { .. } => 0 }
+}
+
+/// A pose from one clip.
+pub fn bench_pose_of_one_clip(mut b: std.perf.Bencher) -> u64 { bench_with(mut b, false, 0.0, false, true, false) }
+/// A pose from two gaits.
+pub fn bench_pose_between_gaits(mut b: std.perf.Bencher) -> u64 { bench_with(mut b, false, 0.5, false, true, false) }
+/// Two gaits, a waving arm and a breath.
+pub fn bench_pose_of_three_layers(mut b: std.perf.Bencher) -> u64 { bench_with(mut b, true, 0.5, false, true, false) }
+pub fn bench_step_of_three_layers(mut b: std.perf.Bencher) -> u64 { bench_with(mut b, true, 0.5, true, false, false) }
+/// The worst case: every step cuts the last change short.
+pub fn bench_step_and_pose_with_a_change_each_step(mut b: std.perf.Bencher) -> u64 { bench_with(mut b, true, 0.5, true, true, true) }

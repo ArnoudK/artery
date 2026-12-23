@@ -1,0 +1,93 @@
+/// Feet on ground that is not as flat as the clips think.
+namespace artery.animate
+
+/// The ground under a point: how high it is and where it faces, in the world.
+@derive(Copy) pub struct Ground { pub height: f32, pub normal: math.Vec3 = math.Vec3.Y }
+
+struct Foot {
+    limb: Limb
+    toe: u32
+    /// How high the end of the leg is over the sole.
+    ankle: f32
+    /// The ground under it in the world, on its way.
+    height: Eased
+    lean: [Eased; 2]
+}
+
+/// Sets the feet of one figure on the ground, and lowers its hips for the foot that stands lowest.
+pub struct Feet {
+    priv hips: u32
+    priv feet: Vec<Foot>
+    priv drop: Eased
+    priv begun: bool
+    /// How far a foot may go up or down from where a clip has it.
+    pub most: f32
+}
+
+/// Seconds in which a lifted foot gets used to another height, and in which the hips follow.
+const FOOT_SECONDS: f32 = 0.12
+const HIP_SECONDS: f32 = 0.35
+/// A foot this far up does not lean with the ground any more.
+const LIFTED: f32 = 0.12
+const MOST_LEAN: f32 = 0.7
+
+/// `legs` are pairs of a leg, which ends at the ankle, and the joint of its toes.
+pub fn Feet.new(s: Skeleton, hips: str, legs: [(Limb, str)]) -> Feet fails { Broken } {
+    let out = Feet { hips: s.joint(hips)?, feet: [], drop: Eased {}, begun: false, most: 0.4 }
+    for l in legs {
+        let rest = s.model_pose(s.rest, l.0.end)
+        out.feet.push(Foot { limb: l.0, toe: s.joint(l.1)?, ankle: rest.at.y, height: Eased {}, lean: [Eased {}, Eased {}] })
+    }
+    out
+}
+
+/// Forgets where the feet stood, as after a figure was moved elsewhere at once.
+pub fn Feet.lift(mut f: Feet) { f.begun = false }
+
+/// Moves hips and legs so that the feet meet the ground that `ground` finds under points in the
+/// world. Where it finds none, a foot goes on as the clip has it. `place` is where the figure stands.
+pub fn Feet.plant(mut f: Feet, s: Skeleton, mut poses: [artery.world.Pose], place: artery.world.Pose, seconds: f32, ground: math.Vec3 -> Option<Ground>) {
+    let lowest: f32 = f.most
+    let to_model = place.turn.conjugate()
+    let goals: [(math.Vec3, math.Quat); 4] = [(math.Vec3.ZERO, math.Quat.IDENTITY); 4]
+    assert f.feet.len() <= 4
+    for i in 0..f.feet.len() {
+        let (ankle, toe) = (s.model_pose(poses, f.feet[i].limb.end), s.model_pose(poses, f.feet[i].toe).at)
+        let middle = onto(place, artery.world.Pose { at: ankle.at.lerp(toe, 0.5) }).at
+        let here = onto(place, artery.world.Pose { at: ankle.at }).at
+        // How high the clip holds the foot over its own flat floor.
+        let lift: f32 = (ankle.at.y - f.feet[i].ankle).max(0.0) * place.scale.y
+        let (normal, height) = (math.Vec3.Y, place.at.y)
+        if ground(middle) is .Some(g) {
+            normal = g.normal
+            // The height of the sloping sole below the ankle.
+            height = g.height - ((here.x - middle.x) * normal.x + (here.z - middle.z) * normal.z) / normal.y.max(0.3)
+        }
+        let lean = [normal.x / normal.y.max(0.3), normal.z / normal.y.max(0.3)]
+        if f.begun {
+            f.feet[i].height.toward(height, FOOT_SECONDS, seconds)
+            for k in 0..2u64 { f.feet[i].lean[k].toward(lean[k], FOOT_SECONDS, seconds) }
+            // It may be late to rise only as far as it is lifted, and never sinks in.
+            f.feet[i].height.at = f.feet[i].height.at.max(height - lift)
+        } else {
+            f.feet[i].height = Eased { at: height }
+            for k in 0..2u64 { f.feet[i].lean[k] = Eased { at: lean[k] } }
+        }
+        let off: f32 = ((f.feet[i].height.at - place.at.y) / place.scale.y).max(-f.most).min(f.most)
+        lowest = lowest.min(off)
+        let flat: f32 = 1.0 - smooth(lift / LIFTED)
+        let up = to_model.mul_vec3(math.Vec3.new(f.feet[i].lean[0].at, 1.0, f.feet[i].lean[1].at).normalize_or_zero())
+        let angle: f32 = up.y.min(1.0).acos()
+        let whole = math.Quat.from_rotation_arc(math.Vec3.Y, up)
+        let tilt = math.Quat.IDENTITY.slerp(whole, flat * (if angle > MOST_LEAN { MOST_LEAN / angle } else { 1.0 }))
+        // The ankle stands over the sole along the slope.
+        let lean_by = tilt.mul_vec3(math.Vec3.Y).sub(math.Vec3.Y).scale(f.feet[i].ankle)
+        goals[i] = (ankle.at.add(math.Vec3.new(lean_by.x, lean_by.y + off, lean_by.z)), tilt.mul(ankle.turn))
+    }
+    if f.begun { f.drop.toward(lowest, HIP_SECONDS, seconds) } else { f.drop = Eased { at: lowest } }
+    f.begun = true
+    let up = s.parent_pose(poses, f.hips)
+    let i = f.hips.to_u64()
+    poses[i].at = poses[i].at.add(up.turn.conjugate().mul_vec3(math.Vec3.new(0.0, f.drop.at, 0.0)).div(up.scale))
+    for i in 0..f.feet.len() { s.reach(mut poses, f.feet[i].limb, Reach { at: goals[i].0, turn: .Some(goals[i].1) }) }
+}

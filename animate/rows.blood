@@ -1,0 +1,163 @@
+/// Poses as rows of eight numbers, so that eight joints are worked on at once.
+///
+/// simd<f32, 8> joints make a group of ten rows: three of places, four of turns and three of sizes. After
+/// all groups come rows of morph weights. A space at the end of a group is filled with rest poses.
+namespace artery.animate
+
+const TURN: u64 = 3
+const SIZE: u64 = 7
+/// Rows in a group.
+const GROUP: u64 = 10
+
+/// What a list of rows holds.
+@derive(Copy) struct Shape { joints: u64, groups: u64, morphs: u64, rows: u64 }
+
+fn Skeleton.shape(s: Skeleton) -> Shape {
+    let (joints, morphs) = (s.names.len(), s.morph_rest.len())
+    let groups = (joints + 7) / 8
+    Shape { joints: joints, groups: groups, morphs: morphs, rows: groups * GROUP + (morphs + 7) / 8 }
+}
+
+@inline(always) fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn get(v: [f32], row: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, row * 8) }
+@inline(always) fn put(mut v: [f32], row: u64, x: simd<f32, 8>) { std.simd.f32x8.store_slice(x, mut v, row * 8) }
+
+/// Eight turns.
+@derive(Copy) struct Turns { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>, w: simd<f32, 8> }
+
+@inline(always) fn get_turns(v: [f32], row: u64) -> Turns { Turns { x: get(v, row), y: get(v, row + 1), z: get(v, row + 2), w: get(v, row + 3) } }
+
+@inline(always) fn put_turns(mut v: [f32], row: u64, t: Turns) {
+    put(mut v, row, t.x)
+    put(mut v, row + 1, t.y)
+    put(mut v, row + 2, t.z)
+    put(mut v, row + 3, t.w)
+}
+
+@inline(always) fn Turns.dot(a: Turns, b: Turns) -> simd<f32, 8> { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+@inline(always) fn Turns.times(a: Turns, k: simd<f32, 8>) -> Turns { Turns { x: a.x * k, y: a.y * k, z: a.z * k, w: a.w * k } }
+@inline(always) fn Turns.plus(a: Turns, b: Turns) -> Turns { Turns { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+@inline(always) fn Turns.unit(a: Turns) -> Turns { a.times(all(1.0) / std.simd.f32x8.sqrt(a.dot(a))) }
+@inline(always) fn Turns.back(a: Turns) -> Turns { Turns { x: all(0.0) - a.x, y: all(0.0) - a.y, z: all(0.0) - a.z, w: a.w } }
+
+@inline(always) fn Turns.mul(a: Turns, b: Turns) -> Turns {
+    Turns {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+/// `k`, or its opposite where `a` and `b` lie on different sides.
+@inline(always) fn near(a: Turns, b: Turns, k: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a.dot(b) < all(0.0), all(0.0) - k, k) }
+
+@inline(always) fn choose(m: simd<bool, 8>, yes: Turns, no: Turns) -> Turns {
+    Turns {
+        x: std.simd.f32x8.select(m, yes.x, no.x), y: std.simd.f32x8.select(m, yes.y, no.y), z: std.simd.f32x8.select(m, yes.z, no.z)
+        w: std.simd.f32x8.select(m, yes.w, no.w)
+    }
+}
+
+/// Lays poses and morph weights out as rows.
+fn write_rows(shape: Shape, poses: [artery.world.Pose], weights: [f32], mut rows: [f32]) {
+    for i in 0..shape.groups * 8 {
+        let p = if i < shape.joints { poses[i] } else { artery.world.Pose {} }
+        let at = i / 8 * GROUP * 8 + i % 8
+        rows[at] = p.at.x
+        rows[at + 8] = p.at.y
+        rows[at + 16] = p.at.z
+        rows[at + 24] = p.turn.x
+        rows[at + 32] = p.turn.y
+        rows[at + 40] = p.turn.z
+        rows[at + 48] = p.turn.w
+        rows[at + 56] = p.scale.x
+        rows[at + 64] = p.scale.y
+        rows[at + 72] = p.scale.z
+    }
+    let first = shape.groups * GROUP * 8
+    for i in first..shape.rows * 8 { rows[i] = if i - first < shape.morphs { weights[i - first] } else { 0.0 } }
+}
+
+/// Reads rows back into poses and morph weights.
+fn read_rows(shape: Shape, rows: [f32], mut poses: [artery.world.Pose], mut weights: [f32]) requires poses.len() >= shape.joints && weights.len() >= shape.morphs {
+    for g in 0..shape.groups {
+        let from = g * GROUP * 8
+        let r = rows[from..from + GROUP * 8]
+        for i in 0..std.num.min(8u64, shape.joints - g * 8) {
+            poses[g * 8 + i] = artery.world.Pose {
+                at: math.Vec3.new(r[i], r[i + 8], r[i + 16]), turn: math.Quat.from_xyzw(r[i + 24], r[i + 32], r[i + 40], r[i + 48])
+                scale: math.Vec3.new(r[i + 56], r[i + 64], r[i + 72])
+            }
+        }
+    }
+    let first = shape.groups * GROUP * 8
+    for i in 0..shape.morphs { weights[i] = rows[first + i] }
+}
+
+/// Makes every turn a whole one again after adding some up.
+fn unit_turns(shape: Shape, mut rows: [f32]) {
+    for g in 0..shape.groups {
+        let r = g * GROUP + TURN
+        put_turns(mut rows, r, get_turns(rows, r).unit())
+    }
+}
+
+/// Adds a share of `more` to a sum of poses, taking each turn by the sign nearer to the sum's.
+/// `unit_turns` ends the sum.
+fn add_share(shape: Shape, mut sum: [f32], more: [f32], share: f32) {
+    let w = all(share)
+    for g in 0..shape.groups {
+        let r = g * GROUP
+        for i in [r, r + 1, r + 2, r + 7, r + 8, r + 9] { put(mut sum, i, get(sum, i) + get(more, i) * w) }
+        let (a, b) = (get_turns(sum, r + TURN), get_turns(more, r + TURN))
+        put_turns(mut sum, r + TURN, a.plus(b.times(near(a, b, w))))
+    }
+    for i in shape.groups * GROUP..shape.rows { put(mut sum, i, get(sum, i) + get(more, i) * w) }
+}
+
+/// Weights by row: one for each group's joints, then one for each row of morphs.
+fn mask_rows(shape: Shape, s: Skeleton, joints: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled((shape.groups + shape.rows - shape.groups * GROUP) * 8, 0.0)
+    for i in 0..shape.joints { out[i] = joints[i] }
+    for m in s.morphs { for i in 0..m.count { out[shape.groups * 8 + (m.first + i).to_u64()] = joints[m.node.to_u64()] } }
+    out
+}
+
+/// Goes from the poses in `rows` to those in `top` by a weight. Joints with none stay as they are to the bit.
+fn lay_over(shape: Shape, mut rows: [f32], top: [f32], weight: f32, mask: [f32]) {
+    let none = all(0.0)
+    for g in 0..shape.groups {
+        let w = get(mask, g) * all(weight)
+        if std.simd.f32x8.reduce_max(w) <= 0.0 { continue }
+        let r = g * GROUP
+        for i in [r, r + 1, r + 2, r + 7, r + 8, r + 9] {
+            let a = get(rows, i)
+            put(mut rows, i, a + (get(top, i) - a) * w)
+        }
+        let (a, b) = (get_turns(rows, r + TURN), get_turns(top, r + TURN))
+        put_turns(mut rows, r + TURN, choose(w <= none, a, a.times(all(1.0) - w).plus(b.times(near(a, b, w))).unit()))
+    }
+    for i in shape.groups * GROUP..shape.rows {
+        let a = get(rows, i)
+        put(mut rows, i, a + (get(top, i) - a) * get(mask, shape.groups + i - shape.groups * GROUP) * all(weight))
+    }
+}
+
+/// Puts the differences in `more` on top of the poses in `rows` by a weight. A difference moves a
+/// joint along its parent, turns it about itself, and is 1 where a size stays.
+fn lay_onto(shape: Shape, mut rows: [f32], more: [f32], weight: f32, mask: [f32]) {
+    let (none, one) = (all(0.0), all(1.0))
+    for g in 0..shape.groups {
+        let w = get(mask, g) * all(weight)
+        if std.simd.f32x8.reduce_max(w) <= 0.0 { continue }
+        let r = g * GROUP
+        for i in [r, r + 1, r + 2] { put(mut rows, i, get(rows, i) + get(more, i) * w) }
+        for i in [r + 7, r + 8, r + 9] { put(mut rows, i, get(rows, i) * (one + (get(more, i) - one) * w)) }
+        let (a, b) = (get_turns(rows, r + TURN), get_turns(more, r + TURN))
+        // The short way round, from no turn.
+        let part = b.times(std.simd.f32x8.select(b.w < none, none - w, w))
+        put_turns(mut rows, r + TURN, choose(w <= none, a, a.mul(Turns { x: part.x, y: part.y, z: part.z, w: part.w + one - w }).unit()))
+    }
+    for i in shape.groups * GROUP..shape.rows {
+        put(mut rows, i, get(rows, i) + get(more, i) * get(mask, shape.groups + i - shape.groups * GROUP) * all(weight))
+    }
+}

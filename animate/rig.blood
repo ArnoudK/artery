@@ -1,0 +1,277 @@
+/// What figures of one kind have in common: their joints, clips, and the states and layers that play
+/// them. It is written as plain data with names, and built once into lists with numbers.
+namespace artery.animate
+
+/// A number that a game sets and that states, blends and layers follow. A switch is 0 or 1.
+pub struct Parameter {
+    pub name: str
+    pub start: f32 = 0.0
+    /// Seconds in which blends and weights follow a change, smoothly. Conditions see it at once.
+    pub ease: f32 = 0.0
+}
+
+@derive(Copy, Eq) pub enum Is {
+    Above
+    Below
+    /// Not 0.
+    On
+    Off
+    /// Sent with `Motion.fire` and not used yet.
+    Fired
+}
+
+pub struct Condition { pub parameter: str, pub is: Is, pub value: f32 = 0.0 }
+
+pub enum Plays {
+    /// Lets the layers below through.
+    Nothing
+    Clip { name: str }
+    Space { it: SpaceSpec }
+    /// States within the state, which begin at their first each time.
+    Machine { it: MachineSpec }
+}
+
+pub struct StateSpec {
+    pub name: str
+    pub plays: Plays
+    /// 1 as made, below 0 backwards.
+    pub speed: f32 = 1.0
+    /// A parameter that multiplies the speed.
+    pub speed_by: Option<str> = .None
+}
+
+@derive(Copy) pub enum How {
+    /// The new state plays at once, and what each joint was off by, and how fast it moved, dies
+    /// away in this time. It costs no second pose and can be cut short anywhere.
+    Smooth { seconds: f32 }
+    /// Both states play while one fades into the other.
+    Fade { seconds: f32 }
+}
+
+@derive(Copy) pub enum Start {
+    /// The beginning, or the end for a state that plays backwards.
+    Beginning
+    /// At a share of its first clip.
+    At { share: f32 }
+    /// On the same foot at the same point of its step. From a state without beats, the beginning.
+    InStep
+}
+
+/// What may cut a change short.
+@derive(Copy, Eq) pub enum Interrupt { Always, ByHigher, Never }
+
+/// A way from one state to another. Of those that can be taken, the one of the highest priority is,
+/// and the first of these in the list. Changes of an outer machine come before those within its states.
+pub struct ChangeSpec {
+    /// Without it, from any other state.
+    pub from: Option<str> = .None
+    pub to: str
+    /// All must hold.
+    pub when: Vec<Condition> = []
+    /// Seconds the state must have lasted.
+    pub after: f32 = 0.0
+    /// The share of the clip where a loop can be left as it passes, or from which on a clip that ends can.
+    pub at: Option<f32> = .None
+    pub how: How = .Smooth { seconds: 0.3 }
+    pub start: Start = .Beginning
+    pub priority: i32 = 0
+    pub interrupt: Interrupt = .Always
+    /// Whether a change from any state may go to the state that is on already.
+    pub again: bool = false
+}
+
+pub struct MachineSpec { pub first: str, pub states: Vec<StateSpec>, pub changes: Vec<ChangeSpec> = [] }
+
+/// A layer lies over those before it.
+pub struct LayerSpec {
+    pub name: str
+    pub states: MachineSpec
+    /// The joints it moves. All, when empty.
+    pub mask: Vec<MaskPart> = []
+    /// Puts differences on top, from clips made `against` a pose.
+    pub adds: bool = false
+    /// A parameter that says how much it counts, 0 to 1. All of it without one.
+    pub weight: Option<str> = .None
+}
+
+pub struct RigSpec { pub skeleton: Skeleton, pub clips: Vec<Clip>, pub parameters: Vec<Parameter>, pub layers: Vec<LayerSpec> }
+
+@derive(Copy, Eq) pub struct ParameterId { at: u64 }
+@derive(Copy, Eq) pub struct LayerId { at: u64 }
+@derive(Copy, Eq) pub struct StateId { at: u64 }
+/// All marks of one name, in whatever clip.
+@derive(Copy, Eq) pub struct EventId { at: u64 }
+
+@derive(Copy) enum Play { Nothing, Space { at: u64 }, Machine { at: u64 } }
+struct State { name: str, machine: u64, play: Play, speed: f32, speed_by: Option<u64> }
+@derive(Copy) struct Test { parameter: u64, is: Is, value: f32 }
+struct Change { from: Option<u64>, to: u64, when: Vec<Test>, after: f32, at: Option<f64>, how: How, start: Start, priority: i32, interrupt: Interrupt, again: bool }
+struct Machine { first: u64, changes: Vec<Change> }
+struct Layer { name: str, machine: u64, mask: Vec<f32>, root: f32, adds: bool, weight: Option<u64> }
+
+pub struct Rig {
+    pub skeleton: Skeleton
+    pub clips: Vec<Clip>
+    priv shape: Shape
+    priv rest: Vec<f32>
+    priv parameters: Vec<Parameter>
+    priv spaces: Vec<Space>
+    priv states: Vec<State>
+    priv machines: Vec<Machine>
+    priv layers: Vec<Layer>
+    priv events: Vec<str>
+    /// The event of each mark name of each clip, for building.
+    priv clip_events: Vec<Vec<u64>>
+}
+
+/// Builds a rig, or says what in it does not fit together.
+pub fn Rig.new(move spec: RigSpec) -> Rig fails { Broken } {
+    let shape = spec.skeleton.shape()
+    let rest: Vec<f32> = Vec.filled(shape.rows * 8, 0.0)
+    write_rows(shape, spec.skeleton.rest, spec.skeleton.morph_rest, mut rest)
+    unit_turns(shape, mut rest)
+    let layers = std.mem.take(mut spec.layers)
+    let r = Rig {
+        skeleton: std.mem.replace(mut spec.skeleton, Skeleton { names: [], parents: [], rest: [], order: [], morphs: [], morph_names: [], morph_rest: [] })
+        clips: std.mem.take(mut spec.clips), shape: shape, rest: move rest, parameters: std.mem.take(mut spec.parameters)
+        spaces: [], states: [], machines: [], layers: [], events: [], clip_events: []
+    }
+    for i in 0..r.parameters.len() {
+        if !(r.parameters[i].ease >= 0.0) || !r.parameters[i].start.is_finite() { fail Broken { reason: "parameter ${r.parameters[i].name} has no sound numbers" } }
+        for j in 0..i { if r.parameters[i].name == r.parameters[j].name { fail Broken { reason: "two parameters are named ${r.parameters[i].name}" } } }
+    }
+    let root: Option<u32> = .None
+    for i in 0..r.clips.len() {
+        let c = view_clip(r.clips, i)
+        if c.shape.joints != shape.joints || c.shape.morphs != shape.morphs { fail Broken { reason: "clip ${c.name} was prepared for another skeleton" } }
+        for j in 0..i { if c.name == r.clips[j].name { fail Broken { reason: "two clips are named ${c.name}" } } }
+        if c.root is .Some(joint) && !c.adds {
+            if root is .Some(other) && other != joint { fail Broken { reason: "clip ${c.name} goes by another joint than the clips before it" } }
+            root = c.root
+        }
+        let ids: Vec<u64> = []
+        for name in c.mark_names {
+            let at: u64 = 0
+            while at < r.events.len() && r.events[at] != name { at += 1 }
+            if at == r.events.len() { r.events.push(name.clone()) }
+            ids.push(at)
+        }
+        r.clip_events.push(move ids)
+    }
+    if layers.len() == 0 { fail Broken { reason: "a rig needs a layer" } }
+    for l in layers {
+        for o in r.layers { if o.name == l.name { fail Broken { reason: "two layers are named ${l.name}" } } }
+        let machine = r.add_machine(l.states, l.name, l.adds)?
+        let joints = if l.mask.len() > 0 { r.skeleton.mask(l.mask)? } else { Vec.filled(shape.joints, 1.0f32) }
+        r.layers.push(Layer {
+            name: l.name.clone(), machine: machine, mask: mask_rows(shape, r.skeleton, joints), root: if root is .Some(joint) { joints[joint.to_u64()] } else { 0.0 }
+            adds: l.adds, weight: r.find_parameter(l.weight, l.name)?
+        })
+    }
+    r
+}
+
+fn Rig.parameter_at(r: Rig, name: str, whose: str) -> u64 fails { Broken } {
+    for i in 0..r.parameters.len() { if r.parameters[i].name == name { return i } }
+    fail Broken { reason: "$whose asks for the parameter $name, which the rig does not have" }
+}
+
+fn Rig.find_parameter(r: Rig, name: Option<str>, whose: str) -> Option<u64> fails { Broken } {
+    if name is .Some(n) { .Some(r.parameter_at(n, whose)?) } else { .None }
+}
+
+fn Rig.clip_at(r: Rig, name: str, whose: str) -> u64 fails { Broken } {
+    for i in 0..r.clips.len() { if r.clips[i].name == name { return i } }
+    fail Broken { reason: "$whose plays the clip $name, which the rig does not have" }
+}
+
+/// Adds a machine and those within it. `path` names it in reasons.
+fn Rig.add_machine(mut r: Rig, m: MachineSpec, path: str, adds: bool) -> u64 fails { Broken } {
+    let (at, first) = (r.machines.len(), r.states.len())
+    r.machines.push(Machine { first: 0, changes: [] })
+    for s in m.states {
+        for o in first..r.states.len() { if r.states[o].machine == at && r.states[o].name == s.name { fail Broken { reason: "$path has two states named ${s.name}" } } }
+        if !s.speed.is_finite() { fail Broken { reason: "$path.${s.name} has a speed that is no number" } }
+        r.states.push(State { name: s.name.clone(), machine: at, play: .Nothing, speed: s.speed, speed_by: r.find_parameter(s.speed_by, "$path.${s.name}")? })
+    }
+    for i in 0..m.states.len() {
+        let name = "$path.${m.states[i].name}"
+        let play: Play = match m.states[i].plays {
+            .Nothing => .Nothing
+            .Clip(clip) => .Space { at: r.add_space(SpaceSpec { points: [SpacePoint { clip: clip.clone(), x: 0.0 }], x: "" }, name, adds)? }
+            .Space(it) => .Space { at: r.add_space(it, name, adds)? }
+            .Machine(it) => .Machine { at: r.add_machine(it, name, adds)? }
+        }
+        r.states[first + i].play = play
+    }
+    r.machines[at].first = r.state_in(at, m.first, path)?
+    let changes: Vec<Change> = []
+    for c in m.changes {
+        let to = r.state_in(at, c.to, path)?
+        let from: Option<u64> = if c.from is .Some(name) { .Some(r.state_in(at, name, path)?) } else { .None }
+        let seconds = match c.how { .Smooth(s) => s, .Fade(s) => s }
+        if !(seconds > 0.0 && c.after >= 0.0) { fail Broken { reason: "the change to $path.${c.to} takes no sound time" } }
+        if c.at is .Some(share) && !(share >= 0.0 && share <= 1.0) { fail Broken { reason: "the change to $path.${c.to} waits for a share outside 0 to 1" } }
+        if c.start is .At(share) && !(share >= 0.0 && share <= 1.0) { fail Broken { reason: "the change to $path.${c.to} starts at a share outside 0 to 1" } }
+        if c.start is .InStep && !r.has_beats(to) { fail Broken { reason: "$path.${c.to} has no beats to be in step with" } }
+        if c.when.len() == 0 && c.at.is_none() && c.after == 0.0 { fail Broken { reason: "nothing holds back the change to $path.${c.to}" } }
+        let when: Vec<Test> = []
+        for w in c.when { when.push(Test { parameter: r.parameter_at(w.parameter, path)?, is: w.is, value: w.value }) }
+        let share: Option<f64> = if c.at is .Some(x) { .Some(x.to_f64()) } else { .None }
+        changes.push(Change { from: from, to: to, when: move when, after: c.after, at: share, how: c.how, start: c.start, priority: c.priority, interrupt: c.interrupt, again: c.again })
+    }
+    changes.sort_by { a, b => if a.priority > b.priority { .Less } else if a.priority < b.priority { .Greater } else { .Equal } }
+    r.machines[at].changes = move changes
+    at
+}
+
+fn Rig.has_beats(r: Rig, state: u64) -> bool {
+    match r.states[state].play { .Nothing => false, .Space(at) => r.spaces[at].names.len() > 0, .Machine(at) => r.has_beats(r.machines[at].first) }
+}
+
+fn Rig.state_in(r: Rig, machine: u64, name: str, path: str) -> u64 fails { Broken } {
+    for i in 0..r.states.len() { if r.states[i].machine == machine && r.states[i].name == name { return i } }
+    fail Broken { reason: "$path has no state $name" }
+}
+
+fn Rig.add_space(mut r: Rig, spec: SpaceSpec, name: str, adds: bool) -> u64 fails { Broken } {
+    let picks: Vec<u64> = []
+    for p in spec.points {
+        let at = r.clip_at(p.clip, name)?
+        if r.clips[at].adds != adds { fail Broken { reason: if adds { "$name adds, and its clip ${p.clip} holds whole poses" } else { "$name does not add, and its clip ${p.clip} holds differences" } } }
+        picks.push(at)
+    }
+    let alone = spec.points.len() == 1
+    let x = if alone { 0 } else { r.parameter_at(spec.x, name)? }
+    let y: Option<u64> = if alone { .None } else { r.find_parameter(spec.y, name)? }
+    let space = Space.new(spec, picks, r.clips, r.clip_events, x, y ?? x, y.is_some(), name)?
+    r.spaces.push(move space)
+    r.spaces.len() - 1
+}
+
+pub fn Rig.parameter(r: Rig, name: str) -> ParameterId fails { Broken } { ParameterId { at: r.parameter_at(name, "a game")? } }
+
+pub fn Rig.layer(r: Rig, name: str) -> LayerId fails { Broken } {
+    for i in 0..r.layers.len() { if r.layers[i].name == name { return LayerId { at: i } } }
+    fail Broken { reason: "the rig has no layer $name" }
+}
+
+/// A state of a layer, by its name and those of the states it lies in, as in `ground.move`.
+pub fn Rig.state(r: Rig, layer: LayerId, path: str) -> StateId fails { Broken } {
+    let machine: u64 = r.layers[layer.at].machine
+    let found: u64 = 0
+    for name in path.split(".") {
+        if machine == NOWHERE { fail Broken { reason: "the rig has no state $path" } }
+        found = r.state_in(machine, name, r.layers[layer.at].name)?
+        machine = if r.states[found].play is .Machine(at) { at } else { NOWHERE }
+    }
+    StateId { at: found }
+}
+
+/// Marks of this name. A name no clip has fails, as nothing would ever happen.
+pub fn Rig.event(r: Rig, name: str) -> EventId fails { Broken } {
+    for i in 0..r.events.len() { if r.events[i] == name { return EventId { at: i } } }
+    fail Broken { reason: "no clip of the rig has a mark $name" }
+}
+
+const NOWHERE: u64 = 0xFFFFFFFF

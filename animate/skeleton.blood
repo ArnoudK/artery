@@ -1,0 +1,189 @@
+/// The joints of a figure, and the tools to read and turn them.
+///
+/// A pose is a list with one `artery.world.Pose` for each node of the model, in its parent's space.
+/// Model space is the space the root nodes stand in: the figure's own, with its feet on the ground
+/// and its face along +Z.
+namespace artery.animate
+
+/// Why something cannot be used, in words for whoever made it.
+pub struct Broken { pub reason: str }
+
+/// The parent of a root.
+pub const NO_JOINT: u32 = 0xFFFFFFFF
+
+/// The morph weights of one node, which lie side by side in a list of weights.
+@derive(Copy) pub struct MorphRange { pub node: u32, pub first: u32, pub count: u32 }
+
+pub struct Skeleton {
+    pub names: Vec<str>
+    pub parents: Vec<u32>
+    pub rest: Vec<artery.world.Pose>
+    /// All joints, parents before their children.
+    pub order: Vec<u32>
+    pub morphs: Vec<MorphRange>
+    /// The name of each morph weight, and what it is at rest.
+    pub morph_names: Vec<str>
+    pub morph_rest: Vec<f32>
+}
+
+/// The skeleton of a model: all its nodes, so a pose fits them one to one.
+pub fn Skeleton.of(m: artery.model.Model) -> Skeleton fails { Broken } {
+    let s = Skeleton { names: [], parents: [], rest: [], order: [], morphs: [], morph_names: [], morph_rest: [] }
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        s.names.push(n.name.clone())
+        s.parents.push(n.parent ?? NO_JOINT)
+        s.rest.push(n.rest)
+        let .Some(mesh) = n.mesh else { continue }
+        if mesh.to_u64() >= m.meshes.len() { fail Broken { reason: "node ${n.name} has mesh $mesh of ${m.meshes.len()}" } }
+        let morphs = m.meshes[mesh.to_u64()].morphs.view_of()
+        if morphs.len() == 0 { continue }
+        s.morphs.push(MorphRange { node: i.to_u32(), first: s.morph_names.len().to_u32(), count: morphs.len().to_u32() })
+        for x in morphs {
+            s.morph_names.push(x.name.clone())
+            s.morph_rest.push(x.weight)
+        }
+    }
+    s.sort()?
+    s
+}
+
+/// A skeleton from lists: names, parents and rest poses.
+pub fn Skeleton.new(move names: Vec<str>, move parents: Vec<u32>, move rest: Vec<artery.world.Pose>) -> Skeleton fails { Broken } {
+    if names.len() != parents.len() || names.len() != rest.len() { fail Broken { reason: "the lists of a skeleton differ in length" } }
+    let s = Skeleton { names: move names, parents: move parents, rest: move rest, order: [], morphs: [], morph_names: [], morph_rest: [] }
+    s.sort()?
+    s
+}
+
+fn Skeleton.sort(mut s: Skeleton) fails { Broken } {
+    let n = s.len()
+    if n == 0 { fail Broken { reason: "a skeleton needs a joint" } }
+    let first: Vec<u32> = Vec.filled(n, NO_JOINT)
+    let next: Vec<u32> = Vec.filled(n, NO_JOINT)
+    let waiting: Vec<u32> = []
+    for back in 0..n {
+        let i = n - 1 - back
+        let up = s.parents[i]
+        if up == NO_JOINT { waiting.push(i.to_u32()) } else if up.to_u64() >= n {
+            fail Broken { reason: "joint ${s.names[i]} hangs from joint $up of $n" }
+        } else {
+            next[i] = first[up.to_u64()]
+            first[up.to_u64()] = i.to_u32()
+        }
+    }
+    while waiting.len() > 0 {
+        let j = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        s.order.push(j)
+        let child = first[j.to_u64()]
+        while child != NO_JOINT {
+            waiting.push(child)
+            child = next[child.to_u64()]
+        }
+    }
+    if s.order.len() != n { fail Broken { reason: "some joints hang from themselves" } }
+}
+
+pub fn Skeleton.len(s: Skeleton) -> u64 { s.names.len() }
+
+/// The joint of this name.
+pub fn Skeleton.joint(s: Skeleton, name: str) -> u32 fails { Broken } {
+    for i in 0..s.names.len() { if s.names[i] == name { return i.to_u32() } }
+    fail Broken { reason: "the skeleton has no joint $name" }
+}
+
+/// Where a morph's weight lies in a list of weights.
+pub fn Skeleton.morph(s: Skeleton, name: str) -> u64 fails { Broken } {
+    for i in 0..s.morph_names.len() { if s.morph_names[i] == name { return i } }
+    fail Broken { reason: "the figure has no morph $name" }
+}
+
+/// Whether `below` is `joint` or hangs from it.
+pub fn Skeleton.within(s: Skeleton, below: u32, joint: u32) -> bool {
+    let at = below
+    while at != NO_JOINT {
+        if at == joint { return true }
+        at = s.parents[at.to_u64()]
+    }
+    false
+}
+
+/// Part of a mask: a joint and all that hangs from it.
+pub struct MaskPart {
+    pub joint: str
+    pub weight: f32 = 1.0
+    /// Over how many more joints down from this one the weight grows in, for a soft edge.
+    pub soft: u32 = 0
+}
+
+/// A weight for each joint, 0 where no part reaches. Later parts go over earlier ones.
+pub fn Skeleton.mask(s: Skeleton, parts: [MaskPart]) -> Vec<f32> fails { Broken } {
+    let out: Vec<f32> = Vec.filled(s.len(), 0.0)
+    for p in parts {
+        if !(p.weight >= 0.0 && p.weight <= 1.0) { fail Broken { reason: "the mask at ${p.joint} has a weight outside 0 to 1" } }
+        let top = s.joint(p.joint)?
+        for i in 0..s.len() {
+            let (down, at) = (0u32, i.to_u32())
+            while at != NO_JOINT && at != top {
+                at = s.parents[at.to_u64()]
+                down += 1
+            }
+            if at == NO_JOINT { continue }
+            let grown: f32 = ((down + 1).to_f32() / (p.soft + 1).to_f32()).min(1.0)
+            out[i] += (p.weight - out[i]) * grown
+        }
+    }
+    out
+}
+
+/// A pose in the space that its parent stands in. Sizes that differ by axis under a turn would
+/// shear, which no pose can say, so figures keep even sizes on joints that have children.
+@inline pub fn onto(parent: artery.world.Pose, child: artery.world.Pose) -> artery.world.Pose {
+    artery.world.Pose { at: parent.at.add(parent.turn.mul_vec3(parent.scale.mul(child.at))), turn: parent.turn.mul(child.turn), scale: parent.scale.mul(child.scale) }
+}
+
+/// The opposite of `onto`: a pose as seen from a parent.
+@inline pub fn under(parent: artery.world.Pose, pose: artery.world.Pose) -> artery.world.Pose {
+    let back = parent.turn.conjugate()
+    artery.world.Pose { at: back.mul_vec3(pose.at.sub(parent.at)).div(parent.scale), turn: back.mul(pose.turn), scale: pose.scale.div(parent.scale) }
+}
+
+/// Where a joint is in model space.
+pub fn Skeleton.model_pose(s: Skeleton, poses: [artery.world.Pose], joint: u32) -> artery.world.Pose {
+    let out = poses[joint.to_u64()]
+    let up = s.parents[joint.to_u64()]
+    while up != NO_JOINT {
+        out = onto(poses[up.to_u64()], out)
+        up = s.parents[up.to_u64()]
+    }
+    out
+}
+
+/// Where the parent of a joint is in model space.
+pub fn Skeleton.parent_pose(s: Skeleton, poses: [artery.world.Pose], joint: u32) -> artery.world.Pose {
+    let up = s.parents[joint.to_u64()]
+    if up == NO_JOINT { artery.world.Pose {} } else { s.model_pose(poses, up) }
+}
+
+/// All joints in model space.
+pub fn Skeleton.to_model(s: Skeleton, poses: [artery.world.Pose], mut out: Vec<artery.world.Pose>) requires poses.len() == s.names.len() {
+    fit(mut out, poses.len(), artery.world.Pose {})
+    for j in s.order {
+        let (i, up) = (j.to_u64(), s.parents[j.to_u64()])
+        out[i] = if up == NO_JOINT { poses[i] } else { onto(out[up.to_u64()], poses[i]) }
+    }
+}
+
+/// Turns a joint by `turn`, given in model space, about where it is.
+pub fn Skeleton.turn_by(s: Skeleton, mut poses: [artery.world.Pose], joint: u32, turn: math.Quat) {
+    let up = s.parent_pose(poses, joint).turn
+    let i = joint.to_u64()
+    poses[i].turn = up.conjugate().mul(turn).mul(up).mul(poses[i].turn).normalize_or_identity()
+}
+
+/// Gives a list a length.
+fn fit<T: Copy>(mut v: Vec<T>, len: u64, move fill: T) {
+    v.truncate(len)
+    while v.len() < len { v.push(fill) }
+}

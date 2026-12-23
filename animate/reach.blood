@@ -1,0 +1,95 @@
+/// Arms and legs that reach for a point, by turning two joints.
+///
+/// This and all else that works on a finished pose is for pictures: run it after `Poser.pose`, on
+/// what that gives, with the seconds since the figure's last picture. It uses model space.
+namespace artery.animate
+
+/// A joint that turns, one that bends, and the one that is to get somewhere.
+@derive(Copy) pub struct Limb {
+    pub upper: u32
+    pub lower: u32
+    pub end: u32
+    /// The way the middle points when the limb bends, in the space of the upper joint.
+    priv bend: math.Vec3
+}
+
+/// `bend` is the way the middle goes at rest, in model space: ahead for knees and back for elbows.
+pub fn Skeleton.limb(s: Skeleton, upper: str, lower: str, end: str, bend: math.Vec3) -> Limb fails { Broken } {
+    let (a, b, c) = (s.joint(upper)?, s.joint(lower)?, s.joint(end)?)
+    if a == b || b == c || !s.within(b, a) || !s.within(c, b) { fail Broken { reason: "$upper, $lower and $end do not hang from each other" } }
+    let (p, q, r) = (s.model_pose(s.rest, a), s.model_pose(s.rest, b).at, s.model_pose(s.rest, c).at)
+    if p.at.distance(q) < 0.0001 || q.distance(r) < 0.0001 { fail Broken { reason: "the limb from $upper to $end has a part without length" } }
+    if !(bend.length() > 0.0001) { fail Broken { reason: "the limb from $upper to $end is not told which way it bends" } }
+    Limb { upper: a, lower: b, end: c, bend: p.turn.conjugate().mul_vec3(bend.normalize_or_zero()) }
+}
+
+/// Where a limb is to reach.
+@derive(Copy) pub struct Reach {
+    pub at: math.Vec3
+    /// How the end is turned there. It keeps its turn without one.
+    pub turn: Option<math.Quat> = .None
+    /// A point that the middle points to. It keeps to the way it bends without one.
+    pub pole: Option<math.Vec3> = .None
+    pub weight: f32 = 1.0
+    /// By which share the limb may grow longer when the point is too far, as 0.05 for 5%.
+    pub stretch: f32 = 0.0
+}
+
+/// A limb eases into its full length over this last share of it, so that the middle never snaps straight.
+const EASE_OUT: f32 = 0.02
+
+/// Bends a limb so that its end gets to a point, or as near as its length lets it.
+pub fn Skeleton.reach(s: Skeleton, mut poses: [artery.world.Pose], limb: Limb, to: Reach) {
+    if to.weight <= 0.0 { return }
+    let upper = s.model_pose(poses, limb.upper)
+    let (lower_parent, lower) = (s.parent_pose(poses, limb.lower), s.model_pose(poses, limb.lower))
+    let (end_parent, end) = (s.parent_pose(poses, limb.end), s.model_pose(poses, limb.end))
+    let (first, second) = (lower.at.sub(upper.at), end.at.sub(lower.at))
+    let (a, b): (f32, f32) = (first.length(), second.length())
+    let (full, goal) = (a + b, end.at.lerp(to.at, to.weight.min(1.0)))
+    let (was, way) = (end.at.sub(upper.at), goal.sub(upper.at))
+    let far: f32 = way.length()
+    if far < 0.00001 || was.length() < 0.00001 { return }
+    // A pose that is straight already stays so.
+    let near: f32 = (full * (1.0 - EASE_OUT)).max(was.length()).min(full)
+    let rest = full - near
+    let long: f32 = if far <= near || rest < 0.000001 { far.min(full) } else { full - rest * ((near - far) / rest).exp() }
+    let grown: f32 = (far / long).min(1.0 + to.stretch).max(1.0)
+    let d: f32 = (long * grown).max((a - b).abs() * grown + 0.0001)
+    let (n0, n) = (was.normalize_or_zero(), way.normalize_or_zero())
+
+    // The side the middle is on, with a little of the way it should bend, which decides when straight.
+    let swing = math.Quat.from_rotation_arc(n0, n)
+    let side = across(first, n0).add(across(upper.turn.mul_vec3(limb.bend), n0).scale(full * 0.01))
+    let turned = across(swing.mul_vec3(side), n).normalize_or_zero()
+    let k = turned
+    if to.pole is .Some(pole) {
+        let wanted = across(pole.sub(upper.at), n).normalize_or_zero()
+        if wanted.length() > 0.5 {
+            let angle: f32 = turned.cross(wanted).dot(n).atan2(turned.dot(wanted))
+            swing = math.Quat.from_axis_angle(n, angle * to.weight.min(1.0)).mul(swing)
+            k = math.Quat.from_axis_angle(n, angle * to.weight.min(1.0)).mul_vec3(turned)
+        }
+    }
+    let (la, lb) = (a * grown, b * grown)
+    let along: f32 = ((la * la - lb * lb + d * d) / (2.0 * d)).max(-la).min(la)
+    let knee = n.scale(along).add(k.scale((la * la - along * along).max(0.0).sqrt()))
+    let turn_upper = math.Quat.from_rotation_arc(swing.mul_vec3(first).normalize_or_zero(), knee.normalize_or_zero()).mul(swing)
+    let turn_lower = math.Quat.from_rotation_arc(turn_upper.mul_vec3(second).normalize_or_zero(), n.scale(d).sub(knee).normalize_or_zero()).mul(turn_upper)
+
+    poses[limb.upper.to_u64()].turn = s.parent_pose(poses, limb.upper).turn.conjugate().mul(turn_upper).mul(upper.turn).normalize_or_identity()
+    poses[limb.lower.to_u64()].turn = turn_upper.mul(lower_parent.turn).conjugate().mul(turn_lower).mul(lower.turn).normalize_or_identity()
+    let turn = end.turn
+    if to.turn is .Some(wanted) { turn = turn.slerp(wanted, to.weight.min(1.0)) }
+    poses[limb.end.to_u64()].turn = turn_lower.mul(end_parent.turn).conjugate().mul(turn).normalize_or_identity()
+    if grown > 1.0 {
+        let at = limb.end
+        while at != limb.upper {
+            poses[at.to_u64()].at = poses[at.to_u64()].at.scale(grown)
+            at = s.parents[at.to_u64()]
+        }
+    }
+}
+
+/// The part of `v` that is square to the direction `n`.
+fn across(v: math.Vec3, n: math.Vec3) -> math.Vec3 { v.sub(n.scale(v.dot(n))) }

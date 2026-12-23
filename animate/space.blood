@@ -1,0 +1,356 @@
+/// Blends of clips by one or two numbers, such as walking and running by speed.
+///
+/// Gaits of different lengths are played so that their beats, which are the landings of the feet,
+/// come at the same moments. A position in a blend is therefore counted in beats, and each clip is
+/// read where it has gone as far between the same two beats.
+namespace artery.animate
+
+@derive(Copy, Eq) pub enum Together {
+    /// Beats meet. Every clip has the same names in the same order, from any start and for any number
+    /// of rounds. A clip without beats, such as standing, plays by its own time.
+    Beats
+    /// All clips are at the same share of their lengths.
+    Share
+}
+
+pub struct SpacePoint { pub clip: str, pub x: f32, pub y: f32 = 0.0 }
+
+/// Clips at points along one parameter or on the plane of two. Between points it mixes the nearest
+/// two or three, and beyond the outermost it stays at the edge.
+pub struct SpaceSpec {
+    pub points: Vec<SpacePoint>
+    pub x: str
+    pub y: Option<str> = .None
+    pub together: Together = .Beats
+}
+
+struct Point {
+    clip: u64
+    x: f64
+    y: f64
+    /// Plays by its own time.
+    free: bool
+    /// Where in the clip its beats lie, and which of them meets the space's first.
+    beats: Vec<f64>
+    shift: u64
+    /// Beats a second, and metres a beat.
+    rate: f32
+    way: f32
+}
+
+/// A mark somewhere in the round of a space.
+@derive(Copy) struct Pass { at: f64, event: u64, point: u64 }
+
+struct Space {
+    points: Vec<Point>
+    x: u64
+    y: u64
+    /// Points by `x` when there is one parameter, and otherwise triangles and the edges round them.
+    line: Vec<u64>
+    triangles: Vec<[u64; 3]>
+    edges: Vec<[u64; 2]>
+    /// Beats in a round, and the names of them.
+    round: f64
+    names: Vec<u64>
+    loops: bool
+    /// Where the first clip begins.
+    home: f64
+    passes: Vec<Pass>
+    /// Marks of clips that play by their own time, at shares of them.
+    free_passes: Vec<Pass>
+}
+
+/// Up to three points and their weights, which add up to 1.
+@derive(Copy) struct Shares { point: [u64; 3], weight: [f32; 3], count: u64 }
+
+/// The place in a round, and how many whole rounds came before.
+fn wrap(at: f64, round: f64) -> (i64, f64) {
+    let n: f64 = (at / round).floor()
+    let rest: f64 = at - n * round
+    if rest < 0.0 {
+        n -= 1.0
+        rest += round
+    }
+    if rest >= round {
+        n += 1.0
+        rest = 0.0
+    }
+    (n.to_i64(), rest)
+}
+
+/// How often a move passes a place, exactly once for each time, wherever steps begin and end.
+fn passed(from: f64, moved: f64, round: f64, loops: bool, at: f64) -> u32 {
+    let before: i64 = if from > at { 1 } else { 0 }
+    if !loops {
+        let to: f64 = (from + moved).max(0.0).min(round)
+        return if (if to > at { 1i64 } else { 0i64 }) != before { 1 } else { 0 }
+    }
+    let (rounds, to) = wrap(from + moved, round)
+    (rounds + (if to > at { 1i64 } else { 0i64 }) - before).abs().to_u32()
+}
+
+/// Where a point's clip is, 0 to 1, when the space is at a beat, and how many rounds of it came before.
+fn Point.share_at(p: Point, at: f64, loops: bool) -> (i64, f64) {
+    if !loops { return (0, at.max(0.0).min(1.0)) }
+    let count = p.beats.len()
+    let (rounds, b) = wrap(at + p.shift.to_f64(), count.to_f64())
+    let k = std.num.min(b.to_u64(), count - 1)
+    let (from, to): (f64, f64) = (p.beats[k], if k + 1 < count { p.beats[k + 1] } else { p.beats[0] + 1.0 })
+    let share: f64 = from + (to - from) * (b - k.to_f64())
+    if share >= 1.0 { (rounds + 1, share - 1.0) } else { (rounds, share) }
+}
+
+/// The opposite of `share_at`, in the clip's first round.
+fn Point.beat_at(p: Point, share: f64, loops: bool) -> f64 {
+    if !loops { return share }
+    let count = p.beats.len()
+    let (k, x) = (count - 1, share + 1.0)
+    for i in 0..count {
+        if p.beats[i] <= share {
+            k = i
+            x = share
+        }
+    }
+    let (from, to): (f64, f64) = (p.beats[k], if k + 1 < count { p.beats[k + 1] } else { p.beats[0] + 1.0 })
+    let along: f64 = ((x - from) / (to - from)).min(0.9999999999)
+    let (_, at) = wrap(k.to_f64() + along - p.shift.to_f64(), count.to_f64())
+    at
+}
+
+fn common(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y > 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    a / x * b
+}
+
+/// More beats than this in a round means that clips were not meant for each other.
+const MOST_BEATS: u64 = 256
+
+/// `clips` holds the clip of each point, `events` the ids of each clip's mark names.
+fn Space.new(spec: SpaceSpec, picks: [u64], clips: [Clip], events: [Vec<u64>], x: u64, y: u64, flat: bool, name: str) -> Space fails { Broken } {
+    let n = spec.points.len()
+    if n == 0 { fail Broken { reason: "$name has no clips" } }
+    let out = Space { points: [], x: x, y: y, line: [], triangles: [], edges: [], round: 1.0, names: [], loops: false, home: 0.0, passes: [], free_passes: [] }
+    let first = view_clip(clips, picks[0])
+    let alone = n == 1
+    out.loops = first.loops
+    let has_beats = false
+    for i in 0..n {
+        let c = view_clip(clips, picks[i])
+        let p = Point { clip: picks[i], x: spec.points[i].x.to_f64(), y: spec.points[i].y.to_f64(), free: false, beats: [], shift: 0, rate: 0.0, way: 0.0 }
+        if !p.x.is_finite() || !p.y.is_finite() { fail Broken { reason: "$name has a point that is nowhere" } }
+        if c.loops && spec.together is .Beats { for m in c.marks { if m.beat { p.beats.push(m.at) } } }
+        if p.beats.len() > 0 { has_beats = true }
+        out.points.push(move p)
+    }
+    for i in 0..n {
+        let c = view_clip(clips, picks[i])
+        if c.adds != first.adds { fail Broken { reason: "$name mixes clips of poses with clips of differences" } }
+        if c.loops != first.loops { fail Broken { reason: "$name mixes clips that loop with clips that end" } }
+        if !has_beats {
+            if !alone && spec.together is .Beats { fail Broken { reason: "$name plays by beats, and none of its clips that loop has any" } }
+            out.points[i].beats.push(0.0)
+        }
+        out.points[i].free = out.points[i].beats.len() == 0
+        if out.points[i].free { continue }
+        out.points[i].rate = out.points[i].beats.len().to_f32() / c.seconds
+        out.points[i].way = c.way / out.points[i].beats.len().to_f32()
+    }
+    let lead: u64 = 0
+    while out.points[lead].free { lead += 1 }
+    if has_beats {
+        for id in beat_names(view_clip(clips, picks[lead]), events[picks[lead]]) { out.names.push(id) }
+        let (own, round) = (out.names.len(), out.names.len())
+        for p in out.points { if !p.free { round = common(round, p.beats.len()) } }
+        if round > MOST_BEATS { fail Broken { reason: "$name needs $round beats for all its clips to come round" } }
+        while out.names.len() < round { out.names.push(out.names[out.names.len() - own]) }
+        out.round = round.to_f64()
+        for i in 0..n {
+            if out.points[i].free { continue }
+            let names = beat_names(view_clip(clips, picks[i]), events[picks[i]])
+            let shift: u64 = 0
+            while shift < names.len() && !fits(out.names, names, shift) { shift += 1 }
+            if shift == names.len() { fail Broken { reason: "$name mixes ${first.name} with ${clips[picks[i]].name}, whose beats have other names or another order" } }
+            out.points[i].shift = shift
+        }
+    }
+    out.home = out.points[lead].beat_at(0.0, out.loops)
+    for i in 0..n {
+        let c = view_clip(clips, picks[i])
+        let (beat, count) = (0u64, out.points[i].beats.len())
+        for m in c.marks {
+            let event = events[picks[i]][m.name]
+            if out.points[i].free {
+                out.free_passes.push(Pass { at: m.at, event: event, point: i })
+                continue
+            }
+            // Beats lie on whole numbers, so all clips pass them in the same step.
+            let at = out.points[i].beat_at(m.at, out.loops)
+            if has_beats && m.beat {
+                at = ((beat + count - out.points[i].shift % count) % count).to_f64()
+                beat += 1
+            }
+            while at < out.round {
+                out.passes.push(Pass { at: at, event: event, point: i })
+                at += count.to_f64()
+            }
+        }
+    }
+    out.passes.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else if a.event < b.event { .Less } else if a.event > b.event { .Greater } else { .Equal } }
+    if !alone { if flat { out.join_points(name)? } else { out.line_up(name)? } }
+    out
+}
+
+fn view_clip(clips: [Clip], i: u64) -> view Clip { clips[i] }
+
+fn beat_names(c: Clip, events: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in c.marks { if m.beat { out.push(events[m.name]) } }
+    out
+}
+
+fn fits(round: [u64], names: [u64], shift: u64) -> bool {
+    for i in 0..round.len() { if round[i] != names[(i + shift) % names.len()] { return false } }
+    true
+}
+
+fn Space.line_up(mut s: Space, name: str) fails { Broken } {
+    let points: Vec<(f64, u64)> = []
+    for i in 0..s.points.len() { points.push((s.points[i].x, i)) }
+    points.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    for i in 0..points.len() {
+        if i > 0 && points[i].0 == points[i - 1].0 { fail Broken { reason: "$name has two clips at one point" } }
+        s.line.push(points[i].1)
+    }
+}
+
+/// Which clips to mix, and how much, at a point of the space.
+fn Space.shares(s: Space, x: f64, y: f64) -> Shares {
+    let one = Shares { point: [0, 0, 0], weight: [1.0, 0.0, 0.0], count: 1 }
+    if s.points.len() == 1 { return one }
+    if s.line.len() > 0 {
+        let last = s.line.len() - 1
+        one.point[0] = s.line[0]
+        if x <= s.points[s.line[0]].x { return one }
+        one.point[0] = s.line[last]
+        if x >= s.points[s.line[last]].x { return one }
+        let i: u64 = 0
+        while x >= s.points[s.line[i + 1]].x { i += 1 }
+        let (a, b) = (s.line[i], s.line[i + 1])
+        return two(a, b, (x - s.points[a].x) / (s.points[b].x - s.points[a].x))
+    }
+    for t in s.triangles {
+        let (a, b, c) = (s.points[t[0]].flat(), s.points[t[1]].flat(), s.points[t[2]].flat())
+        let whole = cross(a, b, c)
+        let (u, v) = (cross((x, y), b, c) / whole, cross(a, (x, y), c) / whole)
+        let w: f64 = 1.0 - u - v
+        if u >= -0.000001 && v >= -0.000001 && w >= -0.000001 {
+            let (p, q): (f32, f32) = (u.max(0.0).to_f32(), v.max(0.0).to_f32())
+            let r: f32 = w.max(0.0).to_f32()
+            let sum = p + q + r
+            return Shares { point: t, weight: [p / sum, q / sum, r / sum], count: 3 }
+        }
+    }
+    let nearest: f64 = std.f64.INFINITY
+    for e in s.edges {
+        let (a, b) = (s.points[e[0]].flat(), s.points[e[1]].flat())
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+        let along: f64 = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).max(0.0).min(1.0)
+        let (ox, oy) = (a.0 + dx * along - x, a.1 + dy * along - y)
+        let away: f64 = ox * ox + oy * oy
+        if away < nearest {
+            nearest = away
+            one = two(e[0], e[1], along)
+        }
+    }
+    one
+}
+
+fn two(a: u64, b: u64, along: f64) -> Shares {
+    let w = along.to_f32()
+    Shares { point: [a, b, 0], weight: [1.0 - w, w, 0.0], count: 2 }
+}
+
+fn Point.flat(p: Point) -> (f64, f64) { (p.x, p.y) }
+
+/// Twice the area of a triangle, below zero when it runs clockwise.
+fn cross(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 { (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) }
+
+/// Joins the points of a plane to triangles, none of which has another point in the circle round
+/// it. Points further apart on one parameter than the other are judged as if both spread alike.
+fn Space.join_points(mut s: Space, name: str) fails { Broken } {
+    let n = s.points.len()
+    let (low, high) = (s.points[0].flat(), s.points[0].flat())
+    for p in s.points {
+        low = (low.0.min(p.x), low.1.min(p.y))
+        high = (high.0.max(p.x), high.1.max(p.y))
+    }
+    if high.0 <= low.0 || high.1 <= low.1 { fail Broken { reason: "$name has all its clips on a line; give it one parameter" } }
+    let at: Vec<(f64, f64)> = []
+    for p in s.points { at.push(((p.x - low.0) / (high.0 - low.0), (p.y - low.1) / (high.1 - low.1))) }
+    for i in 0..n { for j in 0..i { if at[i].0 == at[j].0 && at[i].1 == at[j].1 { fail Broken { reason: "$name has two clips at one point" } } } }
+    for i in 0..n { for j in i + 1..n { for k in j + 1..n {
+        let (a, b, c) = (i, j, k)
+        let area = cross(at[a], at[b], at[c])
+        if area.abs() < 0.0000001 { continue }
+        if area < 0.0 {
+            b = k
+            c = j
+        }
+        let clear = true
+        for d in 0..n { if d != a && d != b && d != c && in_circle(at[a], at[b], at[c], at[d]) { clear = false } }
+        // Four points on one circle can be joined two ways. The first way found stays.
+        for t in s.triangles { if clear && overlap([at[a], at[b], at[c]], [at[t[0]], at[t[1]], at[t[2]]]) { clear = false } }
+        if clear { s.triangles.push([a, b, c]) }
+    } } }
+    if s.triangles.len() == 0 { fail Broken { reason: "$name has all its clips on a line; give it one parameter" } }
+    for t in s.triangles {
+        for e in 0..3u64 {
+            let (a, b) = (t[e], t[(e + 1) % 3])
+            let shared = false
+            for o in s.triangles { for f in 0..3u64 { if o[f] == b && o[(f + 1) % 3] == a { shared = true } } }
+            if !shared { s.edges.push([a, b]) }
+        }
+    }
+}
+
+fn in_circle(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let (ax, ay, bx, by, cx, cy) = (a.0 - d.0, a.1 - d.1, b.0 - d.0, b.1 - d.1, c.0 - d.0, c.1 - d.1)
+    let (aa, bb, cc) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy)
+    ax * (by * cc - bb * cy) - ay * (bx * cc - bb * cx) + aa * (bx * cy - by * cx) > 0.00000001
+}
+
+/// Whether two triangles share more than an edge or a corner.
+fn overlap(a: [(f64, f64); 3], b: [(f64, f64); 3]) -> bool { !parted(a, b) && !parted(b, a) }
+
+/// Whether one of the sides of `a` has all of `b` beyond it.
+fn parted(a: [(f64, f64); 3], b: [(f64, f64); 3]) -> bool {
+    for e in 0..3u64 {
+        let beyond = true
+        for p in b { if cross(a[e], a[(e + 1) % 3], p) > 0.00000001 { beyond = false } }
+        if beyond { return true }
+    }
+    false
+}
+
+/// Beats a second. Clips count by the way they go, so that a figure between a walk and a run goes
+/// between their speeds, or by their length when none goes anywhere.
+fn Space.rate(s: Space, shares: Shares) -> f32 {
+    let (ways, way_rates, times, sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for i in 0..shares.count {
+        let p = view_point(s, shares.point[i])
+        let w = shares.weight[i]
+        if p.free || w <= 0.0 { continue }
+        ways += w * p.way
+        way_rates += w * p.way * p.rate
+        times += w / p.rate
+        sum += w
+    }
+    if ways > 0.00001 { way_rates / ways } else if times > 0.0 { sum / times } else { 0.0 }
+}
+
+fn view_point(s: Space, i: u64) -> view Point { s.points[i] }

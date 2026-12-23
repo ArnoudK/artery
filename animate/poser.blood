@@ -1,0 +1,75 @@
+/// Turns what a figure plays into poses.
+namespace artery.animate
+
+/// Room to work in. One serves all figures of a rig, one after the other.
+pub struct Poser { priv rows: Vec<f32>, priv bench: Bench, priv around: Around, priv rates: Vec<f32> }
+
+/// A layer, what fades out of it, and one clip of a blend.
+struct Bench { layer: Vec<f32>, old: Vec<f32>, part: Vec<f32> }
+
+pub fn Poser.new(r: Rig) -> Poser {
+    let zero: Vec<f32> = Vec.filled(r.shape.rows * 8, 0.0)
+    Poser { rows: zero.clone(), bench: Bench { layer: zero.clone(), old: zero.clone(), part: zero }, around: Around.new(r.shape), rates: Vec.filled(r.layers[0].mask.len(), 0.0) }
+}
+
+/// The figure for a picture `between` the start, 0, and the end, 1, of the last step: a pose for
+/// each node in its parent's space, and the weight of each morph. Give it `Clock.between`, as
+/// `Places.settle` gets, and figure and place move as one.
+pub fn Poser.pose(mut p: Poser, r: Rig, m: Motion, between: f32, mut poses: Vec<artery.world.Pose>, mut weights: Vec<f32>) requires between >= 0.0 && between <= 1.0 {
+    fit(mut poses, r.shape.joints, artery.world.Pose {})
+    fit(mut weights, r.shape.morphs, 0.0f32)
+    p.bench.play(r, m, between, mut p.rows)
+    m.drift.lay(r.shape, m.seconds * between, mut p.rows)
+    read_rows(r.shape, p.rows, mut poses, mut weights)
+}
+
+fn copy_rows(from: [f32], mut to: [f32]) requires from.len() == to.len() { for i in 0..from.len() / 8 { put(mut to, i, get(from, i)) } }
+
+/// Lays all layers over each other.
+fn Bench.play(mut p: Bench, r: Rig, m: Motion, between: f32, mut rows: [f32]) {
+    copy_rows(r.rest, mut rows)
+    for i in 0..r.layers.len() {
+        let (l, run) = (view_layer(r, i), m.layers[i])
+        let (weight, risen) = (m.weight(l, between), run.risen(between))
+        let (on, old) = (risen > 0.0 && r.plays(run.on), risen < 1.0 && r.plays(run.old))
+        if weight <= 0.0 || !on && !old { continue }
+        // Where one of the two plays nothing, the other fades against the layers below.
+        if on { play_one(r, m, run.on, between, mut p.layer, mut p.part) }
+        if old { play_one(r, m, run.old, between, mut p.old, mut p.part) }
+        if on && old { mix_rows(r.shape, mut p.layer, p.old, 1.0 - risen) } else { weight = weight * (if on { risen } else { 1.0 - risen }) }
+        let top = if on { p.layer.view_of() } else { p.old.view_of() }
+        if l.adds { lay_onto(r.shape, mut rows, top, weight, l.mask) } else { lay_over(r.shape, mut rows, top, weight, l.mask) }
+    }
+}
+
+/// Goes from one list of poses to another by a share.
+fn mix_rows(shape: Shape, mut rows: [f32], other: [f32], share: f32) {
+    for i in 0..shape.rows { put(mut rows, i, get(rows, i) * all(1.0 - share)) }
+    add_share(shape, mut rows, other, share)
+    unit_turns(shape, mut rows)
+}
+
+/// The pose of a state that plays clips.
+fn play_one(r: Rig, m: Motion, p: Playing, between: f32, mut out: [f32], mut part: [f32]) {
+    let .Space(at) = r.states[p.state].play else { return }
+    let s = view_space(r, at)
+    let shares = m.shares(s, between)
+    let begun = false
+    for k in 0..shares.count {
+        if shares.weight[k] <= 0.0 { continue }
+        let point = view_point(s, shares.point[k])
+        let c = view_clip(r.clips, point.clip)
+        let (_, share) = if point.free { wrap((p.own_from + p.own_moved * between.to_f64()) / c.seconds.to_f64(), 1.0) } else {
+            point.share_at(p.from + p.moved * between.to_f64(), s.loops)
+        }
+        if shares.weight[k] >= 1.0 {
+            c.read(share.to_f32(), mut out)
+            break
+        }
+        if !begun { for i in 0..out.len() / 8 { put(mut out, i, all(0.0)) } }
+        begun = true
+        c.read(share.to_f32(), mut part)
+        add_share(r.shape, mut out, part, shares.weight[k])
+    }
+    unit_turns(r.shape, mut out)
+}

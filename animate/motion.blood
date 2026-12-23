@@ -1,0 +1,462 @@
+/// One figure's movement, which goes on in the fixed steps of the world.
+///
+/// A step decides, at its start, which states change, and then lets time pass, so within a step the
+/// same states play throughout. A picture at any point between two steps is thus exact, and shows
+/// no more than has happened: `Poser.pose` reads and never changes a `Motion`. Marks passed and the
+/// way gone belong to the step, and are the same whatever pictures are drawn.
+namespace artery.animate
+
+/// A mark that a clip passed in the last step, once for each time.
+@derive(Copy) pub struct Event {
+    pub id: EventId
+    pub layer: LayerId
+    /// How much the clips that passed it count in the figure, up to 1.
+    pub weight: f32
+}
+
+/// Where a state is in its round, and where the step takes it. Clips of their own time count seconds.
+@derive(Copy) struct Playing { state: u64, from: f64 = 0.0, moved: f64 = 0.0, own_from: f64 = 0.0, own_moved: f64 = 0.0 }
+
+@derive(Copy) struct Running {
+    on: Playing
+    /// What fades out, for `fade` of `fade_seconds`, while `fades`.
+    old: Playing
+    fades: bool = false
+    fade_seconds: f32 = 1.0
+    fade_before: f32 = 0.0
+    fade: f32 = 0.0
+    /// Seconds until the last change is over, and what may cut it short.
+    busy: f32 = 0.0
+    interrupt: Interrupt = .Always
+    priority: i32 = 0
+}
+
+/// A change to make, by its machine and its place in it.
+@derive(Copy) struct Picked { machine: u64, change: u64 }
+
+pub struct Motion {
+    /// What passed in the last step.
+    pub events: Vec<Event>
+    /// Where the last step takes the figure, in its own space at the step's start.
+    pub stride: Stride
+    priv set: Vec<f32>
+    priv before: Vec<f32>
+    priv now: Vec<Eased>
+    /// Seconds for which something fired still counts, and whether a change has used it.
+    priv fired: Vec<f32>
+    priv used: Vec<bool>
+    /// For each machine the state it is in, and for how long.
+    priv active: Vec<u64>
+    priv inside: Vec<f32>
+    priv layers: Vec<Running>
+    priv picked: Vec<Option<Picked>>
+    priv drift: Drift
+    priv seconds: f32
+    /// What the way over the ground is off by, a second, and how it settles.
+    priv stride_away: Stride
+    priv stride_rate: f32
+    priv stride_age: f32
+}
+
+pub fn Motion.new(r: Rig) -> Motion {
+    let m = Motion {
+        events: Vec.with_capacity(16), stride: Stride {}, set: [], before: [], now: [], fired: [], used: [], active: [], inside: [], layers: [], picked: []
+        drift: Drift.new(r.shape), seconds: 1.0 / 60.0, stride_away: Stride {}, stride_rate: 1.0, stride_age: 1000.0
+    }
+    for p in r.parameters {
+        m.set.push(p.start)
+        m.before.push(p.start)
+        m.now.push(Eased { at: p.start })
+        m.fired.push(0.0)
+        m.used.push(false)
+    }
+    for x in r.machines {
+        m.active.push(x.first)
+        m.inside.push(0.0)
+    }
+    for l in r.layers {
+        let on = m.enter(r, r.machines[l.machine].first, .Beginning, Playing { state: NOWHERE })
+        m.layers.push(Running { on: on, old: on })
+        m.picked.push(.None)
+    }
+    m
+}
+
+pub fn Motion.set(mut m: Motion, p: ParameterId, value: f32) { m.set[p.at] = value }
+pub fn Motion.get(m: Motion, p: ParameterId) -> f32 { m.set[p.at] }
+
+/// Sets a parameter with no easing, as for a figure that has just appeared.
+pub fn Motion.jump(mut m: Motion, p: ParameterId, value: f32) {
+    m.set[p.at] = value
+    m.before[p.at] = value
+    m.now[p.at] = Eased { at: value }
+}
+
+/// Sends a signal that changes wait for with `.Fired`. It holds until the end of the step in which
+/// a change uses it, or for `patience` seconds, so that a jump asked for a moment too soon still comes.
+pub fn Motion.fire(mut m: Motion, p: ParameterId, patience: f32) { m.fired[p.at] = patience.max(0.000001) }
+
+/// Whether a layer is in a state, or in one within it.
+pub fn Motion.is_in(m: Motion, r: Rig, s: StateId) -> bool {
+    let at = s.at
+    loop {
+        let machine = r.states[at].machine
+        if m.active[machine] != at { return false }
+        let above: Option<u64> = .None
+        for i in 0..r.states.len() { if r.states[i].play is .Machine(x) && x == machine { above = .Some(i) } }
+        let .Some(up) = above else { return true }
+        at = up
+    }
+}
+
+/// How far a layer is through what it plays, 0 to 1.
+pub fn Motion.share(m: Motion, r: Rig, l: LayerId) -> f32 {
+    let on = m.layers[l.at].on
+    if r.states[on.state].play is .Space(at) {
+        let s = view_space(r, at)
+        let (_, share) = s.points[s.lead()].share_at(on.from + on.moved, s.loops)
+        share.to_f32()
+    } else { 0.0 }
+}
+
+/// Puts what a layer plays at a share of its round, as when a crowd should not walk in step.
+pub fn Motion.put_at(mut m: Motion, r: Rig, l: LayerId, share: f32) requires share >= 0.0 && share <= 1.0 {
+    let on = m.layers[l.at].on
+    if r.states[on.state].play is .Space(at) {
+        let s = view_space(r, at)
+        on.from = s.points[s.lead()].beat_at(share.to_f64(), s.loops)
+        on.moved = 0.0
+        on.own_from = share.to_f64() * r.clips[s.points[0].clip].seconds.to_f64()
+        on.own_moved = 0.0
+        m.layers[l.at].on = on
+    }
+}
+
+/// Ends all easing at once, as after a figure was moved somewhere else out of sight.
+pub fn Motion.settle(mut m: Motion, r: Rig) {
+    m.drift.clear(r.shape)
+    m.stride_away = Stride {}
+    for i in 0..m.set.len() {
+        m.before[i] = m.set[i]
+        m.now[i] = Eased { at: m.set[i] }
+    }
+    for i in 0..m.layers.len() {
+        m.layers[i].fades = false
+        m.layers[i].busy = 0.0
+    }
+}
+
+fn view_space(r: Rig, i: u64) -> view Space { r.spaces[i] }
+fn view_change(r: Rig, p: Picked) -> view Change from { r } { r.machines[p.machine].change_at(p.change) }
+fn Machine.change_at(m: Machine, i: u64) -> view Change { m.changes[i] }
+
+/// The first point that keeps to the beats.
+fn Space.lead(s: Space) -> u64 {
+    for i in 0..s.points.len() { if !s.points[i].free { return i } }
+    0
+}
+
+fn Motion.parameter(m: Motion, i: u64, between: f32) -> f32 {
+    if between >= 1.0 { m.now[i].at } else { m.before[i] + (m.now[i].at - m.before[i]) * between }
+}
+
+fn Motion.shares(m: Motion, s: Space, between: f32) -> Shares {
+    if s.points.len() == 1 { return s.shares(0.0, 0.0) }
+    s.shares(m.parameter(s.x, between).to_f64(), m.parameter(s.y, between).to_f64())
+}
+
+/// How much a layer counts.
+fn Motion.weight(m: Motion, l: Layer, between: f32) -> f32 { if l.weight is .Some(p) { m.parameter(p, between).max(0.0).min(1.0) } else { 1.0 } }
+
+/// Takes one step of the world.
+pub fn Motion.step(mut m: Motion, r: Rig, mut poser: Poser, seconds: f32) requires seconds > 0.0 {
+    let (changes, eases, turns_way) = (false, false, false)
+    for i in 0..m.layers.len() {
+        m.picked[i] = m.decide(r, i)
+        if m.picked[i] is .Some(p) {
+            changes = true
+            // A fade cut short leaves a pose that no two states give, so its rest dies away too.
+            if view_change(r, p).how is .Smooth(_) || m.layers[i].fades {
+                eases = true
+                if r.layers[i].root > 0.0 && !r.layers[i].adds { turns_way = true }
+            }
+        }
+    }
+    let last = m.seconds
+    if eases {
+        poser.bench.play(r, m, 0.0, mut poser.around.shown_before)
+        m.drift.lay(r.shape, 0.0, mut poser.around.shown_before)
+        poser.bench.play(r, m, 1.0, mut poser.around.played)
+        copy_rows(poser.around.played, mut poser.around.shown)
+        m.drift.lay(r.shape, last, mut poser.around.shown)
+        m.settle_rates(r, mut poser.rates)
+    }
+    m.drift.pass(r.shape, last)
+    if changes { for i in 0..m.layers.len() { if m.picked[i] is .Some(p) { m.change(r, i, p) } } }
+    for i in 0..m.fired.len() {
+        m.fired[i] = if m.used[i] { 0.0 } else { (m.fired[i] - seconds).max(0.0) }
+        m.used[i] = false
+    }
+    m.pass(r, seconds)
+    if eases {
+        poser.bench.play(r, m, 0.0, mut poser.around.now)
+        poser.bench.play(r, m, last / seconds, mut poser.around.next)
+        m.drift.take(r.shape, poser.around, last, poser.rates)
+    }
+    m.go(r, seconds, last, turns_way, poser.rates)
+    m.collect(r)
+}
+
+/// Finds the change a layer makes now.
+fn Motion.decide(m: Motion, r: Rig, layer: u64) -> Option<Picked> {
+    let run = m.layers[layer]
+    if run.busy > 0.0 && run.interrupt is .Never { return .None }
+    let machine = r.layers[layer].machine
+    loop {
+        let state = m.active[machine]
+        let count = r.machines[machine].changes.len()
+        for i in 0..count {
+            let picked = Picked { machine: machine, change: i }
+            let c = view_change(r, picked)
+            if run.busy > 0.0 && run.interrupt is .ByHigher && c.priority <= run.priority { continue }
+            if c.from is .Some(from) { if from != state { continue } } else if c.to == state && !c.again { continue }
+            // Seconds add up with small errors, which must not cost a step.
+            if m.inside[machine] + 0.0001 < c.after { continue }
+            let holds = true
+            for t in c.when {
+                let v = m.set[t.parameter]
+                holds = holds && match t.is { .Above => v > t.value, .Below => v < t.value, .On => v != 0.0, .Off => v == 0.0, .Fired => m.fired[t.parameter] > 0.0 }
+            }
+            if holds && c.at is .Some(share) { holds = m.has_come(r, run.on, share) }
+            if holds { return .Some(picked) }
+        }
+        if r.states[state].play is .Machine(next) { machine = next } else { return .None }
+    }
+}
+
+/// Whether what plays passed a share of its clip in the last step, or is beyond it when the clip ends.
+fn Motion.has_come(m: Motion, r: Rig, on: Playing, share: f64) -> bool {
+    // Nothing is over at once.
+    let .Space(at) = r.states[on.state].play else { return true }
+    let s = view_space(r, at)
+    let p = s.lead()
+    let place = s.points[p].beat_at(if s.loops && share >= 1.0 { 0.0 } else { share }, s.loops)
+    if !s.loops { return if m.pace(r, on.state) < 0.0 { on.from + on.moved <= place } else { on.from + on.moved >= place } }
+    while place < s.round {
+        if passed(on.from, on.moved, s.round, true, place) > 0 { return true }
+        place += s.points[p].beats.len().to_f64()
+    }
+    false
+}
+
+fn Motion.change(mut m: Motion, r: Rig, layer: u64, picked: Picked) {
+    let c = view_change(r, picked)
+    for t in c.when { if t.is is .Fired { m.used[t.parameter] = true } }
+    let run = m.layers[layer]
+    let on = m.enter(r, c.to, c.start, run.on)
+    let seconds = match c.how { .Smooth(s) => s, .Fade(s) => s }
+    m.layers[layer] = Running {
+        on: on, old: run.on, fades: c.how is .Fade(_), fade_seconds: seconds, busy: seconds, interrupt: c.interrupt, priority: c.priority
+    }
+}
+
+/// Goes into a state and the first ones within it, and says where that starts to play.
+fn Motion.enter(mut m: Motion, r: Rig, state: u64, start: Start, old: Playing) -> Playing {
+    let at = state
+    loop {
+        m.active[r.states[at].machine] = at
+        m.inside[r.states[at].machine] = 0.0
+        if r.states[at].play is .Machine(next) { at = r.machines[next].first } else { break }
+    }
+    let .Space(space) = r.states[at].play else { return Playing { state: at } }
+    let s = view_space(r, space)
+    let from = s.home
+    match start {
+        .Beginning => { if !s.loops && m.pace(r, at) < 0.0 { from = s.round } }
+        .At(share) => { from = s.points[s.lead()].beat_at(share.to_f64(), s.loops) }
+        .InStep => {
+            if old.state != NOWHERE && r.states[old.state].play is .Space(other) {
+                let o = view_space(r, other)
+                if o.names.len() > 0 {
+                    let (_, was) = wrap(old.from + old.moved, o.round)
+                    let k = std.num.min(was.to_u64(), o.names.len() - 1)
+                    let (name, next) = (o.names[k], o.names[(k + 1) % o.names.len()])
+                    // The same step, and if there is none, the same foot.
+                    let best: u64 = 0
+                    for i in 0..s.names.len() {
+                        let fit: u64 = if s.names[i] != name { 0 } else if s.names[(i + 1) % s.names.len()] != next { 1 } else { 2 }
+                        if fit > best {
+                            best = fit
+                            from = i.to_f64() + (was - k.to_f64())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Playing { state: at, from: from }
+}
+
+/// The speed a state plays at.
+fn Motion.pace(m: Motion, r: Rig, state: u64) -> f32 {
+    let s = r.states[state].speed
+    if r.states[state].speed_by is .Some(p) { s * m.now[p].at } else { s }
+}
+
+/// Lets time pass for parameters and everything that plays.
+fn Motion.pass(mut m: Motion, r: Rig, seconds: f32) {
+    m.seconds = seconds
+    for i in 0..m.set.len() {
+        m.before[i] = m.now[i].at
+        m.now[i].toward(m.set[i], r.parameters[i].ease, seconds)
+    }
+    for i in 0..m.inside.len() { m.inside[i] += seconds }
+    for i in 0..m.layers.len() {
+        let run = m.layers[i]
+        run.on = m.move_on(r, run.on, seconds)
+        if run.fades {
+            // The fade is over when a whole step has shown nothing of the old state.
+            if run.fade >= run.fade_seconds { run.fades = false } else {
+                run.old = m.move_on(r, run.old, seconds)
+                run.fade_before = run.fade
+                run.fade = (run.fade + seconds).min(run.fade_seconds)
+            }
+        }
+        run.busy = (run.busy - seconds).max(0.0)
+        if run.busy < 0.0001 { run.busy = 0.0 }
+        m.layers[i] = run
+    }
+}
+
+fn Motion.move_on(m: Motion, r: Rig, p: Playing, seconds: f32) -> Playing {
+    let .Space(at) = r.states[p.state].play else { return p }
+    let s = view_space(r, at)
+    let pace = m.pace(r, p.state) * seconds
+    let out = p
+    out.from = if s.loops {
+        let (_, rest) = wrap(p.from + p.moved, s.round)
+        rest
+    } else { (p.from + p.moved).max(0.0).min(s.round) }
+    out.own_from = p.own_from + p.own_moved
+    out.own_moved = pace.to_f64()
+    out.moved = (s.rate(m.shares(s, 0.5)) * pace).to_f64()
+    if !s.loops { out.moved = (out.from + out.moved).max(0.0).min(s.round) - out.from }
+    out
+}
+
+/// How much of a layer what plays now is, at a point of the step. The rest is what fades out.
+fn Running.risen(run: Running, between: f32) -> f32 {
+    if !run.fades { return 1.0 }
+    let at: f32 = if between >= 1.0 { run.fade } else { run.fade_before + (run.fade - run.fade_before) * between }
+    smooth(at / run.fade_seconds)
+}
+
+/// For each joint, how fast what the changes leave settles: by the uppermost layer that moves it.
+fn Motion.settle_rates(m: Motion, r: Rig, mut rates: [f32]) {
+    for i in 0..rates.len() { rates[i] = 1.0 }
+    for i in 0..m.layers.len() {
+        let .Some(p) = m.picked[i] else { continue }
+        let rate = FAST / (match view_change(r, p).how { .Smooth(s) => s, .Fade(s) => s })
+        let mask = r.layers[i].mask.view_of()
+        for j in 0..rates.len() { if mask[j] > 0.0 { rates[j] = rate } }
+    }
+}
+
+/// Works out the way over the ground.
+fn Motion.go(mut m: Motion, r: Rig, seconds: f32, last: f32, eases: bool, rates: [f32]) {
+    let sum = Stride {}
+    for i in 0..m.layers.len() {
+        let l = view_layer(r, i)
+        if l.adds || l.root <= 0.0 { continue }
+        let (run, weight) = (m.layers[i], m.weight(l, 1.0) * l.root)
+        let risen = run.risen(1.0)
+        // A state that plays nothing leaves the way to the layers below.
+        let (there, was): (f32, f32) = (if r.plays(run.on) { risen } else { 0.0 }, if run.fades && r.plays(run.old) { 1.0 - risen } else { 0.0 })
+        sum = Stride {}.plus(sum, 1.0 - weight * (there + was))
+        if there > 0.0 { sum = sum.plus(m.way(r, run.on), weight * there) }
+        if was > 0.0 { sum = sum.plus(m.way(r, run.old), weight * was) }
+    }
+    if eases {
+        // The figure keeps the speed it had, and takes on the new one as its joints do.
+        m.stride_away = Stride {}.plus(m.stride, 1.0 / last).plus(sum, -1.0 / seconds)
+        m.stride_age = 0.0
+        for i in 0..m.layers.len() {
+            if m.picked[i] is .Some(p) && r.layers[i].root > 0.0 { m.stride_rate = FAST / (match view_change(r, p).how { .Smooth(s) => s, .Fade(s) => s }) }
+        }
+    }
+    let t: f32 = m.stride_rate * m.stride_age
+    m.stride = sum.plus(m.stride_away, (1.0 + t) * (-t).exp() * seconds)
+    m.stride_age += seconds
+}
+
+fn view_layer(r: Rig, i: u64) -> view Layer { r.layers[i] }
+
+fn Rig.plays(r: Rig, p: Playing) -> bool { r.states[p.state].play is .Space(_) }
+
+/// The way that what plays goes in the step.
+fn Motion.way(m: Motion, r: Rig, p: Playing) -> Stride {
+    let .Space(at) = r.states[p.state].play else { return Stride {} }
+    let s = view_space(r, at)
+    let (shares, sum) = (m.shares(s, 0.5), Stride {})
+    for k in 0..shares.count {
+        if shares.weight[k] <= 0.0 { continue }
+        let point = view_point(s, shares.point[k])
+        let c = view_clip(r.clips, point.clip)
+        let (a, b) = if point.free {
+            (wrap(p.own_from / c.seconds.to_f64(), 1.0), wrap((p.own_from + p.own_moved) / c.seconds.to_f64(), 1.0))
+        } else { (point.share_at(p.from, s.loops), point.share_at(p.from + p.moved, s.loops)) }
+        sum = sum.plus(c.way_between(a.1.to_f32(), b.1.to_f32(), b.0 - a.0), shares.weight[k])
+    }
+    sum
+}
+
+/// Gathers the marks that were passed, layer by layer.
+fn Motion.collect(mut m: Motion, r: Rig) {
+    m.events.clear()
+    for i in 0..m.layers.len() {
+        let (run, weight) = (m.layers[i], m.weight(view_layer(r, i), 1.0))
+        let risen = run.risen(1.0)
+        m.collect_from(r, i, run.on, weight * risen)
+        if run.fades { m.collect_from(r, i, run.old, weight * (1.0 - risen)) }
+    }
+}
+
+fn Motion.collect_from(mut m: Motion, r: Rig, layer: u64, p: Playing, weight: f32) {
+    if weight <= 0.0 { return }
+    let .Space(at) = r.states[p.state].play else { return }
+    let s = view_space(r, at)
+    let shares = m.shares(s, 1.0)
+    let (last_at, last_event, last_count) = (-1.0f64, NOWHERE, 0u64)
+    let (n, start) = (s.passes.len(), 0u64)
+    while start < n && s.passes[start].at < p.from { start += 1 }
+    for k in 0..n {
+        // In the order they are passed: on from where the step begins, or back from there.
+        let x = s.passes[if p.moved >= 0.0 { (start + k) % n } else { (start + n - 1 - k) % n }]
+        let w = weight * shares.of(x.point)
+        if w <= 0.0 { continue }
+        let count = passed(p.from, p.moved, s.round, s.loops, x.at).to_u64()
+        // A beat that several clips meet at is one, and counts as much as they do together.
+        if count > 0 && x.at == last_at && x.event == last_event {
+            for k in m.events.len() - last_count..m.events.len() { m.events[k].weight += w }
+            continue
+        }
+        for _ in 0..count { m.events.push(Event { id: EventId { at: x.event }, layer: LayerId { at: layer }, weight: w }) }
+        last_at = x.at
+        last_event = x.event
+        last_count = count
+    }
+    for x in s.free_passes {
+        let w = weight * shares.of(x.point)
+        if w <= 0.0 { continue }
+        let seconds: f64 = r.clips[s.points[x.point].clip].seconds.to_f64()
+        let (a, from) = wrap(p.own_from / seconds, 1.0)
+        let (b, to) = wrap((p.own_from + p.own_moved) / seconds, 1.0)
+        let count = (b - a + (if to > x.at { 1i64 } else { 0i64 }) - (if from > x.at { 1i64 } else { 0i64 })).abs()
+        for _ in 0..count { m.events.push(Event { id: EventId { at: x.event }, layer: LayerId { at: layer }, weight: w }) }
+    }
+}
+
+fn Shares.of(s: Shares, point: u64) -> f32 {
+    for i in 0..s.count { if s.point[i] == point { return s.weight[i] } }
+    0.0
+}
