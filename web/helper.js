@@ -46,7 +46,7 @@ export class Helper {
     // watch gets its files looked at again.
     constructor(events, live, watch = false) {
         Object.assign(this, { events, live, canWatch: watch, waiting: 0, quit: false, limit: 0, own: new Set(), files: new Map(), saves: new Saves(), lines: new Map(), wanted: {},
-            marks: new Map(), watched: new Map(), poll: 0, polling: false });
+            watched: new Map(), poll: 0, polling: false });
         // What browsers grant only on a click or a key is asked for again with the next.
         this.touched = () => { for (const again of Object.values(this.wanted)) again?.(); };
         if (live) for (const e of ["pointerup", "keyup"]) addEventListener(e, this.touched);
@@ -114,25 +114,24 @@ export class Helper {
 
     watch(request, path) {
         if (this.watched.has(request)) return;
-        const url = this.url(path), known = this.marks.get(request);
-        this.watched.set(request, { path, url, mark: known?.path === path ? known.mark : undefined });
+        this.watched.set(request, { path, url: this.url(path), mark: undefined });
         if (!this.poll) this.poll = setInterval(() => this.look(), 250);
     }
 
     // Asks the server about each watched file with HEAD, which every static file server answers.
+    // The first look is only the mark that later ones are compared with.
     async look() {
         if (this.polling) return;
         this.polling = true;
         try {
             await Promise.all([...this.watched].map(async ([request, it]) => {
-                if (it.mark === undefined) return;
                 let mark;
                 try {
                     mark = this.markOf(await fetch(it.url, { method: "HEAD", cache: "no-store" }));
                 } catch { mark = "missing"; }
+                if (it.mark === undefined) { it.mark = mark; return; }
                 if (mark === it.mark) return;
                 it.mark = mark;
-                this.marks.set(request, { path: it.path, url: it.url, mark });
                 this.events.put(24, request);
             }));
         } finally {
@@ -142,19 +141,15 @@ export class Helper {
 
     async read(request, path) {
         this.waiting++;
-        const url = this.url(path);
         try {
-            const answer = await fetch(url, { cache: "no-store" });
-            if (this.canWatch) {
-                const mark = this.markOf(answer);
-                this.marks.set(request, { path, url, mark });
-                const it = this.watched.get(request);
-                if (it && it.mark === undefined) it.mark = mark;
-            }
+            const answer = await fetch(this.url(path), { cache: "no-store" });
+            const it = this.watched.get(request);
+            if (it && it.mark === undefined) it.mark = this.markOf(answer);
             this.bring(request, answer.ok ? new Uint8Array(await answer.arrayBuffer()) : null);
         } catch (e) {
             console.warn(`${path} did not come: ${e.message}`);
-            if (this.canWatch && this.watched.has(request)) this.watched.get(request).mark ??= "missing";
+            const it = this.watched.get(request);
+            if (it && it.mark === undefined) it.mark = "missing";
             this.bring(request, null);
         }
         this.waiting--;
