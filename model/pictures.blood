@@ -1,7 +1,7 @@
 /// Decodes image files a little at a time, so that no frame waits for a large one.
 ///
-/// PNG with 8 or 16 bits a channel comes row by row. Other PNG, JPEG and WebP come whole, in one
-/// go, as Blood's `image` package reads them.
+/// PNG with 8 or 16 bits a channel and JPEG come in pieces. Interlaced PNG and WebP come whole, in
+/// one go, as Blood's `image` package reads them.
 namespace artery.model
 
 /// Why something cannot be read.
@@ -16,6 +16,7 @@ pub struct Decoding {
     priv height: u32
     priv texels: Vec<u8>
     priv rows: Option<PngRows>
+    priv blocks: Option<JpegRows>
     priv done: bool
 }
 
@@ -51,8 +52,9 @@ const PIECE: u64 = 16384
 pub fn Decoding.open(move bytes: Vec<u8>) -> Decoding fails { Unreadable } {
     let caps = image.Caps { max_pixels: MOST_PIXELS }
     let head = try { image.inspect(bytes, caps)? } catch { e => fail refused(e) }
-    let d = Decoding { bytes: [], width: head.w, height: head.h, texels: [], rows: .None, done: false }
+    let d = Decoding { bytes: [], width: head.w, height: head.h, texels: [], rows: .None, blocks: .None, done: false }
     if head.format is .Png { d.rows = png_rows(bytes, head.w.to_u64())? }
+    if head.format is .Jpeg { d.blocks = jpeg_rows(bytes, head.w.to_u64(), head.h.to_u64())? }
     d.bytes = move bytes
     d
 }
@@ -111,13 +113,18 @@ pub fn Decoding.size(d: Decoding) -> u64 { d.width.to_u64() * d.height.to_u64() 
 /// Decodes on until `work` texels or somewhat more are done, and gives how many were.
 pub fn Decoding.step(mut d: Decoding, work: u64) -> u64 fails { Unreadable } {
     if d.done { return 0 }
+    if d.texels.len() == 0 && !(d.rows is .None && d.blocks is .None) { d.texels = Vec.with_capacity(d.size()) }
+    if std.mem.take(mut d.blocks) is .Some(j) {
+        let done = j.step(d.bytes, d.width.to_u64(), d.height.to_u64(), mut d.texels, work)?
+        if j.row == d.height.to_u64() { d.finish_file() } else { d.blocks = .Some(move j) }
+        return done
+    }
     if d.rows is .None {
         let it = try { image.decode(d.bytes, image.Caps { max_pixels: MOST_PIXELS })? } catch { e => fail refused(e) }
         d.texels = move it.pixels
         d.finish_file()
         return d.size() / 4
     }
-    if d.texels.len() == 0 { d.texels = Vec.with_capacity(d.size()) }
     let .Some(r) = std.mem.take(mut d.rows) else { return 0 }
     let (width, started) = (d.width.to_u64(), r.row)
     while r.row < d.height && (r.row - started).to_u64() * width < work {

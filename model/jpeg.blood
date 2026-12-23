@@ -1,0 +1,575 @@
+/// JPEG in steps: first the blocks of all its channels, and then rows of texels. When blocks come
+/// in more than one go, as in progressive files, their waves are kept until the last has come.
+namespace artery.model
+
+/// A code of up to 16 bits for each byte. `quick` answers for the next 9 bits, as length and byte.
+struct Codes { quick: Vec<u16>, last: [i32; 17], shift: [i32; 17], values: Vec<u8> }
+
+/// One channel, which may have fewer samples than the picture has texels.
+struct Plane {
+    /// Blocks in a group, across and down.
+    across: u64
+    down: u64
+    scales: u64
+    steady: u64
+    moving: u64
+    /// The mean of the last block, which the next is told from.
+    mean: i32
+    stride: u64
+    /// Samples that belong to the picture.
+    width: u64
+    height: u64
+    samples: Vec<u8>
+    /// The waves of every block, unscaled, when they are kept.
+    waves: Vec<i16>
+}
+
+/// One go over the blocks: of which planes, which waves, and which of their bits. `run` counts
+/// blocks still to come that have nothing new.
+struct Scan { planes: Vec<u64>, first: u64, last: u64, high: u8, low: u8, run: u64 }
+
+struct JpegRows {
+    at: u64
+    bits: u64
+    count: u64
+    /// Bits that were made up, past the end of the pixels.
+    made_up: u64
+    scales: Vec<i32>
+    codes: Vec<Codes>
+    channels: Vec<Plane>
+    /// Samples in a group of blocks for each across and down, and the groups of the picture.
+    most_across: u64
+    most_down: u64
+    groups: u64
+    groups_across: u64
+    group: u64
+    /// Groups between places to begin anew, or 0.
+    interval: u64
+    /// Whether the channels are red, green and blue as they are.
+    plain: bool
+    row: u64
+    names: Vec<u8>
+    /// Whether waves are kept, and whether all have come.
+    kept: bool
+    progressive: bool
+    whole: bool
+    scan: Scan
+}
+
+/// What the marks before some pixels come to.
+@derive(Copy, Eq) enum Ahead { Pixels, End, Strange }
+
+const ZIGZAG: [u8; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56,
+    57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+/// How to take a JPEG in steps, or nothing when it must be taken whole for having other than one or
+/// three channels of 8 bits, or pixels coded in a way that is hardly met.
+fn jpeg_rows(bytes: [u8], width: u64, height: u64) -> Option<JpegRows> fails { Unreadable } {
+    let j = JpegRows {
+        at: 2, bits: 0, count: 0, made_up: 0, scales: Vec.filled(256, 1), codes: [], channels: [], most_across: 1, most_down: 1, groups: 0, groups_across: 0, group: 0
+        interval: 0, plain: false, row: 0, names: [], kept: false, progressive: false, whole: false, scan: Scan { planes: [], first: 0, last: 63, high: 0, low: 0, run: 0 }
+    }
+    for _ in 0..8u64 { j.codes.push(Codes { quick: [], last: [-1; 17], shift: [0; 17], values: [] }) }
+    match j.look_ahead(bytes, width, height)? {
+        .Strange => { return .None }
+        .End => fail unreadable("is an image without pixels")
+        .Pixels => {}
+    }
+    j.kept = j.progressive || j.scan.planes.len() < j.channels.len()
+    if j.kept { for c in mut j.channels { c.waves = Vec.filled(c.samples.len(), 0) } }
+    .Some(move j)
+}
+
+/// Reads the marks up to the next pixels.
+fn JpegRows.look_ahead(mut j: JpegRows, bytes: [u8], width: u64, height: u64) -> Ahead fails { Unreadable } {
+    while j.at + 4 <= bytes.len {
+        if bytes[j.at] != 0xFF { fail unreadable("is an image with a broken head") }
+        let mark = bytes[j.at + 1]
+        if mark == 0xFF {
+            j.at += 1
+            continue
+        }
+        if mark == 0xD9 { return .End }
+        let size = std.bytes.load_u16_be(bytes, j.at + 2).to_u64()
+        if size < 2 || j.at + 2 + size > bytes.len { fail unreadable("is an image that ends too soon") }
+        let data = bytes[j.at + 4..j.at + 2 + size]
+        j.at += 2 + size
+        if mark == 0xDB { j.read_scales(data)? } else if mark == 0xC4 { j.read_codes(data)? } else if mark == 0xDD && data.len >= 2 {
+            j.interval = std.bytes.load_u16_be(data, 0).to_u64()
+        } else if mark == 0xEE && data.len >= 12 && data[0] == 'A' && data[1] == 'd' {
+            j.plain = data[11] == 0
+        } else if mark >= 0xC0 && mark <= 0xC2 {
+            if data.len < 6 || j.names.len() > 0 { fail unreadable("is an image with a broken head") }
+            let count = data[5].to_u64()
+            if data[0] != 8 || (count != 1 && count != 3) { return .Strange }
+            if data.len < 6 + count * 3 { fail unreadable("is an image with a broken head") }
+            if std.bytes.load_u16_be(data, 3).to_u64() != width || std.bytes.load_u16_be(data, 1).to_u64() != height { return .Strange }
+            for i in 0..count {
+                j.names.push(data[6 + i * 3])
+                j.add_channel(data[7 + i * 3], data[8 + i * 3])?
+            }
+            j.progressive = mark == 0xC2
+            j.lay_out(width, height)
+        } else if mark >= 0xC3 && mark <= 0xCF { return .Strange } else if mark == 0xDA {
+            j.begin_scan(data)?
+            return .Pixels
+        }
+    }
+    .End
+}
+
+fn JpegRows.begin_scan(mut j: JpegRows, data: [u8]) fails { Unreadable } {
+    let count: u64 = if data.len > 0 { data[0].to_u64() } else { 0 }
+    if count == 0 || count > j.names.len() || data.len < 4 + count * 2 { fail unreadable("is an image with a broken head") }
+    let s = Scan { planes: [], first: 0, last: 63, high: 0, low: 0, run: 0 }
+    for i in 0..count {
+        let tables = data[2 + i * 2]
+        let at = j.names.len()
+        for k in 0..j.names.len() { if j.names[k] == data[1 + i * 2] { at = k } }
+        if at == j.names.len() || tables >> 4 > 3 || tables & 15 > 3 { fail unreadable("is an image with a broken head") }
+        j.channels[at].steady = (tables >> 4).to_u64()
+        j.channels[at].moving = (tables & 15).to_u64() + 4
+        j.channels[at].mean = 0
+        s.planes.push(at)
+    }
+    if j.progressive {
+        let tail = data[1 + count * 2..4 + count * 2]
+        s.first = tail[0].to_u64()
+        s.last = tail[1].to_u64()
+        s.high = tail[2] >> 4
+        s.low = tail[2] & 15
+        // The mean comes alone, and the waves of one plane at a time.
+        let sound = s.first <= s.last && s.last < 64 && s.low < 14 && (if s.first == 0 { s.last == 0 } else { count == 1 })
+        if !sound { fail unreadable("is an image with a broken head") }
+    }
+    j.scan = move s
+    j.group = 0
+    j.forget_bits()
+}
+
+fn JpegRows.forget_bits(mut j: JpegRows) {
+    j.bits = 0
+    j.count = 0
+    j.made_up = 0
+}
+
+fn JpegRows.read_scales(mut j: JpegRows, data: [u8]) fails { Unreadable } {
+    let at: u64 = 0
+    while at < data.len {
+        let (wide, table) = ((data[at] >> 4).to_u64(), (data[at] & 15).to_u64())
+        if wide > 1 || table > 3 || at + 1 + 64 * (wide + 1) > data.len { fail unreadable("is an image with a broken head") }
+        for i in 0..64u64 {
+            j.scales[table * 64 + i] = if wide == 1 { std.bytes.load_u16_be(data, at + 1 + i * 2).to_i32() } else { data[at + 1 + i].to_i32() }
+        }
+        at += 1 + 64 * (wide + 1)
+    }
+}
+
+fn JpegRows.read_codes(mut j: JpegRows, data: [u8]) fails { Unreadable } {
+    let at: u64 = 0
+    while at < data.len {
+        if at + 17 > data.len { fail unreadable("is an image with a broken head") }
+        let (kind, table) = ((data[at] >> 4).to_u64(), (data[at] & 15).to_u64())
+        let total: u64 = 0
+        for i in 1..17u64 { total += data[at + i].to_u64() }
+        if kind > 1 || table > 3 || total > 256 || at + 17 + total > data.len { fail unreadable("is an image with a broken head") }
+        let c = Codes { quick: Vec.filled(512, 0), last: [-1; 17], shift: [0; 17], values: [] }
+        let (code, k) = (0i32, 0u64)
+        for length in 1..17u64 {
+            let count = data[at + length].to_i32()
+            c.shift[length] = k.to_i32() - code
+            for _ in 0..count {
+                let value = data[at + 17 + k]
+                c.values.push(value)
+                if code >= 1 << length.to_i32() { fail unreadable("is an image with a broken head") }
+                if length <= 9 {
+                    let first = code.to_u64() << (9 - length)
+                    for q in first..first + (1u64 << (9 - length)) { c.quick[q] = length.to_u16() << 8 | value.to_u16() }
+                }
+                code += 1
+                k += 1
+            }
+            if count > 0 { c.last[length] = code - 1 }
+            code = code * 2
+        }
+        j.codes[table + kind * 4] = move c
+        at += 17 + total
+    }
+}
+
+fn JpegRows.add_channel(mut j: JpegRows, size: u8, scales: u8) fails { Unreadable } {
+    let (across, down) = ((size >> 4).to_u64(), (size & 15).to_u64())
+    if across == 0 || across > 4 || down == 0 || down > 4 || scales > 3 { fail unreadable("is an image with a broken head") }
+    j.most_across = std.num.max(j.most_across, across)
+    j.most_down = std.num.max(j.most_down, down)
+    j.channels.push(Plane { across: across, down: down, scales: scales.to_u64(), steady: 0, moving: 4, mean: 0, stride: 0, width: 0, height: 0, samples: [], waves: [] })
+}
+
+fn JpegRows.lay_out(mut j: JpegRows, width: u64, height: u64) {
+    // A single channel has groups of one block, whatever it says.
+    if j.channels.len() == 1 {
+        j.channels[0].across = 1
+        j.channels[0].down = 1
+        j.most_across = 1
+        j.most_down = 1
+    }
+    let (wide, tall) = (j.most_across * 8, j.most_down * 8)
+    j.groups_across = (width + wide - 1) / wide
+    let down = (height + tall - 1) / tall
+    j.groups = j.groups_across * down
+    for c in mut j.channels {
+        c.stride = j.groups_across * c.across * 8
+        c.width = (width * c.across + j.most_across - 1) / j.most_across
+        c.height = (height * c.down + j.most_down - 1) / j.most_down
+        c.samples = Vec.filled(c.stride * down * c.down * 8, 0)
+    }
+}
+
+/// Goes on for about `work` texels and gives how many were done.
+fn JpegRows.step(mut j: JpegRows, bytes: [u8], width: u64, height: u64, mut out: Vec<u8>, work: u64) -> u64 fails { Unreadable } {
+    let done: u64 = 0
+    while j.kept && !j.whole && done < work { done += j.keep_waves(bytes, width, height, work - done)? }
+    if done < work { done += j.finish_rows(bytes, width, height, mut out, work - done)? }
+    done
+}
+
+/// Reads more of the waves that are kept.
+fn JpegRows.keep_waves(mut j: JpegRows, bytes: [u8], width: u64, height: u64, work: u64) -> u64 fails { Unreadable } {
+    let (done, scan) = (0u64, std.mem.replace(mut j.scan, Scan { planes: [], first: 0, last: 63, high: 0, low: 0, run: 0 }))
+    let channels = std.mem.take(mut j.channels)
+    let codes = std.mem.take(mut j.codes)
+    // Alone, a plane has only the blocks that the picture needs.
+    let alone = scan.planes.len() == 1
+    let across = if alone { (channels[scan.planes[0]].width + 7) / 8 } else { j.groups_across }
+    let total = if alone { across * ((channels[scan.planes[0]].height + 7) / 8) } else { j.groups }
+    while done < work && j.group < total {
+        if j.interval > 0 && j.group > 0 && j.group % j.interval == 0 {
+            j.begin_anew(bytes)?
+            scan.run = 0
+            for c in mut channels { c.mean = 0 }
+        }
+        let (gx, gy) = (j.group % across, j.group / across)
+        for p in scan.planes {
+            let (wide, tall): (u64, u64) = if alone { (1, 1) } else { (channels[p].across, channels[p].down) }
+            for y in 0..tall { for x in 0..wide {
+                let at = ((gy * tall + y) * (channels[p].stride / 8) + gx * wide + x) * 64
+                j.keep_block(bytes, mut channels[p], codes[channels[p].steady], codes[channels[p].moving], mut scan, at)?
+                done += 24
+            } }
+        }
+        if j.made_up > j.count + 32 { fail unreadable("is an image that ends too soon") }
+        j.group += 1
+    }
+    let over = j.group == total
+    j.scan = move scan
+    j.channels = move channels
+    j.codes = move codes
+    if over {
+        // On to the next mark that means something.
+        while j.at + 1 < bytes.len && !(bytes[j.at] == 0xFF && bytes[j.at + 1] != 0 && bytes[j.at + 1] & 0xF8 != 0xD0) { j.at += 1 }
+        match j.look_ahead(bytes, width, height)? {
+            .Pixels => {}
+            .Strange => fail unreadable("is an image with a broken head")
+            .End => {
+                j.whole = true
+                j.group = 0
+            }
+        }
+    }
+    done + 1
+}
+
+fn JpegRows.finish_rows(mut j: JpegRows, bytes: [u8], width: u64, height: u64, mut out: Vec<u8>, work: u64) -> u64 fails { Unreadable } {
+    let done: u64 = 0
+    let channels = std.mem.take(mut j.channels)
+    let codes = std.mem.take(mut j.codes)
+    while done < work && j.group < j.groups {
+        if !j.kept && j.interval > 0 && j.group > 0 && j.group % j.interval == 0 {
+            j.begin_anew(bytes)?
+            for c in mut channels { c.mean = 0 }
+        }
+        let (gx, gy) = (j.group % j.groups_across, j.group / j.groups_across)
+        for c in mut channels {
+            for y in 0..c.down { for x in 0..c.across {
+                let block: [i32; 64] = [0; 64]
+                let (row, column) = (gy * c.down + y, gx * c.across + x)
+                let flat = if j.kept { c.kept_block((row * (c.stride / 8) + column) * 64, j.scales, mut block) } else {
+                    j.read_block(bytes, mut c, codes[c.steady], codes[c.moving], mut block)?
+                }
+                let at = (row * c.stride + column) * 8
+                if flat { fill_block(block[0], mut c.samples, at, c.stride) } else { turn_block(block, mut c.samples, at, c.stride) }
+            } }
+        }
+        j.group += 1
+        done += j.most_across * j.most_down * 64
+    }
+    if j.group == j.groups {
+        while done < work && j.row < height {
+            push_texels(channels, j.most_across, j.most_down, j.plain, j.row, width, mut out)
+            j.row += 1
+            done += width / 2 + 1
+        }
+    }
+    j.channels = move channels
+    j.codes = move codes
+    done
+}
+
+/// Goes past the mark between two intervals.
+fn JpegRows.begin_anew(mut j: JpegRows, bytes: [u8]) fails { Unreadable } {
+    j.forget_bits()
+    while j.at + 1 < bytes.len && bytes[j.at] == 0xFF && bytes[j.at + 1] == 0xFF { j.at += 1 }
+    if j.at + 1 >= bytes.len || bytes[j.at] != 0xFF || bytes[j.at + 1] & 0xF8 != 0xD0 { fail unreadable("is an image with broken pixels") }
+    j.at += 2
+}
+
+/// Makes sure of 48 bits, with zeros past the end.
+@inline
+fn JpegRows.fill(mut j: JpegRows, bytes: [u8]) {
+    while j.count <= 48 {
+        let byte: u64 = 0
+        if j.at < bytes.len && bytes[j.at] != 0xFF {
+            byte = bytes[j.at].to_u64()
+            j.at += 1
+        } else if j.at + 1 < bytes.len && bytes[j.at + 1] == 0 {
+            byte = 255
+            j.at += 2
+        } else { j.made_up += 8 }
+        j.bits = (j.bits & 0xFFFFFFFFFFFFFF) << 8 | byte
+        j.count += 8
+    }
+}
+
+/// The next byte in code. Counts on 16 bits being there.
+@inline
+fn JpegRows.symbol(mut j: JpegRows, c: Codes) -> u64 fails { Unreadable } {
+    if c.quick.len() == 0 { fail unreadable("is an image with a broken head") }
+    let quick = c.quick[(j.bits >> (j.count - 9)) & 511].to_u64()
+    if quick > 0 {
+        j.count -= quick >> 8
+        return quick & 255
+    }
+    for length in 10..17u64 {
+        let code = ((j.bits >> (j.count - length)) & ((1 << length) - 1)).to_i32()
+        if code <= c.last[length] {
+            j.count -= length
+            let at = code + c.shift[length]
+            if at < 0 || at.to_u64() >= c.values.len() { fail unreadable("is an image with broken pixels") }
+            return c.values[at.to_u64()].to_u64()
+        }
+    }
+    fail unreadable("is an image with broken pixels")
+}
+
+/// A number of `size` bits, whose first bit tells its sign.
+@inline
+fn JpegRows.number(mut j: JpegRows, size: u64) -> i32 {
+    if size == 0 { return 0 }
+    j.count -= size
+    let v = ((j.bits >> j.count) & ((1 << size) - 1)).to_i32()
+    if v < 1 << (size - 1).to_i32() { v - (1 << size.to_i32()) + 1 } else { v }
+}
+
+/// Reads one block, scaled, and gives whether it is flat.
+@overflow(wrap)
+fn JpegRows.read_block(mut j: JpegRows, bytes: [u8], mut c: Plane, steady: Codes, moving: Codes, mut block: [i32; 64]) -> bool fails { Unreadable } {
+    j.fill(bytes)
+    let size = j.symbol(steady)?
+    if size > 15 { fail unreadable("is an image with broken pixels") }
+    c.mean += j.number(size)
+    let scales = c.scales * 64
+    block[0] = c.mean * j.scales[scales]
+    let (k, flat) = (1u64, true)
+    while k < 64 {
+        j.fill(bytes)
+        let s = j.symbol(moving)?
+        let (run, size) = (s >> 4, s & 15)
+        if size == 0 {
+            if run < 15 { break }
+            k += 16
+            continue
+        }
+        k += run
+        if k > 63 { fail unreadable("is an image with broken pixels") }
+        block[ZIGZAG[k].to_u64()] = j.number(size) * j.scales[scales + k]
+        flat = false
+        k += 1
+    }
+    if j.made_up > j.count + 32 { fail unreadable("is an image that ends too soon") }
+    flat
+}
+
+/// The next `size` bits as they are.
+@inline
+fn JpegRows.take(mut j: JpegRows, bytes: [u8], size: u64) -> u64 {
+    if j.count < 16 { j.fill(bytes) }
+    j.count -= size
+    (j.bits >> j.count) & ((1 << size) - 1)
+}
+
+/// Adds what a scan says of one block to its waves.
+@overflow(wrap)
+fn JpegRows.keep_block(mut j: JpegRows, bytes: [u8], mut c: Plane, steady: Codes, moving: Codes, mut scan: Scan, at: u64) fails { Unreadable } {
+    let (k, last, low) = (scan.first, scan.last, scan.low.to_i32())
+    if k == 0 {
+        if scan.high > 0 {
+            if j.take(bytes, 1) == 1 { c.waves[at] = c.waves[at] | (1i32 << low).to_i16() }
+            return
+        }
+        j.fill(bytes)
+        let size = j.symbol(steady)?
+        if size > 15 { fail unreadable("is an image with broken pixels") }
+        c.mean += j.number(size)
+        c.waves[at] = (c.mean << low).to_i16()
+        k = 1
+    }
+    if scan.high > 0 { return j.sharpen_block(bytes, mut c.waves, moving, mut scan, at)? }
+    if scan.run > 0 {
+        scan.run -= 1
+        return
+    }
+    while k <= last {
+        j.fill(bytes)
+        let s = j.symbol(moving)?
+        let (run, size) = (s >> 4, s & 15)
+        if size == 0 {
+            if run < 15 {
+                scan.run = (1u64 << run) - 1 + j.take(bytes, run)
+                break
+            }
+            k += 16
+            continue
+        }
+        k += run
+        if k > 63 { fail unreadable("is an image with broken pixels") }
+        c.waves[at + ZIGZAG[k].to_u64()] = (j.number(size) << low).to_i16()
+        k += 1
+    }
+}
+
+/// Adds one more bit to the waves that are there, and those that begin with this bit.
+@overflow(wrap)
+fn JpegRows.sharpen_block(mut j: JpegRows, bytes: [u8], mut waves: [i16], moving: Codes, mut scan: Scan, at: u64) fails { Unreadable } {
+    let (k, bit) = (scan.first, (1i32 << scan.low.to_i32()).to_i16())
+    while k <= scan.last {
+        // How many waves of nothing to go past, and what then begins.
+        let (skip, fresh) = (64u64, 0i16)
+        if scan.run > 0 { scan.run -= 1 } else {
+            j.fill(bytes)
+            let s = j.symbol(moving)?
+            let run = s >> 4
+            if s & 15 > 0 {
+                skip = run
+                fresh = if j.take(bytes, 1) == 1 { bit } else { -bit }
+            } else if run == 15 { skip = 15 } else { scan.run = (1u64 << run) - 1 + j.take(bytes, run) }
+        }
+        while k <= scan.last {
+            let to = at + ZIGZAG[k].to_u64()
+            k += 1
+            if waves[to] != 0 {
+                if j.take(bytes, 1) == 1 && waves[to] & bit == 0 { waves[to] = waves[to] + (if waves[to] > 0 { bit } else { -bit }) }
+            } else if skip == 0 {
+                waves[to] = fresh
+                break
+            } else { skip -= 1 }
+        }
+    }
+}
+
+/// Scales a block whose waves were kept, and gives whether it is flat.
+@overflow(wrap)
+fn Plane.kept_block(c: Plane, at: u64, scales: [i32], mut block: [i32; 64]) -> bool {
+    let flat = true
+    for k in 0..64u64 {
+        let to = ZIGZAG[k].to_u64()
+        let v = c.waves[at + to].to_i32()
+        if v == 0 { continue }
+        block[to] = v * scales[c.scales * 64 + k]
+        if k > 0 { flat = false }
+    }
+    flat
+}
+
+fn to_byte(v: i32) -> u8 { std.num.min(std.num.max(v, 0), 255).to_u8() }
+
+@overflow(wrap)
+fn fill_block(mean: i32, mut out: [u8], at: u64, stride: u64) {
+    let v = to_byte(((mean + 4) >> 3) + 128)
+    for y in 0..8u64 { for x in 0..8u64 { out[at + y * stride + x] = v } }
+}
+
+/// Eight numbers from waves to samples, as integers after Loeffler, Ligtenberg and Moschytz, with
+/// 12 more bits. The first four and what the last four take from them.
+@overflow(wrap) @inline
+fn waves(s: [i32; 8]) -> [i32; 8] {
+    let p1 = (s[2] + s[6]) * 2217
+    let (t2, t3) = (p1 - s[6] * 7567, p1 + s[2] * 3135)
+    let (t0, t1) = ((s[0] + s[4]) * 4096, (s[0] - s[4]) * 4096)
+    let p5 = (s[7] + s[3] + s[5] + s[1]) * 4816
+    let (q1, q2, q3, q4) = (p5 - (s[7] + s[1]) * 3685, p5 - (s[5] + s[3]) * 10497, (s[7] + s[3]) * -8034, (s[5] + s[1]) * -1597)
+    [t0 + t3, t1 + t2, t1 - t2, t0 - t3, s[1] * 6149 + q1 + q4, s[3] * 12586 + q2 + q3, s[5] * 8410 + q2 + q4, s[7] * 1223 + q1 + q3]
+}
+
+@overflow(wrap)
+fn turn_block(block: [i32; 64], mut out: [u8], at: u64, stride: u64) {
+    let half: [i32; 64] = [0; 64]
+    for x in 0..8u64 {
+        let w = waves([block[x], block[x + 8], block[x + 16], block[x + 24], block[x + 32], block[x + 40], block[x + 48], block[x + 56]])
+        for k in 0..4u64 {
+            half[k * 8 + x] = (w[k] + w[k + 4] + 512) >> 10
+            half[(7 - k) * 8 + x] = (w[k] - w[k + 4] + 512) >> 10
+        }
+    }
+    for y in 0..8u64 {
+        let r = y * 8
+        let w = waves([half[r], half[r + 1], half[r + 2], half[r + 3], half[r + 4], half[r + 5], half[r + 6], half[r + 7]])
+        for k in 0..4u64 {
+            out[at + y * stride + k] = to_byte((w[k] + w[k + 4] + 16842752) >> 17)
+            out[at + y * stride + 7 - k] = to_byte((w[k] - w[k + 4] + 16842752) >> 17)
+        }
+    }
+}
+
+/// Between which two samples a texel lies, and how far to the second in 256 parts.
+@inline
+fn between(at: u64, some: u64, most: u64, count: u64) -> (u64, u64, i32) {
+    let twice = (at * 2 + 1) * some * 128 / most
+    let from = if twice > 128 { twice - 128 } else { 0 }
+    let first = std.num.min(from >> 8, count - 1)
+    (first, std.num.min(first + 1, count - 1), (from & 255).to_i32())
+}
+
+/// Adds a row of the picture, with channels of fewer samples blended in between.
+fn push_texels(channels: [Plane], across: u64, down: u64, plain: bool, row: u64, width: u64, mut out: Vec<u8>) {
+    let start = out.len()
+    out.resize_u8(start + width * 4, 255)
+    let to = out.slice_mut(start, start + width * 4)
+    for i in 0..channels.len {
+        let c = channels[i]
+        let (y0, y1, down_by) = between(row, c.down, down, c.height)
+        let (a, b) = (c.samples[y0 * c.stride..(y0 + 1) * c.stride], c.samples[y1 * c.stride..(y1 + 1) * c.stride])
+        if c.across == across && down_by == 0 {
+            for x in 0..width { to[x * 4 + i] = a[x] }
+        } else {
+            for x in 0..width {
+                let (x0, x1, by) = between(x, c.across, across, c.width)
+                let top = a[x0].to_i32() * (256 - by) + a[x1].to_i32() * by
+                let low = b[x0].to_i32() * (256 - by) + b[x1].to_i32() * by
+                to[x * 4 + i] = ((top * (256 - down_by) + low * down_by + 32768) >> 16).to_u8()
+            }
+        }
+    }
+    if channels.len == 1 {
+        for x in 0..width {
+            to[x * 4 + 1] = to[x * 4]
+            to[x * 4 + 2] = to[x * 4]
+        }
+    } else if !plain {
+        for x in 0..width {
+            let (y, cb, cr) = (to[x * 4].to_i32() * 65536 + 32768, to[x * 4 + 1].to_i32() - 128, to[x * 4 + 2].to_i32() - 128)
+            to[x * 4] = to_byte((y + cr * 91881) >> 16)
+            to[x * 4 + 1] = to_byte((y - cr * 46802 - cb * 22554) >> 16)
+            to[x * 4 + 2] = to_byte((y + cb * 116130) >> 16)
+        }
+    }
+}
