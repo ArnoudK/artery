@@ -2,6 +2,7 @@
 namespace artery.play
 
 struct Dressed {
+    wanted: bool = false
     key: str
     character: artery.character.Character
     baking: Option<artery.character.Baking>
@@ -44,16 +45,18 @@ fn read_dressed(stage: artery.engine.Stage, models: [artery.assets.ModelId], fil
 }
 
 /// Ask only after the body has declared its rules. A failed sidecar never yields an undressed instance.
-fn prepare_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, paths: [str], fp: FigurePart, mut budget: u64) -> Option<u64> fails { artery.animate.Broken } {
+fn prepare_dressed(mut s: Set, row: u64, mut stage: artery.engine.Stage, mut out: artery.app.Output, paths: [str], fp: FigurePart, mut budget: u64) -> Option<u64> fails { artery.animate.Broken } {
     let models: Vec<artery.assets.ModelId> = []
     let files: Vec<artery.assets.FileId> = []
     let key = ""
     let waiting = false
+    s.records[row].sources = []
     for path in paths {
         let .Some(mi) = s.models.lookup_str(path) else { fail fig_bad("unknown character model $path") }
         let model = s.model_assets[mi].asset
         let name = shape_path(path)?
         let file = stage.assets.file(mut out.ask, name)
+        s.records[row].sources.push(OutfitSource { model: model, file: file, version: stage.assets.model_version(model), shapes: stage.assets.file_version(file) })
         match stage.assets.file_state(file) {
             .Failed { why } => fail fig_bad("$name: $why")
             .Waiting => waiting = true
@@ -75,6 +78,7 @@ fn prepare_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
     let .Some(b) = std.mem.replace(mut s.dressed[index].baking, .None) else { fail fig_bad("could not load ${fp.file}") }
     budget -= b.step(budget)
     if !b.done() {
+        s.dressed[index].wanted = true
         s.dressed[index].baking = .Some(move b)
         return .None
     }
@@ -89,9 +93,9 @@ fn prepare_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
 
 /// Live specs use indices into the cache. Repair the single index moved by swap_remove.
 fn collect_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, live: Vec<artery.figure.FigureId>) {
-    if s.pending_figures.len() > 0 { return }
     let i = 0u64
     while i < s.dressed.len() {
+        if s.dressed[i].wanted { i += 1; continue }
         if s.dressed[i].figure is .Some(fig) {
             if live.contains(fig) { i += 1; continue }
             stage.figures.remove(mut out.gpu, fig)
@@ -105,4 +109,50 @@ fn collect_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
             }
         }
     }
+}
+
+@derive(Copy) struct OutfitSource {
+    model: artery.assets.ModelId
+    file: artery.assets.FileId
+    version: u64
+    shapes: u64
+}
+
+/// Remember the last attempt too. A malformed sidecar gets one diagnosis until it changes.
+fn changed_outfits(mut s: Set, stage: artery.engine.Stage) {
+    for record in s.records {
+        for src in record.sources {
+            if stage.assets.model_version(src.model) != src.version || stage.assets.file_version(src.file) != src.shapes {
+                if !s.pending_figures.contains(record.id) { s.pending_figures.push(record.id) }
+                break
+            }
+        }
+    }
+}
+
+fn clear_figure_fault(mut s: Set, id: u64) {
+    let owner = fault_owner(s, id)
+    let rest: Vec<artery.level.Fault> = []
+    for f in s.faults { if f.item == owner && f.part != "figure" { rest.push(f.clone()) } }
+    s.put_faults(id, move rest)
+}
+
+fn preview_figure(mut s: Set, row: u64, fp: FigurePart, mut stage: artery.engine.Stage) {
+    let .Some(old) = s.records[row].figure else { return }
+    let .Some(spec) = s.figure_specs[old.spec] else { return }
+    let .Some(i) = spec.dressed else { return }
+    let c = s.dressed[i].character
+    let weights: Vec<(str, f32)> = []
+    for m in fp.morphs {
+        if !c.accepts(m.name) { return }
+        weights.push((m.name.clone(), m.weight))
+    }
+    let preview = c.preview(weights)
+    for p in preview.parts { stage.figures.offsets(old.instances[0], p.mesh, p.part, p.points) }
+    let .Some(fig) = std.mem.replace(mut s.records[row].figure, .None) else { return }
+    fig.preview = .Some(move preview)
+    fig.morphs = fp.morphs.clone()
+    s.records[row].figure = .Some(move fig)
+    // follow and draw can both resolve in one picture.
+    s.records[row].quiet = 3
 }

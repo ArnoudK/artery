@@ -20,6 +20,9 @@ struct FigureSpec {
 }
 
 struct FigureState {
+    animation: str
+    elapsed: f32
+    preview: Option<artery.character.Preview> = .None
     spec: u64,
     instances: Vec<artery.figure.InstanceId>
     motion: Option<artery.animate.Motion>
@@ -463,7 +466,7 @@ fn make_figure_spec(s: Set, fp: FigurePart, key: str, dressed: Option<u64>) -> F
 }
 
 fn fail_figure(mut s: Set, row: u64, item_id: u64, why: str, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
-    despawn_figure(mut s, row, mut stage)
+    if s.records[row].figure is .Some(_) { s.add_fault(item_id, "figure", why); return }
     s.records[row].marker = true
     s.records[row].has_model_box = false
     s.add_fault(item_id, "figure", why)
@@ -472,6 +475,8 @@ fn fail_figure(mut s: Set, row: u64, item_id: u64, why: str, mut stage: artery.e
 }
 
 fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    changed_outfits(mut s, stage)
+    for d in mut s.dressed { d.wanted = false }
     if s.pending_figures.len() == 0 { return }
     refresh_model_state(mut s, stage)
     refresh_text_state(mut s, stage)
@@ -481,6 +486,7 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
     for id in ids {
         let .Some(at) = s.by_item.lookup(id) else { continue }
         let row = at
+        if s.records[row].quiet > 0 { s.records[row].quiet -= 1; waiting.push(id); continue }
         let item = s.records[row].item.clone()
         let fp_opt: Option<FigurePart> = read_part_checked(mut s, s.records[row].id, item, "figure")
         let .Some(fp) = fp_opt else { continue }
@@ -513,10 +519,15 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         let dressed: Option<u64> = .None
         let key = figure_part_key(fp)
         if character_rules(stage.assets.look_model(s.model_assets[body].asset)) {
-            dressed = try { prepare_dressed(mut s, mut stage, mut out, paths, fp, mut budget)? } catch {
+            dressed = try { prepare_dressed(mut s, row, mut stage, mut out, paths, fp, mut budget)? } catch {
                 artery.animate.Broken { reason } => { fail_figure(mut s, row, id, reason, mut stage, mut out); continue }
             }
             let .Some(index) = dressed else { waiting.push(id); continue }
+            if s.records[row].figure is .Some(_) && s.dressed[index].figure is .Some(next) && !stage.figures.is_ready(next) {
+                s.dressed[index].wanted = true
+                waiting.push(id)
+                continue
+            }
             key = "$key|dressed=${s.dressed[index].key}"
         } else {
             for path in paths {
@@ -529,8 +540,9 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         if spec_at is .None {
             let built: Option<FigureSpec> = try { Option.Some(make_figure_spec(s, fp, key, dressed)?) } catch { artery.animate.Broken { reason } => { why = reason.clone(); Option.None } }
             if built is .None { fail_figure(mut s, row, id, why.clone(), mut stage, mut out); continue }
-            let at = s.figure_specs.len()
-            s.figure_specs.push(built)
+            let at = for k in 0..s.figure_specs.len() { if s.figure_specs[k] is .None { break k } } else { s.figure_specs.len() }
+            if at == s.figure_specs.len() { s.figure_specs.push(.None) }
+            s.figure_specs[at] = built
             let _ = s.figure_keys.insert(key, at)
             spec_at = .Some(at)
         }
@@ -546,31 +558,23 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         if s.records[row].toon is .Some(t) {
             for inst in instances { stage.figures.set_toon(inst, .Some(t.clone())) }
         }
+        let animation = "${fp.file}|${fp.rig ?? ""}|${fp.clip}|${fp.start.to_bits()}"
+        let elapsed = if s.records[row].figure is .Some(old) && old.animation == animation { old.elapsed } else { fp.start }
         let motion: Option<artery.animate.Motion> = .None
         if spec.rig is .Some(r) {
-            motion = .Some(artery.animate.Motion.new(r))
-            if fp.start > 0.0 {
-                if spec.poser is .Some(_) {
-                    let p0 = std.mem.replace(mut spec.poser, .None)
-                    if p0 is .Some(p1) {
-                        let poser = p1
-                        if motion is .Some(_) {
-                            let m0 = std.mem.replace(mut motion, .None)
-                            if m0 is .Some(m1) {
-                                let m = m1
-                                m.step(r, mut poser, fp.start.max(0.000001))
-                                motion = .Some(move m)
-                            }
-                        }
-                        spec.poser = .Some(move poser)
-                    }
-                }
+            let m = artery.animate.Motion.new(r)
+            if elapsed > 0.0 && std.mem.replace(mut spec.poser, .None) is .Some(poser) {
+                m.step(r, mut poser, elapsed.max(0.000001))
+                spec.poser = .Some(move poser)
             }
+            motion = .Some(move m)
         }
+        despawn_figure(mut s, row, mut stage)
+        clear_figure_fault(mut s, id)
         let springs: Option<artery.animate.Springs> = .None
         let spring_opt: Option<SpringsPart> = read_part_checked(mut s, s.records[row].id, item, "springs")
         if spring_opt is .Some(sp) { springs = make_springs(mut s, row, sp, spec.skeleton) }
-        s.records[row].figure = .Some(FigureState { spec: si, instances: move instances, motion: move motion, speed: fp.speed, morphs: fp.morphs, springs: move springs })
+        s.records[row].figure = .Some(FigureState { animation: animation, elapsed: elapsed, spec: si, instances: move instances, motion: move motion, speed: fp.speed, morphs: fp.morphs, springs: move springs })
         row_add(mut s.figure_rows, row)
         s.records[row].model_fit = spec.fit
         s.records[row].model_low = spec.low
@@ -582,8 +586,11 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         refresh_bounds(mut s, row)
         refresh_prop(mut s, mut stage, mut out, row)
     }
-    if waiting.len() == 0 && s.dressed.len() > 0 { s.figures_dirty = true }
     s.pending_figures = move waiting
+    if s.dressed.len() > 0 || s.figures_dirty {
+        collect_figures(mut s, mut stage, mut out)
+        s.figures_dirty = false
+    }
 }
 
 
