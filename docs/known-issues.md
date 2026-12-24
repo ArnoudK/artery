@@ -48,7 +48,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Walkers on different floors or on and under a bridge dodge each other through the floor.
 - A level larger than memory cannot be loaded in parts yet.
 - Land views take 1.5–15 s to load.
-- A played level draws pink boxes for a person whose file is wrong, without saying why.
 - A plants rule names one prefab file; several need a rule each. Copies do not open levels nested in them. Bushes are not solid.
 
 ## Effects, sound and animation
