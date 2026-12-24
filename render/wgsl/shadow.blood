@@ -133,35 +133,61 @@ fn r_sun_open(uv: vec2f, layer: i32, deep: f32, slope: f32, texel: f32, metres: 
 }
 
 // Small gaps that no shadow map holds, found by walking over the depths on the screen towards the light.
+// Where the ray leaves the picture it reads the wider contact depths, so a caster just off screen
+// still darkens what it touches in view.
 fn r_contact(world: vec3f, normal: vec3f, to: vec3f, skinned: bool) -> f32 {
     let deep = dot(world - frame.eye.xyz, frame.forward.xyz);
     let distance = frame.soft.y * (1.0 + deep * 0.1);
     let reach = select(distance, min(distance, 0.065), skinned);
     let from_at = world + normal * (0.002 + 0.0015 * deep);
-    let a = frame.view_proj * vec4f(from_at, 1.0);
-    let b = frame.view_proj * vec4f(from_at + to * reach, 1.0);
-    if (b.w <= 0.01) { return 1.0; }
+    let far_at = from_at + to * reach;
     // Integrate coverage along the ray. A single depth hit at a silhouette
     // should not turn an entire pixel dark, even on a strand or a fold.
     let bias = 0.002 * deep;
     let width = max(0.002, 0.5 * bias);
     let limit = select(0.1 * reach + 0.01 * deep, bias + 0.035, skinned);
+    let csize = vec2f(textureDimensions(r_contact_metres));
     var blocked = 0.0;
     for (var i = 0; i < 10; i++) {
         let t = (f32(i) + 0.5) * 0.1;
-        let p = mix(a, b, t);
-        let on = p.xy / p.w;
-        if (any(abs(on) > vec2f(1.0))) { break; }
-        let uv = (on * vec2f(0.5, -0.5) + 0.5) * frame.time.zw;
-        let base = floor(uv - 0.5);
-        let f = uv - 0.5 - base;
-        // Filter visibility, since averaging depth invents occluders between surfaces.
-        let hidden = p.w - vec4f(scene_depth(base), scene_depth(base + vec2f(1.0, 0.0)),
-            scene_depth(base + vec2f(0.0, 1.0)), scene_depth(base + 1.0));
-        let hits = smoothstep(vec4f(bias), vec4f(bias + width), hidden) *
-            (1.0 - smoothstep(vec4f(limit - width), vec4f(limit), hidden));
-        let pair = mix(hits.xz, hits.yw, f.x);
-        blocked += mix(pair.x, pair.y, f.y) * (1.0 - t);
+        let w = mix(from_at, far_at, t);
+        let rel = w - frame.eye.xyz;
+        let along = dot(rel, frame.forward.xyz);
+        if (along <= 0.001) { break; }
+        let p = frame.view_proj * vec4f(w, 1.0);
+        let on = p.xy / max(p.w, 0.0001);
+        var hidden: vec4f;
+        if (p.w > 0.01 && all(abs(on) <= vec2f(1.0))) {
+            let uv = (on * vec2f(0.5, -0.5) + 0.5) * frame.time.zw;
+            let base = floor(uv - 0.5);
+            let f = uv - 0.5 - base;
+            // Filter visibility, since averaging depth invents occluders between surfaces.
+            hidden = p.w - vec4f(scene_depth(base), scene_depth(base + vec2f(1.0, 0.0)),
+                scene_depth(base + vec2f(0.0, 1.0)), scene_depth(base + 1.0));
+            let hits = smoothstep(vec4f(bias), vec4f(bias + width), hidden) *
+                (1.0 - smoothstep(vec4f(limit - width), vec4f(limit), hidden));
+            let pair = mix(hits.xz, hits.yw, f.x);
+            blocked += mix(pair.x, pair.y, f.y) * (1.0 - t);
+        } else {
+            // The wider map holds metres straight, and covers a margin past the picture's edge.
+            let rx = max(dot(frame.right.xyz, frame.right.xyz), 1e-9);
+            let uy = max(dot(frame.up.xyz, frame.up.xyz), 1e-9);
+            let across = vec2f(dot(rel, frame.right.xyz) / rx, dot(rel, frame.up.xyz) / uy) / (along * R_CONTACT_WIDE);
+            let cuv = (across * vec2f(0.5, -0.5) + 0.5) * csize;
+            if (any(cuv < vec2f(0.5)) || any(cuv > csize - vec2f(0.5))) { break; }
+            let base = vec2i(floor(cuv - 0.5));
+            let f = cuv - 0.5 - vec2f(base);
+            let last = vec2i(csize) - 1;
+            let d00 = textureLoad(r_contact_metres, clamp(base, vec2i(0), last), 0).r;
+            let d10 = textureLoad(r_contact_metres, clamp(base + vec2i(1, 0), vec2i(0), last), 0).r;
+            let d01 = textureLoad(r_contact_metres, clamp(base + vec2i(0, 1), vec2i(0), last), 0).r;
+            let d11 = textureLoad(r_contact_metres, clamp(base + vec2i(1, 1), vec2i(0), last), 0).r;
+            hidden = along - vec4f(d00, d10, d01, d11);
+            let hits = smoothstep(vec4f(bias), vec4f(bias + width), hidden) *
+                (1.0 - smoothstep(vec4f(limit - width), vec4f(limit), hidden));
+            let pair = mix(hits.xz, hits.yw, f.x);
+            blocked += mix(pair.x, pair.y, f.y) * (1.0 - t);
+        }
     }
     return saturate(1.0 - blocked * select(0.35, 0.2, skinned));
 }

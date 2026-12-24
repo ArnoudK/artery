@@ -95,7 +95,7 @@ pub fn Renderer.new(mut gpu: artery.gpu.Stream, quality: Quality = Quality {}) -
     let depth_layout = graph.layout(mut gpu, slots_for([.UniformAt, .Filter, .Filter], BOTH))
     // The first three are for every stage. Compute reads them all for the light in fog.
     let slots = slots_for([.UniformAt, .Filter, .Filter], BOTH | artery.gpu.COMPUTE)
-    for s in slots_for([.DepthArray, .Compare, .Raw, .Image, .ImageArray, .ImageCubeArray, .Image, .ImageVolume, .Storage, .Storage],
+    for s in slots_for([.DepthArray, .Compare, .Raw, .Image, .ImageArray, .ImageCubeArray, .Image, .ImageVolume, .Storage, .Storage, .Raw],
         artery.gpu.FRAGMENT | artery.gpu.COMPUTE) { slots.push(s) }
     let scene_layout = graph.layout(mut gpu, slots)
     let material_layout = graph.layout(mut gpu, slots_for([.Uniform, .Image, .Image, .Image, .Image, .Image, .Image, .Image, .Image], artery.gpu.FRAGMENT | artery.gpu.VERTEX))
@@ -352,13 +352,15 @@ fn Renderer.plan_picture(mut r: Renderer, mut gpu: artery.gpu.Stream, i: u64, pi
     let steady = q.smoothing is .Time && effects
     let jitter = if steady { shift_of(r.kept[i].count, iw, ih, scale) } else { math.Vec2.ZERO }
     let view = View.new(picture.camera, w.to_f32() / h.to_f32(), jitter)
-    let (openness, mirrored) = (q.openness > 0 && effects, q.mirror_steps > 0 && steady)
+    let (openness, mirrored) = (q.openness > 0 && effects, q.mirror_steps > 0 && effects)
     let cascades = if light.sun.x > 0.0 || light.sun.y > 0.0 || light.sun.z > 0.0 {
         cascades_of(view, light, if effects { q.cascades } else { std.num.min(q.cascades, 2) }, q.shadow_size, picture.camera.near)
     } else { [] }
+    let contact = q.contact_shadows && effects && (light.sun.x > 0.0 || light.sun.y > 0.0 || light.sun.z > 0.0)
     Plan {
         view: view, camera: picture.camera, look: picture.look, light: light, into: picture.into, width: w, height: h, x: x, y: y, inner_width: iw, inner_height: ih
         frame: 0, shots: 0, solid_from: 0, marks_from: 0, marks_to: 0, ink_from: 0, ink_to: 0, ink_shot: 0, see_through: false, flat: false, reads_color: false, effects: effects
+        contact: contact, contact_frame: 0, contact_shot: 0
         facts: openness || mirrored || steady || decals || picture.look.shutter > 0.0 && effects, fog: q.fog[0] > 0 && light.haze > 0.0 && effects
         openness: openness, mirrored: mirrored, decals: decals, cascades: cascades
     }
@@ -468,7 +470,7 @@ fn Renderer.shoot_picture(mut r: Renderer, i: u64, mut p: Plan, scene: Given, mi
     told.seconds = r.seconds
     told.first_layer = first_layer
     for c in p.cascades { told.cascades.push(c) }
-    told.contact = if q.contact_shadows && p.effects { 0.12 } else { 0.0 }
+    told.contact = if p.contact { 0.12 } else { 0.0 }
     // What is kept of the fog counts from the second picture on.
     told.turn = if steady && k.fog_count == k.count && k.count > 0 { (k.count % 64 + 1).to_f32() } else { 0.0 }
     told.mip_bias = if steady { q.scale.log2() - 0.5 } else { q.scale.log2() }
@@ -513,6 +515,14 @@ fn Renderer.shoot_picture(mut r: Renderer, i: u64, mut p: Plan, scene: Given, mi
         r.shots.push(Shot { way: .Mark, frame: frame, from: at, to: r.items.len().to_u32() })
     }
     p.marks_to = r.shots.len().to_u32()
+    if p.contact {
+        let cview = View.along(p.view.eye, p.view.right, p.view.up, p.view.forward, p.view.wide * CONTACT_WIDE, p.view.tall * CONTACT_WIDE, p.camera.near, math.Vec2.ZERO)
+        if p.camera.before is .Some(plane) { cview.cut(plane) }
+        p.contact_frame = write_frame(mut r.frames, cview.view_proj, cview, p.light, told, 0)
+        let (cfrom, cto) = r.look(cview.sight(), scene.draws)
+        p.contact_shot = r.shots.len().to_u32()
+        r.shots.push(Shot { way: .Depth, frame: p.contact_frame, from: cfrom, to: cto })
+    }
     r.kept[i].before = p.view.steady
     r.kept[i].before_jitter = p.view.jitter
 }
@@ -572,7 +582,7 @@ fn Renderer.add_passes(mut r: Renderer, mut gpu: artery.gpu.Stream, scene: Given
     r.sky_saved = .Some(takes)
     if r.probes.captures.len() > 0 || r.probes.mirror is .Some(_) {
         // Probes cannot read what they are writing, but a mirror may show what the last one saw.
-        let bind = r.graph.bind(r.scene_layout, r.scene_takes(shared, shared.blank_metres, shared.blank, shared.blank_array, shared.blank_volume), .None)
+        let bind = r.graph.bind(r.scene_layout, r.scene_takes(shared, shared.blank_metres, shared.blank, shared.blank_array, shared.blank_volume, shared.blank_metres), .None)
         r.draw_probes(mut gpu, bind, shared.mirrors, shared.probes)
     }
     let on_screen = false
