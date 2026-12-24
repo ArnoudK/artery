@@ -347,6 +347,11 @@ still loads: skin takes closed thickness, ordinary surfaces ignore it, and opaqu
 hair is refused with the reason that its part has no detail. Blended hair layers without detail
 go on drawing as ordinary surfaces.
 
+Skin shades with a soft broad sheen and a smaller oily one in the thinner places, warm light
+round the edge of shadow, red light through thin ears, nose and fingers, fine relief that
+fades with distance, and slight colour variation. Without `_DETAIL` it keeps closed thickness
+and the old warm scatter.
+
 ## `.shapes` files
 
 A `.shapes` file is little-endian:

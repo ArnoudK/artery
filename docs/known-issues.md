@@ -4,7 +4,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Shaders and materials
 
-- Skin, eyes and cloth use the ordinary surface: skin looks a little like plastic close up, eyes have no depth.
+- Eyes and cloth use the ordinary surface: eyes have no depth.
+- Skin wet and dry places follow the model's thickness, not a painted roughness map.
 - Own `.wgsl` shaders work on `paint` only, not on `model`, `figure` or `appearance`, and cannot move vertices.
 - The inspector shows `shader_properties` as a plain list, not the properties the file declares.
 - `paint` and `model` have no fields for coat, sheen, stretch, glass or unlit, though the renderer can draw them.
