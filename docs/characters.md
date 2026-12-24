@@ -67,8 +67,14 @@ id or cross reference that names nothing is refused with the member or name.
 - `colours` lists `id`, `label`, `reaches` (material names it multiplies) and `choices` (RGB
   linear triples). No material may be reached by two colours.
 - `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
-  `opacity` and `chance`. Marks resolve into the look and are selected by pins and seed; their
-  pictures are not composited onto materials yet.
+  `opacity` and `chance`. Marks resolve into the look and are selected by pins and seed. Active
+  marks are composed in file order into a per-material overlay texture using the mark picture's
+  alpha as its mask and the mark's linear colour and opacity, and the overlay is laid over the
+  material after its own colour and vertex colours and textures. A mark lies on every surface
+  with texture coordinates that uses a material it reaches; on a V5 body that is the UV skin
+  atlas, while pieces without texture coordinates are left as they are. If no surface with
+  texture coordinates uses any material a mark reaches, the bake fails with a fault naming the
+  mark and the material.
 - `soft_stacks` lists groups of at least two shape names that add softly together.
 
 An `appearance` part names the character file (`character`), a pinned `body` id or empty, a
@@ -291,8 +297,6 @@ with the desktop one.
 
 ## Not done yet
 
-- Skin marks from a character file resolve and are pinned or rolled, but are not painted onto
-  materials yet.
 - Soft flesh (`tissue`, `muscles`) and the toon look are outside this package; their extras are
   ignored.
 - Bounce bones with `turn` false are refused. Per-character `core.bounce` overrides and an

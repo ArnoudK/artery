@@ -1,0 +1,89 @@
+/// Tests for skin marks composed onto material images.
+namespace artery.character
+
+fn mark_model(with_uv: bool, material_name: str) -> artery.model.Model {
+    let m = artery.model.Model { nodes: [], roots: [0], meshes: [], materials: [], images: [], skins: [], clips: [] }
+    m.nodes.push(artery.model.Node { name: "root", rest: artery.world.Pose {}, children: [], mesh: .Some(0) })
+    let p = artery.model.Part {
+        positions: [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)],
+        normals: [math.Vec3.Z, math.Vec3.Z, math.Vec3.Z], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: []
+        indices: [0u32, 1, 2], material: .Some(0), morphs: []
+    }
+    if with_uv { p.uvs = [math.Vec2.ZERO, math.Vec2.X, math.Vec2.Y] }
+    m.meshes.push(artery.model.Mesh { name: "body", parts: [p], morphs: [] })
+    m.images.push(artery.model.Picture { name: "base", width: 1, height: 1, texels: [10, 20, 30, 255] })
+    m.materials.push(artery.model.Material { name: material_name.clone(), color: math.Vec4.ONE, color_map: .Some(artery.model.TextureUse { image: 0 }) })
+    m
+}
+
+fn mark_picture(name: str, alpha: [u8; 4]) -> artery.model.Picture {
+    let texels: Vec<u8> = []
+    for a in alpha { texels.push(255u8); texels.push(255); texels.push(255); texels.push(a) }
+    artery.model.Picture { name: name.clone(), width: 2, height: 2, texels: texels }
+}
+
+fn mark_layer(id: str, colour: math.Vec3, opacity: f32, reaches: [str], alpha: [u8; 4]) -> MarkLayer {
+    MarkLayer { id: id.clone(), colour: colour, opacity: opacity, reaches: reaches.to_vec(), picture: mark_picture(id, alpha) }
+}
+
+fn mark_bake(c: Character, work: u64) -> artery.model.Model fails { Broken } {
+    let b = Character.bake(c)?
+    while !Baking.done(b) { assert Baking.step(mut b, work) <= work }
+    (move b).take()
+}
+
+test "marks compose colour and opacity in file order onto an overlay, leaving the base image alone" (seed: u64) {
+    let c = Character.new(mark_model(true, "skin"))?
+    c.set_marks([
+        mark_layer("dots", v3(1.0, 0.0, 0.0), 1.0, ["skin"], [255, 0, 128, 0])
+    ].to_vec())
+    let out = mark_bake(c, 100000)?
+    assert out.images.len() == 2 && out.images[0].texels == [10u8, 20, 30, 255]
+    let .Some(map) = out.materials[0].mark_map else { assert false; return }
+    assert map.image == 1 && map.second_uvs == false
+    let t = out.images[1].texels
+    assert t.len() == 16
+    // Pixel 0 is opaque red from white picture times red colour.
+    assert t[0] > 250 && t[1] == 0 && t[2] == 0 && t[3] == 255
+    // Pixel 1 has no alpha.
+    assert t[4] == 0 && t[7] == 0
+    // Pixel 2 is half alpha over nothing.
+    assert t[8] > 250 && t[9] == 0 && t[11] > 120 && t[11] < 136
+    // Second mark covers the first where it is.
+    let c = Character.new(mark_model(true, "skin"))?
+    c.set_marks([
+        mark_layer("red", v3(1.0, 0.0, 0.0), 1.0, ["skin"], [255, 255, 255, 255]),
+        mark_layer("blue", v3(0.0, 0.0, 1.0), 0.5, ["skin"], [255, 255, 255, 255])
+    ].to_vec())
+    let out = mark_bake(c, 100000)?
+    let t = out.images[1].texels
+    // Blue at half opacity over red gives a purple, with full opacity.
+    assert t[0] < 250 && t[2] > 100 && t[3] == 255
+    let c1 = Character.new(mark_model(true, "skin"))?
+    c1.set_marks([mark_layer("one", v3(0.2, 0.4, 0.6), 0.75, ["skin"], [17, 102, 240, 250])].to_vec())
+    let one = mark_bake(c1, 1)?
+    let c2 = Character.new(mark_model(true, "skin"))?
+    c2.set_marks([mark_layer("one", v3(0.2, 0.4, 0.6), 0.75, ["skin"], [17, 102, 240, 250])].to_vec())
+    let two = mark_bake(c2, 100000)?
+    assert one.images[1].texels == two.images[1].texels
+    let _ = seed
+}
+
+test "a mark that no material surface can show is refused with the mark's name and why" (seed: u64) {
+    let c = Character.new(mark_model(false, "skin"))?
+    c.set_marks([mark_layer("freckles", v3(1.0, 0.0, 0.0), 1.0, ["skin"], [255, 0, 0, 0])].to_vec())
+    let why = try { let _ = Character.bake(c)?; "" } catch { Broken { reason } => reason }
+    assert why.contains("freckles") && why.contains("texture coordinates") && why.contains("skin")
+
+    let c = Character.new(mark_model(true, "skin"))?
+    c.set_marks([mark_layer("freckles", v3(1.0, 0.0, 0.0), 1.0, ["brow"], [255, 0, 0, 0])].to_vec())
+    let why = try { let _ = Character.bake(c)?; "" } catch { Broken { reason } => reason }
+    assert why.contains("freckles") && why.contains("brow") && why.contains("does not have")
+
+    let c = Character.new(mark_model(true, "skin"))?
+    let bad = MarkLayer { id: "empty", colour: v3(1.0, 0.0, 0.0), opacity: 1.0, reaches: ["skin"].to_vec(), picture: artery.model.Picture { name: "", width: 0, height: 0, texels: [] } }
+    c.set_marks([bad].to_vec())
+    let why = try { let _ = Character.bake(c)?; "" } catch { Broken { reason } => reason }
+    assert why.contains("empty") && why.contains("picture")
+    let _ = seed
+}

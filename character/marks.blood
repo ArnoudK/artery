@@ -1,0 +1,198 @@
+/// Skin marks composed over a model's material images, a little at a time with the bake budget.
+namespace artery.character
+
+/// One skin mark layer: a picture in the material's texture coordinates, a linear colour, an
+/// opacity and the material names it reaches, in the order later marks cover earlier ones.
+pub struct MarkLayer {
+    pub id: str
+    pub colour: math.Vec3
+    pub opacity: f32
+    pub reaches: Vec<str>
+    pub picture: artery.model.Picture
+}
+
+struct MarkPlan {
+    material: u32
+    marks: Vec<u64>
+    width: u64
+    height: u64
+    image: Option<u32>
+    mark_at: u64
+    pixel_at: u64
+    done: bool
+}
+
+fn mark_reaches(mark: MarkLayer, name: str) -> bool {
+    for r in mark.reaches { if r == name { return true } }
+    false
+}
+
+fn mark_names(mark: MarkLayer) -> str {
+    let out = ""
+    for r in mark.reaches { out = if out == "" { r.clone() } else { "$out, $r" } }
+    out
+}
+
+fn material_has_uv(m: artery.model.Model, material: u32) -> bool {
+    let any = false
+    for mesh in m.meshes {
+        for p in mesh.parts {
+            if p.material != .Some(material) || p.positions.len() == 0 { continue }
+            any = true
+            if p.uvs.len() != p.positions.len() { return false }
+        }
+    }
+    any
+}
+
+fn material_is_used(m: artery.model.Model, material: u32) -> bool {
+    for mesh in m.meshes { for p in mesh.parts { if p.material == .Some(material) { return true } } }
+    false
+}
+
+/// Plans what each material's mark overlay holds and refuses a mark no surface can show.
+fn plan_marks(c: Character) -> Vec<MarkPlan> fails { Broken } {
+    for k in 0..c.marks.len() {
+        let mark = c.marks[k]
+        let p = mark.picture
+        if p.width == 0 || p.height == 0 || p.texels.len() != p.width.to_u64() * p.height.to_u64() * 4 {
+            fail bad("mark ${mark.id} has no picture with the texels of its size")
+        }
+    }
+    let used = Vec.filled(c.marks.len(), false)
+    let plans: Vec<MarkPlan> = []
+    for mi in 0..c.model.materials.len() {
+        let mat = c.model.materials[mi]
+        let matched: Vec<u64> = []
+        for k in 0..c.marks.len() {
+            if mark_reaches(c.marks[k], mat.name) { matched.push(k) }
+        }
+        if matched.len() == 0 { continue }
+        if !material_has_uv(c.model, mi.to_u32()) { continue }
+        let w: u64 = 1
+        let h: u64 = 1
+        for j in matched {
+            used[j] = true
+            w = std.num.max(w, c.marks[j].picture.width.to_u64())
+            h = std.num.max(h, c.marks[j].picture.height.to_u64())
+        }
+        plans.push(MarkPlan {
+            material: mi.to_u32(), marks: matched, width: w, height: h, image: .None, mark_at: 0, pixel_at: 0, done: false
+        })
+    }
+    for k in 0..c.marks.len() {
+        if used[k] { continue }
+        let mark = c.marks[k]
+        let names = mark_names(mark)
+        let known = false
+        for mi in 0..c.model.materials.len() {
+            if mark_reaches(mark, c.model.materials[mi].name) && material_is_used(c.model, mi.to_u32()) { known = true }
+        }
+        if known {
+            fail bad("mark ${mark.id} cannot lie on the model: no surface that uses $names has texture coordinates")
+        } else {
+            fail bad("mark ${mark.id} reaches $names, which the model does not have")
+        }
+    }
+    plans
+}
+
+fn mark_srgb_decode(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+}
+
+fn mark_srgb_encode(v: f32) -> f32 {
+    let x = v.max(0.0).min(1.0)
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }
+}
+
+fn mark_byte(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_i32().to_u8() }
+
+fn blend_mark_pixel(mut texels: Vec<u8>, at: u64, sr: f32, sg: f32, sb: f32, sa: f32) {
+    let da = texels[at + 3].to_f32() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 { return }
+    let inv = da * (1.0 - sa)
+    let r = (sr * sa + texels[at].to_f32() * inv) / out_a
+    let g = (sg * sa + texels[at + 1].to_f32() * inv) / out_a
+    let b = (sb * sa + texels[at + 2].to_f32() * inv) / out_a
+    texels[at] = mark_byte(r / 255.0)
+    texels[at + 1] = mark_byte(g / 255.0)
+    texels[at + 2] = mark_byte(b / 255.0)
+    texels[at + 3] = mark_byte(out_a)
+}
+
+fn apply_mark_range(mut texels: Vec<u8>, tw: u64, th: u64, mark: MarkLayer, from: u64, to: u64) {
+    let pic = mark.picture
+    let (mw, mh) = (pic.width.to_u64(), pic.height.to_u64())
+    for idx in from..to {
+        let at = idx * 4
+        let ma = pic.texels[at + 3].to_f32() / 255.0
+        if ma <= 0.0 { continue }
+        let sa = ma * mark.opacity
+        if sa <= 0.0 { continue }
+        let sr = mark_srgb_encode(mark.colour.x * mark_srgb_decode(pic.texels[at].to_f32() / 255.0)) * 255.0
+        let sg = mark_srgb_encode(mark.colour.y * mark_srgb_decode(pic.texels[at + 1].to_f32() / 255.0)) * 255.0
+        let sb = mark_srgb_encode(mark.colour.z * mark_srgb_decode(pic.texels[at + 2].to_f32() / 255.0)) * 255.0
+        let (sx, sy) = (idx % mw, idx / mw)
+        let x0 = sx * tw / mw
+        let x1 = std.num.max((sx + 1) * tw / mw, x0 + 1)
+        let y0 = sy * th / mh
+        let y1 = std.num.max((sy + 1) * th / mh, y0 + 1)
+        for ty in y0..y1 {
+            if ty >= th { continue }
+            for tx in x0..x1 {
+                if tx >= tw { continue }
+                blend_mark_pixel(mut texels, (ty * tw + tx) * 4, sr, sg, sb, sa)
+            }
+        }
+    }
+}
+
+/// Works on the mark overlays for about `budget` source texels, starting each overlay image.
+fn step_marks(mut b: Baking, budget: u64) -> u64 {
+    let spent: u64 = 0
+    while spent < budget && !b.mark_done {
+        let pi: i64 = -1
+        for i in 0..b.mark_plans.len() {
+            if !b.mark_plans[i].done { pi = i.to_i64(); break }
+        }
+        if pi < 0 { b.mark_done = true; break }
+        let p = pi.to_u64()
+        if b.mark_plans[p].image is .None {
+            let mi = b.mark_plans[p].material.to_u64()
+            let w = b.mark_plans[p].width
+            let h = b.mark_plans[p].height
+            let image = b.model.images.len().to_u32()
+            b.model.images.push(artery.model.Picture {
+                name: "marks:${b.mark_plans[p].material}", width: w.to_u32(), height: h.to_u32(), texels: Vec.filled(w * h * 4, 0)
+            })
+            let use = if b.model.materials[mi].color_map is .Some(t) {
+                let x = t
+                x.image = image
+                x
+            } else { artery.model.TextureUse { image: image } }
+            b.model.materials[mi].mark_map = .Some(use)
+            b.mark_plans[p].image = .Some(image)
+            continue
+        }
+        let image = b.mark_plans[p].image ?? 0
+        let mark_idx = b.mark_plans[p].marks[b.mark_plans[p].mark_at]
+        let mark = b.marks[mark_idx]
+        let total = mark.picture.width.to_u64() * mark.picture.height.to_u64()
+        let at = b.mark_plans[p].pixel_at
+        if at >= total {
+            b.mark_plans[p].mark_at += 1
+            b.mark_plans[p].pixel_at = 0
+            if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() { b.mark_plans[p].done = true }
+            continue
+        }
+        let take = std.num.min(budget - spent, total - at)
+        let texels = std.mem.take(mut b.model.images[image.to_u64()].texels)
+        apply_mark_range(mut texels, b.mark_plans[p].width, b.mark_plans[p].height, mark, at, at + take)
+        b.model.images[image.to_u64()].texels = move texels
+        b.mark_plans[p].pixel_at += take
+        spent += take
+    }
+    spent
+}
