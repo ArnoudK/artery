@@ -37,7 +37,7 @@ Sky, time of day, fog, exposure and film of the scene. One surroundings part set
 | `grade_share` | 0 to 1 | | share of the grade table |
 | `vignette`, `grain`, `sharpness` | number | | corner darkening, film grain and sharpening of the picture |
 
-The ready-made moods are settings of this part, not a switch: choosing one in the editor fills every field above, and each field can be changed afterwards. `mood` records the last one chosen. All the lights and film are tuned so a face in each mood keeps its shape and colour; the grade tables stay gentle on mid-tones.
+The ready-made moods are settings of this part, not a switch: choosing one in the editor fills every field above, and each field can be changed afterwards. `mood` records the last one chosen. All the lights and film are tuned so a face in each mood keeps its shape and colour; the grade tables stay gentle on mid-tones. A mood's `exposure` keeps night darker than day, and fog fades what is seen and the sky behind it into the fog's own light.
 
 ## light_grid
 
