@@ -4,6 +4,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Shaders and materials
 
+- Light from behind hardly shows in hair and ears: their own shadow stops it.
+- Skin in open shade turns blue under a blue sky.
 - Cloth uses the ordinary surface: no fabric kinds yet.
 - Eyes without a `cornea` material have no bending front or catchlight.
 - Skin wet and dry places follow the model's thickness, not a painted roughness map.
