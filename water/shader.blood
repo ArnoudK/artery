@@ -3,9 +3,9 @@
 namespace artery.water
 
 /// What the water surface shader is. It reads the renderer's scene colour and depth through the
-/// `Through` contract, and gives its own light so that sky and lamps reflect as water should.
-/// Its surface is flat: each pixel finds the wave height and normal, and hides itself where the
-/// ground or another solid thing lies nearer, so no mesh edge can make a jagged shore.
+/// `Through` contract, and gives its own light so that sky, probes and the solid scene reflect.
+/// The mesh carries waves that its cells can hold; every pixel adds the finer normals and hides
+/// itself where the ground or a solid thing lies before its displaced surface.
 const WATER_WGSL: str = r"
 struct WaterLook {
     shallow: vec4f,
@@ -48,6 +48,12 @@ fn w_keep(w: f32, foot: f32) -> f32 {
     return 1.0 - smoothstep(0.055, 0.22, foot / length);
 }
 
+fn w_shape_keep(w: f32, cell: f32) -> f32 {
+    // A wave shorter than two cells cannot be shaped by the mesh; its normal still carries it.
+    let length = 6.2831853 / max(w, 0.000001);
+    return 1.0 - smoothstep(0.5, 0.75, cell / length);
+}
+
 fn w_move(rest: vec2f, time: f32, foot: f32) -> W_Move {
     var out = W_Move(vec2f(0.0), 0.0);
     let n = w_wave_count();
@@ -55,6 +61,21 @@ fn w_move(rest: vec2f, time: f32, foot: f32) -> W_Move {
         let a = body.wave_a[i];
         let b = body.wave_b[i];
         let keep = w_keep(a.w, foot);
+        if (keep <= 0.0) { continue; }
+        let theta = a.w * dot(a.xy, rest) - b.x * time + b.y;
+        out.offset += a.xy * (b.z * a.z * cos(theta) * keep);
+        out.height += a.z * sin(theta) * keep;
+    }
+    return out;
+}
+
+fn w_move_shape(rest: vec2f, time: f32, cell: f32) -> W_Move {
+    var out = W_Move(vec2f(0.0), 0.0);
+    let n = w_wave_count();
+    for (var i = 0u; i < n; i++) {
+        let a = body.wave_a[i];
+        let b = body.wave_b[i];
+        let keep = w_shape_keep(a.w, cell);
         if (keep <= 0.0) { continue; }
         let theta = a.w * dot(a.xy, rest) - b.x * time + b.y;
         out.offset += a.xy * (b.z * a.z * cos(theta) * keep);
@@ -151,25 +172,19 @@ fn w_light_in() -> vec3f {
     return sky(vec3f(0.0, 1.0, 0.0), 1.0) + frame.sun.rgb * max(frame.to_sun.y, 0.0) * 0.3183;
 }
 
-fn w_base(p: Placed) -> f32 {
-    // Sea and basins stand at their body's level; a river ribbon rises along its course.
-    return select(p.world.y, body.frame.y, body.frame.x < 1.5);
-}
-
 fn w_shade(p_in: Placed, below: bool) -> Surface {
     var s = new_surface(p_in, true);
     let kind = body.frame.x;
     let time = look.spot.x;
-    let across_x = dpdx(p_in.world.xz);
-    let across_y = dpdy(p_in.world.xz);
+    let across_x = dpdx(p_in.uv2);
+    let across_y = dpdy(p_in.uv2);
     let foot = length(across_x) + length(across_y);
-    let wave = w_move(p_in.uv2, time, foot);
-    let base_y = w_base(p_in);
-    let world_y = base_y + wave.height;
-    var p = p_in;
-    p.world = vec3f(p_in.world.x, world_y, p_in.world.z);
+    let cell = max(p_in.data.z, 0.001);
+    let wave = w_move(p_in.uv2, time, cell);
+    let world_y = p_in.world.y;
+    let p = p_in;
     if (kind > 0.5 && kind < 1.5) {
-        let q = (p.world.xz - body.center.xy) / max(body.center.zw, vec2f(0.001));
+        let q = (p_in.uv2 - body.center.xy) / max(body.center.zw, vec2f(0.001));
         let cover = 1.0 - smoothstep(0.965, 1.0, length(q));
         if (cover <= 0.002) { s.alpha = 0.0; return s; }
         s.alpha = cover;
@@ -191,7 +206,7 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
     if (below) { n = -n; }
     if (look.spot.w > 0.5) {
         let speed = length(p.data.xy);
-        var flow = p.data.xy;
+        let flow = p.data.xy;
         var wind = body.wave_a[0].xy;
         if (kind > 1.5 && kind < 2.5 && speed > 0.01) { wind = p.data.xy / speed; }
         let g = w_ripples(p_in.uv2, time, flow, wind, look.tune.z, foot);
@@ -259,20 +274,20 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
             let spacing = band * 0.24;
             let phase = vert_depth / spacing + time * 0.42 + swirl * 1.5;
             let f = fract(phase);
-            let lead = smoothstep(0.70, 0.93, f) * (1.0 - smoothstep(0.96, 1.0, f));
-            let lace = (1.0 - smoothstep(0.0, 0.42, f)) * 0.38;
+            let lead = smoothstep(0.64, 0.90, f) * (1.0 - smoothstep(0.95, 1.0, f));
+            let lace = (1.0 - smoothstep(0.0, 0.45, f)) * 0.42;
             let grain = w_noise(q * 2.6 + vec2f(time * 0.11, -time * 0.09));
-            let broken = saturate(0.55 + 0.45 * grain);
-            let fade = 1.0 - smoothstep(band * 0.62, band * 1.15, vert_depth);
+            let broken = saturate(0.62 + 0.38 * grain);
+            let fade = 1.0 - smoothstep(band * 0.70, band * 1.12, vert_depth);
             let edge = 1.0 - smoothstep(0.0, band * 0.10, vert_depth);
-            foam = max(foam, saturate((lead * 0.95 + lace * 0.55) * broken * fade + edge * 0.5));
+            foam = max(foam, saturate((lead * 1.15 + lace * 0.6) * broken * fade + edge * 0.7));
         }
         let reach = max(body.frame.w, 0.001);
         let high = wave.height / reach;
         let steep = saturate((1.0 - n.y) * 3.2);
-        let crest = smoothstep(0.18, 0.55, high) * saturate(0.35 + 1.5 * steep);
+        let crest = smoothstep(0.12, 0.45, high) * saturate(0.4 + 1.6 * steep);
         let fleck = 0.5 + 0.5 * w_noise(p_in.uv2 * 0.45 + vec2f(time * 0.07, time * 0.05));
-        foam = max(foam, smoothstep(0.32, 0.78, crest * (0.55 + 0.45 * fleck)) * look.spot.y);
+        foam = max(foam, smoothstep(0.25, 0.68, crest * (0.55 + 0.45 * fleck)) * look.spot.y);
         let speed = length(p.data.xy);
         if (speed > 0.05) {
             let dir = p.data.xy / speed;
@@ -380,8 +395,12 @@ fn place(v: Vertex, i: u32) -> Placed {
         base_y = v.position.y;
         p.uv = v.uv;
     }
-    p.world = vec3f(rest.x, base_y, rest.y);
-    p.before = p.world;
+    let cell = max(v.flow.z, 0.001);
+    let time = look.spot.x;
+    let moved = w_move_shape(rest, time, cell);
+    let before = w_move_shape(rest, time - frame.time.y, cell);
+    p.world = vec3f(rest.x + moved.offset.x, base_y + moved.height, rest.y + moved.offset.y);
+    p.before = vec3f(rest.x + before.offset.x, base_y + before.height, rest.y + before.offset.y);
     p.normal = vec3f(0.0, 1.0, 0.0);
     p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
     p.uv2 = rest;
@@ -391,9 +410,7 @@ fn place(v: Vertex, i: u32) -> Placed {
 
 fn surface(p: Placed, front: bool) -> Surface {
     if (body.frame.x > 2.5) { return w_under(p); }
-    let time = look.spot.x;
-    let top = w_base(p) + w_move(p.uv2, time, 0.0).height;
-    return w_shade(p, frame.eye.xyz.y < top);
+    return w_shade(p, frame.eye.xyz.y < p.world.y);
 }
 
 fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
@@ -401,8 +418,85 @@ fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
     return standard_light(s, p, b);
 }
 
+// What the screen's solid scene shows in the mirror of the water: marched along the reflected ray
+// from the wave's own place and normal, against the solid scene's depth.
+fn w_reflected_scene(world: vec3f, n: vec3f, rough: f32) -> vec4f {
+    let eye = frame.eye.xyz;
+    let view = normalize(eye - world);
+    let r = reflect(-view, n);
+    if (r.y < 0.002) { return vec4f(0.0); }
+    let start = world + n * 0.025;
+    let a = frame.view_proj * vec4f(start, 1.0);
+    if (a.w <= 0.02) { return vec4f(0.0); }
+    let half_size = frame.time.zw * vec2f(0.5, -0.5);
+    let p0 = a.xy / a.w * half_size + frame.time.zw * 0.5;
+    let far: f32 = 180.0;
+    let b = frame.view_proj * vec4f(start + r * far, 1.0);
+    if (b.w <= 0.02) { return vec4f(0.0); }
+    let p1 = b.xy / b.w * half_size + frame.time.zw * 0.5;
+    let span = p1 - p0;
+    let pad = vec2f(2.0);
+    var room_x = 1.0;
+    var room_y = 1.0;
+    if (span.x > 0.0001) { room_x = (frame.time.z - pad.x - p0.x) / span.x; }
+    else if (span.x < -0.0001) { room_x = (pad.x - p0.x) / span.x; }
+    if (span.y > 0.0001) { room_y = (frame.time.w - pad.y - p0.y) / span.y; }
+    else if (span.y < -0.0001) { room_y = (pad.y - p0.y) / span.y; }
+    let cut = clamp(min(min(room_x, room_y), 1.0), 0.0, 1.0);
+    if (cut <= 0.001) { return vec4f(0.0); }
+    let steps = 28;
+    var low = 0.0;
+    var hit = -1.0;
+    for (var i = 0; i < steps; i++) {
+        let t = (f32(i) + 0.5) / f32(steps) * cut;
+        let pt = start + r * far * t;
+        let depth = dot(pt - eye, frame.forward.xyz);
+        let clip = frame.view_proj * vec4f(pt, 1.0);
+        if (clip.w <= 0.02) { break; }
+        let pixel = clamp(clip.xy / clip.w * half_size + frame.time.zw * 0.5, vec2f(0.0), frame.time.zw - 1.0);
+        let sd = scene_depth(pixel);
+        if (sd < 100000.0 && depth > sd + 0.015) {
+            var lo = low;
+            var hi = t;
+            for (var k = 0; k < 5; k++) {
+                let mid = (lo + hi) * 0.5;
+                let mp = start + r * far * mid;
+                let md = dot(mp - eye, frame.forward.xyz);
+                let mc = frame.view_proj * vec4f(mp, 1.0);
+                let mx = clamp(mc.xy / max(mc.w, 0.001) * half_size + frame.time.zw * 0.5, vec2f(0.0), frame.time.zw - 1.0);
+                let ms = scene_depth(mx);
+                if (ms < 100000.0 && md > ms + 0.01) { hi = mid; } else { lo = mid; }
+            }
+            hit = hi;
+            break;
+        }
+        low = t;
+    }
+    if (hit < 0.0) { return vec4f(0.0); }
+    let hp = start + r * far * hit;
+    let hc = frame.view_proj * vec4f(hp, 1.0);
+    let uv = hc.xy / max(hc.w, 0.001) * vec2f(0.5, -0.5) + 0.5;
+    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return vec4f(0.0); }
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let sure = smoothstep(0.0, 0.05, edge) * smoothstep(0.002, 0.05, r.y);
+    let levels = f32(textureNumLevels(r_solid_color) - 1);
+    let blur = clamp(rough * 6.0, 0.0, levels);
+    return vec4f(scene_blur(uv, blur), sure);
+}
+
 fn ambient(s: Surface, p: Placed, a: Around) -> vec3f {
     if (body.frame.x > 2.5) { return vec3f(0.0); }
-    return standard_ambient(s, p, a);
+    // What water mirrors comes from above its horizon; a wave tilted away still shows the sky's
+    // horizon, never the ground colour under it.
+    let view = normalize(frame.eye.xyz - p.world);
+    let r = reflect(-view, s.normal);
+    let safe = normalize(vec3f(r.x, max(r.y, 0.025), r.z));
+    var around = a;
+    around.mirror = r_around_mirror(p.world, safe, sqrt(sqrt(pow(clamp(s.roughness, 0.03, 1.0), 4.0))));
+    if (look.flags.y > 0.5 && s.alpha > 0.001) {
+        let seen = w_reflected_scene(p.world, s.normal, s.roughness);
+        around.mirror = mix(around.mirror, seen.rgb, seen.a);
+    }
+    return standard_ambient(s, p, around);
 }
 "
