@@ -80,7 +80,7 @@ The surface of the item's shapes.
 
 ## toon
 
-A toon look for the item's shapes, model or figure: light falls in flat bands, the side no light reaches takes a shade tint, a flat highlight sits on smooth surfaces, a rim runs along edges that turn away from the eye, and an ink outline goes round silhouettes and along sharp creases inside them. Sun, lamps, shadows and the sky all take part, as in the rest of the scene. Ink keeps its width on screen, thins with distance after `outline_thin` metres, follows skinned and morphed figures and holes, and is hidden behind things in front of it (cloth over a body inks only the cloth). Ink is drawn after the solid picture and before time smoothing, so moving things keep calm edges. Without a toon part nothing extra is drawn or paid for.
+A toon look for the item's shapes, model or figure: light falls in flat bands, the side no light reaches takes a shade tint, a flat highlight sits on smooth surfaces, a rim runs along edges that turn away from the eye, and an ink outline goes round silhouettes with thinner, fainter lines at folds and where one part covers another. Sun, lamps, shadows and the sky all take part, as in the rest of the scene. Ink keeps its width on screen, thins with distance after `outline_thin` metres, follows skinned and morphed figures and holes, and is hidden behind things in front of it (cloth over a body inks only the cloth). Ink is drawn after the solid picture and before time smoothing, so moving things keep calm edges. Without a toon part nothing extra is drawn or paid for.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
@@ -92,6 +92,7 @@ A toon look for the item's shapes, model or figure: light falls in flat bands, t
 | `rim_color`, `rim_strength`, `rim_width` | colour, number, 0 to 1 | linear, multiple, share | rim colour, how bright it is, and how far it reaches in |
 | `outline_color`, `outline_width` | colour, number | linear, per mille of view height | ink colour and width; 0 draws no ink |
 | `outline_thin` | number | m | distance past which ink thins as distance divided by this; 0 keeps its width |
+| `outline_inner` | number | × | strength of inner fold and overlap lines; 0 inks only the outline |
 
 ## model
 
@@ -346,7 +347,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | --- | --- | --- |
 | `core.primitive_mesh` | `shape` | `size` is full extents as in game2; `form` maps cube/ball/cylinder/capsule/cone/plane to block/ball/cylinder/capsule/cone/plane |
 | `core.material` | `paint` | `base_color` sRGB becomes linear `color`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `alpha_mode` becomes `alpha` and `double_sided`; `base_color_texture` is `texture`; normal maps, shader properties and unlit have no counterpart yet |
-| `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear, and `outline_thin` may be added |
+| `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear, and `outline_thin` and `outline_inner` may be added |
 | `core.model` | `model`, `figure` | `model` is identical in meaning; a rigged/animated model uses `figure` with `height` and `rig`; details map to `details` files and distances |
 | `core.point_light` | `lamp` with `kind` = `ball` | `intensity` lumens is `lumens`, `range` is `reach`; colour becomes linear |
 | `core.spot_light` | `lamp` with `kind` = `spot` | angles in degrees become radians `inner`/`outer`; the entity's -Z aim becomes `toward` in the item's space |
@@ -430,6 +431,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `outline_color` | linear colour | `[0.015,0.01,0.02]` | Linear colour of the ink |
 | `outline_width` | number 0.0 to 20.0 | `2.0` | Ink width in thousandths of the view height |
 | `outline_thin` | number 0.0 to 1000.0 m | `12.0` | Metres where ink begins to thin; 0 keeps its width |
+| `outline_inner` | number 0.0 to 4.0 | `1.0` | Strength of lines at folds and overlaps; 0 inks only the outline; may be left out |
 
 ### model — A glTF model, with coarser ones for distance (Look)
 

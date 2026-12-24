@@ -30,6 +30,8 @@ pub struct Toon {
     pub ink_width: f32 = 2.0
     /// Metres from the eye past which ink thins as that distance over its distance; 0 keeps its width.
     pub ink_thin: f32 = 12.0
+    /// Strength of lines at folds and where one part covers another; 0 inks only the outline.
+    pub inner: f32 = 1.0
 }
 
 /// Checks what a toon look may hold; a look comes from a file or a game and is not trusted.
@@ -42,26 +44,32 @@ pub fn Toon.check(t: Toon) {
     assert t.rim_width.is_finite() && t.rim_width >= 0.0 && t.rim_width <= 1.0
     assert t.ink_width.is_finite() && t.ink_width >= 0.0 && t.ink_width <= MAX_INK_WIDTH
     assert t.ink_thin.is_finite() && t.ink_thin >= 0.0
+    assert t.inner.is_finite() && t.inner >= 0.0 && t.inner <= 4.0
     for c in [t.shade, t.rim, t.ink] {
         assert c.x.is_finite() && c.y.is_finite() && c.z.is_finite() && c.x >= 0.0 && c.y >= 0.0 && c.z >= 0.0
     }
 }
 
-/// The same four vec4s as words of bits, for storage buffers.
-pub fn Toon.bits(t: Toon) -> [u32; 16] {
+/// Floats a toon look takes in a material or figure table.
+pub const TOON_WORDS: u64 = 20
+
+/// The same five vec4s as words of bits, for storage buffers.
+pub fn Toon.bits(t: Toon) -> [u32; 20] {
     let xs = [t.shade.x, t.shade.y, t.shade.z, t.ink_thin, t.threshold, t.softness, t.bands.to_f32(), t.highlight
-        t.rim.x * t.rim_strength, t.rim.y * t.rim_strength, t.rim.z * t.rim_strength, t.rim_width, t.ink.x, t.ink.y, t.ink.z, t.ink_width]
-    let out: [u32; 16] = [0u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    for i in 0..16u64 { out[i] = xs[i].to_bits() }
+        t.rim.x * t.rim_strength, t.rim.y * t.rim_strength, t.rim.z * t.rim_strength, t.rim_width, t.ink.x, t.ink.y, t.ink.z, t.ink_width
+        t.inner, 0.0, 0.0, 0.0]
+    let out: [u32; 20] = [0u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..TOON_WORDS { out[i] = xs[i].to_bits() }
     out
 }
 
-/// Four vec4s as the shaders read a look: shade and thin distance; ramp; rim and width; ink and width.
+/// Five vec4s as the shaders read a look: shade and thin distance; ramp; rim and width; ink and width; inner line strength.
 pub fn Toon.write(t: Toon, mut out: Vec<f32>) {
     push4(mut out, t.shade.x, t.shade.y, t.shade.z, t.ink_thin)
     push4(mut out, t.threshold, t.softness, t.bands.to_f32(), t.highlight)
     push4(mut out, t.rim.x * t.rim_strength, t.rim.y * t.rim_strength, t.rim.z * t.rim_strength, t.rim_width)
     push4(mut out, t.ink.x, t.ink.y, t.ink.z, t.ink_width)
+    push4(mut out, t.inner, 0.0, 0.0, 0.0)
 }
 
 /// The shader type and the look each surface writes into its `Surface`.
@@ -75,6 +83,8 @@ struct Toon {
     rim: vec4f,
     // Linear ink colour, and its width in thousandths of the view height.
     ink: vec4f,
+    // Strength of inner crease and overlap lines, and spare.
+    extra: vec4f,
 }
 "
 
@@ -99,14 +109,17 @@ fn r_toon_bands(amount: f32, blend: f32, bands: f32, threshold: f32) -> f32 {
 fn r_toon_shadow(open: f32) -> f32 { return smoothstep(0.3, 0.7, open); }
 
 // The flat patch a light mirrors to the eye; rougher surfaces show a broader, fainter one.
-fn r_toon_highlight(s: Surface, p: Placed, to_light: vec3f, width: f32) -> f32 {
+// It fades where the surface turns too fast to be a broad face, such as a rounded edge,
+// where its thin strip would read as a drawn line rather than a highlight.
+fn r_toon_highlight(s: Surface, p: Placed, to_light: vec3f, normal_width: f32) -> f32 {
     let roughness = clamp(s.roughness, 0.0, 1.0);
     let v = normalize(frame.eye.xyz - p.world);
     let h = normalize(to_light + v);
     let facing = saturate(dot(s.normal, h));
     let edge = mix(0.9995, 0.85, roughness * roughness);
-    let blend = max(width * sqrt(max(1.0 - edge * edge, 0.0)), 0.0005);
-    return smoothstep(edge - blend, edge + blend, facing) * (1.0 - roughness);
+    let blend = max(normal_width * sqrt(max(1.0 - edge * edge, 0.0)), 0.0005);
+    let broad = 1.0 - smoothstep(0.12, 0.35, normal_width);
+    return smoothstep(edge - blend, edge + blend, facing) * (1.0 - roughness) * broad;
 }
 
 fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
@@ -151,6 +164,7 @@ fn surface(p: Placed, front: bool) -> Surface {
     s.toon_ramp = toon_look.ramp;
     s.toon_rim = toon_look.rim;
     s.toon_ink = toon_look.ink;
+    s.toon_extra = toon_look.extra;
     return s;
 }
 "
@@ -168,6 +182,7 @@ fn surface(p: Placed, front: bool) -> Surface {
     s.toon_rim = vec4f(look.rim.rgb * mix(vec3f(1.0), vec3f(0.52, 0.22, 0.09), warmth), look.rim.a * (1.0 - 0.8 * warmth));
     s.toon_ramp.w *= 1.0 - 0.92 * warmth;
     s.toon_ink = look.ink;
+    s.toon_extra = look.extra;
     return s;
 }
 "
@@ -182,16 +197,41 @@ const TOON_INK_WGSL: str = r"
 @group(0) @binding(2) var r_solid_metres: texture_2d<f32>;
 @group(0) @binding(3) var facts: texture_2d<f32>;
 @group(0) @binding(4) var ink_mask: texture_2d<f32>;
-@group(0) @binding(5) var picture: texture_2d<f32>;
+@group(0) @binding(5) var ink_extra: texture_2d<f32>;
+@group(0) @binding(6) var picture: texture_2d<f32>;
 // The picture's inner height in pixels, its width, and spare.
-@group(0) @binding(6) var<uniform> how: vec4f;
+@group(0) @binding(7) var<uniform> how: vec4f;
+
+fn ink_at(at: vec2i, last: vec2i) -> vec2i {
+    return clamp(at, vec2i(0), last);
+}
 
 fn ink_metre(at: vec2i, last: vec2i) -> f32 {
-    return textureLoad(r_solid_metres, clamp(at, vec2i(0), last), 0).r;
+    return textureLoad(r_solid_metres, ink_at(at, last), 0).r;
 }
 
 fn ink_normal(at: vec2i, last: vec2i) -> vec3f {
-    return r_unfold(textureLoad(facts, clamp(at, vec2i(0), last), 0).xy);
+    return r_unfold(textureLoad(facts, ink_at(at, last), 0).xy);
+}
+
+fn ink_cover(at: vec2i, last: vec2i) -> f32 {
+    return textureLoad(ink_mask, ink_at(at, last), 0).a;
+}
+
+// The depth slope near the pixel, taking the smaller side so an edge beside it does not hide it.
+fn ink_slope(p: vec2i, last: vec2i, here: f32) -> vec2f {
+    let fx = ink_metre(p + vec2i(1, 0), last) - here;
+    let bx = here - ink_metre(p - vec2i(1, 0), last);
+    let fy = ink_metre(p + vec2i(0, 1), last) - here;
+    let by = here - ink_metre(p - vec2i(0, 1), last);
+    return vec2f(select(fx, bx, abs(bx) < abs(fx)), select(fy, by, abs(by) < abs(fy)));
+}
+
+// A smooth surface can curve or slant; only a jump past the plane it lies on is an overlap.
+fn ink_jump(here: f32, slope: vec2f, off: vec2i, there: f32, width: f32) -> bool {
+    let expect = here + dot(slope, vec2f(off));
+    let limit = max(here * 0.0015, 0.002) * max(width, 1.0);
+    return abs(there - expect) > limit;
 }
 
 @fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
@@ -200,36 +240,71 @@ fn ink_normal(at: vec2i, last: vec2i) -> vec3f {
     let mask = textureLoad(ink_mask, p, 0);
     if (mask.a <= 0.0) { return base; }
     let last = vec2i(textureDimensions(r_solid_metres)) - 1;
-    let width = max(mask.a * 0.001 * how.x, 1.0);
+    let full = max(mask.a * 0.001 * how.x, 0.35);
     let here = ink_metre(p, last);
     let normal = ink_normal(p, last);
-    // A slanted plane changes depth steadily; only a jump past that is an edge.
-    let far = max(here * 0.035, 0.02);
-    let limit = far * 2.0;
-    let gx = ink_metre(p + vec2i(1, 0), last) - ink_metre(p - vec2i(1, 0), last);
-    let gy = ink_metre(p + vec2i(0, 1), last) - ink_metre(p - vec2i(0, 1), last);
-    let grad = vec2f(clamp(gx * 0.5, -limit, limit), clamp(gy * 0.5, -limit, limit));
-    var edge = 0.0;
-    // Two rings catch both the outer rim and creases inside the shape.
-    for (var ring = 0.0; ring < 2.0; ring += 1.0) {
-        let r = width * select(0.55, 1.0, ring > 0.5);
+    let slope = ink_slope(p, last, here);
+
+    // The outline of the whole shape: pixels next to anything that is not a toon surface.
+    var outer = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let a = (f32(i) + 0.5) * 0.5235988;
+        let off = vec2i(i32(round(cos(a) * full)), i32(round(sin(a) * full)));
+        if (off.x == 0 && off.y == 0) { continue; }
+        if (ink_cover(p + off, last) <= 0.0) { outer = 1.0; break; }
+    }
+
+    // How much room the form has round this pixel: narrow forms and near outlines take only the outline.
+    let reach = max(full * 2.0, 2.0);
+    var close = false;
+    var spread = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let a = (f32(i) + 0.5) * 0.7853982;
+        let off = vec2i(i32(round(cos(a) * reach)), i32(round(sin(a) * reach)));
+        if (off.x == 0 && off.y == 0) { continue; }
+        let q = p + off;
+        if (ink_cover(q, last) <= 0.0) {
+            close = true;
+            spread += 1.0;
+            continue;
+        }
+        spread += saturate(1.0 - dot(normal, ink_normal(q, last)));
+    }
+    spread = spread / 8.0;
+    let fine = 1.0 - smoothstep(0.30, 0.55, spread);
+    let away = select(1.0, 0.0, close);
+
+    // Inner lines: folds, creases and one part over another. They are thinner than the outline,
+    // fade where the form is small, and are drawn thinner and fainter near the outline so two
+    // lines never sit side by side.
+    let strength = textureLoad(ink_extra, p, 0).r;
+    var inner = 0.0;
+    if (strength > 0.0) {
+        let width = full * 0.55 * strength * mix(0.5, 1.0, fine);
+        let r = max(width, 1.0);
+        var crease = 0.0;
+        var overlap = 0.0;
         for (var i = 0; i < 12; i++) {
             let a = (f32(i) + 0.5) * 0.5235988;
-            let off = vec2f(round(cos(a) * r), round(sin(a) * r));
-            if (off.x == 0.0 && off.y == 0.0) { continue; }
-            let q = vec2i(off);
-            let there = ink_metre(p + q, last);
-            let jump = abs(there - (here + dot(grad, off)));
-            if (jump > far) { edge = 1.0; break; }
-            let nq = ink_normal(p + q, last);
-            if (dot(normal, nq) < 0.78 && jump <= far) { edge = 0.9; break; }
+            let off = vec2i(i32(round(cos(a) * r)), i32(round(sin(a) * r)));
+            if (off.x == 0 && off.y == 0) { continue; }
+            let q = p + off;
+            if (ink_cover(q, last) <= 0.0) { continue; }
+            if ink_jump(here, slope, off, ink_metre(q, last), r) {
+                overlap = 1.0;
+                continue;
+            }
+            let d = dot(normal, ink_normal(q, last));
+            crease = max(crease, 1.0 - smoothstep(0.955, 0.99, d));
         }
-        if (edge > 0.0) { break; }
+        let line = max(crease * away, overlap);
+        inner = saturate(width) * line * fine;
     }
-    if (edge <= 0.0) { return base; }
+
+    let alpha = saturate(max(outer, inner));
+    if (alpha <= 0.0) { return base; }
     let luma = dot(base.rgb, vec3f(0.2126, 0.7152, 0.0722));
     let ink = vec3f(mask.rgb) * clamp(luma / 0.5, 0.03, 1.0);
-    let a = saturate(edge);
-    return vec4f(mix(base.rgb, ink, a), base.a);
+    return vec4f(mix(base.rgb, ink, alpha), base.a);
 }
 "
