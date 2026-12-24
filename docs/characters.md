@@ -291,6 +291,9 @@ with the `Character.mesh_base(c)` taken before dressing. Tuck keys such as `Tuck
 `TuckUpperArms` are ordinary shape keys: `Character.dress(c, garment, [("TuckTorso", 1.0)])`
 sets them for that garment.
 
+A clip moves the morphs of the body's own meshes. Worn meshes (brows, lashes, clothes) take the
+weight of the body's morph of the same name, unless a clip moves the worn mesh itself.
+
 Every picture shows bodies wearing their base layer. A garment that fails to load is a fault
 to report, never a reason to draw the bare body.
 
