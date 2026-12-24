@@ -38,7 +38,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Creator
 
-- Hair style buttons have no preview thumbnails; dressing and baking 21 styles on one head costs 31 s.
+- Dressing and baking 21 styles on one head costs 31 s.
 
 ## World and walkers
 

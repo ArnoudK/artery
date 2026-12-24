@@ -1,0 +1,182 @@
+/// Backdrops and picture atlas slots shared by the preview jobs.
+namespace artery.creator
+
+struct BackdropEntry {
+    key: u64
+    size: u32
+    img: SampleImage
+    used_mats: Vec<(str, str)>
+    last_use: u64
+    ready: bool
+}
+
+fn collect_mesh_mats(mesh: PreviewMesh, slot: str, cam: PreviewCam, mut mats: Vec<(str, str)>) {
+    for pt in mesh.parts {
+        if pt.max_y < cam.min_y_cull { continue }
+        add_used_mat(mut mats, slot, pt.material)
+    }
+}
+
+@overflow(wrap) fn phash_byte(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 0x100000001b3 }
+
+fn hash_cam(h: u64, cam: PreviewCam) -> u64 {
+    let out = hash_f32(h, cam.center.x)
+    out = hash_f32(out, cam.center.y)
+    out = hash_f32(out, cam.center.z)
+    out = hash_f32(out, cam.half)
+    out = hash_f32(out, cam.yaw)
+    out = hash_f32(out, cam.pitch)
+    out = hash_f32(out, cam.min_y_cull)
+    out
+}
+
+fn backdrop_key(
+    body_path: str, body_ver: u64, base_path: str, base_ver: u64, base_slot: str,
+    cam: PreviewCam, size: u32, mats: Vec<(str, str)>,
+    paints: [(str, str, [f32; 3])]
+) -> u64 {
+    let h = phash_str(0x9E3779B97F4A7C15, body_path)
+    h = pmix(h, body_ver)
+    h = phash_str(h, base_path)
+    h = pmix(h, base_ver)
+    h = phash_str(h, base_slot)
+    h = pmix(pmix(h, size.to_u64()), 0x517CC1B727220A95)
+    h = hash_cam(h, cam)
+    for m in mats {
+        h = phash_str(phash_str(h, m.0), m.1)
+        if paint_for(paints, m.0, m.1) is .Some(rgb) { h = phash_rgb(h, rgb) } else { h = pmix(h, 0x55AA55AA) }
+    }
+    h
+}
+
+fn Previews.find_ready_backdrop(p: Previews, key: u64, size: u32) -> Option<u64> {
+    for i in 0..p.backdrops.len() {
+        if p.backdrops[i].key == key && p.backdrops[i].size == size && p.backdrops[i].ready {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn Previews.add_backdrop(mut p: Previews, key: u64, size: u32, keep: Option<u64>) -> u64 {
+    // Reuse a matching pending slot if a job was restarted.
+    for i in 0..p.backdrops.len() {
+        if p.backdrops[i].key == key && p.backdrops[i].size == size && !p.backdrops[i].ready {
+            p.backdrops[i].img = SampleImage.new(size, size)
+            p.backdrops[i].used_mats = []
+            p.backdrops[i].last_use = p.frame
+            return i
+        }
+    }
+    let entry = BackdropEntry { key: key, size: size, img: SampleImage.new(size, size), used_mats: [], last_use: p.frame, ready: false }
+    if p.backdrops.len() < MAX_BACKDROP_CACHE {
+        p.backdrops.push(move entry)
+        return p.backdrops.len() - 1
+    }
+    let mut_victim = 0u64
+    let mut_best = std.u64.MAX
+    for i in 0..p.backdrops.len() {
+        if keep is .Some(k) && k == i { continue }
+        let score = if p.backdrops[i].ready { p.backdrops[i].last_use } else { 0 }
+        if score < mut_best { mut_best = score; mut_victim = i }
+    }
+    p.backdrops[mut_victim] = move entry
+    mut_victim
+}
+
+fn Previews.find_slot_key(p: Previews, key: str) -> Option<u64> {
+    for i in 0..p.slots.len() { if p.slots[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn total_slot_pixels(p: Previews) -> u64 {
+    let total = 0u64
+    for e in p.slots { total += e.size.to_u64() * e.size.to_u64() }
+    total
+}
+
+fn Previews.store_picture(
+    mut p: Previews,
+    mut painter: artery.paint.Painter,
+    key: str,
+    body_id: str,
+    size: u32,
+    col_sig: u64,
+    mesh_sig: u64,
+    pixel_sig: u64,
+    move used_mats: Vec<(str, str)>,
+    pixels: [u8]
+) -> bool {
+    let px = size.to_u64() * size.to_u64()
+    let limit = max_slots_for_size(size)
+    if p.find_slot_key(key.clone()) is .Some(si) {
+        let pic = p.slots[si].pic
+        let ok = try { painter.replace_picture(pic, size, size, pixels)?; true } catch {
+            artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => false
+        }
+        if !ok { return false }
+        p.slots[si].body_id = body_id.clone()
+        p.slots[si].size = size
+        p.slots[si].col_sig = col_sig
+        p.slots[si].mesh_sig = mesh_sig
+        p.slots[si].pixel_sig = pixel_sig
+        p.slots[si].used_mats = move used_mats
+        p.slots[si].last_seen = p.frame
+        p.rendered_count += 1
+        p.reused_count += 1
+        return true
+    }
+    // Repack into an existing picture id when the cache is at its limit, so the interface atlas
+    // does not grow without bound while scrolling through many choices.
+    let mut_evict = p.slots.len() >= limit || total_slot_pixels(p) + px > MAX_PREVIEW_PIXELS
+    if mut_evict && p.slots.len() == 0 { mut_evict = false }
+    if mut_evict {
+        let victim = 0u64
+        let mut_best = std.u64.MAX
+        for i in 0..p.slots.len() {
+            if p.slots[i].last_seen < mut_best { mut_best = p.slots[i].last_seen; victim = i }
+        }
+        let pic = p.slots[victim].pic
+        let ok = try { painter.replace_picture(pic, size, size, pixels)?; true } catch {
+            artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => false
+        }
+        if !ok { return false }
+        p.slots[victim] = PreviewEntry {
+            key: key.clone(), pic: pic, body_id: body_id.clone(), size: size, col_sig: col_sig,
+            mesh_sig: mesh_sig, pixel_sig: pixel_sig, used_mats: move used_mats, last_seen: p.frame
+        }
+        p.rendered_count += 1
+        p.reused_count += 1
+        return true
+    }
+    let added: Option<artery.paint.Picture> = try {
+        .Some(painter.add_picture(size, size, pixels)?)
+    } catch { artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => .None }
+    if added is .Some(pic) {
+        p.slots.push(PreviewEntry {
+            key: key.clone(), pic: pic, body_id: body_id.clone(), size: size, col_sig: col_sig,
+            mesh_sig: mesh_sig, pixel_sig: pixel_sig, used_mats: move used_mats, last_seen: p.frame
+        })
+        p.rendered_count += 1
+        return true
+    }
+    if p.slots.len() == 0 { return false }
+    let victim = 0u64
+    let mut_best = std.u64.MAX
+    for i in 0..p.slots.len() {
+        if p.slots[i].last_seen < mut_best { mut_best = p.slots[i].last_seen; victim = i }
+    }
+    let pic = p.slots[victim].pic
+    let ok = try { painter.replace_picture(pic, size, size, pixels)?; true } catch {
+        artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => false
+    }
+    if !ok { return false }
+    p.slots[victim] = PreviewEntry {
+        key: key.clone(), pic: pic, body_id: body_id.clone(), size: size, col_sig: col_sig,
+        mesh_sig: mesh_sig, pixel_sig: pixel_sig, used_mats: move used_mats, last_seen: p.frame
+    }
+    p.rendered_count += 1
+    p.reused_count += 1
+    true
+}
+

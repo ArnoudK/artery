@@ -1,0 +1,595 @@
+/// Preview meshes made from raw model files: geometry bounds come first for steady slot framing,
+/// full geometry is copied a few vertices at a time, and every load is sliced so no frame waits.
+namespace artery.creator
+
+const PREVIEW_TEX_MAX: u32 = 96
+const BOUNDS_BATCH: u64 = 4096
+const EXTRACT_BATCH: u64 = 4096
+const IMPORT_BATCH: u64 = 4096
+const BANDS: u64 = 32
+
+struct PreviewTex {
+    w: u32
+    h: u32
+    rgba: Vec<u8>
+}
+
+struct PreviewPartMesh {
+    material: str
+    base_color: [f32; 3]
+    tex_mul: [f32; 3]
+    base_alpha: f32
+    /// 0 = Solid, 1 = Holes (cutoff), 2 = Through (blend).
+    alpha_mode: u8
+    cutoff: f32
+    two_sided: bool
+    tex_idx: i32
+    uv_scale: [f32; 2]
+    uv_offset: [f32; 2]
+    positions: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    uvs: Vec<math.Vec2>
+    indices: Vec<u32>
+    /// Triangle order sorted by vertex max-y bands, with offsets for BANDS + 1 edges.
+    tri_order: Vec<u32>
+    tri_offsets: Vec<u32>
+    min_y: f32
+    max_y: f32
+}
+
+struct PreviewMesh {
+    path: str
+    version: u64
+    parts: Vec<PreviewPartMesh>
+    textures: Vec<PreviewTex>
+    min_b: math.Vec3
+    max_b: math.Vec3
+    has_bounds: bool
+    tri_count: u64
+    last_use: u64
+}
+
+struct BoundsEntry {
+    path: str
+    version: u64
+    lo: math.Vec3
+    hi: math.Vec3
+    has: bool
+    why: str
+    last_use: u64
+}
+
+@derive(Copy) struct MeshTask {
+    way: math.Transform
+    mesh: u32
+    part: u32
+}
+
+/// A model file being opened and read a slice at a time, or one already in the asset store.
+struct ModelLoad {
+    path: str
+    version: u64
+    file_id: artery.assets.FileId
+    model_id: artery.assets.ModelId
+    from_assets: bool
+    geometry_only: bool
+    /// 0 = open, 1 = read, 2 = done, 3 = failed.
+    phase: u8
+    import: Option<artery.gltf.Import> = .None
+    model: Option<artery.model.Model> = .None
+    why: str = ""
+}
+
+/// Bytes of a model file as the asset store delivered them.
+fn ModelLoad.new(path: str, file_id: artery.assets.FileId, version: u64, geometry_only: bool) -> ModelLoad {
+    ModelLoad { path: path.clone(), version: version, file_id: file_id, model_id: artery.assets.ModelId { at: 0 }, from_assets: false, geometry_only: geometry_only, phase: 0 }
+}
+
+/// A model already loaded by the asset store, shared with the standing figure.
+fn ModelLoad.from_asset(path: str, model_id: artery.assets.ModelId, version: u64) -> ModelLoad {
+    ModelLoad { path: path.clone(), version: version, file_id: artery.assets.FileId { at: 0 }, model_id: model_id, from_assets: true, geometry_only: false, phase: 2 }
+}
+
+/// Advances opening or reading a model file. Answers 0 while working, 1 when the model is ready
+/// and 2 when the file is damaged, with the reason in `load.why`.
+fn ModelLoad.step(mut ml: ModelLoad, assets: artery.assets.Assets, work: u64) -> u8 {
+    if ml.from_assets { return 1 }
+    if ml.phase == 2 { return 1 }
+    if ml.phase == 3 { return 2 }
+    if ml.phase == 0 {
+        let bytes: Vec<u8> = assets.look_file(ml.file_id).to_owned()
+        let opened: Option<artery.gltf.Import> = try {
+            .Some(if ml.geometry_only { artery.gltf.Import.open_geometry(move bytes)? } else { artery.gltf.Import.open(move bytes)? })
+        } catch { artery.gltf.Fault { what } => { ml.why = "${ml.path}: ${what}"; .None } }
+        if opened is .None { ml.phase = 3; return 2 }
+        ml.import = opened
+        ml.phase = 1
+        return 0
+    }
+    let .Some(imp0) = std.mem.take(mut ml.import) else { ml.phase = 3; return 2 }
+    let mut_imp = imp0
+    let done: Option<bool> = try {
+        let _ = mut_imp.step(work)?
+        .Some(artery.gltf.Import.is_done(mut_imp))
+    } catch { artery.gltf.Fault { what } => { ml.why = "${ml.path}: ${what}"; .None } }
+    if done is .None { ml.phase = 3; return 2 }
+    let .Some(finished) = done else { ml.phase = 3; return 2 }
+    if finished {
+        ml.model = .Some((move mut_imp).finish())
+        ml.phase = 2
+        return 1
+    }
+    ml.import = .Some(move mut_imp)
+    0
+}
+
+struct BoundsJob {
+    load: ModelLoad
+    /// 0 = load model, 1 = build tasks, 2 = scan positions.
+    phase: u8
+    tasks: Vec<MeshTask>
+    task_at: u64
+    vertex_at: u64
+    lo: math.Vec3
+    hi: math.Vec3
+    has: bool
+}
+
+fn new_bounds_job(path: str, file_id: artery.assets.FileId, version: u64) -> BoundsJob {
+    BoundsJob {
+        load: ModelLoad.new(path, file_id, version, true), phase: 0, tasks: [], task_at: 0, vertex_at: 0,
+        lo: math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
+        hi: math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY), has: false
+    }
+}
+
+/// Advances a bounds job by one slice. Answers 0 working, 1 done (read `j.lo`, `j.hi`, `j.has`)
+/// and 2 failed (read `j.load.why`).
+fn new_bounds_job_asset(path: str, model_id: artery.assets.ModelId, version: u64) -> BoundsJob {
+    BoundsJob {
+        load: ModelLoad.from_asset(path, model_id, version), phase: 0, tasks: [], task_at: 0, vertex_at: 0,
+        lo: math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
+        hi: math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY), has: false
+    }
+}
+
+fn BoundsJob.scan_tasks(mut j: BoundsJob, raw: artery.model.Model) -> u8 {
+    let left = BOUNDS_BATCH
+    while left > 0 && j.task_at < j.tasks.len() {
+        let task = j.tasks[j.task_at]
+        let part = raw.meshes[task.mesh.to_u64()].parts[task.part.to_u64()]
+        let n = part.positions.len()
+        if j.vertex_at >= n {
+            j.task_at += 1
+            j.vertex_at = 0
+            continue
+        }
+        let take = std.num.min(left, n - j.vertex_at)
+        for k in 0..take {
+            let p = task.way.transform_point3(part.positions[j.vertex_at + k])
+            j.lo = math.Vec3.new(j.lo.x.min(p.x), j.lo.y.min(p.y), j.lo.z.min(p.z))
+            j.hi = math.Vec3.new(j.hi.x.max(p.x), j.hi.y.max(p.y), j.hi.z.max(p.z))
+            j.has = true
+        }
+        j.vertex_at += take
+        if j.vertex_at >= n { j.task_at += 1; j.vertex_at = 0 }
+        if j.task_at >= j.tasks.len() { return 1 }
+        if left <= take { left = 0 } else { left -= take }
+    }
+    if j.task_at >= j.tasks.len() { 1 } else { 0 }
+}
+
+/// Advances a bounds job by one slice. Answers 0 working, 1 done (read `j.lo`, `j.hi`, `j.has`)
+/// and 2 failed (read `j.load.why`).
+fn BoundsJob.step(mut j: BoundsJob, assets: artery.assets.Assets) -> u8 {
+    if j.phase == 0 {
+        let res = if j.load.from_assets { 1 } else { j.load.step(assets, IMPORT_BATCH) }
+        if res == 0 { return 0 }
+        if res == 2 { return 2 }
+        j.phase = 1
+        return 0
+    }
+    if j.phase == 1 {
+        if j.load.from_assets {
+            j.tasks = build_mesh_tasks(assets.look_model(j.load.model_id))
+        } else {
+            let .Some(raw) = j.load.model else { return 2 }
+            j.tasks = build_mesh_tasks(raw)
+        }
+        j.phase = 2
+        return 0
+    }
+    if j.load.from_assets {
+        let raw = assets.look_model(j.load.model_id)
+        return j.scan_tasks(raw)
+    }
+    let .Some(m0) = std.mem.take(mut j.load.model) else { return 2 }
+    let raw = m0
+    let res = j.scan_tasks(raw)
+    j.load.model = .Some(move raw)
+    res
+}
+
+struct ExtractJob {
+    load: ModelLoad
+    tasks_ready: bool
+    tasks: Vec<MeshTask>
+    task_at: u64
+    /// 1 = start a task, 2 = positions, 3 = normals, 4 = uvs, 5 = indices, 6 = push part.
+    phase: u8
+    vertex_at: u64
+    index_at: u64
+    vcount: u64
+    icount: u64
+    material: str
+    base_color: [f32; 3]
+    tex_mul: [f32; 3]
+    base_alpha: f32
+    alpha_mode: u8
+    cutoff: f32
+    two_sided: bool
+    tex_idx: i32
+    uv_scale: [f32; 2]
+    uv_offset: [f32; 2]
+    want_uv: bool
+    want_normals: bool
+    min_y: f32
+    max_y: f32
+    positions: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    uvs: Vec<math.Vec2>
+    indices: Vec<u32>
+    bands: Vec<u8>
+    counts: Vec<u32>
+    order: Vec<u32>
+    band_offsets: Vec<u32>
+    band_fill: Vec<u32>
+    band_at: u64
+    parts: Vec<PreviewPartMesh>
+    textures: Vec<PreviewTex>
+    img_map: Vec<(u32, i32)>
+    lo: math.Vec3
+    hi: math.Vec3
+    has_bounds: bool
+    tri_count: u64
+}
+
+fn new_extract_job(path: str, file_id: artery.assets.FileId, version: u64) -> ExtractJob {
+    ExtractJob {
+        load: ModelLoad.new(path, file_id, version, false), tasks_ready: false, tasks: [], task_at: 0, phase: 1,
+        vertex_at: 0, index_at: 0, vcount: 0, icount: 0,
+        material: "", base_color: [0.70f32, 0.70, 0.72], tex_mul: [1.0f32, 1.0, 1.0],
+        base_alpha: 1.0, alpha_mode: 0, cutoff: 0.5, two_sided: false, tex_idx: -1,
+        uv_scale: [1.0f32, 1.0], uv_offset: [0.0f32, 0.0], want_uv: false, want_normals: false,
+        min_y: std.f32.INFINITY, max_y: -std.f32.INFINITY,
+        positions: [], normals: [], uvs: [], indices: [], bands: [], counts: [], order: [], band_offsets: [], band_fill: [], band_at: 0,
+        parts: [], textures: [], img_map: [],
+        lo: math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
+        hi: math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY),
+        has_bounds: false, tri_count: 0
+    }
+}
+
+fn new_extract_job_asset(path: str, model_id: artery.assets.ModelId, version: u64) -> ExtractJob {
+    let mut_j = new_extract_job(path, artery.assets.FileId { at: 0 }, version)
+    mut_j.load = ModelLoad.from_asset(mut_j.load.path.clone(), model_id, version)
+    mut_j
+}
+
+fn rest_skin_transform(m: artery.model.Model, s: artery.model.Skin) -> math.Transform {
+    if s.joints.len() == 0 { return math.Transform.IDENTITY }
+    let (at, way) = (s.joints[0], math.Transform.IDENTITY)
+    while true {
+        let n = m.nodes[at.to_u64()]
+        way = n.rest.transform().mul(way)
+        let .Some(p) = n.parent else { break }
+        at = p
+    }
+    way.mul(s.inverse_rest[0])
+}
+
+fn downsample_tex(pic: artery.model.Picture) -> PreviewTex {
+    let (sw, sh) = (pic.width, pic.height)
+    if sw == 0 || sh == 0 || pic.texels.len() < sw.to_u64() * sh.to_u64() * 4 {
+        return PreviewTex { w: 1, h: 1, rgba: [255u8, 255, 255, 255].to_vec() }
+    }
+    let dw = std.num.min(sw, PREVIEW_TEX_MAX)
+    let dh = std.num.min(sh, PREVIEW_TEX_MAX)
+    let out: Vec<u8> = Vec.filled(dw.to_u64() * dh.to_u64() * 4, 255)
+    for dy in 0..dh.to_u64() {
+        let sy = std.num.min(((dy * sh.to_u64()) / dh.to_u64()), sh.to_u64() - 1)
+        for dx in 0..dw.to_u64() {
+            let sx = std.num.min(((dx * sw.to_u64()) / dw.to_u64()), sw.to_u64() - 1)
+            let si = (sy * sw.to_u64() + sx) * 4
+            let di = (dy * dw.to_u64() + dx) * 4
+            out[di] = pic.texels[si]
+            out[di + 1] = pic.texels[si + 1]
+            out[di + 2] = pic.texels[si + 2]
+            out[di + 3] = pic.texels[si + 3]
+        }
+    }
+    PreviewTex { w: dw, h: dh, rgba: move out }
+}
+
+fn mean_tex_linear(pic: artery.model.Picture) -> [f32; 3] {
+    let (sw, sh) = (pic.width.to_u64(), pic.height.to_u64())
+    if sw == 0 || sh == 0 || pic.texels.len() < sw * sh * 4 { return [1.0f32, 1.0, 1.0] }
+    let (sr, sg, sb, n): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let step_x = std.num.max(sw / 16, 1)
+    let step_y = std.num.max(sh / 16, 1)
+    let y = 0u64
+    while y < sh {
+        let x = 0u64
+        while x < sw {
+            let i = (y * sw + x) * 4
+            if pic.texels[i + 3] > 128 {
+                let r = pic.texels[i].to_f32() / 255.0
+                let g = pic.texels[i + 1].to_f32() / 255.0
+                let b = pic.texels[i + 2].to_f32() / 255.0
+                sr += r * r
+                sg += g * g
+                sb += b * b
+                n += 1.0
+            }
+            x += step_x
+        }
+        y += step_y
+    }
+    if n <= 0.0 { return [1.0f32, 1.0, 1.0] }
+    [sr / n, sg / n, sb / n]
+}
+
+fn skip_internal_material(name: str) -> bool {
+    name == "cornea" || name == "mouth" || name == "gums" || name == "tongue" || name == "teeth"
+}
+
+fn collect_mesh_tasks(m: artery.model.Model, node: u32, parent: math.Transform, mut tasks: Vec<MeshTask>) {
+    let n = m.nodes[node.to_u64()]
+    let here = parent.mul(n.rest.transform())
+    if n.mesh is .Some(mi) && mi.to_u64() < m.meshes.len() {
+        let way = if n.skin is .Some(si) && si.to_u64() < m.skins.len() {
+            rest_skin_transform(m, m.skins[si.to_u64()])
+        } else { here }
+        for part_i in 0..m.meshes[mi.to_u64()].parts.len() {
+            tasks.push(MeshTask { way: way, mesh: mi, part: part_i.to_u32() })
+        }
+    }
+    for c in n.children { collect_mesh_tasks(m, c, here, mut tasks) }
+}
+
+fn build_mesh_tasks(m: artery.model.Model) -> Vec<MeshTask> {
+    let tasks: Vec<MeshTask> = []
+    let roots = if m.scenes.len() > 0 { m.scenes[0].roots.clone() } else { m.roots.clone() }
+    for r in roots { collect_mesh_tasks(m, r, math.Transform.IDENTITY, mut tasks) }
+    tasks
+}
+
+/// Prepares the current task's material and buffers. Answers false when the task was skipped.
+fn ExtractJob.prepare_task(mut j: ExtractJob, raw: artery.model.Model, task: MeshTask) -> bool {
+    let mesh = raw.meshes[task.mesh.to_u64()]
+    if task.part.to_u64() >= mesh.parts.len() { return false }
+    let part = mesh.parts[task.part.to_u64()]
+    if part.indices.len() < 3 || part.positions.len() == 0 { return false }
+    j.vcount = part.positions.len()
+    j.icount = part.indices.len()
+    j.material = ""
+    j.base_color = [0.70f32, 0.70, 0.72]
+    j.tex_mul = [1.0f32, 1.0, 1.0]
+    j.base_alpha = 1.0
+    j.alpha_mode = 0
+    j.cutoff = 0.5
+    j.two_sided = false
+    j.tex_idx = -1
+    j.uv_scale = [1.0f32, 1.0]
+    j.uv_offset = [0.0f32, 0.0]
+    j.want_uv = false
+    j.want_normals = false
+    if part.material is .Some(m_idx) && m_idx.to_u64() < raw.materials.len() {
+        let mat = raw.materials[m_idx.to_u64()]
+        j.material = mat.name.clone()
+        if skip_internal_material(j.material) { return false }
+        j.base_color = [mat.color.x, mat.color.y, mat.color.z]
+        j.base_alpha = mat.color.w
+        j.two_sided = mat.two_sided
+        match mat.alpha {
+            .Solid => { j.alpha_mode = 0 }
+            .Holes { cutoff: c } => { j.alpha_mode = 1; j.cutoff = c }
+            .Through => { j.alpha_mode = 2 }
+        }
+        if j.alpha_mode == 2 && j.base_alpha < 0.25 { return false }
+        if mat.color_map is .Some(tu) && tu.image.to_u64() < raw.images.len() && part.uvs.len() == part.positions.len() {
+            if j.alpha_mode == 0 {
+                j.tex_mul = mean_tex_linear(raw.images[tu.image.to_u64()])
+            } else {
+                j.uv_scale = [tu.scale.x, tu.scale.y]
+                j.uv_offset = [tu.offset.x, tu.offset.y]
+                let mapped: i32 = -1
+                for pair in j.img_map { if pair.0 == tu.image { mapped = pair.1; break } }
+                if mapped < 0 {
+                    mapped = j.textures.len().to_i32()
+                    j.textures.push(downsample_tex(raw.images[tu.image.to_u64()]))
+                    j.img_map.push((tu.image, mapped))
+                }
+                j.tex_idx = mapped
+                j.want_uv = true
+            }
+        }
+    }
+    j.want_normals = part.normals.len() == j.vcount
+    let vc = j.vcount
+    let ic = j.icount
+    j.positions = Vec.with_capacity(vc)
+    j.normals = Vec.with_capacity(if j.want_normals { vc } else { 0 })
+    j.uvs = Vec.with_capacity(if j.want_uv { vc } else { 0 })
+    j.indices = Vec.with_capacity(ic)
+    j.bands.clear()
+    j.counts.clear()
+    j.order.clear()
+    j.band_offsets.clear()
+    j.band_fill.clear()
+    j.band_at = 0
+    j.vertex_at = 0
+    j.index_at = 0
+    j.min_y = std.f32.INFINITY
+    j.max_y = -std.f32.INFINITY
+    true
+}
+
+fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model) -> u8 {
+    let left = EXTRACT_BATCH
+    while left > 0 {
+        if j.phase == 1 {
+            if j.task_at >= j.tasks.len() { return 1 }
+            let task = j.tasks[j.task_at]
+            if j.prepare_task(raw, task) {
+                j.phase = 2
+            } else {
+                j.task_at += 1
+            }
+            continue
+        }
+        if j.phase == 7 {
+            let tris = j.icount / 3
+            let span = (j.max_y - j.min_y).max(1e-6)
+            let take = std.num.min(left, tris - j.band_at)
+            if j.bands.len() == 0 {
+                j.bands = Vec.filled(tris, 0u8)
+                j.counts = Vec.filled(BANDS, 0u32)
+            }
+            for k in 0..take {
+                let t = j.band_at + k
+                let y0 = j.positions[j.indices[t * 3].to_u64()].y
+                let y1 = j.positions[j.indices[t * 3 + 1].to_u64()].y
+                let y2 = j.positions[j.indices[t * 3 + 2].to_u64()].y
+                let top = y0.max(y1).max(y2)
+                let band = (((top - j.min_y) / span) * BANDS.to_f32()).floor().max(0.0).min((BANDS - 1).to_f32()).to_u64()
+                j.bands[t] = band.to_u8()
+                j.counts[band] += 1
+            }
+            j.band_at += take
+            if take < left { left -= take } else { left = 0 }
+            if j.band_at >= tris {
+                j.band_offsets = Vec.filled(BANDS + 1, 0u32)
+                let run = 0u32
+                for b in 0..BANDS {
+                    j.band_offsets[b] = run
+                    run += j.counts[b]
+                }
+                j.band_offsets[BANDS] = run
+                j.order = Vec.filled(tris, 0u32)
+                j.band_fill = j.band_offsets.clone()
+                j.band_at = 0
+                j.phase = 8
+            }
+            continue
+        }
+        if j.phase == 8 {
+            let tris = j.icount / 3
+            let take = std.num.min(left, tris - j.band_at)
+            for k in 0..take {
+                let t = j.band_at + k
+                let band = j.bands[t].to_u64()
+                let at = j.band_fill[band].to_u64()
+                j.order[at] = t.to_u32()
+                j.band_fill[band] += 1
+            }
+            j.band_at += take
+            if take < left { left -= take } else { left = 0 }
+            if j.band_at >= tris {
+                j.band_at = 0
+                j.phase = 6
+            }
+            continue
+        }
+        if j.phase == 6 {
+            j.parts.push(PreviewPartMesh {
+                material: j.material.clone(), base_color: j.base_color, tex_mul: j.tex_mul,
+                base_alpha: j.base_alpha, alpha_mode: j.alpha_mode, cutoff: j.cutoff,
+                two_sided: j.two_sided, tex_idx: j.tex_idx, uv_scale: j.uv_scale, uv_offset: j.uv_offset,
+                positions: std.mem.take(mut j.positions), normals: std.mem.take(mut j.normals),
+                uvs: std.mem.take(mut j.uvs), indices: std.mem.take(mut j.indices),
+                tri_order: if j.order.len() > 0 { std.mem.take(mut j.order) } else { [] },
+                tri_offsets: if j.band_offsets.len() > 0 { std.mem.take(mut j.band_offsets) } else { [] },
+                min_y: j.min_y, max_y: j.max_y
+            })
+            j.tri_count += j.icount / 3
+            j.task_at += 1
+            j.phase = 1
+            continue
+        }
+        let task = j.tasks[j.task_at]
+        let part = raw.meshes[task.mesh.to_u64()].parts[task.part.to_u64()]
+        if j.phase == 2 {
+            let take = std.num.min(left, j.vcount - j.vertex_at)
+            for k in 0..take {
+                let v = task.way.transform_point3(part.positions[j.vertex_at + k])
+                if v.y < j.min_y { j.min_y = v.y }
+                if v.y > j.max_y { j.max_y = v.y }
+                j.lo = math.Vec3.new(j.lo.x.min(v.x), j.lo.y.min(v.y), j.lo.z.min(v.z))
+                j.hi = math.Vec3.new(j.hi.x.max(v.x), j.hi.y.max(v.y), j.hi.z.max(v.z))
+                j.has_bounds = true
+                j.positions.push(v)
+            }
+            j.vertex_at += take
+            if left <= take { left = 0 } else { left -= take }
+            if j.vertex_at >= j.vcount { j.phase = 3; j.vertex_at = 0 }
+        } else if j.phase == 3 {
+            if !j.want_normals { j.phase = 4; continue }
+            let take = std.num.min(left, j.vcount - j.vertex_at)
+            for k in 0..take {
+                let v = task.way.transform_vector3(part.normals[j.vertex_at + k]).normalize_or_zero()
+                j.normals.push(v)
+            }
+            j.vertex_at += take
+            if left <= take { left = 0 } else { left -= take }
+            if j.vertex_at >= j.vcount { j.phase = 4; j.vertex_at = 0 }
+        } else if j.phase == 4 {
+            if !j.want_uv { j.phase = 5; continue }
+            let take = std.num.min(left, j.vcount - j.vertex_at)
+            for k in 0..take { j.uvs.push(part.uvs[j.vertex_at + k]) }
+            j.vertex_at += take
+            if left <= take { left = 0 } else { left -= take }
+            if j.vertex_at >= j.vcount { j.phase = 5; j.index_at = 0 }
+        } else if j.phase == 5 {
+            let take = std.num.min(left, j.icount - j.index_at)
+            for k in 0..take { j.indices.push(part.indices[j.index_at + k]) }
+            j.index_at += take
+            if left <= take { left = 0 } else { left -= take }
+            if j.index_at >= j.icount { j.phase = if j.icount / 3 > 256 { 7 } else { 6 } }
+        }
+    }
+    0
+}
+
+/// Advances extraction by one slice. Answers 0 working, 1 done and 2 failed (`load.why`).
+fn ExtractJob.step(mut j: ExtractJob, assets: artery.assets.Assets) -> u8 {
+    if !j.tasks_ready {
+        let res = if j.load.from_assets { 1 } else { j.load.step(assets, IMPORT_BATCH) }
+        if res == 0 { return 0 }
+        if res == 2 { return 2 }
+        if j.load.from_assets {
+            j.tasks = build_mesh_tasks(assets.look_model(j.load.model_id))
+        } else {
+            let .Some(raw) = j.load.model else { return 2 }
+            j.tasks = build_mesh_tasks(raw)
+        }
+        j.tasks_ready = true
+        return 0
+    }
+    if j.load.from_assets {
+        let raw = assets.look_model(j.load.model_id)
+        return j.extract_slice(raw)
+    }
+    let .Some(m0) = std.mem.take(mut j.load.model) else { return 2 }
+    let raw = m0
+    let res = j.extract_slice(raw)
+    j.load.model = .Some(move raw)
+    res
+}
+
+fn ExtractJob.finish(move j: ExtractJob, tick: u64) -> PreviewMesh {
+    PreviewMesh {
+        path: move j.load.path, version: j.load.version, parts: move j.parts, textures: move j.textures,
+        min_b: j.lo, max_b: j.hi, has_bounds: j.has_bounds, tri_count: j.tri_count, last_use: tick
+    }
+}

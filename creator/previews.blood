@@ -1,0 +1,503 @@
+/// The preview cache and work queue behind the creator panel: choice specs, steady frame specs,
+/// bounds and mesh caches, and the public entry points used by the player and editor panels.
+namespace artery.creator
+
+const MAX_PREVIEW_SLOTS: u64 = 48
+const MAX_PREVIEW_PIXELS: u64 = 420_000
+const MAX_MESH_CACHE: u64 = 48
+const MAX_BOUNDS_CACHE: u64 = 128
+const MAX_BACKDROP_CACHE: u64 = 8
+const MAX_FRAMES: u64 = 24
+const MAX_INFLIGHT_MODELS: u64 = 4
+const MAX_WANTED_DIST: f32 = 600.0
+const PREVIEW_STEP_NS: u64 = 2_500_000
+const SLICES_PER_FRAME: u64 = 18
+const MAX_PREVIEW_SIZE: u32 = 256
+const MIN_PREVIEW_SIZE: u32 = 16
+
+struct PreviewSpec {
+    key: str
+    body_id: str
+    body_file: str
+    base_layer_slot: str
+    base_layer_file: str
+    part_files: Vec<(str, str)>
+    is_none: bool
+    is_body_choice: bool
+    group_hint: str
+    slot_hint: str
+    frame_key: str
+    dist: f32
+    size: u32
+}
+
+struct FrameSpec {
+    key: str
+    body_id: str
+    body_file: str
+    paths: Vec<str>
+    is_body: bool
+    group_hint: str
+    dist: f32
+}
+
+struct FrameEntry {
+    key: str
+    body_id: str
+    body_file: str
+    paths: Vec<str>
+    is_body: bool
+    group_hint: str
+    dist: f32
+    last_seen: u64
+    ready: bool
+    cam: PreviewCam
+    sig: u64
+}
+
+struct AskEntry {
+    path: str
+    id: artery.assets.FileId
+    last_use: u64
+}
+
+struct ModelAsk {
+    path: str
+    id: artery.assets.ModelId
+    last_use: u64
+}
+
+struct PreviewEntry {
+    key: str
+    pic: artery.paint.Picture
+    body_id: str
+    size: u32
+    col_sig: u64
+    mesh_sig: u64
+    pixel_sig: u64
+    used_mats: Vec<(str, str)>
+    last_seen: u64
+}
+
+struct FailureEntry {
+    key: str
+    body_id: str
+    why: str
+    last_seen: u64
+}
+
+/// Incremental preview cache shared by both creator hosts.
+pub struct Previews {
+    priv frame: u64 = 0
+    priv models: Vec<PreviewMesh> = []
+    priv bounds: Vec<BoundsEntry> = []
+    priv backdrops: Vec<BackdropEntry> = []
+    priv slots: Vec<PreviewEntry> = []
+    priv wanted: Vec<PreviewSpec> = []
+    priv frames: Vec<FrameEntry> = []
+    priv failures: Vec<FailureEntry> = []
+    priv files: Vec<AskEntry> = []
+    priv models_asked: Vec<ModelAsk> = []
+    priv bounds_job: Option<BoundsJob> = .None
+    priv extract_job: Option<ExtractJob> = .None
+    priv card_job: Option<CardJob> = .None
+    pub rendered_count: u64 = 0
+    pub reused_count: u64 = 0
+    pub backdrop_hits: u64 = 0
+    pub last_step_ns: u64 = 0
+    pub max_step_ns: u64 = 0
+}
+
+/// An empty preview cache for one creator panel.
+pub fn Previews.new() -> Previews { Previews {} }
+
+fn Previews.clear_wanted(mut p: Previews) { p.wanted.clear() }
+
+fn Previews.begin_draw(mut p: Previews) {
+    p.frame += 1
+    p.wanted.clear()
+}
+
+fn Previews.note_choice(mut p: Previews, spec: PreviewSpec) {
+    for i in 0..p.wanted.len() {
+        if p.wanted[i].key != spec.key { continue }
+        if spec.dist < p.wanted[i].dist { p.wanted[i] = spec.clone() }
+        return
+    }
+    p.wanted.push(spec.clone())
+}
+
+fn same_paths(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn Previews.note_frame(mut p: Previews, spec: FrameSpec) {
+    for i in 0..p.frames.len() {
+        if p.frames[i].key != spec.key { continue }
+        let changed = p.frames[i].body_id != spec.body_id || p.frames[i].body_file != spec.body_file ||
+            p.frames[i].is_body != spec.is_body || p.frames[i].group_hint != spec.group_hint ||
+            !same_paths(p.frames[i].paths.clone(), spec.paths.clone())
+        p.frames[i].dist = spec.dist
+        p.frames[i].last_seen = p.frame
+        if changed {
+            p.frames[i].body_id = spec.body_id.clone()
+            p.frames[i].body_file = spec.body_file.clone()
+            p.frames[i].paths = spec.paths.clone()
+            p.frames[i].is_body = spec.is_body
+            p.frames[i].group_hint = spec.group_hint.clone()
+            p.frames[i].ready = false
+        }
+        return
+    }
+    p.frames.push(FrameEntry {
+        key: spec.key.clone(), body_id: spec.body_id.clone(), body_file: spec.body_file.clone(),
+        paths: spec.paths.clone(), is_body: spec.is_body, group_hint: spec.group_hint.clone(),
+        dist: spec.dist, last_seen: p.frame, ready: false,
+        cam: PreviewCam { center: math.Vec3.ZERO, half: 1.0, yaw: 0.38, pitch: 0.06, min_y_cull: -2.0 }, sig: 0
+    })
+}
+
+@overflow(wrap) fn pmix(a: u64, b: u64) -> u64 {
+    let x = a ^ (b * 0x9E3779B97F4A7C15)
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    (x ^ (x >> 27)) * 0x94D049BB133111EB
+}
+
+@overflow(wrap) fn phash_str(h: u64, s: str) -> u64 {
+    let out = pmix(h, s.len())
+    for i in 0..s.len() { out = (out ^ s.byte(i).to_u64()) * 0x100000001b3 }
+    out
+}
+
+@overflow(wrap) fn phash_rgb(h: u64, c: [f32; 3]) -> u64 {
+    let r = (clamp01(c[0]) * 1000.0).round().to_u64()
+    let g = (clamp01(c[1]) * 1000.0).round().to_u64()
+    let b = (clamp01(c[2]) * 1000.0).round().to_u64()
+    pmix(pmix(pmix(h, r), g), b)
+}
+
+@overflow(wrap) fn hash_f32(h: u64, v: f32) -> u64 {
+    pmix(h, v.to_bits().to_u64())
+}
+
+fn paint_for(paints: [(str, str, [f32; 3])], slot: str, mat: str) -> Option<[f32; 3]> {
+    let found: Option<[f32; 3]> = .None
+    for p in paints {
+        if p.1 != mat { continue }
+        if p.0 == slot && slot.len() > 0 { return .Some(p.2) }
+        if p.0.len() == 0 { found = .Some(p.2) }
+    }
+    found
+}
+
+fn paints_from_look(look: Option<artery.appearance.Look>) -> Vec<(str, str, [f32; 3])> {
+    let out: Vec<(str, str, [f32; 3])> = []
+    let .Some(l) = look else { return out }
+    for p in l.paints { out.push((p.slot.clone(), p.material.clone(), p.colour)) }
+    out
+}
+
+fn colour_sig_for_mats(body_id: str, used_mats: [(str, str)], paints: [(str, str, [f32; 3])]) -> u64 {
+    let h = phash_str(0xcbf29ce484222325, body_id)
+    for m in used_mats {
+        h = phash_str(phash_str(h, m.0), m.1)
+        if paint_for(paints, m.0, m.1) is .Some(rgb) {
+            h = phash_rgb(h, rgb)
+        } else {
+            h = pmix(h, 0x55AA55AA)
+        }
+    }
+    h
+}
+
+fn add_used_mat(mut mats: Vec<(str, str)>, slot: str, mat: str) {
+    for m in mats { if m.0 == slot && m.1 == mat { return } }
+    mats.push((slot.clone(), mat.clone()))
+}
+
+fn Previews.find_file(p: Previews, path: str) -> Option<artery.assets.FileId> {
+    for a in p.files { if a.path == path { return .Some(a.id) } }
+    .None
+}
+
+fn Previews.file_version(p: Previews, assets: artery.assets.Assets, path: str) -> u64 {
+    if p.find_file(path) is .Some(id) { return assets.file_version(id) }
+    0
+}
+
+fn Previews.find_model(p: Previews, path: str) -> Option<artery.assets.ModelId> {
+    for a in p.models_asked { if a.path == path { return .Some(a.id) } }
+    .None
+}
+
+fn Previews.asset_version(p: Previews, assets: artery.assets.Assets, path: str) -> u64 {
+    if p.find_model(path) is .Some(id) { return assets.model_version(id) }
+    0
+}
+
+/// Requests a model through the asset store, so models the standing figure already uses come free.
+fn Previews.request_model_asset(mut p: Previews, mut assets: artery.assets.Assets, mut ask: artery.app.Requests, path: str) -> bool {
+    if path.len == 0 { return false }
+    if p.find_model(path) is .Some(_) { return false }
+    let waiting = 0u64
+    for a in p.models_asked {
+        match assets.model_state(a.id) { .Waiting => { waiting += 1 }, _ => {} }
+    }
+    if waiting >= MAX_INFLIGHT_MODELS { return false }
+    let id = assets.model(mut ask, path.clone())
+    p.models_asked.push(ModelAsk { path: path.clone(), id: id, last_use: p.frame })
+    true
+}
+
+fn Previews.find_mesh(p: Previews, path: str) -> Option<u64> {
+    for i in 0..p.models.len() { if p.models[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn Previews.find_bounds(p: Previews, path: str) -> Option<u64> {
+    for i in 0..p.bounds.len() { if p.bounds[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn Previews.find_frame(p: Previews, key: str) -> Option<u64> {
+    for i in 0..p.frames.len() { if p.frames[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Requests a model file from assets once, keeping at most a few reads in flight.
+fn Previews.request_file(mut p: Previews, mut assets: artery.assets.Assets, mut ask: artery.app.Requests, path: str) -> bool {
+    if path.len == 0 { return false }
+    if p.find_file(path) is .Some(_) { return false }
+    let waiting = 0u64
+    for a in p.files {
+        match assets.file_state(a.id) { .Waiting => { waiting += 1 }, _ => {} }
+    }
+    if waiting >= MAX_INFLIGHT_MODELS { return false }
+    let id = assets.file(mut ask, path.clone())
+    p.files.push(AskEntry { path: path.clone(), id: id, last_use: p.frame })
+    true
+}
+
+fn Previews.put_bounds(mut p: Previews, path: str, version: u64, lo: math.Vec3, hi: math.Vec3, has: bool, why: str) {
+    if p.find_bounds(path) is .Some(i) {
+        p.bounds[i].version = version
+        p.bounds[i].lo = lo
+        p.bounds[i].hi = hi
+        p.bounds[i].has = has
+        p.bounds[i].why = why.clone()
+        p.bounds[i].last_use = p.frame
+        return
+    }
+    if p.bounds.len() >= MAX_BOUNDS_CACHE {
+        let victim = 0u64
+        for i in 1..p.bounds.len() { if p.bounds[i].last_use < p.bounds[victim].last_use { victim = i } }
+        p.bounds[victim] = BoundsEntry { path: path.clone(), version: version, lo: lo, hi: hi, has: has, why: why.clone(), last_use: p.frame }
+        return
+    }
+    p.bounds.push(BoundsEntry { path: path.clone(), version: version, lo: lo, hi: hi, has: has, why: why.clone(), last_use: p.frame })
+}
+
+fn Previews.put_mesh(mut p: Previews, move mesh: PreviewMesh) -> u64 {
+    for i in 0..p.models.len() {
+        if p.models[i].path == mesh.path {
+            p.models[i] = move mesh
+            return i
+        }
+    }
+    if p.models.len() >= MAX_MESH_CACHE {
+        let victim = 0u64
+        for i in 1..p.models.len() { if p.models[i].last_use < p.models[victim].last_use { victim = i } }
+        p.models[victim] = move mesh
+        return victim
+    }
+    p.models.push(move mesh)
+    p.models.len() - 1
+}
+
+/// Works through one slice of the frame's bounds. Answers 1 on progress, 0 when waiting.
+fn Previews.advance_frame(mut p: Previews, mut assets: artery.assets.Assets, mut ask: artery.app.Requests, fi: u64) -> u8 {
+    let body_file = p.frames[fi].body_file.clone()
+    let paths = p.frames[fi].paths.clone()
+    let is_body = p.frames[fi].is_body
+    let mut_waiting = false
+    let mut_body_has = false
+    let mut_b_lo = math.Vec3.ZERO
+    let mut_b_hi = math.Vec3.ZERO
+    if !is_body && body_file.len > 0 {
+        let got = p.bounds_for_path(assets, body_file.clone())
+        if got is .Some(bi) {
+            if p.bounds[bi].why.len == 0 {
+                mut_body_has = p.bounds[bi].has
+                mut_b_lo = p.bounds[bi].lo
+                mut_b_hi = p.bounds[bi].hi
+            }
+        } else {
+            if p.find_model(body_file.clone()) is .None {
+                if p.request_model_asset(mut assets, mut ask, body_file.clone()) { return 1 }
+                mut_waiting = true
+            } else {
+                let .Some(id) = p.find_model(body_file.clone()) else { return 0 }
+                match assets.model_state(id) {
+                    .Waiting => { mut_waiting = true }
+                    .Failed { .. } => {}
+                    .Ready => {
+                        if p.bounds_work(mut assets, body_file.clone(), artery.assets.FileId { at: 0 }, id, true, assets.model_version(id)) { return 1 }
+                        mut_waiting = true
+                    }
+                }
+            }
+        }
+    }
+    let mut_lo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let mut_hi = math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    let mut_has = false
+    let mut_versions: Vec<u64> = []
+    for path in paths {
+        if path.len == 0 { continue }
+        let got = p.bounds_for_path(assets, path.clone())
+        if got is .Some(bi) {
+            if p.bounds[bi].why.len == 0 && p.bounds[bi].has {
+                let lo = p.bounds[bi].lo
+                let hi = p.bounds[bi].hi
+                mut_lo = math.Vec3.new(mut_lo.x.min(lo.x), mut_lo.y.min(lo.y), mut_lo.z.min(lo.z))
+                mut_hi = math.Vec3.new(mut_hi.x.max(hi.x), mut_hi.y.max(hi.y), mut_hi.z.max(hi.z))
+                mut_has = true
+            }
+            if p.bounds[bi].why.len == 0 { mut_versions.push(p.bounds[bi].version) } else { mut_versions.push(0) }
+            continue
+        }
+        if p.find_file(path.clone()) is .None {
+            if p.request_file(mut assets, mut ask, path.clone()) { return 1 }
+            mut_waiting = true
+            mut_versions.push(0)
+            continue
+        }
+        let .Some(id) = p.find_file(path.clone()) else { mut_waiting = true; continue }
+        match assets.file_state(id) {
+            .Waiting => { mut_waiting = true; mut_versions.push(0); continue }
+            .Failed { .. } => {
+                // A damaged or missing candidate is left out of the shared framing.
+                mut_versions.push(0)
+                continue
+            }
+            .Ready => {}
+        }
+        if p.bounds_work(mut assets, path.clone(), id, artery.assets.ModelId { at: 0 }, false, assets.file_version(id)) { return 1 }
+        mut_waiting = true
+        mut_versions.push(0)
+    }
+    if mut_waiting { return 0 }
+    let cam = camera_for_bounds(mut_b_lo, mut_b_hi, mut_body_has, mut_lo, mut_hi, mut_has, is_body, p.frames[fi].group_hint.clone())
+    let mut_sig = phash_str(0x9E3779B97F4A7C15, body_file.clone())
+    for v in mut_versions { mut_sig = pmix(mut_sig, v) }
+    mut_sig = hash_f32(mut_sig, cam.center.y)
+    mut_sig = hash_f32(mut_sig, cam.half)
+    p.frames[fi].cam = cam
+    p.frames[fi].sig = mut_sig
+    p.frames[fi].ready = true
+    1
+}
+
+fn Previews.bounds_for_path(p: Previews, assets: artery.assets.Assets, path: str) -> Option<u64> {
+    let .Some(bi) = p.find_bounds(path.clone()) else { return .None }
+    if p.find_file(path.clone()) is .Some(id) {
+        if p.bounds[bi].version != assets.file_version(id) { return .None }
+    }
+    .Some(bi)
+}
+
+/// Drives a bounds job for `path`. Answers false when the file is missing, damaged or waiting.
+fn Previews.bounds_work(mut p: Previews, mut assets: artery.assets.Assets, path: str, id: artery.assets.FileId, model_id: artery.assets.ModelId, use_asset: bool, ver: u64) -> bool {
+    let mut_keep = false
+    if p.bounds_job is .Some(j) {
+        if j.load.path == path && j.load.version == ver && j.load.from_assets == use_asset &&
+            (if use_asset { j.load.model_id == model_id } else { j.load.file_id == id }) { mut_keep = true }
+    }
+    if !mut_keep {
+        let job = if use_asset { new_bounds_job_asset(path.clone(), model_id, ver) } else { new_bounds_job(path.clone(), id, ver) }
+        p.bounds_job = .Some(move job)
+    }
+    let .Some(j) = std.mem.take(mut p.bounds_job) else { return false }
+    let mut_job = j
+    let res = mut_job.step(assets)
+    if res == 1 {
+        p.put_bounds(path.clone(), ver, mut_job.lo, mut_job.hi, mut_job.has, "")
+        return true
+    }
+    if res == 2 {
+        p.put_bounds(path.clone(), ver, mut_job.lo, mut_job.hi, false, mut_job.load.why.clone())
+        return true
+    }
+    p.bounds_job = .Some(move mut_job)
+    true
+}
+
+fn Previews.record_failure(mut p: Previews, key: str, body_id: str, why: str) {
+    for i in 0..p.failures.len() {
+        if p.failures[i].key == key && p.failures[i].body_id == body_id {
+            p.failures[i].why = why.clone()
+            p.failures[i].last_seen = p.frame
+            return
+        }
+    }
+    p.failures.push(FailureEntry { key: key.clone(), body_id: body_id.clone(), why: why.clone(), last_seen: p.frame })
+}
+
+fn Previews.clear_failure(mut p: Previews, key: str, body_id: str) {
+    let kept: Vec<FailureEntry> = []
+    for f in p.failures {
+        if f.key != key || f.body_id != body_id { kept.push(f.clone()) }
+    }
+    p.failures = kept
+}
+
+/// Why this choice could not be made, or empty.
+pub fn Previews.failure(p: Previews, key: str, body_id: str) -> str {
+    for f in p.failures { if f.key == key && f.body_id == body_id { return f.why.clone() } }
+    ""
+}
+
+/// Returns a ready picture for `key` if one exists for this body and pixel size. `fresh` is true
+/// when its material colours also match the current look.
+pub fn Previews.picture_of(mut p: Previews, key: str, body_id: str, size: u32, look: Option<artery.appearance.Look>) -> Option<(artery.paint.Picture, bool)> {
+    let paints = paints_from_look(look)
+    for i in 0..p.slots.len() {
+        if p.slots[i].key != key { continue }
+        p.slots[i].last_seen = p.frame
+        if p.slots[i].body_id != body_id || p.slots[i].size != size { return .None }
+        let sig = colour_sig_for_mats(body_id, p.slots[i].used_mats.view_of(), paints.view_of())
+        return .Some((p.slots[i].pic, sig == p.slots[i].col_sig))
+    }
+    .None
+}
+
+/// How many currently visible choices (scroll distance at most one card) still need a fresh picture.
+/// Choices that failed to load are reported by `failure` instead of waiting forever.
+pub fn Previews.pending_visible(p: Previews, look: Option<artery.appearance.Look>) -> u64 {
+    let paints = paints_from_look(look)
+    let count = 0u64
+    for spec in p.wanted {
+        if spec.dist > 1.0 { continue }
+        let mut_failed = false
+        for f in p.failures { if f.key == spec.key && f.body_id == spec.body_id { mut_failed = true; break } }
+        if mut_failed { continue }
+        let mut_fresh = false
+        for e in p.slots {
+            if e.key == spec.key && e.body_id == spec.body_id && e.size == spec.size {
+                let sig = colour_sig_for_mats(spec.body_id, e.used_mats.view_of(), paints.view_of())
+                if sig == e.col_sig { mut_fresh = true }
+                break
+            }
+        }
+        if !mut_fresh { count += 1 }
+    }
+    count
+}
+
+fn max_slots_for_size(size: u32) -> u64 {
+    let px = size.to_u64() * size.to_u64()
+    let fit = MAX_PREVIEW_PIXELS / std.num.max(px, 1)
+    std.num.max(2, std.num.min(fit, MAX_PREVIEW_SLOTS))
+}

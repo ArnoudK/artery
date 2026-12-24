@@ -1,0 +1,527 @@
+/// Camera framing, the fixed studio rasterizer and pixel finishing for creator previews.
+/// Every pixel averages four rotated-grid samples, so small silhouettes stay smooth.
+namespace artery.creator
+
+const SAMPLES: u64 = 4
+
+@derive(Copy) struct PreviewCam {
+    center: math.Vec3
+    half: f32
+    yaw: f32
+    pitch: f32
+    min_y_cull: f32
+}
+
+struct SampleImage {
+    w: u32
+    h: u32
+    rgb: Vec<f32>
+    depth: Vec<f32>
+}
+
+@derive(Copy) struct RasterIter {
+    part: u64 = 0
+    tri: u64 = 0
+}
+
+fn sample_offset(s: u64) -> math.Vec2 {
+    match s {
+        0 => math.Vec2.new(0.375, 0.125),
+        1 => math.Vec2.new(0.875, 0.375),
+        2 => math.Vec2.new(0.125, 0.625),
+        _ => math.Vec2.new(0.625, 0.875)
+    }
+}
+
+fn SampleImage.new(w: u32, h: u32) -> SampleImage {
+    let px = w.to_u64() * h.to_u64()
+    let rgb: Vec<f32> = Vec.filled(px * SAMPLES * 3, 0.0f32)
+    let depth: Vec<f32> = Vec.filled(px * SAMPLES, -1e9f32)
+    SampleImage { w: w, h: h, rgb: move rgb, depth: move depth }
+}
+
+/// Fills rows with the calm slate studio backdrop.
+fn SampleImage.fill_rows(mut img: SampleImage, y_from: u64, y_to: u64) {
+    let n = img.h.to_u64()
+    let m = img.w.to_u64()
+    let inv_y = 1.0 / (n - 1).to_f32()
+    let inv_x = 1.0 / (m - 1).to_f32()
+    for y in y_from..std.num.min(y_to, n) {
+        let v = y.to_f32() * inv_y
+        for x in 0..m {
+            let u = x.to_f32() * inv_x
+            let dx = (u - 0.5) * 2.0
+            let dy = (v - 0.44) * 2.0
+            let rad = (1.0 - (dx * dx + dy * dy) * 0.38).max(0.0)
+            let base = 0.044 + 0.036 * rad + (1.0 - v) * 0.012
+            let (r, g, b) = (base * 0.95, base * 1.00, base * 1.12)
+            let pi = (y * m + x) * SAMPLES
+            for s in 0..SAMPLES {
+                let at = (pi + s) * 3
+                img.rgb[at] = r
+                img.rgb[at + 1] = g
+                img.rgb[at + 2] = b
+                img.depth[pi + s] = -1e9
+            }
+        }
+    }
+}
+
+fn SampleImage.copy_rows(mut img: SampleImage, src: SampleImage, y_from: u64, y_to: u64) {
+    let n = img.h.to_u64()
+    let row_samples = img.w.to_u64() * SAMPLES
+    for y in y_from..std.num.min(y_to, n) {
+        let from = y * row_samples
+        let to = from + row_samples
+        for k in from..to {
+            img.depth[k] = src.depth[k]
+            let c = k * 3
+            img.rgb[c] = src.rgb[c]
+            img.rgb[c + 1] = src.rgb[c + 1]
+            img.rgb[c + 2] = src.rgb[c + 2]
+        }
+    }
+}
+
+fn body_height_of(m: PreviewMesh) -> f32 {
+    if !m.has_bounds { return 1.7 }
+    (m.max_b.y - m.min_b.y).max(0.2)
+}
+
+/// Frames the union of all choices of one slot in one steady camera.
+fn camera_for_bounds(
+    body_lo: math.Vec3, body_hi: math.Vec3, body_has: bool,
+    u_lo: math.Vec3, u_hi: math.Vec3, has_union: bool,
+    is_body: bool, group_hint: str
+) -> PreviewCam {
+    let y0 = if body_has { body_lo.y } else { 0.0 }
+    let y1 = if body_has { body_hi.y } else { 1.7 }
+    let h = (y1 - y0).max(0.2)
+    let hr = (h * 0.075).max(0.04)
+    let head_hint = group_hint.contains("face") || group_hint.contains("hair") ||
+        group_hint.contains("beard") || group_hint.contains("brow") || group_hint.contains("lash") ||
+        group_hint.contains("ear") || group_hint.contains("horn") || group_hint.contains("head")
+    if is_body || (!has_union && head_hint) {
+        if !is_body && !has_union {
+            // A bare fallback for a group whose parts all failed to load.
+            let xabs = hr * 1.05
+            let zabs = hr * 1.0
+            let ylo = y1 - hr * 2.05
+            let yhi = y1 + hr * 0.35
+            let yabs = (yhi - ylo) * 0.5
+            let yaw = 0.36f32
+            let pitch = 0.04f32
+            let half = fit_half(xabs, yabs, zabs, yaw, pitch) * 1.10
+            return PreviewCam { center: math.Vec3.new(0.0, (ylo + yhi) * 0.5, 0.0), half: half, yaw: yaw, pitch: pitch, min_y_cull: ylo - hr * 0.7 }
+        }
+        // Full body, or any non-head fallback.
+        let xabs = if body_has { body_lo.x.abs().max(body_hi.x.abs()) } else { 0.4f32 }
+        let zabs = if body_has { body_lo.z.abs().max(body_hi.z.abs()) } else { 0.2f32 }
+        let yabs = h * 0.5
+        let yaw = 0.38f32
+        let pitch = 0.06f32
+        let half = fit_half(xabs, yabs, zabs, yaw, pitch) * 1.08
+        return PreviewCam { center: math.Vec3.new(0.0, (y0 + y1) * 0.5, 0.0), half: half, yaw: yaw, pitch: pitch, min_y_cull: y0 - h }
+    }
+    let head = u_lo.y >= y1 - h * 0.28 && u_hi.y >= y1 - h * 0.15
+    if head {
+        let xabs = u_lo.x.abs().max(u_hi.x.abs()).max(hr * 1.05)
+        let zabs = u_lo.z.abs().max(u_hi.z.abs()).max(hr * 1.0)
+        let ylo = u_lo.y.min(y1 - hr * 2.05)
+        let yhi = u_hi.y.max(y1 + hr * 0.35)
+        let yabs = (yhi - ylo) * 0.5
+        let yaw = 0.36f32
+        let pitch = 0.04f32
+        let half = fit_half(xabs, yabs, zabs, yaw, pitch) * 1.10
+        return PreviewCam {
+            center: math.Vec3.new(0.0, (ylo + yhi) * 0.5, 0.0), half: half, yaw: yaw, pitch: pitch,
+            min_y_cull: ylo - hr * 0.7
+        }
+    }
+    let back = (u_lo.z + u_hi.z) * 0.5 < -0.055 * h
+    let yaw = if back { 1.15f32 } else { 0.38f32 }
+    let xabs = u_lo.x.abs().max(u_hi.x.abs()).max(h * 0.16)
+    let zabs = u_lo.z.abs().max(u_hi.z.abs()).max(h * 0.14)
+    let mut_ylo = u_lo.y
+    let mut_yhi = u_hi.y
+    // Torso and shoulder clothing keeps the head in frame for context; legs and belts stay close.
+    if u_hi.y >= y1 - h * 0.20 {
+        mut_yhi = mut_yhi.max(y1 + hr * 0.25)
+    }
+    let min_span = h * 0.28
+    if mut_yhi - mut_ylo < min_span {
+        let mid = (mut_ylo + mut_yhi) * 0.5
+        mut_ylo = mid - min_span * 0.5
+        mut_yhi = mid + min_span * 0.5
+    }
+    if mut_ylo < y0 - h * 0.02 {
+        let d = (y0 - h * 0.02) - mut_ylo
+        mut_ylo += d
+        mut_yhi += d
+    }
+    if mut_yhi > y1 + h * 0.05 {
+        let d = mut_yhi - (y1 + h * 0.05)
+        mut_yhi -= d
+        mut_ylo -= d
+    }
+    let yabs = (mut_yhi - mut_ylo) * 0.5
+    let pitch = 0.06f32
+    let half = fit_half(xabs, yabs, zabs, yaw, pitch) * 1.10
+    PreviewCam {
+        center: math.Vec3.new(0.0, (mut_ylo + mut_yhi) * 0.5, 0.0), half: half, yaw: yaw, pitch: pitch,
+        min_y_cull: mut_ylo - h * 0.08
+    }
+}
+
+fn fit_half(xabs: f32, yabs: f32, zabs: f32, yaw: f32, pitch: f32) -> f32 {
+    let (cy, sy) = (yaw.cos(), yaw.sin())
+    let (cp, sp) = (pitch.cos(), pitch.sin())
+    let x_ext = cy * xabs + sy * zabs
+    let z_ext = sy * xabs + cy * zabs
+    let y_ext = cp * yabs + sp * z_ext
+    x_ext.max(y_ext).max(0.01)
+}
+
+fn sample_tex(tex: PreviewTex, u: f32, v: f32, scale: [f32; 2], offset: [f32; 2]) -> (f32, f32, f32, f32) {
+    let uu = u * scale[0] + offset[0]
+    let vv = v * scale[1] + offset[1]
+    let fu = uu - uu.floor()
+    let fv = vv - vv.floor()
+    let x = std.num.min((fu * tex.w.to_f32()).floor().max(0.0).to_u64(), tex.w.to_u64() - 1)
+    let y = std.num.min((fv * tex.h.to_f32()).floor().max(0.0).to_u64(), tex.h.to_u64() - 1)
+    let i = (y * tex.w.to_u64() + x) * 4
+    let sr = tex.rgba[i].to_f32() / 255.0
+    let sg = tex.rgba[i + 1].to_f32() / 255.0
+    let sb = tex.rgba[i + 2].to_f32() / 255.0
+    let a = tex.rgba[i + 3].to_f32() / 255.0
+    (sr * sr, sg * sg, sb * sb, a)
+}
+
+fn studio_shade(n: math.Vec3, albedo: [f32; 3]) -> [f32; 3] {
+    let key_l = math.Vec3.new(-0.54, 0.52, 0.66)
+    let fill_l = math.Vec3.new(0.70, 0.18, 0.69)
+    let rim_l = math.Vec3.new(0.36, 0.48, -0.80)
+    let half_v = math.Vec3.new(-0.30, 0.29, 0.91)
+
+    let ndl_k = ((n.dot(key_l) + 0.22) / 1.22).max(0.0)
+    let ndl_f = ((n.dot(fill_l) + 0.28) / 1.28).max(0.0)
+    let ndl_r = (n.dot(rim_l) + 0.38).max(0.0)
+    let fres = (1.0 - n.z.abs()).max(0.0)
+    let rim = fres * fres * ndl_r * 0.78
+    let hemi = n.y * 0.5 + 0.5
+    let amb_r = 0.12 + 0.11 * hemi
+    let amb_g = 0.125 + 0.12 * hemi
+    let amb_b = 0.14 + 0.14 * hemi
+
+    let ndh = n.dot(half_v).max(0.0)
+    let sp2 = ndh * ndh
+    let sp4 = sp2 * sp2
+    let sp16 = sp4 * sp4 * sp4 * sp4
+    let spec = sp16 * 0.11
+
+    let lr = amb_r + ndl_k * 1.22 + ndl_f * 0.30 + rim * 0.96
+    let lg = amb_g + ndl_k * 1.15 + ndl_f * 0.33 + rim * 0.93
+    let lb = amb_b + ndl_k * 1.07 + ndl_f * 0.40 + rim * 0.88
+
+    let sr = albedo[0] * lr + (0.4 + 0.6 * albedo[0]) * spec + rim * 0.07
+    let sg = albedo[1] * lg + (0.4 + 0.6 * albedo[1]) * spec + rim * 0.07
+    let sb = albedo[2] * lb + (0.4 + 0.6 * albedo[2]) * spec + rim * 0.08
+    [sr, sg, sb]
+}
+
+fn proj_point(p: math.Vec3, cam: PreviewCam, cy: f32, sy: f32, cx: f32, sx: f32) -> math.Vec3 {
+    let x0 = p.x - cam.center.x
+    let y0 = p.y - cam.center.y
+    let z0 = p.z - cam.center.z
+    let x1 = cy * x0 + sy * z0
+    let z1 = -sy * x0 + cy * z0
+    let y2 = cx * y0 - sx * z1
+    let z2 = sx * y0 + cx * z1
+    let dist = cam.half * 5.0
+    let denom = (dist - z2).max(cam.half * 0.5)
+    let persp = dist / denom
+    math.Vec3.new((x1 / cam.half) * persp, (y2 / cam.half) * persp, z2 / cam.half)
+}
+
+fn rot_normal(n: math.Vec3, cy: f32, sy: f32, cx: f32, sx: f32) -> math.Vec3 {
+    let x1 = cy * n.x + sy * n.z
+    let z1 = -sy * n.x + cy * n.z
+    let y2 = cx * n.y - sx * z1
+    let z2 = sx * n.y + cx * z1
+    math.Vec3.new(x1, y2, z2).normalize_or_zero()
+}
+
+/// Rasterizes up to `max_tris` triangles of one mesh's opaque or blended pass into `img`.
+fn raster_step(
+    mesh: PreviewMesh,
+    slot_id: str,
+    paints: [(str, str, [f32; 3])],
+    cam: PreviewCam,
+    pass_blend: bool,
+    it: RasterIter,
+    mut img: SampleImage,
+    mut used_mats: Vec<(str, str)>,
+    max_tris: u64
+) -> RasterIter {
+    let n = img.w.to_u64()
+    let m = img.h.to_u64()
+    let nf = n.to_f32()
+    let half_px = nf * 0.5
+    let (cy, sy) = (cam.yaw.cos(), cam.yaw.sin())
+    let (cx, sx) = (cam.pitch.cos(), cam.pitch.sin())
+    let mut_pi = it.part
+    let mut_ti = it.tri
+    let mut_left = max_tris
+    while mut_pi < mesh.parts.len() && mut_left > 0 {
+        let pt = mesh.parts[mut_pi]
+        let is_blend = pt.alpha_mode == 2
+        if is_blend != pass_blend {
+            mut_pi += 1
+            mut_ti = 0
+            continue
+        }
+        if pt.max_y < cam.min_y_cull {
+            mut_pi += 1
+            mut_ti = 0
+            continue
+        }
+        add_used_mat(mut used_mats, slot_id, pt.material)
+        let tris = pt.indices.len() / 3
+        if mut_ti == 0 && pt.tri_offsets.len() > 0 && cam.min_y_cull > pt.min_y {
+            let span = (pt.max_y - pt.min_y).max(1e-6)
+            let b = (((cam.min_y_cull - pt.min_y) / span) * BANDS.to_f32()).floor().max(0.0).to_u64()
+            let bi = std.num.min(b, BANDS)
+            mut_ti = pt.tri_offsets[bi].to_u64()
+        }
+        if mut_ti >= tris {
+            mut_pi += 1
+            mut_ti = 0
+            continue
+        }
+        let raw_tint = paint_for(paints, slot_id, pt.material) ?? pt.base_color
+        let tint: [f32; 3] = [raw_tint[0] * pt.tex_mul[0], raw_tint[1] * pt.tex_mul[1], raw_tint[2] * pt.tex_mul[2]]
+        let has_uv = pt.tex_idx >= 0 && pt.uvs.len() == pt.positions.len()
+        let has_nrm = pt.normals.len() == pt.positions.len()
+        let vcount = pt.positions.len()
+        let textured_alpha = has_uv && (pt.alpha_mode == 1 || pt.alpha_mode == 2)
+        let count = std.num.min(mut_left, tris - mut_ti)
+        for k in 0..count {
+            let slot = mut_ti + k
+            let tri = if pt.tri_order.len() > 0 { pt.tri_order[slot].to_u64() } else { slot }
+            let t = tri * 3
+            let i0 = pt.indices[t].to_u64()
+            let i1 = pt.indices[t + 1].to_u64()
+            let i2 = pt.indices[t + 2].to_u64()
+            if i0 >= vcount || i1 >= vcount || i2 >= vcount { continue }
+            let wp0 = pt.positions[i0]
+            let wp1 = pt.positions[i1]
+            let wp2 = pt.positions[i2]
+            if wp0.y < cam.min_y_cull && wp1.y < cam.min_y_cull && wp2.y < cam.min_y_cull { continue }
+            let p0 = proj_point(wp0, cam, cy, sy, cx, sx)
+            let p1 = proj_point(wp1, cam, cy, sy, cx, sx)
+            let p2 = proj_point(wp2, cam, cy, sy, cx, sx)
+            if p0.x < -1.05 && p1.x < -1.05 && p2.x < -1.05 { continue }
+            if p0.x > 1.05 && p1.x > 1.05 && p2.x > 1.05 { continue }
+            if p0.y < -1.05 && p1.y < -1.05 && p2.y < -1.05 { continue }
+            if p0.y > 1.05 && p1.y > 1.05 && p2.y > 1.05 { continue }
+
+            let sx0 = (p0.x + 1.0) * half_px
+            let sy0 = (1.0 - p0.y) * half_px
+            let sx1 = (p1.x + 1.0) * half_px
+            let sy1 = (1.0 - p1.y) * half_px
+            let sx2 = (p2.x + 1.0) * half_px
+            let sy2 = (1.0 - p2.y) * half_px
+            let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+            if area.abs() < 1e-6 { continue }
+            if area > 0.0 && !pt.two_sided && pt.alpha_mode == 0 { continue }
+            let minx = sx0.min(sx1).min(sx2).floor().max(0.0).to_i64()
+            let maxx = sx0.max(sx1).max(sx2).ceil().min(nf - 1.0).to_i64()
+            let miny = sy0.min(sy1).min(sy2).floor().max(0.0).to_i64()
+            let maxy = sy0.max(sy1).max(sy2).ceil().min(m.to_f32() - 1.0).to_i64()
+            if minx > maxx || miny > maxy { continue }
+            let mut_vn0 = if has_nrm { rot_normal(pt.normals[i0], cy, sy, cx, sx) } else { math.Vec3.ZERO }
+            let mut_vn1 = if has_nrm { rot_normal(pt.normals[i1], cy, sy, cx, sx) } else { math.Vec3.ZERO }
+            let mut_vn2 = if has_nrm { rot_normal(pt.normals[i2], cy, sy, cx, sx) } else { math.Vec3.ZERO }
+            if !has_nrm {
+                let fnrm = rot_normal(wp1.sub(wp0).cross(wp2.sub(wp0)).normalize_or_zero(), cy, sy, cx, sx)
+                mut_vn0 = fnrm
+                mut_vn1 = fnrm
+                mut_vn2 = fnrm
+            }
+            if area > 0.0 {
+                mut_vn0 = mut_vn0.scale(-1.0)
+                mut_vn1 = mut_vn1.scale(-1.0)
+                mut_vn2 = mut_vn2.scale(-1.0)
+            }
+            let inv_a = 1.0 / area
+            for py in miny..=maxy {
+                for px in minx..=maxx {
+                    let fx_c = px.to_f32() + 0.5
+                    let fy_c = py.to_f32() + 0.5
+                    let wc0 = ((sx1 - fx_c) * (sy2 - fy_c) - (sy1 - fy_c) * (sx2 - fx_c)) * inv_a
+                    let wc1 = ((sx2 - fx_c) * (sy0 - fy_c) - (sy2 - fy_c) * (sx0 - fx_c)) * inv_a
+                    let wc2 = 1.0 - wc0 - wc1
+                    let base = (py.to_u64() * m + px.to_u64()) * SAMPLES
+                    let mut_any = false
+                    let mut_mask = 0u64
+                    let base_a: f32 = if is_blend { clamp01(pt.base_alpha) } else { 1.0 }
+                    let mut_alpha0: f32 = base_a
+                    let mut_alpha1: f32 = base_a
+                    let mut_alpha2: f32 = base_a
+                    let mut_alpha3: f32 = base_a
+                    let mut_z0: f32 = 0.0
+                    let mut_z1: f32 = 0.0
+                    let mut_z2: f32 = 0.0
+                    let mut_z3: f32 = 0.0
+                    let mut_ctr: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 1.0)
+                    let mut_edge = false
+                    if textured_alpha {
+                        let u = wc0 * pt.uvs[i0].x + wc1 * pt.uvs[i1].x + wc2 * pt.uvs[i2].x
+                        let v = wc0 * pt.uvs[i0].y + wc1 * pt.uvs[i1].y + wc2 * pt.uvs[i2].y
+                        mut_ctr = sample_tex(mesh.textures[pt.tex_idx.to_u64()], u, v, pt.uv_scale, pt.uv_offset)
+                        let ca = pt.base_alpha * mut_ctr.3
+                        if pt.alpha_mode == 1 {
+                            if ca < pt.cutoff - 0.16 { continue }
+                            mut_edge = ca < pt.cutoff + 0.16
+                        } else {
+                            mut_edge = true
+                        }
+                    }
+                    for s in 0..SAMPLES {
+                        let off = sample_offset(s)
+                        let fx = px.to_f32() + off.x
+                        let fy = py.to_f32() + off.y
+                        let w0 = ((sx1 - fx) * (sy2 - fy) - (sy1 - fy) * (sx2 - fx)) * inv_a
+                        let w1 = ((sx2 - fx) * (sy0 - fy) - (sy2 - fy) * (sx0 - fx)) * inv_a
+                        let w2 = 1.0 - w0 - w1
+                        if w0 < -0.002 || w1 < -0.002 || w2 < -0.002 { continue }
+                        let z = w0 * p0.z + w1 * p1.z + w2 * p2.z
+                        let z_bias = if is_blend { 0.015 } else { 0.0 }
+                        if z + z_bias <= img.depth[base + s] { continue }
+                        if textured_alpha && mut_edge {
+                            let u = w0 * pt.uvs[i0].x + w1 * pt.uvs[i1].x + w2 * pt.uvs[i2].x
+                            let v = w0 * pt.uvs[i0].y + w1 * pt.uvs[i1].y + w2 * pt.uvs[i2].y
+                            let (_, _, _, ta) = sample_tex(mesh.textures[pt.tex_idx.to_u64()], u, v, pt.uv_scale, pt.uv_offset)
+                            let a = pt.base_alpha * ta
+                            if pt.alpha_mode == 1 && a < pt.cutoff { continue }
+                            if is_blend && a < 0.03 { continue }
+                            let aa = if is_blend { clamp01(a) } else { 1.0 }
+                            if s == 0 { mut_alpha0 = aa } else if s == 1 { mut_alpha1 = aa } else if s == 2 { mut_alpha2 = aa } else { mut_alpha3 = aa }
+                        } else if is_blend && textured_alpha {
+                            let ca = pt.base_alpha * mut_ctr.3
+                            if ca < 0.03 { continue }
+                            let aa = clamp01(ca)
+                            if s == 0 { mut_alpha0 = aa } else if s == 1 { mut_alpha1 = aa } else if s == 2 { mut_alpha2 = aa } else { mut_alpha3 = aa }
+                        }
+                        if s == 0 { mut_z0 = z } else if s == 1 { mut_z1 = z } else if s == 2 { mut_z2 = z } else { mut_z3 = z }
+                        mut_mask |= 1u64 << s.to_u8()
+                        mut_any = true
+                    }
+                    if !mut_any { continue }
+                    let vn = mut_vn0.scale(wc0).add(mut_vn1.scale(wc1)).add(mut_vn2.scale(wc2)).normalize_or_zero()
+                    let col_c = if textured_alpha {
+                        studio_shade(vn, [tint[0] * mut_ctr.0, tint[1] * mut_ctr.1, tint[2] * mut_ctr.2])
+                    } else {
+                        studio_shade(vn, tint)
+                    }
+                    for s in 0..SAMPLES {
+                        if (mut_mask & (1u64 << s.to_u8())) == 0 { continue }
+                        let si = base + s
+                        let di = si * 3
+                        if is_blend {
+                            let a = match s { 0 => mut_alpha0, 1 => mut_alpha1, 2 => mut_alpha2, _ => mut_alpha3 }
+                            img.rgb[di] = img.rgb[di] * (1.0 - a) + col_c[0] * a
+                            img.rgb[di + 1] = img.rgb[di + 1] * (1.0 - a) + col_c[1] * a
+                            img.rgb[di + 2] = img.rgb[di + 2] * (1.0 - a) + col_c[2] * a
+                        } else {
+                            img.depth[si] = match s { 0 => mut_z0, 1 => mut_z1, 2 => mut_z2, _ => mut_z3 }
+                            img.rgb[di] = col_c[0]
+                            img.rgb[di + 1] = col_c[1]
+                            img.rgb[di + 2] = col_c[2]
+                        }
+                    }
+                }
+            }
+        }
+        mut_left -= count
+        mut_ti += count
+        if mut_ti >= tris {
+            mut_pi += 1
+            mut_ti = 0
+        }
+    }
+    RasterIter { part: mut_pi, tri: mut_ti }
+}
+
+fn tonemap_fixed_exposure(v: f32) -> f32 {
+    let e = (v * 0.96).max(0.0)
+    let m = (e * (2.51 * e + 0.03)) / (e * (2.43 * e + 0.59) + 0.14)
+    linear_to_srgb(clamp01(m))
+}
+
+/// Averages the samples of rows into RGBA bytes.
+fn SampleImage.finish_rows(mut img: SampleImage, mut out: Vec<u8>, y_from: u64, y_to: u64, is_none: bool) {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    for y in y_from..std.num.min(y_to, h) {
+        for x in 0..w {
+            let base = (y * w + x) * SAMPLES
+            let (mut_r, mut_g, mut_b): (f32, f32, f32) = (0.0, 0.0, 0.0)
+            for s in 0..SAMPLES {
+                let at = (base + s) * 3
+                mut_r += img.rgb[at]
+                mut_g += img.rgb[at + 1]
+                mut_b += img.rgb[at + 2]
+            }
+            let inv = 1.0 / SAMPLES.to_f32()
+            let mut_r2 = tonemap_fixed_exposure(mut_r * inv)
+            let mut_g2 = tonemap_fixed_exposure(mut_g * inv)
+            let mut_b2 = tonemap_fixed_exposure(mut_b * inv)
+            if is_none {
+                let lum = mut_r2 * 0.299 + mut_g2 * 0.587 + mut_b2 * 0.114
+                mut_r2 = (mut_r2 * 0.65 + lum * 0.20) * 0.86
+                mut_g2 = (mut_g2 * 0.65 + lum * 0.20) * 0.86
+                mut_b2 = (mut_b2 * 0.65 + lum * 0.20) * 0.88
+            }
+            let di = (y * w + x) * 4
+            out[di] = (clamp01(mut_r2) * 255.0).round().to_u8()
+            out[di + 1] = (clamp01(mut_g2) * 255.0).round().to_u8()
+            out[di + 2] = (clamp01(mut_b2) * 255.0).round().to_u8()
+            out[di + 3] = 255
+        }
+    }
+}
+
+/// Draws the corner "none" emblem at any picture size.
+fn finish_none_emblem(mut out: Vec<u8>, n: u32) {
+    let nf = n.to_f32()
+    let cx = nf - nf * (11.0 / 80.0)
+    let cy = nf * (10.5 / 80.0)
+    let rad = nf * (6.5 / 80.0)
+    let x0 = (nf - nf * (20.0 / 80.0)).floor().max(0.0).to_u64()
+    let x1 = (nf - nf * (2.0 / 80.0)).ceil().min(nf - 1.0).to_u64()
+    let y0 = (nf * (2.0 / 80.0)).floor().max(0.0).to_u64()
+    let y1 = (nf * (20.0 / 80.0)).ceil().min(nf - 1.0).to_u64()
+    let scale = nf / 80.0
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x.to_f32() - cx
+            let dy = y.to_f32() - cy
+            let d = (dx * dx + dy * dy).sqrt()
+            let di = (y * n.to_u64() + x) * 4
+            if d <= rad + 1.5 * scale {
+                let bg_a: f32 = if d <= rad + 0.5 * scale { 0.72 } else { 0.35 }
+                out[di] = ((out[di].to_f32() * (1.0 - bg_a)) + 24.0 * bg_a).round().to_u8()
+                out[di + 1] = ((out[di + 1].to_f32() * (1.0 - bg_a)) + 28.0 * bg_a).round().to_u8()
+                out[di + 2] = ((out[di + 2].to_f32() * (1.0 - bg_a)) + 36.0 * bg_a).round().to_u8()
+            }
+            let ring = (d - (rad - 1.3 * scale)).abs() <= 0.9 * scale
+            let slash = d <= rad - 1.2 * scale && (dx + dy).abs() <= 1.05 * scale
+            if ring || slash {
+                out[di] = 232
+                out[di + 1] = 224
+                out[di + 2] = 212
+            }
+        }
+    }
+}

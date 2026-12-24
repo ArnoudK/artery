@@ -213,6 +213,35 @@ and colour triple; a missing field, unknown or repeated member, wrong kind, bad 
 trouble fails with a reason and no default is put in its place. Reading and writing again gives
 the same look bit for bit and the same text.
 
+## Choice previews in the creator
+
+The creator panel shows each body, preset, slot choice and "None" as a small preview card on a
+neutral body of the same kind, always dressed in the required base layer and painted in the
+character's resolved colours. A preview is never drawn without its base layer: if the required
+base layer is missing or damaged the card stays a calm placeholder with the name and reports the
+reason instead of showing bare skin.
+
+- Every slot has one steady camera. It is fitted from the union of all fitting choices of that
+  slot, so the largest ear, horn or hairstyle stays in frame and every choice can be compared in
+  place. Presets in one group share one camera fitted to that group's slots, and all bodies share
+  one body camera. "None" uses its slot's camera and a muted picture with a clear slashed emblem.
+- Each preview is rendered near the pixel size it is shown at, including a larger interface
+  scale, and averages four rotated-grid samples per pixel with fixed studio light and exposure.
+  Matching colours and shared meshes reuse cached backdrops and model geometry.
+- Work is queued nearest to the scroll window first and done in small slices: opening raw model
+  files, reading glTF data, extracting bounds and geometry, rasterizing triangles, copying and
+  tonemapping rows. The panel never waits for a whole model or picture inside one frame. Visible
+  pictures are refreshed when the body, size, mesh version or a colour that reaches a drawn
+  material changes; a colour on an unused material does not redraw anything.
+- The caches hold at most 48 extracted meshes, 128 bounds, 8 sampled backdrops and a bounded
+  number of atlas pictures (smaller at larger interface scales). Scrolling far leaves older
+  pictures behind and reuses their atlas slots. A storm of body, colour and scroll changes ends
+  in the same pictures as drawing the final state anew.
+- Cards wrap or shorten long names and show the full name (or the load reason) as a tip on hover
+  or focus. Arrow keys move card focus, the focused card scrolls into view, Enter chooses it, and
+  search works as before. A FAILED choice gives its reason through `Previews.failure`; it does
+  not trap or retry forever.
+
 ## Node extras
 
 Extras are a JSON object on a glTF node. Unknown members (`tissue`, `muscles`, toon and material
