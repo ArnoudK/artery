@@ -1,0 +1,256 @@
+/// Surface shaders written for a level's paint: their declared properties, values, checks and
+/// the WGSL the renderer runs.
+namespace artery.play
+
+const SHADER_COLORS: u64 = 4
+const SHADER_NUMBERS: u64 = 8
+const SHADER_TEXTURES: u64 = 4
+
+@derive(Copy, Eq) enum ShaderKind { Number, Color, Texture }
+
+struct ShaderProp {
+    name: str
+    kind: ShaderKind
+    slot: u32
+    number: f32
+    color: math.Vec4
+    texture: str
+    low: f32
+    high: f32
+    limited: bool
+}
+
+struct ShaderFile {
+    path: str
+    props: Vec<ShaderProp>
+    code: str
+}
+
+struct ShaderBad { why: str }
+
+fn shader_bad(why: str) -> ShaderBad { ShaderBad { why: why.clone() } }
+
+fn shader_ident(name: str) -> bool {
+    if name.len == 0 { return false }
+    for i in 0..name.len {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        let digit = c >= '0' && c <= '9'
+        if !(letter || (i > 0 && digit)) { return false }
+    }
+    true
+}
+
+fn kind_name(k: ShaderKind) -> str {
+    match k { .Number => "number", .Color => "color", .Texture => "texture" }
+}
+
+fn shader_f64(text: str, line: u64, what: str) -> f64 fails { ShaderBad } {
+    let v: f64 = try { std.num.parse_f64(text.trim())? } catch { std.Malformed { .. } => fail shader_bad("line $line: $what is not a number") }
+    if !v.is_finite() { fail shader_bad("line $line: $what is not finite") }
+    v
+}
+
+fn shader_tuple(text: str, line: u64, what: str) -> Vec<f64> fails { ShaderBad } {
+    let raw = text.trim()
+    if raw.len < 2 || raw.byte(0) != '(' || raw.byte(raw.len - 1) != ')' {
+        fail shader_bad("line $line: $what needs values in parentheses")
+    }
+    let out: Vec<f64> = []
+    let inside = raw[1..raw.len - 1].clone()
+    for part in inside.split(",") { out.push(shader_f64(part, line, what)?) }
+    out
+}
+
+fn parse_shader(path: str, source: str) -> ShaderFile fails { ShaderBad } {
+    let props: Vec<ShaderProp> = []
+    let (colors, numbers, textures) = (0u64, 0u64, 0u64)
+    let line = 0u64
+    for raw in source.split("\n") {
+        line += 1
+        let row = raw.trim()
+        if !row.starts_with("// property ") { continue }
+        let rest = row[12..row.len].trim()
+        let pair = try { std.text.split_once(rest, ":")? } catch { std.NotFound { .. } => fail shader_bad("line $line: property needs NAME: TYPE = VALUE") }
+        let name = pair.before.trim()
+        let rhs = pair.after.trim()
+        if !shader_ident(name) { fail shader_bad("line $line: $name is not a property name") }
+        for p in props { if p.name == name { fail shader_bad("line $line: property $name is declared twice") } }
+        let eq = try { std.text.split_once(rhs, "=")? } catch { std.NotFound { .. } => fail shader_bad("line $line: property $name needs a default value") }
+        let kind = eq.before.trim()
+        let value = eq.after.trim()
+        if kind == "color" {
+            if colors >= SHADER_COLORS { fail shader_bad("line $line: a shader declares at most $SHADER_COLORS colors") }
+            let vs = shader_tuple(value, line, "property $name")?
+            if vs.len() != 3 && vs.len() != 4 { fail shader_bad("line $line: property $name takes three or four values from 0 to 1") }
+            for v in vs { if v < 0.0 || v > 1.0 { fail shader_bad("line $line: property $name takes values from 0 to 1") } }
+            let a: f32 = if vs.len() == 4 { vs[3].to_f32() } else { 1.0 }
+            props.push(ShaderProp {
+                name: name.clone(), kind: .Color, slot: colors.to_u32(), number: 0.0
+                color: math.Vec4.new(vs[0].to_f32(), vs[1].to_f32(), vs[2].to_f32(), a)
+                texture: "", low: 0.0, high: 0.0, limited: false
+            })
+            colors += 1
+        } else if kind == "float" || kind == "number" {
+            if numbers >= SHADER_NUMBERS { fail shader_bad("line $line: a shader declares at most $SHADER_NUMBERS numbers") }
+            let bit = try { std.text.split_once(value, "range")? } catch { std.NotFound { .. } => { let p = std.text.Pair { before: value.clone(), after: "" }; p } }
+            let v = shader_f64(bit.before, line, "property $name")?
+            let limited = bit.after != ""
+            let (low, high) = (0.0f32, 0.0f32)
+            if limited {
+                let bounds = shader_tuple(bit.after, line, "the range of $name")?
+                if bounds.len() != 2 || bounds[0] >= bounds[1] { fail shader_bad("line $line: the range of $name needs a minimum below a maximum") }
+                low = bounds[0].to_f32()
+                high = bounds[1].to_f32()
+            }
+            props.push(ShaderProp {
+                name: name.clone(), kind: .Number, slot: numbers.to_u32(), number: v.to_f32()
+                color: math.Vec4.new(0.0, 0.0, 0.0, 1.0), texture: "", low: low, high: high, limited: limited
+            })
+            numbers += 1
+        } else if kind == "texture" {
+            if textures >= SHADER_TEXTURES { fail shader_bad("line $line: a shader declares at most $SHADER_TEXTURES textures") }
+            if value.len < 2 || value.byte(0) != '"' || value.byte(value.len - 1) != '"' {
+                fail shader_bad("line $line: property $name needs a quoted texture path")
+            }
+            props.push(ShaderProp {
+                name: name.clone(), kind: .Texture, slot: textures.to_u32(), number: 0.0
+                color: math.Vec4.new(0.0, 0.0, 0.0, 1.0), texture: value[1..value.len - 1].clone(), low: 0.0, high: 0.0, limited: false
+            })
+            textures += 1
+        } else {
+            fail shader_bad("line $line: property $name has unknown type $kind; use number, color or texture")
+        }
+    }
+    if !source.contains("fn surface(") {
+        fail shader_bad("line 1: a shader needs fn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface")
+    }
+    ShaderFile { path: path.clone(), props: props, code: source.replace("fn surface(", "fn shader_surface(") }
+}
+
+fn shader_find(f: ShaderFile, name: str) -> Option<u64> {
+    for i in 0..f.props.len() { if f.props[i].name == name { return .Some(i) } }
+    .None
+}
+
+struct ShaderResolved {
+    code: str
+    colors: Vec<math.Vec4>
+    numbers: Vec<f32>
+    textures: Vec<str>
+}
+
+fn shader_lookup_kind(k: str) -> Option<ShaderKind> {
+    match k { "number" => .Some(.Number), "color" => .Some(.Color), "texture" => .Some(.Texture), _ => .None }
+}
+
+fn resolve_shader(f: ShaderFile, entries: [ShaderPropertyPart]) -> ShaderResolved fails { ShaderBad } {
+    let colors: Vec<math.Vec4> = Vec.filled(SHADER_COLORS, math.Vec4.new(0.0, 0.0, 0.0, 1.0))
+    let numbers: Vec<f32> = Vec.filled(SHADER_NUMBERS, 0.0)
+    let textures: Vec<str> = Vec.filled(SHADER_TEXTURES, "")
+    for prop in f.props {
+        let s = prop.slot.to_u64()
+        match prop.kind {
+            .Number => numbers[s] = prop.number
+            .Color => colors[s] = prop.color
+            .Texture => textures[s] = prop.texture.clone()
+        }
+    }
+    let seen: Vec<str> = []
+    for e in entries {
+        if seen.contains(e.name) { fail shader_bad("property ${e.name} is set twice") }
+        seen.push(e.name.clone())
+        let .Some(at) = shader_find(f, e.name) else { fail shader_bad("shader ${f.path} has no property ${e.name}") }
+        let prop = f.props[at]
+        let .Some(want) = shader_lookup_kind(e.kind) else { fail shader_bad("property ${e.name} has unknown kind ${e.kind}; use number, color or texture") }
+        if want != prop.kind { fail shader_bad("property ${e.name} is a ${kind_name(prop.kind)}, not ${e.kind}") }
+        let s = prop.slot.to_u64()
+        match prop.kind {
+            .Number => {
+                if prop.limited && (e.number < prop.low || e.number > prop.high) {
+                    fail shader_bad("property ${e.name} is ${e.number}, outside ${prop.low} to ${prop.high}")
+                }
+                numbers[s] = e.number
+            }
+            .Color => {
+                if e.color.len() < 3 { fail shader_bad("property ${e.name} needs three colour numbers") }
+                colors[s] = math.Vec4.new(e.color[0], e.color[1], e.color[2], 1.0)
+            }
+            .Texture => textures[s] = e.texture.clone()
+        }
+    }
+    let code = shader_code(f)
+    ShaderResolved { code: code, colors: colors, numbers: numbers, textures: textures }
+}
+
+fn shader_code(f: ShaderFile) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("\nstruct ShaderProps {\n")
+    let fields = 0u64
+    for p in f.props {
+        if p.kind == .Texture { continue }
+        if p.kind == .Color { out.push_str("    ${p.name}: vec4f,\n") } else { out.push_str("    ${p.name}: f32,\n") }
+        fields += 1
+    }
+    if fields == 0 { out.push_str("    unused: f32,\n") }
+    out.push_str("}\n")
+    for p in f.props {
+        if p.kind == .Texture {
+            let slot = p.slot
+            out.push_str("fn sample_${p.name}(uv: vec2f) -> vec4f { return textureSampleBias(shader_tex_${slot}, texels, uv, frame.soft.w); }\n")
+            out.push_str("fn sample_${p.name}_level(uv: vec2f, level: f32) -> vec4f { return textureSampleLevel(shader_tex_${slot}, texels, uv, level); }\n")
+        }
+    }
+    out.push_str(f.code)
+    out.push_str("\nfn surface(p: Placed, front: bool) -> Surface {\n    let base = material_base_surface(p, front);\n    let props = ShaderProps(")
+    let first = true
+    for p in f.props {
+        if p.kind == .Texture { continue }
+        if !first { out.push_str(", ") }
+        first = false
+        if p.kind == .Color {
+            out.push_str("material.shader_color[${p.slot}]")
+        } else {
+            let slot = p.slot.to_u64()
+            out.push_str("material.shader_number[${slot / 4}][${slot % 4}]")
+        }
+    }
+    if first { out.push_str("0.0") }
+    out.push_str(");\n    return shader_surface(p, front, base, props);\n}\n")
+    out.finish()
+}
+
+/// What paint's own shader and its declared values give a material.
+struct MaterialLook {
+    code: str
+    colors: Vec<math.Vec4>
+    numbers: Vec<f32>
+    textures: Vec<artery.render.MaterialTexture>
+}
+
+fn empty_look() -> MaterialLook { MaterialLook { code: "", colors: [], numbers: [], textures: [] } }
+
+@overflow(wrap)
+fn look_hash(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for i in 0..s.len { h = (h ^ s.byte(i).to_u64()) * 0x100000001B3 }
+    h ^ s.len()
+}
+
+fn look_key(look: MaterialLook) -> str {
+    if look.code == "" { return "" }
+    let out = "shader:${look_hash(look.code)}"
+    for c in look.colors { out = "$out:${c.x.to_bits()},${c.y.to_bits()},${c.z.to_bits()},${c.w.to_bits()}" }
+    for n in look.numbers { out = "$out:${n.to_bits()}" }
+    for t in look.textures { out = "$out:${texture_hash(t.texels)}" }
+    out
+}
+
+fn apply_look(mut m: artery.render.Material, look: MaterialLook) {
+    if look.code != "" {
+        m.shader_code = look.code.clone()
+        m.shader_colors = look.colors.clone()
+        m.shader_numbers = look.numbers.clone()
+        m.shader_textures = look.textures.clone()
+    }
+}

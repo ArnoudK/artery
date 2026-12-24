@@ -103,6 +103,22 @@ The surface of the item's shapes.
 
 Pictures repeat over the surface and are resampled to the colour texture's size or the first map's size. The item is not shown until all its pictures and maps have loaded; a broken picture is reported on `paint` and shows a marker.
 
+A `paint` may name its own `shader` file and set values for the properties that file declares in `shader_properties`. The file is WGSL with property comments and one `surface` function:
+
+```wgsl
+// property tint: color = (1.0, 0.45, 0.15, 1.0)
+// property glow: float = 1.6 range(0.0, 10.0)
+// property pattern: texture = "checker.png"
+fn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface {
+    var s = base;
+    s.color = base.color * props.tint.rgb;
+    s.emission = props.tint.rgb * props.glow * sample_pattern(p.uv).rgb;
+    return s;
+}
+```
+
+A `color` property is `vec4f` (three or four default values from 0 to 1; level colours set RGB and alpha 1), a `float` or `number` property is `f32` with an optional `range(min, max)`, and a `texture` property is a quoted picture path; its `sample_NAME(uv)` and `sample_NAME_level(uv, level)` functions return the picture's RGBA. A file declares at most 4 colours, 8 numbers and 4 textures. `base` is the surface `paint` makes from its colour and maps; every pass, including shadows, uses the shader. Each `shader_properties` entry has `name`, `kind` (`number`, `color` or `texture`) and the matching `number`, `color` or `texture` field. A property the file does not declare, a kind that differs from the declaration, a duplicated name, a value outside its range, or a broken declaration with its line is reported as a fault on `paint`. Properties not set in the level take the file's defaults. The inspector shows the shader properties as a list of named values.
+
 ## toon
 
 A toon look for the item's shapes, model or figure: light falls in flat bands, the side no light reaches takes a shade tint, a flat highlight sits on smooth surfaces, a rim runs along edges that turn away from the eye, and an ink outline goes round silhouettes with thinner, fainter lines at folds and where one part covers another. Sun, lamps, shadows and the sky all take part, as in the rest of the scene. Ink keeps its width on screen, thins with distance after `outline_thin` metres, follows skinned and morphed figures and holes, and is hidden behind things in front of it (cloth over a body inks only the cloth). Ink is drawn after the solid picture and before time smoothing, so moving things keep calm edges. Without a toon part nothing extra is drawn or paid for.
@@ -421,7 +437,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | game2 part | here | What changes |
 | --- | --- | --- |
 | `core.primitive_mesh` | `shape` | `size` is full extents as in game2; `form` maps cube/ball/cylinder/capsule/cone/plane to block/ball/cylinder/capsule/cone/plane |
-| `core.material` | `paint` | `base_color` sRGB becomes linear `color` and its alpha `alpha`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `base_color_texture` is `texture`; `normal_map` is `normal_map`; `roughness`/`metallic` are scalars and `roughness_map`/`emission_map` are extras here; `double_sided` maps; `alpha_mode` opaque/blend map to `alpha`, cutout maps to `alpha_cutoff`, additive maps to `additive`, and `uv_scale`/`uv_offset` map on both `paint` and `model`; unlit and shader properties have no counterpart yet |
+| `core.material` | `paint` | `base_color` sRGB becomes linear `color` and its alpha `alpha`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `base_color_texture` is `texture`; `normal_map` is `normal_map`; `roughness`/`metallic` are scalars and `roughness_map`/`emission_map` are extras here; `double_sided` maps; `alpha_mode` opaque/blend map to `alpha`, cutout maps to `alpha_cutoff`, additive maps to `additive`, and `uv_scale`/`uv_offset` map on both `paint` and `model`; own surface `shader` files take named `shader_properties` values (numbers, colours, textures) with the same declarations; unlit has no counterpart yet |
 | `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear; `outline_thin` and `outline_inner` may be added |
 | `core.model` | `model`, `figure` | `model` is identical in meaning; a rigged/animated model uses `figure` with `height` and `rig`; details map to `details` files and distances |
 | `core.point_light` | `lamp` with `kind` = `ball` | `intensity` lumens is `lumens`, `range` is `reach`; colour becomes linear |
@@ -497,6 +513,8 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `additive` | true/false | `false` | Whether its light adds onto what is behind it; may be left out |
 | `uv_scale` | 2 numbers | `[1.0,1.0]` | How many times the texture repeats; may be left out |
 | `uv_offset` | 2 numbers | `[0.0,0.0]` | Shift of the texture coordinates; may be left out |
+| `shader` | path ending .wgsl | `""` | A surface shader file of its own; empty uses the standard surface; may be left out |
+| `shader_properties` | list of group { name kind number color texture } | `[]` | Values for the shader's declared properties, by name; may be left out |
 
 ### toon — Flat cel light bands, shade tint, highlight, rim and ink for the item's shapes, model or figure (Look)
 
