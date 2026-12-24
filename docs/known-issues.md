@@ -27,7 +27,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## People
 
-- With extreme mixes of head size, weight or posture and long hair, tips can sink up to 13 mm into neck or shoulders.
+- On very stooped people the ends of long hair fan out over the shoulders and stand a little off the back.
 - Fear and disgust have no shape of their own.
 - The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
@@ -36,7 +36,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Very muscular women show a hard edge between shoulder and chest and small holes at the back of the top. Very heavy running men show a small tear in the shorts.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
 - A changed hairstyle or piece takes 1.2 s to show (about 1.0 s re-dressing the worn pieces and 0.1 s baking), more than 2 s the first time.
-- The heaviest hair with a full beard has about 27,000 triangles; hair base shape files are 9–13 MB each.
+- The heaviest hair with a full beard has about 27,000 triangles; shape files of hair bases and long hair are 9–14 MB each.
 
 ## Creator
 
