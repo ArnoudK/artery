@@ -49,20 +49,51 @@ fn refresh_picture_state(mut s: Set, stage: artery.engine.Stage) {
     }
 }
 
+
+struct PicTex { width: u32, height: u32, texels: Vec<u8> }
+
+fn paint_tex(s: Set, path: str) -> Option<PicTex> {
+    if path == "" { return .None }
+    let .Some(at) = s.pictures.lookup_str(path) else { return .None }
+    let a = s.picture_assets[at]
+    if a.state != 1 { return .None }
+    .Some(PicTex { width: a.width, height: a.height, texels: a.texels.clone() })
+}
+
+fn resample_into(mut out: Vec<u8>, t: PicTex, tw: u32, th: u32) {
+    let w = t.width.to_f32()
+    let h = t.height.to_f32()
+    for y in 0..th.to_u64() {
+        let fy = ((y.to_f32() + 0.5) / th.to_f32() * h - 0.5).max(0.0).min(h - 1.0)
+        let y0 = fy.floor().to_u32()
+        let y1 = std.num.min(y0 + 1, t.height - 1)
+        let ty = fy - y0.to_f32()
+        for x in 0..tw.to_u64() {
+            let fx = ((x.to_f32() + 0.5) / tw.to_f32() * w - 0.5).max(0.0).min(w - 1.0)
+            let x0 = fx.floor().to_u32()
+            let x1 = std.num.min(x0 + 1, t.width - 1)
+            let tx = fx - x0.to_f32()
+            let i00 = (y0.to_u64() * t.width.to_u64() + x0.to_u64()) * 4
+            let i10 = (y0.to_u64() * t.width.to_u64() + x1.to_u64()) * 4
+            let i01 = (y1.to_u64() * t.width.to_u64() + x0.to_u64()) * 4
+            let i11 = (y1.to_u64() * t.width.to_u64() + x1.to_u64()) * 4
+            for c in 0..4u64 {
+                let a = t.texels[i00 + c].to_f32() + (t.texels[i10 + c].to_f32() - t.texels[i00 + c].to_f32()) * tx
+                let b = t.texels[i01 + c].to_f32() + (t.texels[i11 + c].to_f32() - t.texels[i01 + c].to_f32()) * tx
+                out.push(std.num.max(std.num.min((a + (b - a) * ty + 0.5).to_i32(), 255), 0).to_u8())
+            }
+        }
+    }
+}
+
 fn byte_of(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_i32().to_u8() }
 
-fn textured_material(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, p: PaintPart, toon: Option<artery.render.Toon>, width: u32, height: u32, texels: Vec<u8>) -> artery.render.MaterialId {
-    let key = "texture:${p.color[0].to_bits()},${p.color[1].to_bits()},${p.color[2].to_bits()}:${p.roughness.to_bits()}:${p.metal.to_bits()}:${p.emission[0].to_bits()},${p.emission[1].to_bits()},${p.emission[2].to_bits()}:${p.alpha.to_bits()}:${p.double_sided}:${width}:${height}:${texture_hash(texels)}:toon=${toon_key(toon)}"
+fn textured_material(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, p: PaintPart, toon: Option<artery.render.Toon>,
+    width: u32, height: u32, move color: Vec<u8>, move normal: Vec<u8>, move surface: Vec<u8>, move emission: Vec<u8>) -> artery.render.MaterialId {
+    let key = "texture:${p.color[0].to_bits()},${p.color[1].to_bits()},${p.color[2].to_bits()}:${p.roughness.to_bits()}:${p.metal.to_bits()}:${p.emission[0].to_bits()},${p.emission[1].to_bits()},${p.emission[2].to_bits()}:${p.alpha.to_bits()}:${p.double_sided}:${width}:${height}:${texture_hash(color)}:${texture_hash(normal)}:${texture_hash(surface)}:${texture_hash(emission)}:toon=${toon_key(toon)}"
     if s.materials.lookup(key) is .Some(at) { return s.material_ids[at] }
-    let count = width.to_u64() * height.to_u64()
-    let normal: Vec<u8> = Vec.with_capacity(count * 4)
-    let surface: Vec<u8> = Vec.with_capacity(count * 4)
-    for _ in 0..count {
-        for b in [128u8, 128, 255, 255] { normal.push(b) }
-        for b in [255u8, byte_of(p.roughness), byte_of(p.metal), 255] { surface.push(b) }
-    }
     let m = artery.render.Material {
-        width: width, height: height, color: texels.clone(), normal: normal, surface: surface, size: math.Vec2.ONE, tint: v3(1.0, 1.0, 1.0)
+        width: width, height: height, color: color, normal: normal, surface: surface, emission_map: emission, size: math.Vec2.ONE, tint: v3(1.0, 1.0, 1.0)
         alpha: p.alpha, see: if p.alpha < 1.0 { .Through } else { .Solid }, both_sides: p.double_sided
         emission: v3(p.emission[0], p.emission[1], p.emission[2]), toon: toon.clone()
     }
@@ -73,8 +104,25 @@ fn textured_material(mut s: Set, mut stage: artery.engine.Stage, mut out: artery
     id
 }
 
+fn prepare_paint(mut s: Set, row: u64, p: PaintPart, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    s.records[row].paint_mat = .None
+    let paths: Vec<str> = []
+    for path in [p.texture.clone(), p.normal_map.clone(), p.roughness_map.clone(), p.emission_map.clone()] {
+        if path != "" { paths.push(path.clone()) }
+    }
+    if paths.len() == 0 {
+        s.records[row].paint_mat = .Some(paint_material(mut s, mut stage, mut out, p, s.records[row].toon))
+        s.records[row].paint_picture_done = true
+        return
+    }
+    let first = ensure_picture(mut s, mut stage, mut out, paths[0].clone())
+    for path in paths { let _ = ensure_picture(mut s, mut stage, mut out, path) }
+    s.records[row].paint_picture = .Some(first)
+    row_add(mut s.picture_rows, row)
+}
+
 @overflow(wrap)
-fn texture_hash(texels: Vec<u8>) -> u64 {
+fn texture_hash(texels: [u8]) -> u64 {
     let h: u64 = 0xCBF29CE484222325
     let n = texels.len()
     let step = std.num.max(n / 64, 1)
@@ -92,34 +140,82 @@ fn resolve_pictures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.
     let rows = s.picture_rows.clone()
     for row in rows {
         if row >= s.records.len() { continue }
-        let .Some(a) = s.records[row].paint_picture else { row_drop(mut s.picture_rows, row); continue }
+        if s.records[row].paint_picture is .None { row_drop(mut s.picture_rows, row); continue }
         if s.records[row].paint_picture_done { row_drop(mut s.picture_rows, row); continue }
-        match s.picture_assets[a].state {
-            0 => {}
-            2 => {
-                let why = s.picture_assets[a].why.clone()
-                let path = s.picture_assets[a].path.clone()
-                let id = s.records[row].id
-                s.add_fault(id, "paint", "$path: $why")
-                s.records[row].marker = true
-                s.records[row].paint_picture_done = true
-                row_drop(mut s.picture_rows, row)
-                refresh_bounds(mut s, row)
-                refresh_prop(mut s, mut stage, mut out, row)
-            }
-            _ => {
-                let (w, h, texels) = (s.picture_assets[a].width, s.picture_assets[a].height, s.picture_assets[a].texels.clone())
-                let item = s.records[row].item.clone()
-                let pp: Option<PaintPart> = read_part_checked(mut s, s.records[row].id, item, "paint")
-                if pp is .Some(p) {
-                    let mat = textured_material(mut s, mut stage, mut out, p, s.records[row].toon, w, h, texels)
-                    s.records[row].paint_mat = .Some(mat)
-                    s.records[row].paint_picture_done = true
-                    s.records[row].marker = false
-                    row_drop(mut s.picture_rows, row)
-                    refresh_prop(mut s, mut stage, mut out, row)
-                }
-            }
+        let id = s.records[row].id
+        let item = s.records[row].item.clone()
+        let pp: Option<PaintPart> = read_part_checked(mut s, id, item, "paint")
+        let .Some(p) = pp else { row_drop(mut s.picture_rows, row); continue }
+        let paths: Vec<str> = []
+        for path in [p.texture.clone(), p.normal_map.clone(), p.roughness_map.clone(), p.emission_map.clone()] {
+            if path != "" { paths.push(path.clone()) }
         }
+        let waiting = false
+        let failed = false
+        let why = ""
+        let failed_path = ""
+        for path in paths {
+            let .Some(a) = s.pictures.lookup_str(path) else { waiting = true; continue }
+            if s.picture_assets[a].state == 0 { waiting = true }
+            if s.picture_assets[a].state == 2 { failed = true; why = s.picture_assets[a].why.clone(); failed_path = path.clone() }
+        }
+        if failed {
+            s.add_fault(id, "paint", "$failed_path: $why")
+            s.records[row].marker = true
+            s.records[row].paint_picture_done = true
+            row_drop(mut s.picture_rows, row)
+            refresh_bounds(mut s, row)
+            refresh_prop(mut s, mut stage, mut out, row)
+            continue
+        }
+        if waiting { continue }
+        // All maps are ready. Resample them to the colour texture's size, or the first map's.
+        let first_path = paths[0]
+        let .Some(fi) = s.pictures.lookup_str(first_path) else { continue }
+        let (width, height) = (s.picture_assets[fi].width, s.picture_assets[fi].height)
+        let count = width.to_u64() * height.to_u64()
+        let color_tex = paint_tex(s, p.texture)
+        let normal_tex = paint_tex(s, p.normal_map)
+        let rough_tex = paint_tex(s, p.roughness_map)
+        let emission_tex = paint_tex(s, p.emission_map)
+        let color: Vec<u8> = if color_tex is .Some(t) {
+            let px: Vec<u8> = []
+            resample_into(mut px, t, width, height)
+            px
+        } else { Vec.filled(count * 4, 255u8) }
+        let normal: Vec<u8> = if normal_tex is .Some(t) {
+            let px: Vec<u8> = []
+            resample_into(mut px, t, width, height)
+            px
+        } else {
+            let px: Vec<u8> = Vec.with_capacity(count * 4)
+            for _ in 0..count { for b in [128u8, 128, 255, 255] { px.push(b) } }
+            px
+        }
+        let rough_px: Vec<u8> = if rough_tex is .Some(t) {
+            let px: Vec<u8> = []
+            resample_into(mut px, t, width, height)
+            px
+        } else { Vec.filled(count * 4, 255u8) }
+        let surface: Vec<u8> = Vec.with_capacity(count * 4)
+        for i in 0..count {
+            let r = rough_px[i * 4].to_f32() / 255.0
+            let m = rough_px[i * 4 + 1].to_f32() / 255.0
+            surface.push(255)
+            surface.push(byte_of(p.roughness * r))
+            surface.push(byte_of(p.metal * m))
+            surface.push(255)
+        }
+        let emission: Vec<u8> = if emission_tex is .Some(t) {
+            let px: Vec<u8> = []
+            resample_into(mut px, t, width, height)
+            px
+        } else { Vec.new() }
+        let mat = textured_material(mut s, mut stage, mut out, p, s.records[row].toon, width, height, move color, move normal, move surface, move emission)
+        s.records[row].paint_mat = .Some(mat)
+        s.records[row].paint_picture_done = true
+        s.records[row].marker = false
+        row_drop(mut s.picture_rows, row)
+        refresh_prop(mut s, mut stage, mut out, row)
     }
 }

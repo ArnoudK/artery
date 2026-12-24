@@ -16,6 +16,8 @@ struct TerrainState {
     snow: f32
     wetness: f32
     sea_level: f32
+    layer_parts: Vec<TerrainLayerPart>
+    layers_pending: bool
     fields: Vec<(artery.terrain.Key, artery.physics.BodyId, artery.physics.FieldId, u64)>
 }
 
@@ -25,6 +27,9 @@ struct PlantsState {
     grass: artery.scatter.Grass
     plants: artery.scatter.Plants
     rules: Vec<artery.scatter.Rule>
+    rule_parts: Vec<PlantRulePart>
+    maps: Vec<artery.scatter.DensityMap>
+    maps_pending: bool
     seed: u32
 }
 
@@ -98,11 +103,21 @@ fn make_terrain(mut s: Set, row: u64, t: TerrainPart, mut stage: artery.engine.S
         return
     }
     let terrain = artery.terrain.Terrain.new(mut stage.renderer, mut out.gpu)
+    let layer_parts: Vec<TerrainLayerPart> = t.layers.clone()
+    let layers_pending = false
+    for lp in layer_parts { if lp.texture != "" { layers_pending = true } }
+    if layer_parts.len() > 0 && !layers_pending {
+        let looks: Vec<artery.terrain.LayerLook> = []
+        for lp in layer_parts {
+            looks.push(artery.terrain.LayerLook { color: v3(lp.color[0], lp.color[1], lp.color[2]), tile: lp.tile })
+        }
+        terrain.set_layers(mut out.gpu, looks)
+    }
     row_add(mut s.terrain_rows, row)
     s.records[row].terrain = .Some(TerrainState {
         item_id: id, source: t.source.clone(), folder: t.folder.clone(), at_once: std.num.max(t.files_at_once, 1).to_u64(), budget: std.num.max(t.budget, 1).to_u64()
         ground: ground, terrain: terrain, country: move country, maker: artery.terrain.Maker.new(), asked: [], failed: []
-        snow: t.snow, wetness: t.wetness, sea_level: t.sea_level, fields: []
+        snow: t.snow, wetness: t.wetness, sea_level: t.sea_level, layer_parts: move layer_parts, layers_pending: layers_pending, fields: []
     })
 }
 
@@ -127,6 +142,28 @@ fn draw_terrains(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rend
         let .Some(ts0) = std.mem.replace(mut s.records[row].terrain, .None) else { continue }
         let ts = ts0
         let id = ts.item_id
+        if ts.layers_pending {
+            let looks: Vec<artery.terrain.LayerLook> = []
+            let waiting = false
+            for lp in ts.layer_parts {
+                let look = artery.terrain.LayerLook { color: v3(lp.color[0], lp.color[1], lp.color[2]), tile: lp.tile }
+                if lp.texture != "" {
+                    if s.pictures.lookup_str(lp.texture) is .Some(at) {
+                        let a = s.picture_assets[at]
+                        if a.state == 1 {
+                            look.width = a.width
+                            look.height = a.height
+                            look.texels = a.texels.clone()
+                        } else if a.state == 0 { waiting = true }
+                    } else { waiting = true }
+                }
+                looks.push(look)
+            }
+            if !waiting {
+                ts.terrain.set_layers(mut out.gpu, looks)
+                ts.layers_pending = false
+            }
+        }
         let eyes: Vec<math.Vec3> = [camera.eye]
         ts.ground.tend(eyes)
         if ts.source == "country" {
@@ -193,7 +230,12 @@ fn sync_plants(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.I
     let .Some(p) = pp else { return }
     let id = s.records[row].id
     let rules: Vec<artery.scatter.Rule> = []
-    for r in p.rules { rules.push(plant_rule_of(r)) }
+    let pending = false
+    for r in p.rules {
+        rules.push(plant_rule_of(r))
+        if r.density_map != "" { pending = true }
+    }
+    let rule_parts = p.rules.clone()
     let grass = artery.scatter.Grass.new(mut stage.renderer, mut out.gpu)
     grass.reach = p.grass_reach
     grass.chunk = p.grass_chunk
@@ -205,7 +247,8 @@ fn sync_plants(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.I
     plants.budget = std.num.max(p.plant_budget, 0).to_u64()
     let ground_item: Option<u64> = if p.ground is .Some(g) { artery.level.read_id(g) } else { .None }
     s.records[row].plants = .Some(PlantsState {
-        item_id: id, ground_item: ground_item, grass: move grass, plants: move plants, rules: move rules, seed: p.seed.to_u32()
+        item_id: id, ground_item: ground_item, grass: move grass, plants: move plants, rules: move rules, rule_parts: move rule_parts,
+        maps: [], maps_pending: pending, seed: p.seed.to_u32()
     })
     row_add(mut s.plant_rows, row)
 }
@@ -235,11 +278,42 @@ fn draw_plants(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render
                 s.records[row].plants = .Some(move ps); continue
             }
             let ts = ts0
+            // Density maps are pictures, and are ready before play begins.
+            if ps.maps_pending {
+                let (maps, rules): (Vec<artery.scatter.DensityMap>, Vec<artery.scatter.Rule>) = ([], ps.rules.clone())
+                let waiting = false
+                for ri in 0..ps.rule_parts.len() {
+                    let rp = ps.rule_parts[ri]
+                    if rp.density_map == "" { continue }
+                    if s.pictures.lookup_str(rp.density_map) is .Some(at) {
+                        let a = s.picture_assets[at]
+                        if a.state == 1 {
+                            if a.width < 2 || a.height < 2 {
+                                s.add_fault(ps.item_id, "plants", "${rp.density_map}: picture is too small for a density map")
+                                continue
+                            }
+                            let count = a.width.to_u64() * a.height.to_u64()
+                            let heights: Vec<f32> = Vec.with_capacity(count)
+                            for i in 0..count { heights.push(a.texels[i * 4].to_f32() / 255.0) }
+                            maps.push(artery.scatter.DensityMap {
+                                map: artery.terrain.HeightMap { width: a.width, height: a.height, heights: move heights }
+                                low: rp.density_low, high: rp.density_high
+                            })
+                            if ri < rules.len() { rules[ri].density_map = .Some((maps.len() - 1).to_u32()) }
+                        } else if a.state == 0 { waiting = true }
+                    }
+                }
+                if !waiting {
+                    ps.rules = move rules
+                    ps.maps = move maps
+                    ps.maps_pending = false
+                }
+            }
             // A chunk made before its ground arrived would stay empty, so wait until the ground
             // round the eye is whole.
-            if ts.ground.missing.len() == 0 {
-                let _ = ps.grass.update(mut out.gpu, ts.ground, ps.rules, [], ps.seed, camera.eye, spheres)
-                let _ = ps.plants.update(mut out.gpu, ts.ground, ps.rules, [], ps.seed, camera.eye)
+            if ts.ground.missing.len() == 0 && !ps.maps_pending {
+                let _ = ps.grass.update(mut out.gpu, ts.ground, ps.rules, ps.maps, ps.seed, camera.eye, spheres)
+                let _ = ps.plants.update(mut out.gpu, ts.ground, ps.rules, ps.maps, ps.seed, camera.eye)
             }
             ps.grass.draws(mut stage.scene.draws)
             ps.plants.draws(camera.eye, mut stage.scene.draws)

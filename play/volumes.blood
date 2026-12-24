@@ -1,0 +1,79 @@
+/// Local light and fog volumes from level parts.
+namespace artery.play
+
+fn volume_valid(p: EnvironmentVolumePart) -> bool {
+    if p.shape != "box" && p.shape != "sphere" { return false }
+    if p.size.len() != 3 || p.ambient_color.len() != 4 || p.fog_color.len() != 4 { return false }
+    if p.shape == "box" && (p.size[0] <= 0.0 || p.size[1] <= 0.0 || p.size[2] <= 0.0) { return false }
+    if p.shape == "sphere" && p.radius <= 0.0 { return false }
+    if p.blend_distance < 0.0 || p.sun_scale < 0.0 || p.sun_scale > 1.0 || p.sky_visibility < 0.0 || p.sky_visibility > 1.0 { return false }
+    if p.ambient_brightness < 0.0 || p.exposure <= 0.0 || p.fog_start < 0.0 || p.fog_end <= p.fog_start { return false }
+    for c in p.ambient_color { if !c.is_finite() || c < 0.0 { return false } }
+    for c in p.fog_color { if !c.is_finite() || c < 0.0 { return false } }
+    if p.reverb is .Some(r) { if r.len() != 2 || r[0] < 0.0 || r[0] > 1.0 || r[1] < 0.0 || r[1] > 1.0 { return false } }
+    true
+}
+
+fn sync_volume(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item) {
+    if !part_changed(old, new, "environment_volume") { return }
+    let id = s.records[row].id
+    let vp: Option<EnvironmentVolumePart> = read_part_checked(mut s, id, new, "environment_volume")
+    if vp is .Some(p) && !volume_valid(p) { s.add_fault(id, "environment_volume", "has a shape, size, colour, exposure or range outside its bounds") }
+}
+
+fn volume_weight(p: EnvironmentVolumePart, local: math.Vec3) -> f32 {
+    let depth: f32 = if p.shape == "box" {
+        (p.size[0] * 0.5 - local.x.abs()).min(p.size[1] * 0.5 - local.y.abs()).min(p.size[2] * 0.5 - local.z.abs())
+    } else { p.radius - local.length() }
+    if depth <= 0.0 || !depth.is_finite() { return 0.0 }
+    if p.blend_distance <= 0.0 { return 1.0 }
+    let t = (depth / p.blend_distance).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@derive(Copy) struct VolumeHit {
+    priority: i64, id: u64, w: f32, sun: f32, sky: f32, bright: f32, exposure: f32, fog: bool, fog_end: f32, r: f32, g: f32, b: f32
+}
+
+fn apply_volumes(s: Set, mut stage: artery.engine.Stage, eye: math.Vec3) {
+    let hits: Vec<VolumeHit> = []
+    for row in 0..s.records.len() {
+        let rec = s.records[row]
+        if rec.item.find("environment_volume") is .None { continue }
+        let vp: Option<EnvironmentVolumePart> = read_part(rec.item.clone(), "environment_volume")
+        let .Some(p) = vp else { continue }
+        if !volume_valid(p) { continue }
+        let .Some(inv) = rec.world.try_inverse() else { continue }
+        let w = volume_weight(p, inv.transform_point3(eye))
+        if w > 0.0 {
+            hits.push(VolumeHit {
+                priority: p.priority, id: rec.id, w: w, sun: p.sun_scale, sky: p.sky_visibility, bright: p.ambient_brightness, exposure: p.exposure,
+                fog: p.fog, fog_end: p.fog_end, r: p.ambient_color[0], g: p.ambient_color[1], b: p.ambient_color[2]
+            })
+        }
+    }
+    if hits.len() == 0 { return }
+    hits.sort_by_key { h => (h.priority, h.id) }
+    let light = stage.scene.light
+    for h in hits {
+        // Sunlight follows its scale; sky and ground light take the visibility and ambient tint.
+        let w = h.w
+        light.sun = light.sun.scale(1.0 + (h.sun - 1.0) * w)
+        let sky_share = 1.0 + (h.sky - 1.0) * w
+        let bright = 1.0 + (h.bright / 18.0 - 1.0) * w
+        let tint_w = v3(1.0 + (h.r - 1.0) * w, 1.0 + (h.g - 1.0) * w, 1.0 + (h.b - 1.0) * w)
+        let factor = sky_share * bright
+        light.zenith = scale3(mul3(light.zenith, tint_w), factor)
+        light.horizon = scale3(mul3(light.horizon, tint_w), factor)
+        light.ground = scale3(mul3(light.ground, tint_w), factor)
+        light.exposure = light.exposure * (1.0 + (h.exposure - 1.0) * w)
+        if h.fog {
+            let thick = 3.0 / h.fog_end.max(0.01)
+            light.haze = light.haze + (thick - light.haze) * w
+        }
+    }
+    stage.scene.light = light
+}
+
+fn mul3(a: math.Vec3, b: math.Vec3) -> math.Vec3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+fn scale3(a: math.Vec3, s: f32) -> math.Vec3 { v3(a.x * s, a.y * s, a.z * s) }

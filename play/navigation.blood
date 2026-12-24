@@ -1,0 +1,311 @@
+/// Navigation agents and links from level parts, over `artery.navigate`.
+namespace artery.play
+
+@derive(Copy) struct NavLinkInfo { from: math.Vec3, to: math.Vec3, traversal: u32, duration: f32 }
+
+struct NavRoute {
+    path: Vec<artery.navigate.Waypoint>
+    links: Vec<NavLinkInfo>
+    next: u64
+    goal: math.Vec3
+    crossing: bool
+    cross_time: f32
+    cross_from: math.Vec3
+    cross_to: math.Vec3
+    cross_traversal: u32
+    cross_duration: f32
+}
+
+fn traversal_code(name: str) -> u32 {
+    match name { "walk" => 0, "jump" => 1, "climb" => 2, _ => 1 }
+}
+
+fn nav_link_point(kind: u32, from: math.Vec3, to: math.Vec3, t: f32) -> math.Vec3 {
+    let tt = t.max(0.0).min(1.0)
+    if kind == 0 {
+        return from.add(to.sub(from).scale(tt))
+    }
+    if kind == 1 {
+        let flat = math.Vec2.new(to.x - from.x, to.z - from.z).length()
+        let rise = (flat * 0.25).max(0.5)
+        return from.add(to.sub(from).scale(tt)).add(v3(0.0, 4.0 * rise * tt * (1.0 - tt), 0.0))
+    }
+    // Climb: straight up or down at the first end, then across at the second.
+    let across: f32 = 0.2
+    if to.y >= from.y {
+        let corner = v3(from.x, to.y, from.z)
+        if tt < 1.0 - across { return from.lerp(corner, tt / (1.0 - across)) }
+        return corner.lerp(to, (tt - (1.0 - across)) / across)
+    }
+    let corner = v3(to.x, from.y, to.z)
+    if tt < across { return from.lerp(corner, tt / across) }
+    corner.lerp(to, (tt - across) / (1.0 - across))
+}
+
+fn nav_leaf(g: artery.terrain.Ground, key: artery.terrain.Key) -> bool {
+    if key.level == 0 { return true }
+    for i in 0..4u32 {
+        let child = artery.terrain.Key { level: key.level - 1, x: key.x * 2 + i % 2, z: key.z * 2 + i / 2 }
+        if g.place_of(child) is .Some(_) { return false }
+    }
+    true
+}
+
+fn nav_heights(tile: artery.terrain.Tile) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(257 * 257)
+    for j in 0..257u64 {
+        for i in 0..257u64 {
+            let idx = (j + artery.terrain.BEFORE) * artery.terrain.ACROSS + i + artery.terrain.BEFORE
+            let h = tile.heights[idx]
+            if artery.terrain.is_hole(h) { out.push(std.f32.NAN) } else { out.push(artery.terrain.solid(h)) }
+        }
+    }
+    out
+}
+
+fn nav_land(s: Set, stage: artery.engine.Stage, walker: WalkerPart) -> Option<artery.navigate.Land> {
+    if walker.radius <= 0.0 || walker.standing <= 0.0 || walker.stair < 0.0 || walker.max_slope <= 0.0 || walker.max_slope >= 90.0 { return .None }
+    let body = artery.navigate.Body { radius: walker.radius, height: walker.standing, step: walker.stair, slope: walker.max_slope * std.f32.PI / 180.0 }
+    let cell = (walker.radius * 0.5).max(0.1)
+    let land = artery.navigate.Land.new(cell, [body])
+    for row in 0..s.records.len() {
+        if s.records[row].terrain is .Some(ts) {
+            let g = ts.ground
+            for h in g.held {
+                if !nav_leaf(g, h.key) { continue }
+                let (first_x, first_z) = h.key.first()
+                let spacing = g.shape.tile_size(h.key.level) / 256.0
+                let heights = nav_heights(h.tile)
+                let _ = land.add(artery.navigate.Piece.Heights {
+                    at: v3(g.shape.at(first_x), 0.0, g.shape.at(first_z)), spacing: spacing, across: 257, heights: move heights, area: artery.navigate.WALK
+                })
+            }
+        }
+    }
+    for row in 0..s.records.len() {
+        let rec = s.records[row]
+        if !rec.has_collider || rec.marker || rec.item.find("nav_agent") is .Some(_) { continue }
+        let collider: Option<ColliderPart> = read_part(rec.item.clone(), "collider")
+        let .Some(cp) = collider else { continue }
+        if cp.sensor { continue }
+        if rec.body is .Some(b) { if !(stage.space.motion(b) is .Static) { continue } }
+        let (low, high) = transform_box(rec.world, rec.collider_low, rec.collider_high)
+        if high.x <= low.x || high.z <= low.z { continue }
+        let _ = land.add(artery.navigate.Piece.Box { low: low, high: high, area: artery.navigate.BLOCKED })
+    }
+    .Some(move land)
+}
+
+fn nav_build_links(mut land: artery.navigate.Land, s: Set, profile: str, speed: f32) -> Vec<NavLinkInfo> {
+    let links: Vec<NavLinkInfo> = []
+    for id in s.items("nav_link") {
+        let .Some(row) = s.by_item.lookup(id) else { continue }
+        let rec = s.records[row]
+        let lp: Option<NavLinkPart> = read_part(rec.item.clone(), "nav_link")
+        let .Some(p) = lp else { continue }
+        if p.end.len() != 3 || p.duration <= 0.0 { continue }
+        let allowed = p.profiles.len() == 0
+        for name in p.profiles { if name == profile { allowed = true } }
+        let from = rec.world.translation
+        let to = rec.world.transform_point3(v3(p.end[0], p.end[1], p.end[2]))
+        let link = artery.navigate.Link {
+            from: from, to: to, cost: (p.duration * speed).max(0.05), kind: traversal_code(p.traversal), both_ways: p.both_ways,
+            open: p.enabled && allowed, reach: 1.0
+        }
+        let _ = land.link(link)
+        links.push(NavLinkInfo { from: from, to: to, traversal: traversal_code(p.traversal), duration: p.duration })
+    }
+    links
+}
+
+fn nav_validate(mut s: Set, id: u64, new: artery.level.Item) {
+    if new.find("nav_agent") is .Some(_) {
+        let np: Option<NavAgentPart> = read_part_checked(mut s, id, new, "nav_agent")
+        if np is .Some(a) {
+            if a.profile == "" || a.profile.contains(" ") || a.speed <= 0.0 || a.stopping_distance < 0.0 {
+                s.add_fault(id, "nav_agent", "needs a profile word, positive speed and non-negative stopping distance")
+            }
+        }
+    }
+    if new.find("nav_link") is .Some(_) {
+        let lp: Option<NavLinkPart> = read_part_checked(mut s, id, new, "nav_link")
+        if lp is .Some(p) {
+            if p.end.len() != 3 || p.duration <= 0.0 || !(p.traversal == "walk" || p.traversal == "jump" || p.traversal == "climb") {
+                s.add_fault(id, "nav_link", "needs an end, positive duration and a walk, jump or climb traversal")
+            }
+        }
+    }
+}
+
+fn sync_nav(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item) {
+    if part_changed(old, new, "nav_agent") {
+        let id = s.records[row].id
+        s.records[row].nav = .None
+        s.records[row].nav_state = 0
+        nav_validate(mut s, id, new)
+    }
+    if part_changed(old, new, "nav_link") {
+        let id = s.records[row].id
+        nav_validate(mut s, id, new)
+        for rec in mut s.records {
+            rec.nav = .None
+            if rec.nav_state == 1 { rec.nav_state = 0 }
+        }
+    }
+}
+
+/// Asks a navigation agent to find and follow a path to a place. The item needs `nav_agent` and
+/// `walker` parts. Answers whether a path was found.
+pub fn Set.navigate(mut s: Set, mut stage: artery.engine.Stage, item: u64, goal: math.Vec3) -> bool {
+    let .Some(row) = s.by_item.lookup(item) else { return false }
+    let e = s.records[row].entity
+    let it = s.records[row].item.clone()
+    let agent0: Option<NavAgentPart> = read_part_checked(mut s, item, it.clone(), "nav_agent")
+    let .Some(agent) = agent0 else { return false }
+    let wp0: Option<WalkerPart> = read_part_checked(mut s, item, it, "walker")
+    let .Some(wp) = wp0 else {
+        s.add_fault(item, "nav_agent", "needs a walker part on the same item")
+        s.records[row].nav_state = 3
+        return false
+    }
+    if agent.speed <= 0.0 || agent.stopping_distance < 0.0 || agent.profile == "" {
+        s.add_fault(item, "nav_agent", "needs a profile word, positive speed and non-negative stopping distance")
+        s.records[row].nav_state = 3
+        return false
+    }
+    let .Some(land) = nav_land(s, stage, wp) else { return false }
+    let from = if stage.walkers.row(e) is .Some(wrow) { stage.walkers.rows[wrow].it.feet } else { s.records[row].world.translation }
+    // Build tiles around the start and the goal first, then seat the links on them.
+    let rounds: u64 = 0
+    while rounds < 8 && land.build(64, from) > 0 { rounds += 1 }
+    rounds = 0
+    while rounds < 8 && land.build(64, goal) > 0 { rounds += 1 }
+    // Links attach to the floors near their ends, so build those tiles before seating them.
+    for lid in s.items("nav_link") {
+        let .Some(lrow) = s.by_item.lookup(lid) else { continue }
+        let lp: Option<NavLinkPart> = read_part(s.records[lrow].item.clone(), "nav_link")
+        let .Some(p) = lp else { continue }
+        if p.end.len() != 3 { continue }
+        let near = s.records[lrow].world.translation
+        let far = s.records[lrow].world.transform_point3(v3(p.end[0], p.end[1], p.end[2]))
+        rounds = 0
+        while rounds < 2 && land.build(64, near) > 0 { rounds += 1 }
+        rounds = 0
+        while rounds < 2 && land.build(64, far) > 0 { rounds += 1 }
+    }
+    let links = nav_build_links(mut land, s, agent.profile, agent.speed)
+    let costs = artery.navigate.Costs.even()
+    let search = artery.navigate.Search.new()
+    let outcome = search.run(land.meshes[0], artery.navigate.Ask { from: from, to: goal, reach: 2.0 }, costs)
+    if (outcome == .Found || outcome == .Near) && search.path.len() > 0 {
+        let path: Vec<artery.navigate.Waypoint> = search.path.clone()
+        s.records[row].nav = .Some(NavRoute {
+            path: path, links: links, next: 0, goal: goal, crossing: false, cross_time: 0.0,
+            cross_from: math.Vec3.ZERO, cross_to: math.Vec3.ZERO, cross_traversal: 1, cross_duration: 0.0
+        })
+        s.records[row].nav_state = 1
+        return true
+    }
+    s.records[row].nav = .None
+    s.records[row].nav_state = 3
+    false
+}
+
+/// How a navigation agent is doing: idle, moving, arrived or unreachable.
+pub fn Set.navigation(s: Set, item: u64) -> str {
+    let .Some(row) = s.by_item.lookup(item) else { return "idle" }
+    match s.records[row].nav_state { 1 => "moving", 2 => "arrived", 3 => "unreachable", _ => "idle" }
+}
+
+fn apply_navigation(mut s: Set, mut stage: artery.engine.Stage, seconds: f32) {
+    let ids: Vec<u64> = []
+    for id in s.items("nav_agent") { ids.push(id) }
+    for id in ids {
+        let .Some(row) = s.by_item.lookup(id) else { continue }
+        if s.records[row].nav_state != 1 { continue }
+        let route_opt = std.mem.replace(mut s.records[row].nav, .None)
+        let .Some(route0) = route_opt else { s.records[row].nav_state = 2; continue }
+        let route = route0
+        let e = s.records[row].entity
+        let item = s.records[row].item.clone()
+        let agent: Option<NavAgentPart> = read_part(item, "nav_agent")
+        let .Some(ag) = agent else { continue }
+        let .Some(wrow) = stage.walkers.row(e) else {
+            s.add_fault(id, "nav_agent", "needs a walker part on the same item")
+            s.records[row].nav_state = 3
+            continue
+        }
+        if route.crossing {
+            route.cross_time += seconds
+            let dur = route.cross_duration.max(0.001)
+            let t = (route.cross_time / dur).min(1.0)
+            let at = nav_link_point(route.cross_traversal, route.cross_from, route.cross_to, t)
+            let old = stage.pose(e)
+            stage.jump_to(e, artery.world.Pose { at: at, turn: old.turn, scale: old.scale })
+            stage.walkers.rows[wrow].wish = math.Vec3.ZERO
+            stage.walkers.rows[wrow].turns = 0.0
+            if t >= 1.0 {
+                route.crossing = false
+                route.next += 1
+                if route.next >= route.path.len() {
+                    s.records[row].nav_state = 2
+                    continue
+                }
+            }
+            s.records[row].nav = .Some(move route)
+            continue
+        }
+        let feet = stage.walkers.rows[wrow].it.feet
+        let done = false
+        let wish = math.Vec3.ZERO
+        while route.next < route.path.len() {
+            let wp = route.path[route.next]
+            if wp.link != artery.navigate.NO_LINK {
+                let li = wp.link.to_u64()
+                if li < route.links.len() {
+                    let l = route.links[li]
+                    let from_near = l.from.sub(feet).length_sq() <= l.to.sub(feet).length_sq()
+                    let a = if from_near { l.from } else { l.to }
+                    let b = if from_near { l.to } else { l.from }
+                    route.crossing = true
+                    route.cross_time = 0.0
+                    route.cross_from = a
+                    route.cross_to = b
+                    route.cross_traversal = l.traversal
+                    route.cross_duration = l.duration
+                    wish = math.Vec3.ZERO
+                    break
+                }
+                route.next += 1
+                continue
+            }
+            let to = wp.at.sub(feet)
+            let flat_len = math.Vec2.new(to.x, to.z).length()
+            let last = route.next + 1 >= route.path.len()
+            let reach = if last { ag.stopping_distance.max(0.05) } else { 0.15 }
+            if flat_len <= reach && (last || to.y.abs() <= 2.0) {
+                route.next += 1
+                if route.next >= route.path.len() { done = true }
+                continue
+            }
+            let dir = v3(to.x, 0.0, to.z).normalize_or_zero()
+            wish = dir.scale(ag.speed)
+            break
+        }
+        if route.crossing {
+            s.records[row].nav = .Some(move route)
+            stage.walkers.rows[wrow].wish = math.Vec3.ZERO
+            stage.walkers.rows[wrow].turns = 0.0
+            continue
+        }
+        if done || route.next >= route.path.len() {
+            s.records[row].nav_state = 2
+            stage.walkers.rows[wrow].wish = math.Vec3.ZERO
+            stage.walkers.rows[wrow].turns = 0.0
+            continue
+        }
+        stage.walkers.rows[wrow].wish = wish
+        stage.walkers.rows[wrow].turns = 10.0
+        s.records[row].nav = .Some(move route)
+    }
+}

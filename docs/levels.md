@@ -32,6 +32,27 @@ Sky, time of day, fog, exposure and film of the scene. One surroundings part set
 | `auto_exposure` | true/false | | let the lens find its own exposure |
 | `glow` | number | | share of light spread around bright things |
 
+## environment_volume
+
+A local volume that blends its light, exposure and fog inward from its boundary. Volumes are applied in ascending `priority`; a camera inside several takes each in turn. `shape` is `box` with full `size` or `sphere` with `radius`, in the item's space. `blend_distance` is metres inward over which its weight fades from 0 to 1 (0 is abrupt).
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `shape` | `box` or `sphere` | | the form of the volume |
+| `size` | 3 numbers | m | full box size |
+| `radius` | number | m | ball radius |
+| `blend_distance` | number | m | distance inward over which it blends in |
+| `priority` | whole | | higher priority volumes blend after lower ones |
+| `sun_scale` | 0 to 1 | | share of sunlight inside |
+| `sky_visibility` | 0 to 1 | | share of sky and ambient light inside |
+| `ambient_color` | 4 numbers | linear | tint of local ambient light |
+| `ambient_brightness` | number | | local ambient brightness; 18 is the default volume's neutral |
+| `exposure` | number | × | exposure multiplier inside; 1 unchanged |
+| `fog` | true/false | | whether local fog applies |
+| `fog_color` | 4 numbers | linear | local fog colour; read but not yet applied |
+| `fog_start`, `fog_end` | number | m | local fog range; thickest at `fog_end` |
+| `reverb` | two numbers or `null` | 0 to 1 | return gain and room size; read but not yet applied |
+
 ## camera
 
 A camera looking along the item's -Z, at the item's origin. The first camera or follow of a level fills picture 0.
@@ -77,6 +98,12 @@ The surface of the item's shapes.
 | `emission` | colour | kilonits | light given off |
 | `alpha` | 0 to 1 | | opacity |
 | `double_sided` | true/false | | draw both sides |
+| `texture` | picture path | sRGB | colour painted over the surface; empty uses `color` alone |
+| `normal_map` | picture path | tangent space | normal directions where R and G are X and Y; empty is flat |
+| `roughness_map` | picture path | 0 to 1 | red scales `roughness` and green scales `metal`; empty leaves both as set |
+| `emission_map` | picture path | linear | RGB scales `emission`; empty is white |
+
+Pictures repeat over the surface and are resampled to the colour texture's size or the first map's size. The item is not shown until all its pictures and maps have loaded; a broken picture is reported on `paint` and shows a marker.
 
 ## toon
 
@@ -189,6 +216,42 @@ Single words of letters, digits, `_` or `-` that name what an item is. `Set.tags
 | --- | --- | --- |
 | `tags` | list of text | the item's tags |
 
+## motion
+
+Moves the item from its authored place during play: spins about its axes, bobs up and down and orbits a horizontal circle centred on where it was placed. A game calls `Set.step(stage, seconds)` in each fixed step. Editing the part or moving the item restarts the motion from its new place.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `spin` | 3 numbers | rad/s | angular speed about item X, Y and Z |
+| `bob_height` | number | m | metres it rises and falls |
+| `bob_speed` | number | Hz | bob cycles a second |
+| `orbit_radius` | number | m | radius of the horizontal circle |
+| `orbit_speed` | number | Hz | orbit turns a second |
+| `phase` | number | s | seconds into the motion at which it begins |
+
+## nav_agent
+
+A walker that finds paths over the ground with `artery.navigate`: terrain height tiles and static box colliders make the floors, stone and walls, and `nav_link` parts join floors the mesh does not. It needs a `walker` part on the same item. The profile name is used only to filter links; the walker's radius, height, stair and slope shape the mesh. A game calls `Set.navigate(stage, item, goal)` and reads `Set.navigation(item)` (`idle`, `moving`, `arrived` or `unreachable`); `Set.step` moves it along the path and crosses its links.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `profile` | word | | profile name, used to choose links |
+| `speed` | number | m/s | walking speed |
+| `stopping_distance` | number | m | how near the goal counts as arrived |
+
+## nav_link
+
+A way across a gap, a ladder or a door that the navigation mesh does not join, in the item's space. `walk` goes straight across, `jump` follows an arc, and `climb` goes straight up or down then across at the far end. `profiles` limits which `nav_agent` profiles may use it; empty allows all.
+
+| Field | Form | Unit | Meaning |
+| --- | --- | --- | --- |
+| `end` | 3 numbers | m | far end from the item's place |
+| `traversal` | `walk`, `jump` or `climb` | | how an agent crosses |
+| `duration` | number | s | seconds a crossing takes |
+| `both_ways` | true/false | | whether agents may cross back |
+| `enabled` | true/false | | whether agents may use it now |
+| `profiles` | list of text | | profiles that may use it; empty allows all |
+
 ## path_walker
 
 A walker that walks to world points in order. It needs a `walker` part on the same item. A game calls `Set.step(stage, seconds)` in each fixed step before its own logic.
@@ -218,6 +281,7 @@ Ground around the world origin, drawn with `artery.terrain.Terrain`, and each le
 | `budget` | whole | rows | rows of ground made in a picture |
 | `snow`, `wetness`, `sea_level` | number | share, share, m | look of the ground |
 | `rules` | list of layer rules | | how the eight ground layers paint; each has `layer`, bands `height`, `slope`, `flow`, `curve` (`low`, `high`, `soft`), `patches`, `cover`, `strength` |
+| `layers` | list of layer looks | | the terrain's own look for each paint layer, in place of the shared eight: `texture` (picture path, sRGB; empty is solid `color`), `color` (4 linear tint numbers), `tile` (metres one repeat covers); layers left out keep the shared procedural look |
 
 ## plants
 
@@ -232,7 +296,7 @@ Grass, flowers, bushes, trees and rocks planted by rules on a terrain. It needs 
 | `plant_reach`, `plant_chunk` | number | m | distance plants grow from the eye and chunk size |
 | `plant_budget` | whole | | plant chunks grown in a picture |
 | `wind` | number | | how strongly grass bends in wind |
-| `rules` | list of rules | | what grows where: `kind` (`grass`, `flower`, `bush`, `tree`, `rock`), `variant`, `layer` (255 any), bands `height`, `slope`, `flow`, `curve`, `density`, `spacing`, `cluster_scale`, `cluster_cover`, `low_size`, `high_size` |
+| `rules` | list of rules | | what grows where: `kind` (`grass`, `flower`, `bush`, `tree`, `rock`), `variant`, `layer` (255 any), bands `height`, `slope`, `flow`, `curve`, `density`, `spacing`, `cluster_scale`, `cluster_cover`, `low_size`, `high_size`; a rule may also give `density_map` (picture path whose red channel scales growth), `density_low` and `density_high` (red levels where scaling goes from zero to full) |
 
 ## water
 
@@ -254,7 +318,7 @@ A body of water. `sea` is open water at `level`; `basin` is an ellipse centred o
 
 ## effect
 
-A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`, `explosion_smoke`, `dust`, `magic`, `rain`, `snow`, `splash` or `shockwave`. It emits at the item's place and turn.
+A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`, `explosion_smoke`, `dust`, `magic`, `rain`, `snow`, `splash` or `shockwave`, or `preset` = `custom` with the fields below. It emits at the item's place and turn.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
@@ -262,6 +326,19 @@ A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `spark
 | `rate` | number | | multiplier of the preset's birth rate |
 | `burst` | whole | | extra particles made at once at the start |
 | `duration` | number | s | seconds it lasts; 0 keeps the preset's own |
+| `shape` | `point`, `sphere`, `cone` or `box` | | custom emission volume |
+| `life` | 2 numbers | s | shortest and longest particle life |
+| `speed` | 2 numbers | m/s | shortest and longest launch speed |
+| `size` | 2 numbers | m | width at birth and at death |
+| `start_color`, `end_color` | 4 numbers | linear | colour and alpha at birth and death |
+| `glow` | number | × | multiplies the colour |
+| `shape_radius` | number | m | ball or cone-base radius |
+| `angle` | number | deg | cone half-angle |
+| `box_size` | 3 numbers | m | box width, height and depth |
+| `gravity` | number | m/s2 | downward acceleration |
+| `drag` | number | | share of speed lost a second |
+| `turbulence` | number | | strength of wandering acceleration |
+| `blend` | `add` or `alpha` | | how particles mix with what is behind |
 
 ## sound
 
@@ -341,19 +418,19 @@ Each change has `item` (the 16-digit id of an item in the nested level), `part` 
 
 ## From game2
 
-Game2's components are `core.*` documents in `crates/world`; this is where each goes. Both use metres and Y up; game2 stores distances in whatever units its scene uses (its primitive sizes and collider sizes are full extents), its angles in degrees for cameras and pitches and radians for physics, and its colours in sRGB; levels use metres, radians for angles, and linear colour.
+Game2's components are `core.*` documents in `crates/world`; this is where each goes. Both use metres and Y up; game2 stores distances in whatever units its scene uses (its primitive sizes and collider sizes are full extents), its angles in degrees for cameras, motion, lights and profiles, and radians for physics, and its colours in sRGB; levels use metres, radians for angles (except where a field says `deg`), and linear colour.
 
 | game2 part | here | What changes |
 | --- | --- | --- |
 | `core.primitive_mesh` | `shape` | `size` is full extents as in game2; `form` maps cube/ball/cylinder/capsule/cone/plane to block/ball/cylinder/capsule/cone/plane |
-| `core.material` | `paint` | `base_color` sRGB becomes linear `color`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `alpha_mode` becomes `alpha` and `double_sided`; `base_color_texture` is `texture`; normal maps, shader properties and unlit have no counterpart yet |
-| `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear, and `outline_thin` and `outline_inner` may be added |
+| `core.material` | `paint` | `base_color` sRGB becomes linear `color` and its alpha `alpha`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `base_color_texture` is `texture`; `normal_map` is `normal_map`; `roughness`/`metallic` are scalars and `roughness_map`/`emission_map` are extras here; `double_sided` maps; `alpha_mode` opaque/blend map to `alpha` and see-through, while cutout and additive modes, `alpha_cutoff`, `uv_scale`, unlit and shader properties have no counterpart yet |
+| `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear; `outline_thin` and `outline_inner` may be added |
 | `core.model` | `model`, `figure` | `model` is identical in meaning; a rigged/animated model uses `figure` with `height` and `rig`; details map to `details` files and distances |
 | `core.point_light` | `lamp` with `kind` = `ball` | `intensity` lumens is `lumens`, `range` is `reach`; colour becomes linear |
 | `core.spot_light` | `lamp` with `kind` = `spot` | angles in degrees become radians `inner`/`outer`; the entity's -Z aim becomes `toward` in the item's space |
 | `core.directional_light` | `sun` | illuminance in lux is `illuminance`; -Z becomes `to_sun` in world space; cascades have no counterpart |
-| `core.environment` | `surroundings` | sky colour/atmosphere, fog, exposure, tonemapping map to `sky`, `hour`/`day`/`latitude`, `haze` and `film`; screen-space AO, temperature, bloom and environment maps have no counterpart |
-| `core.environment_volume` | none | no volume components yet |
+| `core.environment` | `surroundings` | sky colour/atmosphere, fog, exposure, tonemapping map to `sky`, `hour`/`day`/`latitude`, `haze` and `film`; screen-space AO, temperature, bloom and environment maps have no counterpart; game2 exposure EV becomes a relative linear `exposure` multiplier |
+| `core.environment_volume` | `environment_volume` | shape `box`/`sphere`, `size`/`radius`, `blend_distance`, `priority`, `sun_scale`, `sky_visibility`, `ambient_color`, `ambient_brightness`, `exposure`, `fog`, `fog_color`, `fog_start` and `fog_end` map; colours become linear; fog density is `3 / fog_end`; `fog_color` and `reverb` are read but have no engine effect yet |
 | `core.camera` | `camera` | `fov_degrees` becomes radians `fov`; near is `near`; far has no counterpart (no far clip) |
 | `core.follow_camera` | `follow` | target item, distance limits and pivot map; pitch degrees become radians; orbit input is for the game to drive, not from `mouse_look` |
 | `core.character` | `walker` | radius, height and step height map to `radius`, `standing`, `stair`; slope degrees become `max_slope`; named layers become bit masks |
@@ -361,17 +438,17 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `core.rigid_body` | `body` | dynamic/kinematic/static becomes moving/carried/fixed; mass, damping, gravity scale and lock rotation map; angular damping is `spin_damping` |
 | `core.bounce` | `springs` | global amount and per-bone spring settings have no direct counterpart; strands and capsules describe swinging joints directly |
 | `core.tags` | `tags` | identical words; `Set.tags` and `Set.items` expose them |
-| `core.terrain` | `terrain` | a `.terrain` asset becomes a `terrain` part with world shape, source (`country` or tile `files`) and layer rules; per-terrain layer textures are the engine's eight looks |
-| `core.foliage` | `plants`, `terrain` rules | grass/model layers become scatter `rules` with density, scale and reach; explicit paint maps need `density_map` files (not yet a kind field) |
+| `core.terrain` | `terrain` | a `.terrain` asset becomes a `terrain` part with world shape, source (`country` or tile `files`) and layer rules; `core.terrain.layers` textures, linear tints and tile metres become `terrain.layers` (`texture`, `color`, `tile`, up to eight layers); layer 1 is index 0 and unlisted layers keep the engine's defaults |
+| `core.foliage` | `plants`, `terrain` rules | grass/model layer density, scale and draw reach map to scatter `rules` `density`, `low_size`/`high_size` and reach; explicit paint maps become rule `density_map` pictures (red channel 0 to 1) with `density_low`/`density_high`; layer colour, collision cylinder, model path and seed arrangement have no direct counterpart |
 | `core.scatter` | `plants` | scatter rules map to `plants.rules`; prefab scattering has no counterpart |
 | `core.water` | `water` | ocean/size/colours/wave length and speed map to `sea`/`basin` and look fields; a `core.water` entity's transform becomes the water item's place |
-| `core.particle_emitter` | `effect` | ready presets replace per-field emitters; custom rate, burst and duration map, other fields have no counterpart yet |
+| `core.particle_emitter` | `effect` | ready presets replace per-field emitters; with `preset` = `custom`, `shape`, `life`, `speed`, `size`, `start_color`, `end_color`, `glow`, `shape_radius`, `angle` (degrees become the cosine spread), `box_size`, `gravity`, `drag`, `turbulence`, `blend` (`add`/`alpha`) map to `EmitterSpec`; radius 0 becomes 0.001 and gravity pulls down; `max_particles`, `world_space` and per-emitter seeds have no counterpart |
 | `core.sound` | `sound` | clip, volume, pitch, looping, spatial and reach map; named channel becomes `channel`; play-on-start is `autoplay` |
 | `core.animator` / `core.appearance` / `core.shape_keys` | `figure` (partly) | `figure.rig` gives clips, parameters and layer state machines; fixed `morphs` weights by name; appearance templates, blendshape animation, and character helper bones are not here yet (see `artery.character`) |
-| `core.motion` | none | no spin/bob/orbit component |
-| `core.soft_body` | none | no soft bodies |
+| `core.motion` | `motion` | `spin` degrees a second becomes radians a second about item X/Y/Z; bob and orbit speeds are cycles a second (`bob_speed`, `orbit_speed` in Hz); `bob_height`, `orbit_radius` metres and `phase` seconds map; phase begins the cycle and edits restart from the authored place |
+| `core.soft_body` | none | no soft bodies; `core.appearance` softness and creator shapes belong to `figure`/`character` |
 | `core.prefab_instance` | none | no prefab instances; use nested `level` files |
-| `core.nav_agent` / `core.nav_link` | `path_walker` (partly) | waypoint walking on a `walker`; navmesh paths, links and profiles have no counterpart yet |
+| `core.nav_agent` / `core.nav_link` | `nav_agent`, `nav_link` | `profile`, `speed` and `stopping_distance` map; link `end`, `traversal` (`walk`/`jump`/`climb`), `duration`, `both_ways`, `enabled` and `profiles` map; `artery.navigate` builds the mesh from terrain height tiles and static box colliders on demand; `Set.navigate`/`Set.navigation`/`Set.step` find and follow paths and cross links; profiles only filter links and agent body shape comes from `walker`; streaming/crowd avoidance is not here |
 | `core.world_streaming` | none | no streaming world cells |
 
 ## A full example
@@ -415,6 +492,9 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `alpha` | number 0.0 to 1.0 | `1.0` | Opacity from 0 to 1 |
 | `double_sided` | true/false | `false` | Whether both sides are drawn |
 | `texture` | path ending .png, .jpg, .jpeg, .webp | `""` | A picture to paint on the surface, sRGB; empty uses the colour alone |
+| `normal_map` | path ending .png, .jpg, .jpeg | `""` | A tangent-space normal map, RGB; empty keeps the surface flat; may be left out |
+| `roughness_map` | path ending .png, .jpg, .jpeg | `""` | A picture whose red channel scales roughness and green metalness; may be left out |
+| `emission_map` | path ending .png, .jpg, .jpeg | `""` | A picture whose RGB scales the light given off; may be left out |
 
 ### toon — Flat cel light bands, shade tint, highlight, rim and ink for the item's shapes, model or figure (Look)
 
@@ -513,6 +593,26 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `auto_exposure` | true/false | `true` | Let the lens find its own exposure |
 | `glow` | number 0.0 to 5.0 | `0.04` | Share of light spread around bright things |
 
+### environment_volume — A box or ball of local light, fog and exposure that blends inward from its boundary (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `shape` | one of box, sphere | `"box"` | The form of the volume |
+| `size` | 3 numbers m | `[32.0,16.0,32.0]` | Full size of a box volume in the item's space |
+| `radius` | number 0.01 to 100000.0 m | `8.0` | Radius of a ball volume |
+| `blend_distance` | number 0.0 to 100000.0 m | `4.0` | Metres inward over which the volume fades in; 0 is abrupt |
+| `priority` | whole -2147483648 to 2147483647 | `0` | Volumes blend in ascending priority |
+| `sun_scale` | number 0.0 to 1.0 | `0.0` | Share of sunlight inside, 0 to 1 |
+| `sky_visibility` | number 0.0 to 1.0 | `0.0` | Share of sky light inside, 0 to 1 |
+| `ambient_color` | 4 numbers | `[0.42,0.55,0.68,1.0]` | Linear colour of the local ambient light |
+| `ambient_brightness` | number 0.0 to 1000000.0 | `18.0` | Local ambient brightness; 18 is the volume default |
+| `exposure` | number 0.001 to 1000.0 | `1.0` | Exposure multiplier inside; 1 unchanged |
+| `fog` | true/false | `true` | Whether the local fog applies |
+| `fog_color` | 4 numbers | `[0.045,0.065,0.09,1.0]` | Linear colour of the local fog |
+| `fog_start` | number 0.0 to 100000.0 m | `4.0` | Metres where local fog begins |
+| `fog_end` | number 0.01 to 1000000.0 m | `60.0` | Metres where local fog is thickest |
+| `reverb` | null or 2 numbers | `null` | Return gain and room size from 0 to 1, or null for none |
+
 ### camera — A camera that looks along the item's -Z (Play)
 
 | Field | Form | First | Help |
@@ -534,6 +634,25 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `fov` | number 0.01 to 3.14 rad | `0.8` | Field of view from top to bottom |
 | `smoothing` | number 0.0 to 10.0 s | `0.0` | Seconds to cover most of the way back from a wall |
 
+### nav_agent — A walker that finds and follows paths across the ground with navigation (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `profile` | text | `"humanoid"` | The walking profile the paths are made for |
+| `speed` | number 0.01 to 1000.0 m/s | `3.0` | Walking speed in metres a second |
+| `stopping_distance` | number 0.0 to 1000.0 m | `0.5` | Metres from the goal at which it has arrived |
+
+### nav_link — A way across a gap, up a ladder or through a door that the navigation mesh does not join (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `end` | 3 numbers m | `[0.0,0.0,-2.0]` | The far end from this item's place |
+| `traversal` | one of walk, jump, climb | `"jump"` | How it crosses or climbs |
+| `duration` | number 0.001 to 10000.0 s | `0.6` | Seconds an agent takes to cross |
+| `both_ways` | true/false | `true` | Whether agents may also cross back |
+| `enabled` | true/false | `true` | Whether agents may use it now |
+| `profiles` | list of text | `[]` | Profile names that may use it; empty allows all |
+
 ### path_walker — A walker that goes along points, looping or stopping at the end (Play)
 
 | Field | Form | First | Help |
@@ -543,6 +662,17 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `turn_rate` | number 0.0 to 1000.0 rad/s | `6.0` | Radians a second it turns towards its way |
 | `loop` | true/false | `false` | Start again at the first point after the last |
 | `reach` | number 0.0 to 100.0 m | `0.3` | How close it must come to a point to pass it |
+
+### motion — A spin, bob and orbit that moves the item during play from its authored place (Play)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `spin` | 3 numbers rad/s | `[0.0,0.0,0.0]` | Angular speed about the item's X, Y and Z axes |
+| `bob_height` | number 0.0 to 1000.0 m | `0.0` | Metres the item rises and falls |
+| `bob_speed` | number 0.0 to 1000.0 Hz | `0.0` | Bob cycles a second |
+| `orbit_radius` | number 0.0 to 10000.0 m | `0.0` | Metres across the horizontal circle it goes round |
+| `orbit_speed` | number 0.0 to 1000.0 Hz | `0.0` | Orbit turns a second |
+| `phase` | number 0.0 to 100000.0 s | `0.0` | Seconds into the motion at which it begins |
 
 ### walker — Someone who walks on the ground with an upright capsule (Play)
 
@@ -586,6 +716,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `wetness` | number 0.0 to 1.0 | `0.0` | Wetness of the ground, 0 to 1 |
 | `sea_level` | number -10000.0 to 10000.0 m | `0.0` | Sea level for the ground's own look |
 | `rules` | list of group { layer height slope flow curve patches cover strength } | `[]` | Layers of ground paint, each over those before it |
+| `layers` | list of group { texture color tile } | `[]` | The look of each paint layer, in place of the shared ones; may be left out |
 
 ### plants — Grass, flowers, bushes, trees and rocks planted by rules on a terrain (World)
 
@@ -600,7 +731,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `plant_chunk` | number 1.0 to 10000.0 m | `96.0` | Metres along a plant chunk |
 | `plant_budget` | whole 0 to 1000 | `4` | Plant chunks grown in a picture |
 | `wind` | number 0.0 to 10.0 | `1.0` | How strongly grass bends in the wind |
-| `rules` | list of group { kind variant layer height slope flow curve density spacing cluster_scale cluster_cover low_size high_size } | `[]` | What grows where |
+| `rules` | list of group { kind variant layer height slope flow curve density spacing cluster_scale cluster_cover low_size high_size density_map density_low density_high } | `[]` | What grows where |
 
 ### water — A body of water: sea, basin or river, with waves and how it looks (World)
 
@@ -634,10 +765,24 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 
 | Field | Form | First | Help |
 | --- | --- | --- | --- |
-| `preset` | one of fire, smoke, sparks, embers, explosion, explosion_sparks, explosion_smoke, dust, magic, rain, snow, splash, shockwave | `"fire"` | The ready-made effect |
-| `rate` | number 0.0 to 100.0 | `1.0` | Multiplier of the preset's birth rate |
+| `preset` | one of fire, smoke, sparks, embers, explosion, explosion_sparks, explosion_smoke, dust, magic, rain, snow, splash, shockwave, custom | `"fire"` | The ready-made effect, or custom for the fields below |
+| `rate` | number 0.0 to 100000.0 | `1.0` | Multiplier of the preset's birth rate, or particles a second for custom |
 | `burst` | whole 0 to 100000 | `0` | Extra particles made at once when the effect starts |
 | `duration` | number 0.0 to 100000.0 s | `0.0` | Seconds the emitter lasts; 0 keeps the preset's own |
+| `shape` | one of point, sphere, cone, box | `"point"` | Where custom particles appear; may be left out |
+| `life` | 2 numbers s | `[0.6,1.2]` | Shortest and longest seconds a particle lives; may be left out |
+| `speed` | 2 numbers m/s | `[0.8,1.6]` | Shortest and longest metres a second along its direction; may be left out |
+| `size` | 2 numbers m | `[0.45,0.05]` | Metres across at birth and at death; may be left out |
+| `start_color` | 4 numbers | `[1.0,0.55,0.15,1.0]` | Linear colour and alpha at birth; may be left out |
+| `end_color` | 4 numbers | `[0.9,0.15,0.02,0.0]` | Linear colour and alpha at death; may be left out |
+| `glow` | number 0.0 to 100.0 | `4.0` | Brightness multiplier of the colour; may be left out |
+| `shape_radius` | number 0.0 to 10000.0 m | `0.3` | Metres across the ball or cone's base; may be left out |
+| `angle` | number 0.0 to 180.0 deg | `15.0` | Half-angle in degrees of the cone particles head in; may be left out |
+| `box_size` | 3 numbers m | `[1.0,1.0,1.0]` | Full width, height and depth of the box; may be left out |
+| `gravity` | number -1000.0 to 1000.0 m/s2 | `0.0` | Metres a second squared pulling down; may be left out |
+| `drag` | number 0.0 to 100.0 | `0.0` | Share of speed lost a second; may be left out |
+| `turbulence` | number 0.0 to 100.0 | `0.0` | Strength of wandering acceleration; may be left out |
+| `blend` | one of add, alpha | `"add"` | How particles mix with the picture; may be left out |
 
 ### sound — A sound played at the item's place, once or looping (Audio)
 

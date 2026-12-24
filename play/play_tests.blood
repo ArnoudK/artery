@@ -554,3 +554,193 @@ test "the levels of the demos have no faults" {
         }
     }
 }
+
+fn nav_part(kind: str, text: str) -> artery.level.Part fails { std.json.Bad } {
+    artery.level.Part { kind: kind.clone(), value: std.json.Value.parse(text)? }
+}
+
+test "motion spins, bobs and orbits from its authored place" {
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let k = kinds()
+    let l = artery.level.Level.new()
+    let mp = nav_part("motion", r#"{"spin":[0,0,0],"bob_height":2.0,"bob_speed":0.25,"orbit_radius":5.0,"orbit_speed":0.25,"phase":0.0}"#)?
+    l.put(artery.level.Item { id: 71, name: "ferris", parts: [mp], pose: artery.world.Pose { at: v3(1.0, 2.0, 3.0) } }, 0)
+    let s = Set.new()
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    assert s.problems().len() == 0
+    s.step(mut stage, 1.0)
+    let at = s.records[0].world.translation
+    assert (at.x + 4.0).abs() < 0.001 && (at.y - 4.0).abs() < 0.001 && (at.z - 8.0).abs() < 0.001
+    // Moving the item starts the motion over from its new place.
+    let item = l.items()[0].clone()
+    item.pose.at = v3(10.0, 0.0, 0.0)
+    l.put(item, 0)
+    s.follow(l, [71], mut stage, mut out)
+    s.step(mut stage, 1.0)
+    let at2 = s.records[0].world.translation
+    assert (at2.x - 5.0).abs() < 0.001 && (at2.y - 2.0).abs() < 0.001 && (at2.z - 5.0).abs() < 0.001
+    let bad: MotionPart = nav_part("motion", r#"{"spin":[0,0],"bob_height":0,"bob_speed":0,"orbit_radius":0,"orbit_speed":0,"phase":0}"#)?.read<MotionPart>()?
+    assert motion_of(bad) is .None
+}
+
+test "custom effect fields map to an emitter" {
+    let p: EffectPart = nav_part("effect", r#"{"preset":"custom","rate":4,"burst":3,"duration":2,"shape":"sphere","life":[0.5,1.5],"speed":[1,3],"size":[0.4,0.1],"start_color":[1,0.5,0.25,1],"end_color":[0.2,0,0,0],"glow":2,"shape_radius":1.5,"angle":30,"box_size":[1,2,3],"gravity":9.8,"drag":0.2,"turbulence":0.5,"blend":"alpha"}"#)?.read<EffectPart>()?
+    let spec = custom_spec(p) ?? assert false
+    assert spec.rate == 4.0 && spec.burst == 3 && spec.duration == 2.0
+    match spec.shape { .Sphere { radius } => assert (radius - 1.5).abs() < 0.001, _ => assert false }
+    assert (spec.forces.gravity.y + 9.8).abs() < 0.001 && spec.forces.drag == 0.2 && spec.forces.turbulence == 0.5
+    assert spec.spread == -1.0
+    assert !spec.look.additive
+    let c = artery.fx.Ramp.at(spec.look.color, 0.0)
+    assert (c.x - 2.0).abs() < 0.001 && (c.y - 1.0).abs() < 0.001 && c.w == 1.0
+    let bad: EffectPart = nav_part("effect", r#"{"preset":"custom","rate":4,"burst":0,"duration":2,"shape":"sphere","life":[0.5,1.5],"speed":[1,3],"size":[0.4,0.1],"start_color":[1,0.5,0.25,1],"end_color":[0.2,0,0,0],"glow":2,"shape_radius":1.5,"angle":30,"box_size":[1,0,3],"gravity":9.8,"drag":0.2,"turbulence":0.5,"blend":"add"}"#)?.read<EffectPart>()?
+    assert custom_spec(bad) is .None
+}
+
+test "terrain ground is picked by a ray" {
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let k = kinds()
+    let l = artery.level.Level.new()
+    let tp = k.list[k.find("terrain") ?? 0].fresh()
+    l.put(artery.level.Item { id: 31, name: "ground", parts: [tp] }, 0)
+    let s = Set.new()
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    let ts0 = std.mem.replace(mut s.records[0].terrain, .None) ?? assert false
+    let ts = ts0
+    ts.ground = artery.terrain.Ground.new(artery.terrain.Shape { spacing: 1.0, levels: 0 })
+    ts.ground.give(artery.terrain.Key { level: 0, x: 0, z: 0 }, artery.terrain.Tile.flat(0.0))
+    s.records[0].terrain = .Some(move ts)
+    let hit = s.pick(stage, v3(1.0, 12.0, 2.0), v3(0.0, -20.0, 0.0))
+    let .Some(h) = hit else { assert false; return }
+    assert h.0 == 31 && (h.1 - 12.0).abs() < 0.01 && h.2.y > 0.9
+}
+
+test "terrain layers, plant density maps and volumes read" {
+    let tp: TerrainPart = nav_part("terrain", r#"{"source":"country","spacing":1,"levels":2,"seed":7,"nodes":128,"peaks":640,"land":0.8,"steepest":0.85,"gullies":1,"terraces":0.6,"spring":90000,"folder":"ground","files_at_once":4,"budget":544,"snow":0,"wetness":0,"sea_level":0,"rules":[],"layers":[{"texture":"looks/grass.png","color":[0.5,0.7,0.2,1],"tile":6}]}"#)?.read<TerrainPart>()?
+    assert tp.layers.len() == 1 && tp.layers[0].tile == 6.0 && tp.layers[0].texture == "looks/grass.png"
+    let pp: PlantsPart = nav_part("plants", r#"{"ground":null,"seed":3,"grass_reach":70,"grass_chunk":30,"grass_budget":4,"plant_reach":260,"plant_chunk":80,"plant_budget":4,"wind":1,"rules":[{"kind":"grass","variant":0,"layer":255,"height":{"low":-10,"high":200,"soft":3},"slope":{"low":-1,"high":0.8,"soft":0.2},"flow":{"low":-100000,"high":100000,"soft":0.001},"curve":{"low":-100000,"high":100000,"soft":0.001},"density":2.2,"spacing":0.2,"cluster_scale":20,"cluster_cover":0.7,"low_size":0.35,"high_size":0.8,"density_map":"maps/grass.png","density_low":0.2,"density_high":0.8}]}"#)?.read<PlantsPart>()?
+    assert pp.rules[0].density_map == "maps/grass.png" && pp.rules[0].density_low == 0.2 && pp.rules[0].density_high == 0.8
+    let vp: EnvironmentVolumePart = nav_part("environment_volume", r#"{"shape":"sphere","size":[32,16,32],"radius":8,"blend_distance":4,"priority":0,"sun_scale":0.2,"sky_visibility":0.3,"ambient_color":[0.4,0.5,0.6,1],"ambient_brightness":18,"exposure":1,"fog":true,"fog_color":[0.1,0.1,0.2,1],"fog_start":4,"fog_end":60,"reverb":null}"#)?.read<EnvironmentVolumePart>()?
+    assert volume_valid(vp)
+    let k = kinds()
+    assert (k.list[k.find("terrain") ?? 0].misfit(nav_part("terrain", r#"{"source":"country","spacing":1,"levels":2,"seed":7,"nodes":128,"peaks":640,"land":0.8,"steepest":0.85,"gullies":1,"terraces":0.6,"spring":90000,"folder":"ground","files_at_once":4,"budget":544,"snow":0,"wetness":0,"sea_level":0,"rules":[],"layers":[{"texture":"looks/grass.png","color":[0.5,0.7,0.2,1],"tile":6}]}"#)?.value) is .None)
+}
+
+test "a navigation agent walks over flat terrain to its goal" {
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let k = kinds()
+    let l = artery.level.Level.new()
+    let tp = k.list[k.find("terrain") ?? 0].fresh()
+    let np = k.list[k.find("nav_agent") ?? 0].fresh()
+    let wp = k.list[k.find("walker") ?? 0].fresh()
+    l.put(artery.level.Item { id: 1, name: "ground", parts: [tp] }, 0)
+    l.put(artery.level.Item { id: 2, name: "agent", parts: [np, wp], pose: artery.world.Pose { at: v3(-4.0, 0.0, 0.0) } }, 1)
+    let s = Set.new()
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    assert s.problems().len() == 0
+    let grow = s.by_item.lookup(1) ?? assert false
+    let ts0 = std.mem.replace(mut s.records[grow].terrain, .None) ?? assert false
+    let ts = ts0
+    ts.ground = artery.terrain.Ground.new(artery.terrain.Shape { spacing: 0.25, levels: 0 })
+    ts.ground.give(artery.terrain.Key { level: 0, x: 0, z: 0 }, artery.terrain.Tile.flat(0.0))
+    s.records[grow].terrain = .Some(move ts)
+    assert s.navigate(mut stage, 2, v3(4.0, 0.0, 0.0))
+    assert s.navigation(2) == "moving"
+    for _ in 0..240 {
+        s.step(mut stage, 1.0 / 60.0)
+        stage.move_all()
+    }
+    assert s.navigation(2) == "arrived"
+    let e = s.records[s.by_item.lookup(2) ?? 0].entity
+    let at = stage.pose(e).at
+    assert at.x > 3.4 && at.x < 4.6
+}
+
+test "a jump link carries a navigation agent across a gap" {
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let k = kinds()
+    let l = artery.level.Level.new()
+    let tp = k.list[k.find("terrain") ?? 0].fresh()
+    let np = k.list[k.find("nav_agent") ?? 0].fresh()
+    let wp = k.list[k.find("walker") ?? 0].fresh()
+    let lp = nav_part("nav_link", r#"{"end":[2.8,0,0],"traversal":"jump","duration":0.5,"both_ways":true,"enabled":true,"profiles":[]}"#)?
+    l.put(artery.level.Item { id: 1, name: "ground", parts: [tp] }, 0)
+    l.put(artery.level.Item { id: 2, name: "agent", parts: [np, wp], pose: artery.world.Pose { at: v3(-3.0, 0.0, 0.0) } }, 1)
+    l.put(artery.level.Item { id: 3, name: "jump", parts: [lp], pose: artery.world.Pose { at: v3(-1.4, 0.0, 0.0) } }, 2)
+    let s = Set.new()
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    let grow = s.by_item.lookup(1) ?? assert false
+    let ts0 = std.mem.replace(mut s.records[grow].terrain, .None) ?? assert false
+    let ts = ts0
+    ts.ground = artery.terrain.Ground.new(artery.terrain.Shape { spacing: 0.25, levels: 0 })
+    let tile = artery.terrain.Tile.flat(0.0)
+    for j in 0..artery.terrain.ACROSS {
+        for i in 133..141u64 {
+            tile.heights[j * artery.terrain.ACROSS + i] = artery.terrain.hollow(0.0)
+        }
+    }
+    ts.ground.give(artery.terrain.Key { level: 0, x: 0, z: 0 }, move tile)
+    s.records[grow].terrain = .Some(move ts)
+    assert s.navigate(mut stage, 2, v3(3.0, 0.0, 0.0))
+    let arow = s.by_item.lookup(2) ?? assert false
+    let route = s.records[arow].nav ?? assert false
+    let linked = false
+    for wp in route.path { if wp.link != artery.navigate.NO_LINK { linked = true } }
+    assert linked
+    for _ in 0..180 {
+        s.step(mut stage, 1.0 / 60.0)
+        stage.move_all()
+    }
+    assert s.navigation(2) == "arrived"
+    let e = s.records[arow].entity
+    let at = stage.pose(e).at
+    assert at.x > 2.4
+}
+
+test "paint maps resample to one size and terrain layers build" {
+    let t = PicTex { width: 2, height: 2, texels: [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] }
+    let px: Vec<u8> = []
+    resample_into(mut px, t, 1, 1)
+    assert px.len() == 4 && px[0] > 100 && px[1] > 100 && px[2] > 100 && px[3] == 255
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let k = kinds()
+    let l = artery.level.Level.new()
+    let tp: TerrainPart = nav_part("terrain", r#"{"source":"country","spacing":1,"levels":2,"seed":7,"nodes":128,"peaks":640,"land":0.8,"steepest":0.85,"gullies":1,"terraces":0.6,"spring":90000,"folder":"ground","files_at_once":4,"budget":544,"snow":0,"wetness":0,"sea_level":0,"rules":[],"layers":[{"texture":"","color":[0.2,0.5,0.1,1],"tile":6}]}"#)?.read<TerrainPart>()?
+    l.put(artery.level.Item { id: 81, name: "ground", parts: [artery.level.Part.of("terrain", tp)?] }, 0)
+    let s = Set.new()
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    assert s.problems().len() == 0 && s.records[0].terrain is .Some(_)
+}
+
+test "an environment volume blends inward and scales the scene light" {
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let k = kinds()
+    let l = artery.level.Level.new()
+    let vp = nav_part("environment_volume", r#"{"shape":"box","size":[10,10,10],"radius":5,"blend_distance":4,"priority":0,"sun_scale":0.2,"sky_visibility":0.5,"ambient_color":[1,1,1,1],"ambient_brightness":9,"exposure":2,"fog":false,"fog_color":[0.1,0.1,0.1,1],"fog_start":4,"fog_end":60,"reverb":null}"#)?
+    l.put(artery.level.Item { id: 91, name: "room", parts: [vp] }, 0)
+    let s = Set.new()
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    assert s.problems().len() == 0
+    let p: EnvironmentVolumePart = nav_part("environment_volume", r#"{"shape":"box","size":[10,10,10],"radius":5,"blend_distance":4,"priority":0,"sun_scale":0.2,"sky_visibility":0.5,"ambient_color":[1,1,1,1],"ambient_brightness":9,"exposure":2,"fog":false,"fog_color":[0.1,0.1,0.1,1],"fog_start":4,"fog_end":60,"reverb":null}"#)?.read<EnvironmentVolumePart>()?
+    assert volume_weight(p, v3(0.0, 0.0, 0.0)) == 1.0 && volume_weight(p, v3(5.5, 0.0, 0.0)) == 0.0
+    let mid = volume_weight(p, v3(3.0, 0.0, 0.0))
+    assert mid > 0.0 && mid < 1.0
+    let before = stage.scene.light
+    apply_volumes(s, mut stage, v3(0.0, 0.0, 0.0))
+    let after = stage.scene.light
+    assert (after.sun.x - before.sun.x * 0.2).abs() < 0.001
+    assert (after.exposure - before.exposure * 2.0).abs() < 0.001
+    assert (after.zenith.x - before.zenith.x * 0.5 * 0.5).abs() < 0.001
+}
