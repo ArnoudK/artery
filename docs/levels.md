@@ -31,6 +31,13 @@ Sky, time of day, fog, exposure and film of the scene. One surroundings part set
 | `film` | `agx`, `aces`, `neutral` or `none` | | tone mapping |
 | `auto_exposure` | true/false | | let the lens find its own exposure |
 | `glow` | number | | share of light spread around bright things |
+| `mood` | preset name or `custom` | | last ready-made mood chosen in the editor: `clear_noon`, `golden_hour`, `overcast`, `blue_hour`, `lamp_night` or `fog` |
+| `white`, `lift`, `gamma`, `gain` | colours | linear | white point, shadow lift, curve and highlight gain of the film |
+| `grade` | `none`, `warm`, `cool`, `soft`, `faded` or `dusk` | | ready-made grade table shown on the finished picture |
+| `grade_share` | 0 to 1 | | share of the grade table |
+| `vignette`, `grain`, `sharpness` | number | | corner darkening, film grain and sharpening of the picture |
+
+The ready-made moods are settings of this part, not a switch: choosing one in the editor fills every field above, and each field can be changed afterwards. `mood` records the last one chosen. All the lights and film are tuned so a face in each mood keeps its shape and colour; the grade tables stay gentle on mid-tones.
 
 ## light_grid
 
@@ -689,6 +696,16 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `film` | one of agx, aces, neutral, none | `"agx"` | Tone mapping of the picture |
 | `auto_exposure` | true/false | `true` | Let the lens find its own exposure |
 | `glow` | number 0.0 to 5.0 | `0.04` | Share of light spread around bright things |
+| `mood` | one of custom, clear_noon, golden_hour, overcast, blue_hour, lamp_night, fog | `"custom"` | Ready-made mood last chosen in the editor; the other fields hold its values; may be left out |
+| `white` | linear colour | `[1.0,1.0,1.0]` | Light that counts as white; a lower channel makes that colour stronger; may be left out |
+| `lift` | linear colour | `[0.0,0.0,0.0]` | Colour added to the dark parts; may be left out |
+| `gamma` | linear colour | `[1.0,1.0,1.0]` | Curve of each channel; 1 leaves it; may be left out |
+| `gain` | linear colour | `[1.0,1.0,1.0]` | Colour that scales the bright parts; may be left out |
+| `grade` | one of none, warm, cool, soft, faded, dusk | `"none"` | A colour grade table from the ready-made looks; may be left out |
+| `grade_share` | number 0.0 to 1.0 | `1.0` | Share of the grade table, 0 to 1; may be left out |
+| `vignette` | number 0.0 to 2.0 | `0.0` | How much darker the corners are; may be left out |
+| `grain` | number 0.0 to 0.2 | `0.0` | Film grain; may be left out |
+| `sharpness` | number 0.0 to 2.0 | `0.3` | Sharpening of the finished picture; may be left out |
 
 ### light_grid — Bounced light from the walls and ground around this item (Look)
 
