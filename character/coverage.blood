@@ -6,12 +6,18 @@ const COVER_REACH: f32 = 0.05
 /// How far the four outer rays lean from a vertex normal, in degrees.
 const COVER_CONE_DEG: f32 = 35.0
 const NO_COVER_NODE: u32 = 0xFFFFFFFF
+/// The least share of joints that skin and cloth must have in common, or cloth covers skin that a motion takes away from it.
+const COVER_ALONG: f32 = 0.2
+
+/// The joints that carry a point.
+@derive(Copy) struct Carried { joints: [u32; 4], weights: [f32; 4] }
 
 struct CoverTri {
     a: math.Vec3, b: math.Vec3, c: math.Vec3
     face: math.Vec3
     lo: math.Vec3, hi: math.Vec3
     group: u32
+    carried: Carried
 }
 
 @derive(Copy) struct CoverNode { lo: math.Vec3, hi: math.Vec3, left: u32, right: u32, first: u32, count: u32 }
@@ -27,6 +33,8 @@ struct Coverage {
     tris: Vec<CoverTri>
     order: Vec<u32>
     nodes: Vec<CoverNode>
+    /// The node above each node of the character.
+    above: Vec<u32>
     tasks: Vec<CoverTask>
     // A bounds scan and a partition can both span many frames.
     scan: u64 = 0
@@ -101,6 +109,41 @@ fn cover_place(model: artery.model.Model, rest_world: [math.Transform], node: u3
     (mat.transform_point3(p), mat.transform_vector3(n).normalize_or_zero())
 }
 
+fn cover_carried(model: artery.model.Model, node: u32, mesh: u32, part_at: u32, i: u64) -> Carried {
+    let part = model.meshes[mesh].parts[part_at]
+    let up = if model.nodes[node].parent is .Some(p) { p } else { node }
+    let out = Carried { joints: [up; 4], weights: [1.0, 0.0, 0.0, 0.0] }
+    if model.nodes[node].skin is .Some(si) && si.to_u64() < model.skins.len() && part.joints.len() == part.positions.len() && part.weights.len() == part.positions.len() {
+        out.weights = part.weights[i]
+        for k in 0..4 {
+            let j = part.joints[i][k].to_u64()
+            if j < model.skins[si].joints.len() { out.joints[k] = model.skins[si].joints[j] } else { out.weights[k] = 0.0 }
+        }
+    }
+    out
+}
+
+/// Whether cloth goes where the skin goes: skin that only leans into cloth of another limb comes out of it when it moves.
+/// Joints count as one up to two steps apart, as a trunk bends in many joints and cloth lacks those of twisting.
+fn Coverage.goes_along(c: Coverage, a: Carried, b: Carried) -> bool {
+    let share = 0.0f32
+    for i in 0..4 {
+        if a.weights[i] <= 0.0 { continue }
+        for k in 0..4 { if b.weights[k] > 0.0 && c.joints_near(a.joints[i], b.joints[k]) { share += a.weights[i] * b.weights[k] } }
+    }
+    share >= COVER_ALONG
+}
+
+fn Coverage.joints_near(c: Coverage, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let (ua, ub) = (c.over(a), c.over(b))
+    if ua == b || ub == a { return true }
+    if ua != NO_COVER_NODE && (ua == ub || c.over(ua) == b) { return true }
+    ub != NO_COVER_NODE && c.over(ub) == a
+}
+
+fn Coverage.over(c: Coverage, node: u32) -> u32 { if node.to_u64() < c.above.len() { c.above[node] } else { NO_COVER_NODE } }
+
 /// The body's rest world transforms, from the skeleton's rest poses.
 fn cover_rest_world(s: artery.animate.Skeleton) -> Vec<math.Transform> {
     let out = Vec.filled(s.len(), math.Transform.IDENTITY)
@@ -138,7 +181,10 @@ fn coverage_begin(model: artery.model.Model, groups: [u32]) -> Option<Coverage> 
         }
     }
     if sources.len() == 0 || targets.len() == 0 { return .None }
+    let above: Vec<u32> = []
+    for n in model.nodes { above.push(n.parent ?? NO_COVER_NODE) }
     .Some(Coverage {
+        above: move above
         phase: .PlaceSource, sources: move sources, targets: move targets, tris: [], order: [], nodes: [], tasks: []
         source_at: 0, vert_at: 0, tri_at: 0, placed: [], target_at: 0
         target_enclosed: [], tuck: [], kept: []
@@ -248,7 +294,7 @@ fn hit_tri(origin: math.Vec3, dir: math.Vec3, t: CoverTri) -> bool {
     dist > 0.000001 && dist <= COVER_REACH
 }
 
-fn Coverage.hit(c: Coverage, origin: math.Vec3, dir: math.Vec3, skip_group: u32) -> bool {
+fn Coverage.hit(c: Coverage, origin: math.Vec3, dir: math.Vec3, skip_group: u32, carried: Carried) -> bool {
     if c.nodes.len() == 0 { return false }
     let stack: [u32; 128] = [0u32; 128]
     let sp = 0u64
@@ -262,7 +308,7 @@ fn Coverage.hit(c: Coverage, origin: math.Vec3, dir: math.Vec3, skip_group: u32)
             for k in 0..node.count {
                 let t = c.tris[c.order[node.first + k].to_u64()]
                 if t.group == skip_group { continue }
-                if hit_tri(origin, dir, t) { return true }
+                if hit_tri(origin, dir, t) && c.goes_along(carried, t.carried) { return true }
             }
         } else {
             assert sp + 2 <= 128
@@ -273,7 +319,7 @@ fn Coverage.hit(c: Coverage, origin: math.Vec3, dir: math.Vec3, skip_group: u32)
     false
 }
 
-fn enclosed_at(c: Coverage, point: math.Vec3, normal: math.Vec3, skip_group: u32) -> bool {
+fn enclosed_at(c: Coverage, point: math.Vec3, normal: math.Vec3, skip_group: u32, carried: Carried) -> bool {
     let len = normal.length()
     if !(len > 0.000001) { return false }
     let n = normal.scale(1.0 / len)
@@ -283,16 +329,16 @@ fn enclosed_at(c: Coverage, point: math.Vec3, normal: math.Vec3, skip_group: u32
     let side = math.Vec3.new(1.0 + sign * n.x * n.x * a, sign * n.x * n.y * a, -sign * n.x)
     let up = n.cross(side)
     let start = point.add(n.scale(0.0001))
-    if !c.hit(start, n, skip_group) { return false }
+    if !c.hit(start, n, skip_group, carried) { return false }
     let lean = COVER_CONE_DEG * std.f32.PI / 180.0
     let d1 = math.Quat.from_axis_angle(side, lean).mul_vec3(n)
-    if !c.hit(start, d1, skip_group) { return false }
+    if !c.hit(start, d1, skip_group, carried) { return false }
     let d2 = math.Quat.from_axis_angle(side, -lean).mul_vec3(n)
-    if !c.hit(start, d2, skip_group) { return false }
+    if !c.hit(start, d2, skip_group, carried) { return false }
     let d3 = math.Quat.from_axis_angle(up, lean).mul_vec3(n)
-    if !c.hit(start, d3, skip_group) { return false }
+    if !c.hit(start, d3, skip_group, carried) { return false }
     let d4 = math.Quat.from_axis_angle(up, -lean).mul_vec3(n)
-    c.hit(start, d4, skip_group)
+    c.hit(start, d4, skip_group, carried)
 }
 
 struct Tucked { mesh: u32, part: u32, vertices: Vec<bool> }
@@ -352,7 +398,7 @@ fn Coverage.step(mut c: Coverage, mut model: artery.model.Model, tucks: [Tucked]
                     let face = b.sub(a).cross(d.sub(a))
                     if face.length_sq() < 1e-16 { continue }
                     c.order.push(c.tris.len().to_u32())
-                    c.tris.push(CoverTri { a: a, b: b, c: d, face: face, lo: a.min(b).min(d), hi: a.max(b).max(d), group: s.group })
+                    c.tris.push(CoverTri { a: a, b: b, c: d, face: face, lo: a.min(b).min(d), hi: a.max(b).max(d), group: s.group, carried: cover_carried(model, s.node, s.mesh, s.part, i0) })
                 }
                 c.tri_at += take
                 spent += take
@@ -395,7 +441,7 @@ fn Coverage.step(mut c: Coverage, mut model: artery.model.Model, tucks: [Tucked]
                 let take = std.num.min(work - spent, len - c.vert_at)
                 for i in c.vert_at..c.vert_at + take {
                     let (p, n) = cover_place(model, rest_world, t.node, t.mesh, t.part, i)
-                    let enc = (c.tuck.len() > 0 && c.tuck[i]) || enclosed_at(c, p, n, t.group)
+                    let enc = (c.tuck.len() > 0 && c.tuck[i]) || enclosed_at(c, p, n, t.group, cover_carried(model, t.node, t.mesh, t.part, i))
                     c.target_enclosed.push(enc)
                     c.folds.push(Fold { low: p, high: p, point: p, normal: n, parent: i.to_u32(), edge: if enc { 0 } else { 6 } })
                 }

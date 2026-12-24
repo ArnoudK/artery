@@ -466,7 +466,8 @@ figure among characters with the same body, garments, stacks and shape weights.
 
 Baking also leaves out body and under-layer triangles that the garments enclose at rest: a
 vertex is enclosed when rays in a 35-degree cone around its normal all meet the inside of a
-covering garment within 5 cm, or the `Tuck...` shape keys together move it over a millimetre. A
+covering garment within 5 cm whose joints are, for a fifth at least, those of the skin or at most two steps
+from them (an arm that leans into a top at rest is not under it), or the `Tuck...` shape keys together move it over a millimetre. A
 combination that begins with `Tuck` counts too, so `TuckHairSides*HairCombHigh` can undo a tuck. A triangle
 goes only when all three corners are enclosed, so cloth edges stay whole; see-through materials
 stay as they are. A garment material or mesh node whose extras say `"covers": false` does not
