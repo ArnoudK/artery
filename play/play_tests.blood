@@ -1475,3 +1475,118 @@ test "navigation agents going opposite ways avoid each other and arrive" (seed: 
     assert stage.pose(ea).at.distance(v3(4.0, 0.0, 0.0)) < 0.7
     assert stage.pose(eb).at.distance(v3(-4.0, 0.0, 0.0)) < 0.7
 }
+
+fn bend_shader_source() -> str {
+    "fn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface {\n    return base;\n}\nfn bend(p: Placed, props: ShaderProps) -> vec3f {\n    return p.world;\n}\n"
+}
+
+test "a shader declares bend once and gets both wrappers in paint and figure code" {
+    let sf = try { parse_shader("bend.wgsl", bend_shader_source())? } catch { ShaderBad { why } => { assert false; return } }
+    assert sf.bends && sf.bend_line == 4 && sf.code.contains("fn shader_bend(")
+    let (paint, paint_line) = shader_code(sf)
+    assert paint_line == 5 && paint.contains("fn shader_apply_bend(p: Placed)") && paint.contains("shader_bend(was, props)")
+    let (figure_code, figure_line) = shader_code_figure(sf)
+    assert figure_line == 5 && figure_code.contains("fn shader_own_surface(") && figure_code.contains("look.shader_number") == false
+    assert figure_code.contains("fn shader_apply_bend(p: Placed)")
+    let twice = try { parse_shader("twice.wgsl", bend_shader_source().replace("fn surface", "fn bend(p: Placed, props: ShaderProps) -> vec3f { return p.world; }\nfn surface"))?; "" } catch { ShaderBad { why } => why }
+    assert twice.contains("line 5") && twice.contains("fn bend is defined twice")
+    let bad = try { parse_shader("bad.wgsl", "// property x: vector = 1\nfn surface() {}\n")?; "" } catch { ShaderBad { why } => why }
+    assert bad.contains("line 1") && bad.contains("unknown type")
+    let decls = shader_file_declarations("p.wgsl", "// property x: vector = 1\nfn surface() {}\n")
+    assert decls.len() == 0
+    let good = shader_file_declarations("g.wgsl", "// property glow: number = 2.0 range(0.0, 5.0)\n// property tint: color = (0.2, 0.4, 0.6)\nfn surface() {}\n")
+    assert good.len() == 2 && good[0].limited && good[0].low == 0.0 && good[0].high == 5.0 && good[1].kind == .Color
+}
+
+fn figure_shader_source() -> str {
+    "// property glow: number = 1.0 range(0.0, 4.0)\n// property tint: color = (1.0, 0.8, 0.6)\nfn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface {\n    var s = base;\n    s.color = base.color * props.tint.rgb;\n    s.emission = props.tint.rgb * props.glow;\n    return s;\n}\nfn bend(p: Placed, props: ShaderProps) -> vec3f {\n    return p.world + vec3f(0.0, 0.02 * sin(shader_time() + shader_wind().x), 0.0);\n}\n"
+}
+
+fn answer_own_checks(set: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, why: str) -> u64 {
+    let answered = 0u64
+    for row in 0..set.records.len() {
+        if set.records[row].shader_try is .Some(tr) {
+            for c in tr.checks {
+                if stage.renderer.surface_request(c.surface) is .Some(request) {
+                    stage.renderer.shader_report(mut out.gpu, request, why)
+                    answered += 1
+                }
+            }
+        }
+    }
+    answered
+}
+test "model own shaders check material and properties, draw with bend, and reload to last good" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+        stage.work = 1000000
+        let k = kinds()
+        let l = artery.level.Level.new()
+        let model = k.list[k.find("model") ?? 0].fresh()
+        let glb = std.sys.Fs.read("demos/creator/assets/models/creator_body.glb")?
+        let sh_text = figure_shader_source()
+        let entry = artery.store.object([
+            ("material", artery.store.text("skin")),
+            ("shader", artery.store.text("own.wgsl")),
+            ("shader_properties", artery.store.list([
+                artery.store.object([
+                    ("name", artery.store.text("glow")), ("kind", artery.store.text("number")), ("number", artery.store.number_f(2.0)),
+                    ("color", artery.store.list([artery.store.number_f(1.0), artery.store.number_f(1.0), artery.store.number_f(1.0)])), ("texture", artery.store.text(""))
+                ])
+            ]))
+        ])
+        model.value = artery.store.put(model.value, "file", artery.store.text("body.glb"))
+        model.value = artery.store.put(model.value, "shaders", artery.store.list([entry.clone()]))
+        let bad_model = k.list[k.find("model") ?? 0].fresh()
+        let bad_entry = artery.store.object([
+            ("material", artery.store.text("nope")), ("shader", artery.store.text("own.wgsl")),
+            ("shader_properties", artery.store.list([]))
+        ])
+        bad_model.value = artery.store.put(bad_model.value, "file", artery.store.text("body.glb"))
+        bad_model.value = artery.store.put(bad_model.value, "shaders", artery.store.list([bad_entry]))
+        let set = Set.new()
+        l.put(artery.level.Item { id: 51, name: "person", parent: 0, parts: [bad_model.clone()] }, 0)
+        set.want(l, k, [], mut stage, mut out)
+        let raw_glb: Vec<u8> = glb.clone()
+        let raw_sh: [u8] = sh_text
+        stage.assets.step([
+            artery.app.Arrival { request: 1, bytes: .Some(raw_glb) },
+            artery.app.Arrival { request: 2, bytes: .Some(raw_sh.to_vec()) }
+        ], mut out.ask, 1000000)
+        set.follow(l, [], mut stage, mut out)
+        for _ in 0..8 { let _ = stage.figures.load(mut stage.renderer, mut out.gpu, 1000000); set.follow(l, [], mut stage, mut out) }
+        let camera = artery.render.Camera { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 1.0, 0.0) }
+        set.draw(mut stage, camera, 0.016, mut out)
+        let bad = false
+        for f in set.problems() { if f.item == 51 && f.part == "model" && f.why.contains("no material nope") { bad = true } }
+        assert bad
+        // Put the good material back and let it through the host check.
+        l.put(artery.level.Item { id: 51, name: "person", parent: 0, parts: [model.clone()] }, 0)
+        set.want(l, k, [51], mut stage, mut out)
+        set.follow(l, [51], mut stage, mut out)
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert answer_own_checks(set, mut stage, mut out, "") >= 1
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert set.problems().len() == 0
+        assert set.records[0].shader_applied is .Some(_)
+        // A bad WGSL body is refused and the old shader stays applied.
+        stage.assets.watch(mut out.ask, true)
+        out.ask.words.clear()
+        stage.assets.changes([2], mut out.ask)
+        let again = first_asked_read(out.ask.words)
+        assert again != 0
+        let bad_sh = sh_text.replace("return p.world +", "return p.world + missing +")
+        let raw_bad: [u8] = bad_sh
+        stage.assets.step([artery.app.Arrival { request: again, bytes: .Some(raw_bad.to_vec()) }], mut out.ask, 100000)
+        set.follow(l, [51], mut stage, mut out)
+        set.draw(mut stage, camera, 0.016, mut out)
+        let req = answer_own_checks(set, mut stage, mut out, "line 10:3: unknown name missing")
+        assert req >= 1
+        set.draw(mut stage, camera, 0.016, mut out)
+        let got = false
+        for f in set.problems() { if f.item == 51 && f.part == "model" && f.why.contains("own.wgsl line 10") { got = true } }
+        assert got
+        assert set.records[0].shader_applied is .Some(_)
+    }
+}

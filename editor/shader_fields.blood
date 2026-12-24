@@ -1,0 +1,250 @@
+/// The inspector's view of a shader file's declared properties, and the widgets for editing them.
+namespace artery.editor
+
+fn shader_decls_index(decls: [(str, Vec<artery.play.ShaderProp>)], path: str) -> u64 {
+    if path == "" { return u64.MAX }
+    for i in 0..decls.len() { if decls[i].0 == path { return i } }
+    u64.MAX
+}
+
+fn shader_prop_height(p: artery.play.ShaderProp) -> f32 {
+    match p.kind {
+        .Number => 16.0 + 30.0 + if p.limited && p.high - p.low <= 10.0 && p.high > p.low { 22.0 } else { 0.0 } + 6.0
+        .Color => 16.0 + 30.0 + 6.0
+        .Texture => 16.0 + 30.0 + 6.0
+    }
+}
+
+/// Height of the declared properties list for one shader file, or a short hint when none load.
+fn shader_props_height(decls: [(str, Vec<artery.play.ShaderProp>)], path: str) -> f32 {
+    let at = shader_decls_index(decls, path)
+    if at == u64.MAX { return 30.0 }
+    let ps = decls[at].1
+    if ps.len() == 0 { return 30.0 }
+    let total: f32 = 26.0
+    for p in ps { total += shader_prop_height(p) }
+    total + 6.0
+}
+
+fn shader_path_of(value: std.json.Value, field: str) -> str {
+    if value.get_view(field) is .Some(x) && x.as_str() is .Some(s) { return s.clone() }
+    ""
+}
+
+fn shader_entry_of(list: std.json.Value, name: str) -> Option<std.json.Value> {
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        if e.get_view("name") is .Some(n) && n.as_str() is .Some(s) && s == name { return .Some(e.to_owned()) }
+    }
+    .None
+}
+
+fn shader_entry_index(list: std.json.Value, name: str) -> u64 {
+    if !list.is_array() { return u64.MAX }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        if e.get_view("name") is .Some(n) && n.as_str() is .Some(s) && s == name { return i }
+    }
+    u64.MAX
+}
+
+fn shader_kind_text(k: artery.play.ShaderKind) -> str { match k { .Number => "number", .Color => "color", .Texture => "texture" } }
+
+fn shader_entry_value(prop: artery.play.ShaderProp, number: f32, color: [f32; 3], texture: str) -> std.json.Value {
+    artery.store.object([
+        ("name", artery.store.text(prop.name.clone())),
+        ("kind", artery.store.text(shader_kind_text(prop.kind)))
+        ("number", artery.store.number_f(number.to_f64()))
+        ("color", artery.store.list([artery.store.number_f(color[0].to_f64()), artery.store.number_f(color[1].to_f64()), artery.store.number_f(color[2].to_f64())]))
+        ("texture", artery.store.text(texture.clone()))
+    ])
+}
+
+fn shader_color_of(prop: artery.play.ShaderProp, list: std.json.Value) -> [f32; 3] {
+    let out: [f32; 3] = [prop.color.x, prop.color.y, prop.color.z]
+    if shader_entry_of(list, prop.name.clone()) is .Some(e) {
+        if e.get_view("color") is .Some(c) && c.is_array() {
+            for i in 0..3u64 {
+                if c.at_view(i) is .Some(x) && x.as_f64() is .Some(n) { out[i] = n.to_f32() }
+            }
+        }
+    }
+    out
+}
+fn shader_number_of(prop: artery.play.ShaderProp, list: std.json.Value) -> f32 {
+    if shader_entry_of(list, prop.name.clone()) is .Some(e) {
+        if e.get_view("number") is .Some(x) && x.as_f64() is .Some(n) { return n.to_f32() }
+    }
+    prop.number
+}
+fn shader_texture_of(prop: artery.play.ShaderProp, list: std.json.Value) -> str {
+    if shader_entry_of(list, prop.name.clone()) is .Some(e) {
+        if e.get_view("texture") is .Some(x) && x.as_str() is .Some(s) { return s.clone() }
+    }
+    prop.texture.clone()
+}
+
+/// The list with `prop` set to the given values, keeping other entries as they are.
+fn shader_list_set(list: std.json.Value, prop: artery.play.ShaderProp, number: f32, color: [f32; 3], texture: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let found = false
+    if list.is_array() {
+        for i in 0..list.len() {
+            let .Some(e) = list.at_view(i) else { continue }
+            let same = e.get_view("name") is .Some(n) && n.as_str() is .Some(s) && s == prop.name
+            if same && !found {
+                found = true
+                out.push(shader_entry_value(prop, number, color, texture))
+            } else { out.push(e.to_owned()) }
+        }
+    }
+    if !found { out.push(shader_entry_value(prop, number, color, texture)) }
+    artery.store.list(out)
+}
+
+fn shader_default_text(p: artery.play.ShaderProp) -> str {
+    match p.kind {
+        .Number => {
+            let range = if p.limited { " · range ${fmt_num(p.low)}…${fmt_num(p.high)}" } else { "" }
+            "default ${fmt_num(p.number)}$range"
+        }
+        .Color => "default ${fmt_num(p.color.x)} ${fmt_num(p.color.y)} ${fmt_num(p.color.z)}"
+        .Texture => "default ${if p.texture == "" { "none" } else { p.texture.clone() }}"
+    }
+}
+
+/// Draws the declared properties of a shader file. Edits replace the whole `shader_properties`
+/// value so that defaults not yet written become entries in the level.
+fn draw_shader_properties(mut ui: artery.ui.Ui, base: u64, kind: str, r: artery.paint.Rect, field: artery.level.Field, path: Vec<PathStep>, value: std.json.Value, files: [str],
+    decls: [(str, Vec<artery.play.ShaderProp>)], shader_path: str, mut edits: Vec<Edit>, mut nums: Vec<NumEdit>, mut color_pick: ColorPick) {
+    let t = ui.theme.clone()
+    let _ = field
+    let at = shader_decls_index(decls, shader_path)
+    if at == u64.MAX || decls[at].1.len() == 0 {
+        let msg = if shader_path == "" { "Choose a shader file to see its properties." } else { "The shader file declares no properties yet." }
+        let _ = ui.label(id_of(base, path.clone(), 0x81), artery.paint.Rect.new(r.x, r.y, r.w, 24.0), msg, artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+        return
+    }
+    let props = decls[at].1
+    let mut_y = r.y + 4.0
+    let _ = ui.label(id_of(base, path.clone(), 0x80), artery.paint.Rect.new(r.x, mut_y, r.w, 18.0), "Declared properties", artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+    mut_y += 22.0
+    for i in 0..props.len() {
+        let p = props[i]
+        let name = p.name.clone()
+        let seed = fnv_str(name.clone()) ^ i
+        let label = "${name} · ${shader_kind_text(p.kind)} · ${shader_default_text(p)}"
+        let _ = ui.label(id_of(base, path.clone(), 0x82 + seed), artery.paint.Rect.new(r.x, mut_y, r.w, 16.0), label, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+        mut_y += 16.0
+        match p.kind {
+            .Number => {
+                let cur = shader_number_of(p, value.clone())
+                let col = shader_color_of(p, value.clone())
+                let tex = shader_texture_of(p, value.clone())
+                let lo: f32 = if p.limited { p.low } else { -1000000.0 }
+                let hi: f32 = if p.limited { p.high } else { 1000000.0 }
+                let fid = id_of(base, path.clone(), 0x83 + seed)
+                let (changed, nv) = draw_num(mut ui, fid, artery.paint.Rect.new(r.x, mut_y, (r.w - 82.0).max(80.0), 26.0), cur, lo, hi, false, mut nums)
+                let near = p.limited && p.high - p.low <= 10.0 && p.high > p.low
+                let mut_n = if changed { nv } else { cur }
+                if changed {
+                    let next = shader_list_set(value.clone(), p, nv, col, tex.clone())
+                    edits.push(Edit { path: path.clone(), value: .Some(next), join: if ui.focus[0] == fid { fid | 1 } else { 0 } })
+                }
+                if near {
+                    let sid = id_of(base, path.clone(), 0x84 + seed)
+                    let sr = artery.paint.Rect.new(r.x, mut_y + 28.0, r.w, 20.0)
+                    let resp = ui.slider(sid, sr, "", mut mut_n, lo, hi)
+                    if resp.changed {
+                        let clamped = mut_n.max(lo).min(hi)
+                        let next = shader_list_set(value.clone(), p, clamped, col, tex.clone())
+                        edits.push(Edit { path: path.clone(), value: .Some(next), join: if resp.held || resp.focused { sid | 1 } else { 0 } })
+                    }
+                    mut_y += 52.0
+                } else { mut_y += 30.0 }
+            }
+            .Color => {
+                let c = shader_color_of(p, value.clone())
+                let num = shader_number_of(p, value.clone())
+                let tex = shader_texture_of(p, value.clone())
+                let sw = artery.paint.Rect.new(r.x + r.w - 96.0, mut_y - 4.0, 60.0, 24.0)
+                let active = color_pick.active && color_pick.kind == kind && path_text(color_pick.path) == path_text(path.clone())
+                let cpid = id_of(base, path.clone(), 0x85 + seed)
+                let resp = ui.button_at(cpid, sw, "", if active { .Normal } else { .Ghost })
+                let summary = "${fmt_num(c[0])} ${fmt_num(c[1])} ${fmt_num(c[2])}"
+                let _ = ui.label(id_of(base, path.clone(), 0x86 + seed), artery.paint.Rect.new(sw.x - 105.0, mut_y - 4.0, 100.0, 24.0), summary, artery.ui.Theme.small(t, t.faint), .End, 1, false, 1)
+                ui.painter.round(artery.paint.Rect.new(sw.x + 3.0, sw.y + 3.0, 54.0, 18.0), 4.0, artery.paint.Ink.rgb(linear_to_srgb(c[0].min(1.0)), linear_to_srgb(c[1].min(1.0)), linear_to_srgb(c[2].min(1.0))))
+                ui.painter.border(sw, [5.0, 5.0, 5.0, 5.0], artery.paint.CLEAR, t.line, 1.0)
+                if resp.changed {
+                    let idx = shader_entry_index(value.clone(), name.clone())
+                    let next_list = shader_list_set(value.clone(), p, num, c, tex)
+                    let entry_idx = if idx == u64.MAX {
+                        if value.is_array() { value.len() } else { 0u64 }
+                    } else { idx }
+                    if idx == u64.MAX {
+                        edits.push(Edit { path: path.clone(), value: .Some(next_list), join: 0 })
+                    }
+                    color_pick.active = !active
+                    if !active {
+                        color_pick.kind = kind.clone()
+                        let mut_p = path.clone()
+                        mut_p.push(.Index { at: entry_idx })
+                        mut_p.push(.Key { name: "color" })
+                        color_pick.path = mut_p
+                        color_pick.anchor = sw
+                        color_pick.color = c
+                    }
+                }
+                mut_y += 30.0
+            }
+            .Texture => {
+                let cur = shader_texture_of(p, value.clone())
+                let num = shader_number_of(p, value.clone())
+                let col = shader_color_of(p, value.clone())
+                let (labels, values, sel0) = file_options(cur.clone(), files, [".png", ".jpg", ".jpeg", ".webp"])
+                let sel = sel0
+                let resp = ui.dropdown(id_of(base, path.clone(), 0x87 + seed), artery.paint.Rect.new(r.x, mut_y, r.w, 30.0), labels, mut sel)
+                if resp.changed && sel.to_u64() < values.len() {
+                    let next = shader_list_set(value.clone(), p, num, col, values[sel.to_u64()].clone())
+                    edits.push(Edit { path: path.clone(), value: .Some(next), join: 0 })
+                }
+                mut_y += 30.0
+            }
+        }
+        mut_y += 6.0
+    }
+    let _ = mut_y
+}
+
+/// Shader paths named by the selected items and their declarations, loaded through the view set.
+fn selected_shader_decls(s: Studio, ids: [u64]) -> Vec<(str, Vec<artery.play.ShaderProp>)> {
+    let paths: Vec<str> = []
+    let l = s.core.editing.look()
+    for id in ids {
+        let .Some(row) = l.row(id) else { continue }
+        let item = l.items()[row]
+        for p in item.parts {
+            let v = p.value
+            match p.kind.clone() {
+                "paint" => {
+                    let path = shader_path_of(v, "shader")
+                    if path != "" && !paths.contains(path) { paths.push(path) }
+                }
+                "model" | "figure" | "appearance" => {
+                    if v.get_view("shaders") is .Some(list) && list.is_array() {
+                        for i in 0..list.len() {
+                            let .Some(e) = list.at_view(i) else { continue }
+                            let path = shader_path_of(e.to_owned(), "shader")
+                            if path != "" && !paths.contains(path) { paths.push(path) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let out: Vec<(str, Vec<artery.play.ShaderProp>)> = []
+    for path in paths { out.push((path.clone(), s.view_set.shader_declarations(path))) }
+    out
+}

@@ -103,7 +103,7 @@ The surface of the item's shapes.
 
 Pictures repeat over the surface and are resampled to the colour texture's size or the first map's size. The item is not shown until all its pictures and maps have loaded; a broken picture is reported on `paint` and shows a marker.
 
-A `paint` may name its own `shader` file and set values for the properties that file declares in `shader_properties`. The file is WGSL with property comments and one `surface` function:
+A `paint` may name its own `shader` file and set values for the properties that file declares in `shader_properties`. Models, figures and appearance parts give own shaders in `shaders`, one entry per material name (`material`), each with its `shader` file and `shader_properties`. The file is WGSL with property comments and one `surface` function:
 
 ```wgsl
 // property tint: color = (1.0, 0.45, 0.15, 1.0)
@@ -117,7 +117,7 @@ fn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface
 }
 ```
 
-A `color` property is `vec4f` (three or four default values from 0 to 1; level colours set RGB and alpha 1), a `float` or `number` property is `f32` with an optional `range(min, max)`, and a `texture` property is a quoted picture path; its `sample_NAME(uv)` and `sample_NAME_level(uv, level)` functions return the picture's RGBA. A file declares at most 4 colours, 8 numbers and 4 textures. `base` is the surface `paint` makes from its colour and maps; every pass, including shadows, uses the shader. Each `shader_properties` entry has `name`, `kind` (`number`, `color` or `texture`) and the matching `number`, `color` or `texture` field. A property the file does not declare, a kind that differs from the declaration, a duplicated name, a value outside its range, or a broken declaration with its line is reported as a fault on `paint`. A shader that fails to compile or build its pipelines is a `paint` fault naming the file and line in that file: the item shows a refused marker, the rest of the level keeps drawing, and a corrected shader is reloaded live once the host accepts it. While a new shader is being checked the item draws nothing instead of flashing a half-built surface. Properties not set in the level take the file's defaults. The inspector shows the shader properties as a list of named values.
+A `color` property is `vec4f` (three or four default values from 0 to 1; level colours set RGB and alpha 1), a `float` or `number` property is `f32` with an optional `range(min, max)`, and a `texture` property is a quoted picture path; its `sample_NAME(uv)` and `sample_NAME_level(uv, level)` functions return the picture's RGBA. A file declares at most 4 colours, 8 numbers and 4 textures. `base` is the surface `paint` or the model material makes from its colour and maps; every pass, including shadows, uses the shader. A file may also declare `fn bend(p: Placed, props: ShaderProps) -> vec3f`; it moves the vertex's world place, and the shadow, depth, picking and mark passes use the same place. A shader may read `shader_time()` (seconds since the program began), `shader_wind()` (wind in metres a second), `shader_depth(p)` (metres in front of the eye) and `p.world` / `p.at` for its place in the world and picture. Each `shader_properties` entry has `name`, `kind` (`number`, `color` or `texture`) and the matching `number`, `color` or `texture` field. A property the file does not declare, a kind that differs from the declaration, a duplicated name, a value outside its range, an unknown material name, or a broken declaration with its line is reported as a fault on the part. A shader that fails to compile or build its pipelines is a fault naming the file and line in it: on `paint` the item shows a refused marker and draws nothing while checked; on a model, figure or appearance a failed shader keeps the last good one (or the model's own surface) and reports the reason. The rest of the level keeps drawing, and a corrected shader is reloaded live once the host accepts it. Properties not set in the level take the file's defaults. The inspector shows exactly the properties the file declares, with their kinds, ranges and defaults. Own shaders on figures leave out the material's occlusion map, whose occlusion stays 1, to fit WebGPU's texture limit.
 
 ## toon
 
@@ -548,6 +548,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `additive` | true/false | `false` | Whether its light adds onto what is behind it; may be left out |
 | `uv_scale` | 2 numbers | `[1.0,1.0]` | Extra repeat of its materials' textures; may be left out |
 | `uv_offset` | 2 numbers | `[0.0,0.0]` | Extra shift of its materials' textures; may be left out |
+| `shaders` | list of group { material shader shader_properties } | `[]` | Own surface shaders by material name; may be left out |
 
 ### figure — A model that moves by clips, a state machine, morphs and layers of clothing (Look)
 
@@ -562,6 +563,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `morphs` | list of group { name weight } | `[]` | Morph weights by morph name |
 | `pieces` | list of path ending .glb, .gltf | `[]` | Clothing models that ride on the same skeleton |
 | `soft_stacks` | list of list of text | `[]` | Groups of creator shapes that add softly; may be left out |
+| `shaders` | list of group { material shader shader_properties } | `[]` | Own surface shaders by material name; may be left out |
 
 ### appearance — A character resolved from a character file, a seed and what is pinned (Look)
 
@@ -578,6 +580,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `mark_colours` | list of group { mark colour } | `[]` | Free linear colours pinned by mark id; may be left out |
 | `mark_opacities` | list of group { mark opacity } | `[]` | Free opacities pinned by mark id; may be left out |
 | `height` | number 0.0 to 1000.0 m | `0.0` | Metres from feet to top; 0 rolls within the body's range |
+| `shaders` | list of group { material shader shader_properties } | `[]` | Own surface shaders by material name; may be left out |
 
 ### collider — A shape that collides or senses, in the item's space (Play)
 
