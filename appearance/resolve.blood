@@ -1,0 +1,373 @@
+/// Resolving what is pinned and what a seed rolls into one look.
+namespace artery.appearance
+
+pub struct PartPin { pub slot: str, pub part: str }
+pub struct ControlPin { pub name: str, pub value: f32 }
+pub struct ColourPin { pub name: str, pub choice: i64 }
+pub struct MarkPin { pub mark: str, pub on: bool }
+
+/// What a level's `appearance` part pins. An empty body, a zero height and absent entries are
+/// rolled from `seed`.
+pub struct Pins {
+    pub body: str = ""
+    pub seed: i64 = 0
+    pub parts: Vec<PartPin> = []
+    pub controls: Vec<ControlPin> = []
+    pub colours: Vec<ColourPin> = []
+    pub marks: Vec<MarkPin> = []
+    pub height: f32 = 0.0
+}
+
+pub struct LookSlot { pub slot: str, pub part: str, pub file: str }
+pub struct LookMark { pub id: str, pub file: str, pub reaches: Vec<str>, pub colour: [f32; 3], pub opacity: f32 }
+
+/// What a character looks like after pins and rolls: the body, the parts in their slots, the
+/// shape weights, the colours that reach materials and the marks that are on. A look can be the
+/// same geometry with another palette, which needs no new bake.
+pub struct Look {
+    pub body: str
+    pub body_file: str
+    pub height: f32
+    pub pieces: Vec<str>
+    pub slots: Vec<LookSlot>
+    pub weights: Vec<(str, f32)>
+    pub soft_stacks: Vec<Vec<str>>
+    pub colours: Vec<(str, [f32; 3])>
+    pub materials: Vec<(str, [f32; 3])>
+    pub marks: Vec<LookMark>
+}
+
+pub const MAX_SEED: i64 = 9007199254740991;
+
+@overflow(wrap)
+fn hash_byte(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 0x100000001b3 }
+
+@overflow(wrap)
+fn hash_text(h: u64, text: str) -> u64 {
+    let out = h
+    for i in 0..text.len { out = (out ^ text.byte(i).to_u64()) * 0x100000001b3 }
+    out
+}
+
+@overflow(wrap)
+fn hash_u64(h: u64, v: u64) -> u64 {
+    let out = h
+    for i in 0..8u64 { out = (out ^ ((v >> (i * 8)) & 255)) * 0x100000001b3 }
+    out
+}
+
+@overflow(wrap)
+fn stream(seed: u64, kind: str, name: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    h = hash_text(h, kind)
+    h = hash_byte(h, 0x1f)
+    h = hash_text(h, name)
+    h = hash_byte(h, 0x1f)
+    h = hash_u64(h, seed)
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+    h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+    h ^ (h >> 31)
+}
+
+fn unit_of(h: u64) -> f64 {
+    let top: u64 = (h >> 11) & 9007199254740991
+    top.to_f64() / 9007199254740992.0
+}
+
+fn pick_weighted(h: u64, weights: [f64]) -> Option<u64> {
+    let total: f64 = 0.0
+    for w in weights { if w > 0.0 { total += w } }
+    if total <= 0.0 { return .None }
+    let target: f64 = unit_of(h) * total
+    let sum: f64 = 0.0
+    let last: i64 = -1
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if w <= 0.0 { continue }
+        last = i.to_i64()
+        sum += w
+        if target < sum { return .Some(i) }
+    }
+    if last >= 0 { .Some(last.to_u64()) } else { .None }
+}
+
+fn pick_index(h: u64, n: u64) -> u64 {
+    let top: u64 = h >> 32
+    (top * n) >> 32
+}
+
+fn roll_range(h: u64, low: f32, high: f32) -> f32 {
+    let t = unit_of(h)
+    let lo = low.to_f64()
+    let hi = high.to_f64()
+    (lo + (hi - lo) * t).to_f32()
+}
+
+fn set_weight(mut xs: Vec<(str, f32)>, name: str, value: f32) {
+    for i in 0..xs.len() {
+        if xs[i].0 == name { xs[i].1 = value; return }
+    }
+    xs.push((name.clone(), value))
+}
+
+fn sorted_weights(xs: Vec<(str, f32)>) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    let used = Vec.filled(xs.len(), false)
+    for _ in 0..xs.len() {
+        let best: i64 = -1
+        for i in 0..xs.len() {
+            if used[i] { continue }
+            if best < 0 || xs[i].0 < xs[best.to_u64()].0 { best = i.to_i64() }
+        }
+        if best < 0 { break }
+        let at = best.to_u64()
+        used[at] = true
+        out.push((xs[at].0.clone(), xs[at].1))
+    }
+    out
+}
+
+fn find_pin_part(pins: Pins, slot: str) -> Option<str> {
+    for i in 0..pins.parts.len() { if pins.parts[i].slot == slot { return .Some(pins.parts[i].part.clone()) } }
+    .None
+}
+
+fn find_control_pin(pins: Pins, name: str) -> Option<u64> {
+    for i in 0..pins.controls.len() { if pins.controls[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn find_colour_pin(pins: Pins, name: str) -> Option<u64> {
+    for i in 0..pins.colours.len() { if pins.colours[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn find_mark_pin(pins: Pins, id: str) -> Option<u64> {
+    for i in 0..pins.marks.len() { if pins.marks[i].mark == id { return .Some(i) } }
+    .None
+}
+
+fn body_has_default(b: Body, slot: str) -> Option<str> {
+    for pair in b.defaults { if pair.0 == slot { return .Some(pair.1.clone()) } }
+    .None
+}
+
+fn part_by_id(slot: Slot, id: str) -> Option<u64> {
+    for i in 0..slot.parts.len() { if slot.parts[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn check_pins(c: CharacterFile, p: Pins) fails { Bad } {
+    if p.seed < 0 || p.seed > MAX_SEED { fail bad("appearance seed must be from 0 to $MAX_SEED, not ${p.seed}") }
+    if p.height < 0.0 || !p.height.is_finite() { fail bad("appearance height must be zero or positive, not ${p.height}") }
+    for i in 0..p.parts.len() {
+        let pin = p.parts[i]
+        for j in 0..i {
+            if p.parts[j].slot == pin.slot { fail bad("slot \"${pin.slot}\": pinned twice") }
+        }
+        let .Some(si) = find_slot_index(c.slots, pin.slot) else { fail bad("slot \"${pin.slot}\": part \"${pin.part}\": the slot is not known") }
+        if pin.part != "" {
+            let .Some(_) = part_by_id(c.slots[si], pin.part) else {
+                fail bad("slot \"${pin.slot}\": part \"${pin.part}\": the part is not in the character file")
+            }
+        }
+    }
+    for i in 0..p.controls.len() {
+        let pin = p.controls[i]
+        for j in 0..i { if p.controls[j].name == pin.name { fail bad("control \"${pin.name}\": pinned twice") } }
+        let .Some(ci) = find_control(c.controls, pin.name) else { fail bad("control \"${pin.name}\": not in the character file") }
+        let ctl = c.controls[ci]
+        if !pin.value.is_finite() || pin.value < ctl.low || pin.value > ctl.high {
+            fail bad("control \"${pin.name}\": ${pin.value} is outside ${ctl.low} to ${ctl.high}")
+        }
+    }
+    for i in 0..p.colours.len() {
+        let pin = p.colours[i]
+        for j in 0..i { if p.colours[j].name == pin.name { fail bad("colour \"${pin.name}\": pinned twice") } }
+        let found = false
+        for col in c.colours {
+            if col.id != pin.name { continue }
+            found = true
+            if pin.choice < 0 || pin.choice.to_u64() >= col.choices.len() {
+                fail bad("colour \"${pin.name}\": choice ${pin.choice} is not one of ${col.choices.len()}")
+            }
+        }
+        if !found { fail bad("colour \"${pin.name}\": not in the character file") }
+    }
+    for i in 0..p.marks.len() {
+        let pin = p.marks[i]
+        for j in 0..i { if p.marks[j].mark == pin.mark { fail bad("mark \"${pin.mark}\": pinned twice") } }
+        let found = false
+        for m in c.marks { if m.id == pin.mark { found = true } }
+        if !found { fail bad("mark \"${pin.mark}\": not in the character file") }
+    }
+}
+
+fn apply_control(ctl: Control, value: f32, mut weights: Vec<(str, f32)>) {
+    if ctl.key != "" {
+        if value != 0.0 { set_weight(mut weights, ctl.key.clone(), value) }
+    } else if value < 0.0 {
+        set_weight(mut weights, ctl.negative.clone(), -value)
+    } else if value > 0.0 {
+        set_weight(mut weights, ctl.positive.clone(), value)
+    }
+}
+
+/// Resolves one look. The character file has already been read and checked.
+pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
+    check_pins(c, p)?
+    let seed = p.seed.to_u64()
+    let body_idx: u64 = if p.body != "" {
+        let .Some(i) = find_body_index(c.bodies, p.body) else { fail bad("body \"${p.body}\": not in the character file") }
+        i
+    } else {
+        let weights: Vec<f64> = []
+        for b in c.bodies { weights.push(b.weight.to_f64()) }
+        let .Some(i) = pick_weighted(stream(seed, "body", ""), weights.view_of()) else { fail bad("no body has weight to roll") }
+        i
+    }
+    let body = c.bodies[body_idx]
+    let weights: Vec<(str, f32)> = []
+    for k in body.keys { set_weight(mut weights, k.0.clone(), k.1) }
+    let slots_out: Vec<LookSlot> = []
+    let pieces: Vec<str> = []
+    for slot in c.slots {
+        let chosen: Option<str> = if find_pin_part(p, slot.id) is .Some(x) {
+            if x == "" {
+                if !slot.may_be_empty { fail bad("slot \"${slot.id}\": part \"\": the slot may not be empty") }
+                .None
+            } else {
+                let .Some(pi) = part_by_id(slot, x) else { fail bad("slot \"${slot.id}\": part \"$x\": not known") }
+                let part = slot.parts[pi]
+                if !fits_body(part, body.id) { fail bad("slot \"${slot.id}\": part \"$x\": does not fit body ${body.id}") }
+                .Some(x)
+            }
+        } else if body_has_default(body, slot.id) is .Some(x) {
+            if x == "" {
+                if !slot.may_be_empty { fail bad("body ${body.id}: slot \"${slot.id}\" has an empty default, which it may not be") }
+                .None
+            } else {
+                let .Some(pi) = part_by_id(slot, x) else { fail bad("body ${body.id}: slot \"${slot.id}\" default part \"$x\" is not in the slot") }
+                if !fits_body(slot.parts[pi], body.id) { fail bad("body ${body.id}: slot \"${slot.id}\" default part \"$x\" does not fit it") }
+                .Some(x)
+            }
+        } else {
+            let options: Vec<u64> = []
+            let option_weights: Vec<f64> = []
+            for i in 0..slot.parts.len() {
+                if fits_body(slot.parts[i], body.id) && slot.parts[i].weight > 0.0 {
+                    options.push(i)
+                    option_weights.push(slot.parts[i].weight.to_f64())
+                }
+            }
+            let none_index = option_weights.len()
+            if slot.may_be_empty && slot.none_weight > 0.0 {
+                options.push(none_index)
+                option_weights.push(slot.none_weight.to_f64())
+            }
+            let .Some(pick) = pick_weighted(stream(seed, "slot", slot.id), option_weights.view_of()) else {
+                fail bad("slot \"${slot.id}\": no part fits body ${body.id} and the slot may not be rolled empty")
+            }
+            let at = options[pick]
+            if at == none_index { .None } else { .Some(slot.parts[at].id.clone()) }
+        }
+        if chosen is .Some(id) {
+            let .Some(pi) = part_by_id(slot, id) else { assert false; continue }
+            let part = slot.parts[pi]
+            pieces.push(part.file.clone())
+            slots_out.push(LookSlot { slot: slot.id.clone(), part: id.clone(), file: part.file.clone() })
+            for k in part.keys { set_weight(mut weights, k.0.clone(), k.1) }
+        } else {
+            slots_out.push(LookSlot { slot: slot.id.clone(), part: "", file: "" })
+        }
+    }
+    let height = if p.height > 0.0 { p.height } else {
+        roll_range(stream(seed, "height", ""), body.height[0], body.height[1])
+    }
+    for ctl in c.controls {
+        if ctl.bodies.len() > 0 && !ctl.bodies.contains(body.id) {
+            if find_control_pin(p, ctl.id) is .Some(_) {
+                fail bad("control \"${ctl.id}\": does not fit body ${body.id}")
+            }
+            continue
+        }
+        let value = if find_control_pin(p, ctl.id) is .Some(i) {
+            let v = p.controls[i].value
+            if v < ctl.low || v > ctl.high { fail bad("control \"${ctl.id}\": $v is outside ${ctl.low} to ${ctl.high}") }
+            v
+        } else {
+            roll_range(stream(seed, "control", ctl.id), ctl.roll[0], ctl.roll[1])
+        }
+        apply_control(ctl, value, mut weights)
+    }
+    let colours: Vec<(str, [f32; 3])> = []
+    let materials: Vec<(str, [f32; 3])> = []
+    for col in c.colours {
+        let choice: u64 = if find_colour_pin(p, col.id) is .Some(i) {
+            let v = p.colours[i].choice
+            if v < 0 || v.to_u64() >= col.choices.len() { fail bad("colour \"${col.id}\": choice $v is not one of ${col.choices.len()}") }
+            v.to_u64()
+        } else {
+            pick_index(stream(seed, "colour", col.id), col.choices.len())
+        }
+        let rgb = col.choices[choice]
+        colours.push((col.id.clone(), rgb))
+        for reach in col.reaches { materials.push((reach.clone(), rgb)) }
+    }
+    let marks: Vec<LookMark> = []
+    for m in c.marks {
+        let on = if find_mark_pin(p, m.id) is .Some(i) { p.marks[i].on } else {
+            unit_of(stream(seed, "mark", m.id)) < m.chance.to_f64()
+        }
+        if on {
+            marks.push(LookMark { id: m.id.clone(), file: m.file.clone(), reaches: m.reaches.clone(), colour: m.colour, opacity: m.opacity })
+        }
+    }
+    let active: Vec<(str, f32)> = []
+    let sorted = sorted_weights(weights)
+    for pair in sorted { if pair.1 != 0.0 { active.push((pair.0.clone(), pair.1)) } }
+    Look {
+        body: body.id.clone(), body_file: body.file.clone(), height: height, pieces: pieces, slots: slots_out,
+        weights: move active, soft_stacks: c.soft_stacks.clone(), colours: move colours, materials: move materials, marks: move marks
+    }
+}
+
+fn same_rgb(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits() && a[2].to_bits() == b[2].to_bits()
+}
+
+fn same_texts(a: [str], b: [str]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether two looks need the same baked character and figure. Colours alone do not: they are
+/// per-instance material tints applied with no bake.
+pub fn Look.same_geometry(a: Look, b: Look) -> bool {
+    if a.body != b.body || a.body_file != b.body_file || a.height.to_bits() != b.height.to_bits() { return false }
+    if !same_texts(a.pieces.view_of(), b.pieces.view_of()) { return false }
+    if a.weights.len() != b.weights.len() { return false }
+    for i in 0..a.weights.len() {
+        if a.weights[i].0 != b.weights[i].0 || a.weights[i].1.to_bits() != b.weights[i].1.to_bits() { return false }
+    }
+    if a.soft_stacks.len() != b.soft_stacks.len() { return false }
+    for i in 0..a.soft_stacks.len() {
+        if !same_texts(a.soft_stacks[i].view_of(), b.soft_stacks[i].view_of()) { return false }
+    }
+    if a.marks.len() != b.marks.len() { return false }
+    for i in 0..a.marks.len() {
+        if a.marks[i].id != b.marks[i].id || a.marks[i].file != b.marks[i].file || a.marks[i].opacity.to_bits() != b.marks[i].opacity.to_bits() { return false }
+        if !same_rgb(a.marks[i].colour, b.marks[i].colour) { return false }
+        if !same_texts(a.marks[i].reaches.view_of(), b.marks[i].reaches.view_of()) { return false }
+    }
+    true
+}
+
+/// The files a look needs: the body, its pieces and any mark pictures.
+pub fn Look.files(l: Look) -> Vec<str> {
+    let out: Vec<str> = [l.body_file.clone()]
+    for p in l.pieces { out.push(p.clone()) }
+    for m in l.marks { out.push(m.file.clone()) }
+    out
+}

@@ -165,6 +165,7 @@ The browser uses the same `level`, `frame` and comma-separated `camera` (six num
 | `fx` | Particles, trails, ribbons, beams and arcs as seeded fixed-step data, with a procedural atlas and ready effects |
 | `animate` | Figures that move: clips, blending, layers, state machines, events, reaching limbs, feet on uneven ground, looking, springs, talking mouths and retargeting |
 | `character` | What a model's node extras ask of its pose: driven helper bones, correctives, shape joints, swinging parts, and bodies dressed in garments |
+| `appearance` | Character files: bodies, slots, controls, presets, colours, marks and soft stacks, resolved from pins and a seed |
 | `text` | Reads OpenType fonts, shapes Latin, Greek and Cyrillic text, breaks lines and lays out paragraphs |
 | `paint` | Flat drawing in one batch: boxes, shadows, gradients, paths, pictures, tiles, tile maps, text and panels in the world |
 | `ui` | Immediate interfaces: layout, themes, widgets, focus for several players, text fields, localisation and accessibility |
