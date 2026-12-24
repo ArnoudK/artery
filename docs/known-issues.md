@@ -4,7 +4,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Shaders and materials
 
-- Hair takes the blue of the sky strongly: black hair and beards look navy in shade, white hair light blue.
 - Cotton, knit and denim look nearly the same; silk and satin break into small patches of light on coarse folds.
 - See-through `unlit` surfaces mix with the light behind them before exposure. Only solid and cut-out surfaces keep their exact display colour.
 - A highlight stretched by `stretch` bends into a hook on balls.
