@@ -1682,3 +1682,83 @@ test "resolve_own_shaders skips parsing and texel copies when the key has not ch
         assert set.own_shader_resolves == settled_count + 2
     }
 }
+
+test "paint and model finish fields validate, cache apart and draw through the checker" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let d = artery.world.Dice { state: seed }
+        let (out, c) = (artery.app.Output.new(), artery.gpu.Checker.new())
+        let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+        stage.work = 1000000
+        let k = kinds()
+        let pi = k.find("paint") ?? 0
+        let mi = k.find("model") ?? 0
+        // All finish fields live in the folded Finish group and are marked later.
+        let finish_names = ["coat", "coat_roughness", "sheen", "sheen_roughness", "stretch", "thin", "soft", "glass", "bending", "thickness", "murk", "unlit"]
+        for ki in [pi, mi] {
+            for name in finish_names {
+                let found = false
+                for f in k.list[ki].fields {
+                    if f.name == name { found = true; assert f.later && f.fold == "Finish" }
+                }
+                assert found
+            }
+        }
+        // Out-of-range values are refused by the kind check.
+        let bad_paint = k.list[pi].fresh()
+        bad_paint.value = artery.store.put(bad_paint.value, "bending", artery.store.number_f(0.5))
+        assert k.list[pi].misfit(bad_paint.value) is .Some(_)
+        let bad_stretch = k.list[mi].fresh()
+        bad_stretch.value = artery.store.put(bad_stretch.value, "stretch", artery.store.number_f(1.5))
+        assert k.list[mi].misfit(bad_stretch.value) is .Some(_)
+        // Seeded finish values on both paint and model pass validation, cache distinctly and render cleanly.
+        let l = artery.level.Level.new()
+        let shape = k.list[k.find("shape") ?? 0].fresh()
+        shape.value = artery.store.put(shape.value, "form", artery.store.text("ball"))
+        let paint = k.list[pi].fresh()
+        let coat = d.between(0.0, 1.0)
+        let stretch = d.between(-1.0, 1.0)
+        let glass = if seed % 2 == 0 { d.between(0.3, 1.0) } else { 0.0 }
+        let unlit = seed % 3 == 0
+        paint.value = artery.store.put(paint.value, "coat", artery.store.number_f(coat.to_f64()))
+        paint.value = artery.store.put(paint.value, "coat_roughness", artery.store.number_f(d.between(0.02, 0.8).to_f64()))
+        paint.value = artery.store.put(paint.value, "sheen", artery.store.list([artery.store.number_f(0.4), artery.store.number_f(0.2), artery.store.number_f(0.5)]))
+        paint.value = artery.store.put(paint.value, "sheen_roughness", artery.store.number_f(0.4))
+        paint.value = artery.store.put(paint.value, "stretch", artery.store.number_f(stretch.to_f64()))
+        paint.value = artery.store.put(paint.value, "thin", artery.store.list([artery.store.number_f(0.2), artery.store.number_f(0.4), artery.store.number_f(0.1)]))
+        paint.value = artery.store.put(paint.value, "soft", artery.store.list([artery.store.number_f(0.5), artery.store.number_f(0.2), artery.store.number_f(0.1)]))
+        paint.value = artery.store.put(paint.value, "glass", artery.store.number_f(glass.to_f64()))
+        paint.value = artery.store.put(paint.value, "bending", artery.store.number_f(d.between(1.1, 2.2).to_f64()))
+        paint.value = artery.store.put(paint.value, "thickness", artery.store.number_f(d.between(0.0, 0.6).to_f64()))
+        paint.value = artery.store.put(paint.value, "murk", artery.store.list([artery.store.number_f(0.4), artery.store.number_f(0.1), artery.store.number_f(0.2)]))
+        paint.value = artery.store.put(paint.value, "unlit", artery.store.flag(unlit))
+        let plain_paint = k.list[pi].fresh()
+        let model = k.list[mi].fresh()
+        model.value = artery.store.put(model.value, "file", artery.store.text("body.glb"))
+        model.value = artery.store.put(model.value, "coat", artery.store.number_f(coat.to_f64()))
+        model.value = artery.store.put(model.value, "stretch", artery.store.number_f(stretch.to_f64()))
+        model.value = artery.store.put(model.value, "glass", artery.store.number_f(glass.to_f64()))
+        model.value = artery.store.put(model.value, "thickness", artery.store.number_f(0.25))
+        model.value = artery.store.put(model.value, "unlit", artery.store.flag(unlit))
+        l.put(artery.level.Item { id: 71, name: "ball", parent: 0, parts: [shape.clone(), paint] }, 0)
+        l.put(artery.level.Item { id: 72, name: "plain", parent: 0, parts: [shape, plain_paint] }, 0)
+        l.put(artery.level.Item { id: 73, name: "mdl", parent: 0, parts: [model] }, 0)
+        assert l.faults(k).len() == 0
+        let set = Set.new()
+        set.want(l, k, [], mut stage, mut out)
+        let glb = std.sys.Fs.read("demos/creator/assets/models/creator_body.glb")?
+        stage.assets.step([artery.app.Arrival { request: 1, bytes: .Some(glb) }], mut out.ask, 1000000)
+        set.follow(l, [], mut stage, mut out)
+        for _ in 0..8 { let _ = stage.figures.load(mut stage.renderer, mut out.gpu, 1000000); set.follow(l, [], mut stage, mut out) }
+        assert set.problems().len() == 0
+        let r0 = set.by_item.lookup(71) ?? 0
+        let r1 = set.by_item.lookup(72) ?? 0
+        assert set.records[r0].paint_mat != set.records[r1].paint_mat
+        let camera = artery.render.Camera { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 1.0, 0.0) }
+        set.draw(mut stage, camera, 0.016, mut out)
+        stage.figures.settle(mut out.gpu)
+        let draws: Vec<artery.render.Draw> = []
+        stage.figures.draws(mut stage.renderer, mut out.gpu, camera, 180, mut draws)
+        stage.renderer.draw(mut out.gpu, 320, 180, 0.016, camera, stage.scene.light, stage.scene.things, draws)
+        c.read(out.gpu)?
+    }
+}

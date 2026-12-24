@@ -11,7 +11,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Eyes without a `cornea` material have no bending front or catchlight.
 - Skin wet and dry places follow the model's thickness, not a painted roughness map.
 - Own `.wgsl` shaders on models and figures leave out the material's occlusion map (occlusion stays 1) so four shader textures fit WebGPU's limit.
-- `paint` and `model` have no fields for coat, sheen, stretch, glass or unlit, though the renderer can draw them.
 - The words of a shader fault differ between desktop and browser, as their compilers do.
 
 ## Light

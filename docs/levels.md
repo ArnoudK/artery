@@ -101,6 +101,8 @@ The surface of the item's shapes.
 | `roughness_map` | picture path | 0 to 1 | red scales `roughness` and green scales `metal`; empty leaves both as set |
 | `emission_map` | picture path | linear | RGB scales `emission`; empty is white |
 
+A folded `Finish` group on both `paint` and `model` also exposes the rest of the standard surface (`later` fields, so existing levels may leave them out): `coat` and `coat_roughness`, `sheen` and `sheen_roughness`, `stretch`, `thin`, `soft`, `glass`, `bending`, `thickness`, `murk` and `unlit`. Any `glass` above 0 draws through and bends what lies behind it; `unlit` draws flat without sun, lamps or sky.
+
 Pictures repeat over the surface and are resampled to the colour texture's size or the first map's size. The item is not shown until all its pictures and maps have loaded; a broken picture is reported on `paint` and shows a marker.
 
 A `paint` may name its own `shader` file and set values for the properties that file declares in `shader_properties`. Models, figures and appearance parts give own shaders in `shaders`, one entry per material name (`material`), each with its `shader` file and `shader_properties`. The file is WGSL with property comments and one `surface` function:
@@ -441,7 +443,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | game2 part | here | What changes |
 | --- | --- | --- |
 | `core.primitive_mesh` | `shape` | `size` is full extents as in game2; `form` maps cube/ball/cylinder/capsule/cone/plane to block/ball/cylinder/capsule/cone/plane |
-| `core.material` | `paint` | `base_color` sRGB becomes linear `color` and its alpha `alpha`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `base_color_texture` is `texture`; `normal_map` is `normal_map`; `roughness`/`metallic` are scalars and `roughness_map`/`emission_map` are extras here; `double_sided` maps; `alpha_mode` opaque/blend map to `alpha`, cutout maps to `alpha_cutoff`, additive maps to `additive`, and `uv_scale`/`uv_offset` map on both `paint` and `model`; own surface `shader` files take named `shader_properties` values (numbers, colours, textures) with the same declarations; unlit has no counterpart yet |
+| `core.material` | `paint` | `base_color` sRGB becomes linear `color` and its alpha `alpha`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `base_color_texture` is `texture`; `normal_map` is `normal_map`; `roughness`/`metallic` are scalars and `roughness_map`/`emission_map` are extras here; `double_sided` maps; `alpha_mode` opaque/blend map to `alpha`, cutout maps to `alpha_cutoff`, additive maps to `additive`, and `uv_scale`/`uv_offset` map on both `paint` and `model`; `coat`, `sheen`, `stretch`, `thin`, `soft`, `glass` (`bending`/`thickness`/`murk`) and `unlit` map in the folded `Finish` group on both `paint` and `model`; own surface `shader` files take named `shader_properties` values (numbers, colours, textures) with the same declarations |
 | `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear; `outline_thin` and `outline_inner` may be added |
 | `core.model` | `model`, `figure` | `model` is identical in meaning; a rigged/animated model uses `figure` with `height` and `rig`; details map to `details` files and distances |
 | `core.point_light` | `lamp` with `kind` = `ball` | `intensity` lumens is `lumens`, `range` is `reach`; colour becomes linear |
@@ -517,6 +519,18 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `additive` | true/false | `false` | Whether its light adds onto what is behind it; may be left out |
 | `uv_scale` | 2 numbers | `[1.0,1.0]` | How many times the texture repeats; may be left out |
 | `uv_offset` | 2 numbers | `[0.0,0.0]` | Shift of the texture coordinates; may be left out |
+| `coat` | number 0.0 to 1.0 | `0.0` | Clear layer on top, as on car paint, from 0 to 1; may be left out |
+| `coat_roughness` | number 0.0 to 1.0 | `0.1` | Roughness of the clear coat, from 0 to 1; may be left out |
+| `sheen` | linear colour | `[0.0,0.0,0.0]` | Linear colour fine fibres scatter back, as on velvet; may be left out |
+| `sheen_roughness` | number 0.0 to 1.0 | `0.5` | Roughness of the sheen layer, from 0 to 1; may be left out |
+| `stretch` | number -1.0 to 1.0 | `0.0` | Stretch highlights across U (up to 1) or along it (down to -1); may be left out |
+| `thin` | linear colour | `[0.0,0.0,0.0]` | Linear light that passes through a thin thing, such as a leaf or paper; may be left out |
+| `soft` | linear colour | `[0.0,0.0,0.0]` | How far each colour wanders under the surface; 1 is ten centimetres; may be left out |
+| `glass` | number 0.0 to 1.0 | `0.0` | How clear the surface is; above 0 bends what is behind it; may be left out |
+| `bending` | number 1.0 to 3.0 | `1.5` | Index of refraction inside glass; 1.33 for water, 1.5 for glass; may be left out |
+| `thickness` | number 0.0 to 10.0 m | `0.0` | Metres to the other side, for refraction and murk; may be left out |
+| `murk` | linear colour | `[0.0,0.0,0.0]` | Linear light taken away per metre inside glass; may be left out |
+| `unlit` | true/false | `false` | Draw flat without sun, lamps or sky; may be left out |
 | `shader` | path ending .wgsl | `""` | A surface shader file of its own; empty uses the standard surface; may be left out |
 | `shader_properties` | list of group { name kind number color texture } | `[]` | Values for the shader's declared properties, by name; may be left out |
 
@@ -548,6 +562,18 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `additive` | true/false | `false` | Whether its light adds onto what is behind it; may be left out |
 | `uv_scale` | 2 numbers | `[1.0,1.0]` | Extra repeat of its materials' textures; may be left out |
 | `uv_offset` | 2 numbers | `[0.0,0.0]` | Extra shift of its materials' textures; may be left out |
+| `coat` | number 0.0 to 1.0 | `0.0` | Clear layer on top, as on car paint, from 0 to 1; may be left out |
+| `coat_roughness` | number 0.0 to 1.0 | `0.1` | Roughness of the clear coat, from 0 to 1; may be left out |
+| `sheen` | linear colour | `[0.0,0.0,0.0]` | Linear colour fine fibres scatter back, as on velvet; may be left out |
+| `sheen_roughness` | number 0.0 to 1.0 | `0.5` | Roughness of the sheen layer, from 0 to 1; may be left out |
+| `stretch` | number -1.0 to 1.0 | `0.0` | Stretch highlights across U (up to 1) or along it (down to -1); may be left out |
+| `thin` | linear colour | `[0.0,0.0,0.0]` | Linear light that passes through a thin thing, such as a leaf or paper; may be left out |
+| `soft` | linear colour | `[0.0,0.0,0.0]` | How far each colour wanders under the surface; 1 is ten centimetres; may be left out |
+| `glass` | number 0.0 to 1.0 | `0.0` | How clear the surface is; above 0 bends what is behind it; may be left out |
+| `bending` | number 1.0 to 3.0 | `1.5` | Index of refraction inside glass; 1.33 for water, 1.5 for glass; may be left out |
+| `thickness` | number 0.0 to 10.0 m | `0.0` | Metres to the other side, for refraction and murk; may be left out |
+| `murk` | linear colour | `[0.0,0.0,0.0]` | Linear light taken away per metre inside glass; may be left out |
+| `unlit` | true/false | `false` | Draw flat without sun, lamps or sky; may be left out |
 | `shaders` | list of group { material shader shader_properties } | `[]` | Own surface shaders by material name; may be left out |
 
 ### figure — A model that moves by clips, a state machine, morphs and layers of clothing (Look)
