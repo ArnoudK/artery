@@ -1,0 +1,352 @@
+/// Own shaders on models, figures and appearance parts: checking their files and material names,
+/// checking the generated shaders on the host, and applying the last good ones to figures.
+namespace artery.play
+
+struct ShaderWanted {
+    part: str
+    material: str
+    shader: str
+    properties: Vec<ShaderPropertyPart>
+}
+
+struct PlayShader {
+    part: str
+    material: str
+    key: str
+    code: str
+    bends: bool
+    user_line: u32
+    file: str
+    colors: Vec<math.Vec4>
+    numbers: Vec<f32>
+    textures: Vec<artery.render.MaterialTexture>
+}
+
+struct AppliedShaders {
+    key: str
+    entries: Vec<PlayShader>
+}
+
+struct ShaderCheck {
+    key: str
+    part: str
+    file: str
+    surface: artery.render.SurfaceId
+}
+
+struct ShaderTry {
+    key: str
+    entries: Vec<PlayShader>
+    checks: Vec<ShaderCheck>
+}
+
+fn copy_play_shader(s: PlayShader) -> PlayShader {
+    let colors: Vec<math.Vec4> = []
+    for c in s.colors { colors.push(c) }
+    let numbers: Vec<f32> = []
+    for n in s.numbers { numbers.push(n) }
+    let textures: Vec<artery.render.MaterialTexture> = []
+    for t in s.textures {
+        textures.push(artery.render.MaterialTexture { width: t.width, height: t.height, texels: t.texels.clone() })
+    }
+    PlayShader {
+        part: s.part.clone(), material: s.material.clone(), key: s.key.clone(), code: s.code.clone(), bends: s.bends, user_line: s.user_line
+        file: s.file.clone(), colors: colors, numbers: numbers, textures: textures
+    }
+}
+
+fn copy_figure_shader(s: PlayShader) -> artery.figure.OwnShader {
+    let colors: Vec<math.Vec4> = []
+    for c in s.colors { colors.push(c) }
+    let numbers: Vec<f32> = []
+    for n in s.numbers { numbers.push(n) }
+    let textures: Vec<artery.render.MaterialTexture> = []
+    for t in s.textures {
+        textures.push(artery.render.MaterialTexture { width: t.width, height: t.height, texels: t.texels.clone() })
+    }
+    artery.figure.OwnShader { key: s.key.clone(), code: s.code.clone(), bends: s.bends, colors: colors, numbers: numbers, textures: textures }
+}
+
+fn remove_old_shader_fault(mut s: Set, row: u64) {
+    let why = s.records[row].shader_fault.clone()
+    if why == "" { return }
+    let id = s.records[row].id
+    let owner = fault_owner(s, id)
+    let kept: Vec<artery.level.Fault> = []
+    for f in s.faults { if !(f.item == owner && f.why == why) { kept.push(f.clone()) } }
+    s.faults = move kept
+    let list = s.faults_of.remove(owner)
+    if list is .Some(old) {
+        let kept2: Vec<artery.level.Fault> = []
+        for f in old { if !(f.why == why) { kept2.push(f.clone()) } }
+        if kept2.len() > 0 { let _ = s.faults_of.insert(owner, move kept2) }
+    }
+    s.records[row].shader_fault = ""
+}
+
+fn set_shader_fault(mut s: Set, row: u64, part: str, why: str) {
+    remove_old_shader_fault(mut s, row)
+    let id = s.records[row].id
+    s.add_fault(id, part, why.clone())
+    s.records[row].shader_fault = why.clone()
+}
+
+/// The parts' shaders in order, appearance before figure. A missing part gives none.
+fn wanted_shaders(s: Set, row: u64) -> Option<Vec<ShaderWanted>> {
+    let item = s.records[row].item.clone()
+    let out: Vec<ShaderWanted> = []
+    if item.find("model") is .Some(_) {
+        let .Some(mp) = read_part_json<ModelPart>(item, "model") else { return .None }
+        for x in mp.shaders {
+            out.push(ShaderWanted { part: "model", material: x.material.clone(), shader: x.shader.clone(), properties: x.shader_properties.clone() })
+        }
+        return .Some(out)
+    }
+    if item.find("appearance") is .Some(_) {
+        let .Some(ap) = read_part_json<AppearancePart>(item, "appearance") else { return .None }
+        for x in ap.shaders {
+            out.push(ShaderWanted { part: "appearance", material: x.material.clone(), shader: x.shader.clone(), properties: x.shader_properties.clone() })
+        }
+    }
+    if item.find("figure") is .Some(_) {
+        let .Some(fp) = read_part_json<FigurePart>(item, "figure") else { return .None }
+        for x in fp.shaders {
+            out.push(ShaderWanted { part: "figure", material: x.material.clone(), shader: x.shader.clone(), properties: x.shader_properties.clone() })
+        }
+    }
+    .Some(out)
+}
+
+fn read_part_json<T: std.Json>(item: artery.level.Item, kind: str) -> Option<T> {
+    let .Some(k) = item.find(kind) else { return .None }
+    try { .Some(item.parts[k].read<T>()?) } catch { artery.level.Bad { .. } => .None }
+}
+
+/// Names of the materials the item's figures have, or none while any figure is not ready yet.
+fn record_materials(s: Set, stage: artery.engine.Stage, row: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let rec = s.records[row]
+    if rec.model_lods.len() > 0 {
+        for lod in rec.model_lods {
+            if !stage.figures.is_ready(lod.figure) { return .None }
+            for name in stage.figures.material_names(lod.figure) { if !out.contains(name) { out.push(name.clone()) } }
+        }
+        return .Some(out)
+    }
+    let .Some(fig) = rec.figure else { return .None }
+    let .Some(spec) = s.figure_specs[fig.spec] else { return .None }
+    let fig_ids: Vec<artery.figure.FigureId> = [spec.main_figure].to_vec()
+    for f in spec.piece_figures { fig_ids.push(f) }
+    for fid in fig_ids {
+        if !stage.figures.is_ready(fid) { return .None }
+        for name in stage.figures.material_names(fid) { if !out.contains(name) { out.push(name.clone()) } }
+    }
+    .Some(out)
+}
+
+fn material_has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+fn apply_shader(inst: artery.figure.InstanceId, entries: [PlayShader], mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let list: Vec<(str, artery.figure.OwnShader)> = []
+    for e in entries { list.push((e.material.clone(), copy_figure_shader(e))) }
+    stage.figures.set_shaders(mut out.gpu, inst, list)
+}
+
+fn apply_record_shaders(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, row: u64) {
+    if !s.records[row].shader_dirty { return }
+    let rec = s.records[row]
+    let entries: Vec<PlayShader> = if rec.shader_applied is .Some(app) { app.entries } else { [] }
+    if rec.model_lods.len() > 0 {
+        for lod in rec.model_lods { if !stage.figures.is_ready(lod.figure) { return } }
+        for lod in rec.model_lods { if stage.figures.has(lod.instance) { apply_shader(lod.instance, entries, mut stage, mut out) } }
+    } else if rec.figure is .Some(fig) {
+        let .Some(spec) = s.figure_specs[fig.spec] else { return }
+        if !stage.figures.is_ready(spec.main_figure) { return }
+        for f in spec.piece_figures { if !stage.figures.is_ready(f) { return } }
+        for inst in fig.instances { if stage.figures.has(inst) { apply_shader(inst, entries, mut stage, mut out) } }
+    }
+    s.records[row].shader_dirty = false
+}
+
+fn own_picture_ready(s: Set, path: str) -> Option<artery.render.MaterialTexture> {
+    if path == "" { return .Some(artery.render.MaterialTexture { width: 0, height: 0, texels: [] }) }
+    let .Some(pi) = s.pictures.lookup_str(path) else { return .None }
+    let a = s.picture_assets[pi]
+    if a.state != 1 { return .None }
+    .Some(artery.render.MaterialTexture { width: a.width, height: a.height, texels: a.texels.clone() })
+}
+
+struct ShaderFault { part: str, why: str }
+
+/// Works out the key and resolved shaders of the item's wanted shaders, or why they are not ready.
+/// `Err` is a fault to show, `Ok(None)` still loading.
+fn resolve_wanted(mut s: Set, row: u64, names: [str]) -> Result<Option<(str, Vec<PlayShader>)>, ShaderFault> {
+    let .Some(wanted) = wanted_shaders(s, row) else { return .Ok(.None) }
+    let key_builder = std.text.Builder.new()
+    key_builder.push_str("v:${names.len()}")
+    for n in names { key_builder.push_str("|${n.len()}:$n") }
+    let out: Vec<PlayShader> = []
+    let seen_material: Vec<str> = []
+    if wanted.len() == 0 { return .Ok(.Some(("none", out))) }
+    for w in wanted {
+        key_builder.push_str("|m:${w.part}:${w.material}:${w.shader}")
+        if w.material == "" { return .Err(ShaderFault { part: w.part.clone(), why: "a shader needs a material name" }) }
+        if w.shader == "" { return .Err(ShaderFault { part: w.part.clone(), why: "material ${w.material} names no shader file" }) }
+        if seen_material.contains(w.material) { return .Err(ShaderFault { part: w.part.clone(), why: "material ${w.material} has two shaders" }) }
+        seen_material.push(w.material.clone())
+        if !material_has(names, w.material) { return .Err(ShaderFault { part: w.part.clone(), why: "the model has no material ${w.material}" }) }
+        let .Some(ti) = s.texts.lookup_str(w.shader) else { return .Ok(.None) }
+        let ta = s.text_assets[ti]
+        if ta.state == 0 { return .Ok(.None) }
+        if ta.state == 2 { return .Ok(.None) }
+        key_builder.push_str("@${ta.version}")
+        let sf = try { parse_shader(w.shader.clone(), ta.content.clone())? } catch { ShaderBad { why } => return .Err(ShaderFault { part: w.part.clone(), why: shader_source_error(w.shader, why) }) }
+        let vals = try { resolve_shader_values(sf, w.properties)? } catch { ShaderBad { why } => return .Err(ShaderFault { part: w.part.clone(), why: shader_source_error(w.shader, why) }) }
+        for p in w.properties {
+            if p.kind == "texture" && p.texture != "" {
+                let .Some(pa) = s.pictures.lookup_str(p.texture) else { return .Ok(.None) }
+                let asset = s.picture_assets[pa]
+                if asset.state == 0 { return .Ok(.None) }
+                if asset.state == 2 { return .Ok(.None) }
+                key_builder.push_str("|t:${p.name}:${asset.version}:${asset.width}:${asset.height}")
+            } else if p.kind == "number" {
+                key_builder.push_str("|n:${p.name}:${p.number.to_bits()}")
+            } else if p.kind == "color" {
+                for v in p.color { key_builder.push_str(":${v.to_bits()}") }
+            }
+        }
+        let textures: Vec<artery.render.MaterialTexture> = []
+        for path in vals.textures {
+            let .Some(t) = own_picture_ready(s, path) else { return .Ok(.None) }
+            textures.push(t)
+        }
+        let (code, user_line) = shader_code_figure(sf)
+        let key = "fig:${look_hash(code)}"
+        out.push(PlayShader {
+            part: w.part.clone(), material: w.material.clone(), key: key, code: code, bends: sf.bends, user_line: user_line, file: w.shader.clone()
+            colors: vals.colors, numbers: vals.numbers, textures: textures
+        })
+    }
+    .Ok(.Some((key_builder.finish(), out)))
+}
+
+fn start_shader_checks(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, row: u64, key: str, move entries: Vec<PlayShader>) {
+    remove_old_shader_fault(mut s, row)
+    let checks: Vec<ShaderCheck> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let found = false
+        for c in checks { if c.key == e.key && c.file == e.file { found = true } }
+        if found { continue }
+        let id = stage.figures.check_own(mut stage.renderer, mut out.gpu, e.code.clone(), e.bends, e.user_line)
+        checks.push(ShaderCheck { key: e.key.clone(), part: e.part.clone(), file: e.file.clone(), surface: id })
+    }
+    s.records[row].shader_try = .Some(ShaderTry { key: key.clone(), entries: entries, checks: checks })
+}
+
+fn poll_shader_try(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, row: u64) {
+    let .Some(tr0) = std.mem.replace(mut s.records[row].shader_try, .None) else { return }
+    let tr = tr0
+    let waiting = false
+    let refused = ""
+    let refused_part = ""
+    for c in tr.checks {
+        if stage.renderer.surface_refused(c.surface) {
+            let why = stage.renderer.surface_error(c.surface)
+            refused = shader_paint_reason(s, c.file, why)
+            refused_part = c.part.clone()
+        } else if stage.renderer.surface_pending(c.surface) || (!stage.renderer.surface_ready(c.surface) && stage.renderer.surface_error(c.surface) == "") {
+            waiting = true
+        } else if !stage.renderer.surface_ready(c.surface) {
+            let why = stage.renderer.surface_error(c.surface)
+            refused = shader_paint_reason(s, c.file, why)
+            refused_part = c.part.clone()
+        }
+    }
+    if waiting {
+        s.records[row].shader_try = .Some(tr)
+        return
+    }
+    for c in tr.checks { stage.renderer.free_surface(mut out.gpu, c.surface) }
+    if refused != "" {
+        set_shader_fault(mut s, row, refused_part, refused)
+        s.records[row].shader_seen = tr.key
+        return
+    }
+    s.records[row].shader_applied = .Some(AppliedShaders { key: tr.key.clone(), entries: tr.entries })
+    s.records[row].shader_seen = tr.key
+    s.records[row].shader_dirty = true
+    remove_old_shader_fault(mut s, row)
+}
+
+fn own_shaders_for_part(s: Set, row: u64) -> str {
+    let item = s.records[row].item
+    if item.find("model") is .Some(_) { return "model" }
+    if item.find("appearance") is .Some(_) { return "appearance" }
+    if item.find("figure") is .Some(_) { return "figure" }
+    ""
+}
+
+/// Moves every item's own shaders forward one picture: polls checks, starts a check on new valid
+/// text and applies accepted shaders to figures.
+fn resolve_own_shaders(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    refresh_text_state(mut s, stage)
+    refresh_picture_state(mut s, stage)
+    let has_any = s.records.len()
+    if has_any == 0 { return }
+    for row in 0..s.records.len() {
+        let has = own_shaders_for_part(s, row) != ""
+        if !has {
+            if s.records[row].shader_applied is .Some(_) || s.records[row].shader_try is .Some(_) {
+                s.records[row].shader_applied = .None
+                s.records[row].shader_seen = ""
+                s.records[row].shader_dirty = true
+                remove_old_shader_fault(mut s, row)
+            }
+            apply_record_shaders(mut s, mut stage, mut out, row)
+            continue
+        }
+        if s.records[row].shader_try is .Some(_) {
+            poll_shader_try(mut s, mut stage, mut out, row)
+            if s.records[row].shader_try is .Some(_) { continue }
+        }
+        let .Some(names) = record_materials(s, stage, row) else {
+            apply_record_shaders(mut s, mut stage, mut out, row)
+            continue
+        }
+        let resolved = resolve_wanted(mut s, row, names)
+        match resolved {
+            .Err(fault) => {
+                set_shader_fault(mut s, row, fault.part.clone(), fault.why)
+                s.records[row].shader_seen = "${fault.part}:error"
+                apply_record_shaders(mut s, mut stage, mut out, row)
+            }
+            .Ok(.None) => {
+                apply_record_shaders(mut s, mut stage, mut out, row)
+            }
+            .Ok(.Some((key, entries))) => {
+                let empty_now = entries.len() == 0
+                if key == s.records[row].shader_seen && !empty_now {
+                    apply_record_shaders(mut s, mut stage, mut out, row)
+                    continue
+                }
+                if empty_now {
+                    if s.records[row].shader_applied is .Some(_) {
+                        s.records[row].shader_applied = .None
+                        s.records[row].shader_dirty = true
+                    }
+                    s.records[row].shader_seen = key
+                    remove_old_shader_fault(mut s, row)
+                    apply_record_shaders(mut s, mut stage, mut out, row)
+                    continue
+                }
+                s.records[row].shader_seen = key.clone()
+                start_shader_checks(mut s, mut stage, mut out, row, key, move entries)
+                apply_record_shaders(mut s, mut stage, mut out, row)
+            }
+        }
+    }
+}
