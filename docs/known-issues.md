@@ -14,7 +14,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## Light
 
 - Contact shadows leave a stipple on cloth and hair.
-- Half-smooth metal (roughness near 0.3) mirrors its surroundings with coarse grain at the lower edge.
 - Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
 
 ## Drawing
