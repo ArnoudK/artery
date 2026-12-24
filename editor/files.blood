@@ -6,6 +6,19 @@ struct Opened { path: str, level: Option<artery.level.Level>, why: str, mark: u6
 
 struct PendingWrite { id: u32, path: str, text: str, mark: u64 }
 
+/// One file's search for references to a file before renaming, moving or removing it.
+struct FileScan {
+    target: str = "",
+    /// 1 rename, 2 move, 3 remove.
+    action: u8 = 0,
+    /// Whether the user asked to rewrite the references on a rename or move.
+    update: bool = false,
+    active: bool = false,
+    pending: Vec<(u32, str)> = [],
+    texts: Vec<(str, str)> = [],
+    usages: Vec<str> = [],
+}
+
 struct Files {
     path: str = "level.json",
     known: Vec<str> = [],
@@ -47,6 +60,8 @@ struct Files {
     has_mark: bool = false,
     started: bool = false,
     writes: Vec<PendingWrite> = [],
+    move_update: bool = false,
+    moved: Option<(str, str, bool)> = .None,
 }
 
 fn Files.new() -> Files { Files {} }
@@ -155,6 +170,11 @@ fn Files.take_notes(mut f: Files) -> Vec<str> { std.mem.take(mut f.notes) }
 
 fn Files.take_conflict(mut f: Files) -> bool { let yes = f.move_conflict; f.move_conflict = false; yes }
 
+fn Files.take_moved(mut f: Files) -> Option<(str, str, bool)> {
+    let out = f.moved.clone()
+    f.moved = .None
+    out
+}
 fn Files.take_opened(mut f: Files) -> Option<Opened> { std.mem.take(mut f.opened) }
 fn Files.take_external(mut f: Files) -> Option<Opened> { std.mem.take(mut f.external) }
 fn Files.take_wrote(mut f: Files) -> Option<(str, bool, str)> { std.mem.take(mut f.wrote) }
@@ -199,6 +219,7 @@ fn confirm_file_move(mut s: Studio, mut out: artery.app.Output) {
     let to = s.dialog_buf.trim()
     if from.len == 0 || to.len == 0 { s.dialog = .None; return }
     let rename = s.dialog == .RenameFile
+    s.files.move_update = s.file_scan.update
     s.files.move_to(mut out, from, to, rename, false)
     s.dialog = .None
     s.status = if rename { "Renaming…" } else { "Moving…" }
@@ -207,6 +228,7 @@ fn confirm_file_move(mut s: Studio, mut out: artery.app.Output) {
 fn confirm_file_remove(mut s: Studio, mut out: artery.app.Output) {
     let path = s.files.chosen.clone()
     if path.len == 0 { s.dialog = .None; return }
+    clear_file_scan(mut s)
     s.files.remove_at(mut out, path)
     s.dialog = .None
     s.status = "Removing…"
@@ -334,6 +356,8 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
             } else { (false, "this host cannot move project files") }
             if result.0 {
                 f.chosen = to.clone()
+                f.moved = .Some((from.clone(), to.clone(), f.move_update))
+                f.move_update = false
                 f.notes.push(if rename { "Renamed ${from} to ${to}" } else { "Moved ${from} to ${to}" })
                 f.refresh_list(mut out)
             } else if result.1 == "the destination is already there" {
@@ -342,6 +366,7 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
                 f.move_to = to
                 f.move_rename = rename
             } else {
+                f.move_update = false
                 f.notes.push(if rename { "Could not rename ${from}: ${result.1}" } else { "Could not move ${from}: ${result.1}" })
             }
             continue
@@ -387,5 +412,144 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
         }
         let _ = is_write
         let _ = out
+    }
+}
+
+fn json_quote_path(path: str) -> str { std.json.Value.Str { value: path.clone() }.encode() }
+
+/// Reads the project's JSON files so rename, move and remove can say what uses a file.
+fn Studio.begin_file_scan(mut s: Studio, mut out: artery.app.Output, action: u8) {
+    let target = s.files.chosen.clone()
+    if target.len == 0 { return }
+    s.file_scan = FileScan { target: target.clone(), action: action, update: false, active: true, pending: [], texts: [], usages: [] }
+    for path in s.files.known {
+        if path == target || !path.ends_with(".json") { continue }
+        let req = out.ask.read(path.clone())
+        s.file_scan.pending.push((req, path.clone()))
+    }
+    s.status = "Checking what uses ${target}…"
+    if s.file_scan.pending.len() == 0 { finish_file_scan(mut s) }
+}
+
+fn Studio.take_file_scan_arrivals(mut s: Studio, input: artery.app.Input) {
+    if !s.file_scan.active || s.file_scan.pending.len() == 0 { return }
+    for arr in input.files {
+        let at: i64 = -1
+        for i in 0..s.file_scan.pending.len() {
+            if s.file_scan.pending[i].0 == arr.request { at = i.to_i64(); break }
+        }
+        if at < 0 { continue }
+        let idx = at.to_u64()
+        let path = s.file_scan.pending[idx].1.clone()
+        let rest: Vec<(u32, str)> = []
+        for i in 0..s.file_scan.pending.len() {
+            if i != idx { rest.push((s.file_scan.pending[i].0, s.file_scan.pending[i].1.clone())) }
+        }
+        s.file_scan.pending = rest
+        if arr.bytes is .Some(b) {
+            if utf8(b) is .Some(text) { s.file_scan.texts.push((path.clone(), text)) }
+        }
+    }
+    if s.file_scan.pending.len() == 0 { finish_file_scan(mut s) }
+}
+
+fn finish_file_scan(mut s: Studio) {
+    if !s.file_scan.active { return }
+    let q = json_quote_path(s.file_scan.target.clone())
+    // The level being edited in memory may have unsaved references.
+    let here = if s.files.path.len > 0 { s.files.path.clone() } else { "level.json" }
+    let memory = s.core.editing.look().text()
+    if memory.contains(q) && !s.file_scan.usages.contains(here) { s.file_scan.usages.push(here.clone()) }
+    for pair in s.file_scan.texts {
+        if pair.1.contains(q) && !s.file_scan.usages.contains(pair.0) { s.file_scan.usages.push(pair.0.clone()) }
+    }
+    if s.file_scan.usages.len() > 0 {
+        s.dialog = .FileUsed
+        return
+    }
+    let action = s.file_scan.action
+    let target = s.file_scan.target.clone()
+    s.file_scan.active = false
+    s.file_scan.pending.clear()
+    s.file_scan.texts.clear()
+    if action == 1 {
+        s.dialog_buf = target
+        s.dialog = .RenameFile
+    } else if action == 2 {
+        s.dialog_buf = target
+        s.dialog = .MoveFile
+    } else if action == 3 {
+        s.dialog = .RemoveFile
+    }
+}
+
+fn clear_file_scan(mut s: Studio) {
+    s.file_scan = FileScan {}
+}
+
+fn Studio.take_reference_writes(mut s: Studio, input: artery.app.Input) {
+    if s.ref_updates.len() == 0 { return }
+    for arr in input.files {
+        let at: i64 = -1
+        for i in 0..s.ref_updates.len() { if s.ref_updates[i].0 == arr.request { at = i.to_i64(); break } }
+        if at < 0 { continue }
+        let idx = at.to_u64()
+        let (_, path, next_text) = s.ref_updates[idx].clone()
+        let rest: Vec<(u32, str, str)> = []
+        for i in 0..s.ref_updates.len() {
+            if i != idx { rest.push(s.ref_updates[i].clone()) }
+        }
+        s.ref_updates = rest
+        let result: (bool, str) = if arr.bytes is .Some(b) {
+            artery.app.result_read(b) ?? (false, "the host gave no answer for the write")
+        } else { (false, "this host cannot write project files") }
+        if result.0 {
+            note(mut s, "Updated references in ${path}")
+            if path == s.files.path {
+                s.files.mark = artery.app.content_mark(bytes_of(next_text))
+                s.files.has_mark = true
+            }
+        } else {
+            note(mut s, "Could not update references in ${path}: ${result.1}")
+        }
+    }
+}
+
+/// Rewrites the old path to the new one in every scanned JSON file and the open level.
+fn Studio.apply_reference_updates(mut s: Studio, mut out: artery.app.Output, from: str, to: str) {
+    let qold = json_quote_path(from.clone())
+    let qnew = json_quote_path(to.clone())
+    let items = s.core.editing.look().items()
+    let changed: Vec<artery.level.Item> = []
+    for original in items {
+        let item = original.clone()
+        let hit = false
+        for p in 0..item.parts.len() {
+            let encoded = item.parts[p].value.encode()
+            if encoded.contains(qold) {
+                let next_text = encoded.replace(qold, qnew)
+                try {
+                    item.parts[p].value = std.json.Value.parse(next_text)?
+                    hit = true
+                } catch { std.json.Bad { .. } => {} }
+            }
+        }
+        if hit { changed.push(item) }
+    }
+    if changed.len() > 0 {
+        if s.core.apply("Update file references", changed, [], 0) {
+            s.tree.dirty = true
+            note(mut s, "Updated references in ${s.files.path}")
+        }
+    }
+    let texts = s.file_scan.texts.clone()
+    for pair in texts {
+        let path = pair.0
+        let text = pair.1
+        if path == from || path == to || !text.contains(qold) { continue }
+        let next_text = text.replace(qold, qnew)
+        let expected = artery.app.content_mark(bytes_of(text))
+        let req = out.ask.write_file(path.clone(), bytes_of(next_text.clone()), .Some(expected), false)
+        s.ref_updates.push((req, path.clone(), next_text))
     }
 }

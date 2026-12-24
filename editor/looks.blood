@@ -1,0 +1,141 @@
+/// Saving, loading, copying and pasting character looks in the studio.
+namespace artery.editor
+
+fn Studio.apply_look_to_item(mut s: Studio, id: u64, look: artery.appearance.Look) -> bool {
+    let .Some(item) = s.core.item(id) else { note(mut s, "The character is no longer in the level"); return false }
+    if s.core.is_locked(id) { note(mut s, "The character is locked"); return false }
+    let .Some(ap) = appearance_of(item) else { note(mut s, "The item has no appearance part"); return false }
+    let .Some(file) = s.view_set.appearance_file(id) else { note(mut s, "Load the character file before loading a look"); return false }
+    let pins = try { look.pins(file, ap.seed)? } catch { artery.appearance.Bad { why } => { note(mut s, why); return false } }
+    try { let _ = file.resolve(pins.clone())? } catch { artery.appearance.Bad { why } => { note(mut s, why); return false } }
+    let new_ap = ap.with_pins(pins)
+    let created: Option<artery.level.Part> = try { .Some(artery.level.Part.of("appearance", new_ap)?) } catch { artery.level.Bad { .. } => .None }
+    let .Some(new_part) = created else { note(mut s, "The look could not be written"); return false }
+    let changed = item.clone()
+    let found = false
+    for i in 0..changed.parts.len() {
+        if changed.parts[i].kind != "appearance" { continue }
+        if changed.parts[i].value.encode() == new_part.value.encode() { return false }
+        changed.parts[i] = new_part.clone()
+        found = true
+        break
+    }
+    if !found { return false }
+    s.core.put_item("Load look", changed, 0)
+}
+
+fn Studio.request_look_save(mut s: Studio, mut out: artery.app.Output, path: str, text: str, force: bool) {
+    let req = out.ask.write_file(path.clone(), bytes_of(text.clone()), .None, force)
+    s.look_write_req = req
+    s.look_write_path = path.clone()
+    s.look_write_text = text.clone()
+    s.save_kind = 1
+    s.save_target = path.clone()
+    s.status = "Saving look to ${path}…"
+}
+
+fn confirm_save_look(mut s: Studio, mut out: artery.app.Output) {
+    let path = s.dialog_buf.trim()
+    if !artery.level.is_path(path) || !path.ends_with(".json") {
+        s.status = "A look file must be a .json path within the project"
+        return
+    }
+    let .Some((id, ap)) = selected_appearance(s) else {
+        s.dialog = .None
+        note(mut s, "Select one item with an appearance part to save its look")
+        return
+    }
+    let _ = ap
+    let .Some(look) = s.view_set.appearance_look(id) else {
+        s.dialog = .None
+        note(mut s, "The look is not ready to save")
+        return
+    }
+    s.dialog = .None
+    let text = look.text()
+    s.request_look_save(mut out, path.clone(), text, false)
+}
+
+fn confirm_load_look(mut s: Studio, mut out: artery.app.Output) {
+    let path = s.dialog_buf.trim()
+    if !artery.level.is_path(path) || path.len == 0 { s.status = "That is not a path within the project"; return }
+    let .Some((id, ap)) = selected_appearance(s) else {
+        s.dialog = .None
+        note(mut s, "Select one item with an appearance part to load a look onto")
+        return
+    }
+    let _ = ap
+    s.dialog = .None
+    s.look_read_item = id
+    s.look_read_path = path.clone()
+    s.look_read_req = out.ask.read(path.clone())
+    s.status = "Loading look from ${path}…"
+}
+
+fn Studio.take_look_arrivals(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    for arr in input.files {
+        if s.look_read_req != 0 && arr.request == s.look_read_req {
+            let path = s.look_read_path.clone()
+            let target = s.look_read_item
+            s.look_read_req = 0
+            s.look_read_path = ""
+            s.look_read_item = 0
+            if arr.bytes is .Some(b) {
+                if utf8(b) is .Some(text) {
+                    try {
+                        let look = artery.appearance.Look.read(text)?
+                        if s.apply_look_to_item(target, look) { s.status = "Loaded look from ${path}" }
+                    } catch { artery.appearance.Bad { why } => { note(mut s, "Could not load look from ${path}: $why") } }
+                } else {
+                    note(mut s, "${path} is not text")
+                }
+            } else {
+                note(mut s, "There is no file ${path}")
+            }
+        }
+        if s.look_write_req != 0 && arr.request == s.look_write_req {
+            let path = s.look_write_path.clone()
+            s.look_write_req = 0
+            let result: (bool, str) = if arr.bytes is .Some(b) {
+                artery.app.result_read(b) ?? (false, "the host gave no answer for the save")
+            } else { (false, "this host cannot write project files") }
+            if result.0 {
+                s.status = "Saved look to ${path}"
+                note(mut s, "Saved look to ${path}")
+                s.look_write_path = ""
+                s.look_write_text = ""
+                s.save_kind = 0
+                s.files.refresh_list(mut out)
+            } else if result.1 == "the file is already there" || result.1 == "the file changed since it was read" {
+                s.save_kind = 1
+                s.save_target = path.clone()
+                s.write_why = result.1.clone()
+                s.dialog = .Overwrite
+                s.status = "Save refused: ${result.1}"
+            } else {
+                note(mut s, "Could not save look to ${path}: ${result.1}")
+            }
+        }
+    }
+}
+
+fn Studio.copy_selected_look(mut s: Studio) -> bool {
+    let .Some((id, ap)) = selected_appearance(s) else { note(mut s, "Select one item with an appearance part to copy its look"); return false }
+    let _ = ap
+    let .Some(look) = s.view_set.appearance_look(id) else { note(mut s, "The look is not ready to copy"); return false }
+    s.look_clipboard = .Some(look)
+    let name = if s.core.item(id) is .Some(it) { it.name.clone() } else { "the character" }
+    note(mut s, "Copied look from ${name}")
+    true
+}
+
+fn Studio.paste_selected_look(mut s: Studio) -> bool {
+    let .Some(look) = s.look_clipboard.clone() else { note(mut s, "Copy a look first"); return false }
+    let .Some((id, ap)) = selected_appearance(s) else { note(mut s, "Select one item with an appearance part to paste the look onto"); return false }
+    let _ = ap
+    if s.apply_look_to_item(id, look.clone()) {
+        note(mut s, "Pasted look")
+        return true
+    }
+    false
+}

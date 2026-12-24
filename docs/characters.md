@@ -346,3 +346,10 @@ Set `"extras": {"skin_wrap": 0.58}` on the glTF material for a warm transition i
 shade, a little sheen and light through thin parts. The value runs from 0 to 1.
 Leave it out for ordinary surfaces. On ears, a value near 1 lets more red light
 through. The toon look keeps its bands and narrows the bright rim on skin.
+
+### Loading a look back
+
+`Look.pins(c, seed)` turns a resolved look back into pins for the character file `c`: the body,
+height, every slot part, every supported control value, every colour as a free value, every mark's
+on or off state, and the colour and opacity of each active mark. Resolving those pins gives the same
+look again bit for bit, so load, copy and paste keep exact colours, marks and rolls.
