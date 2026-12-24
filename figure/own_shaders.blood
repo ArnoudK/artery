@@ -1,0 +1,163 @@
+/// Own surface shaders on figure materials: where their programs and looks live, and the check
+/// the level runs before using one.
+namespace artery.figure
+
+/// A shader file prepared by the level for one material of a figure.
+pub struct OwnShader {
+    /// A stable name for the program, usually the hash of `code`.
+    pub key: str
+    /// Generated WGSL with `ShaderProps`, the user's functions and `shader_own_surface`.
+    pub code: str
+    pub bends: bool
+    pub colors: Vec<math.Vec4>
+    pub numbers: Vec<f32>
+    pub textures: Vec<artery.render.MaterialTexture>
+}
+
+@overflow(wrap)
+fn own_hash(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for i in 0..s.len { h = (h ^ s.byte(i).to_u64()) * 0x100000001B3 }
+    h
+}
+
+@overflow(wrap)
+fn own_f32_hash(h_in: u64, v: f32) -> u64 { (h_in ^ v.to_bits().to_u64()) * 0x100000001B3 }
+
+@overflow(wrap)
+fn own_tex_hash(h_in: u64, t: artery.render.MaterialTexture) -> u64 {
+    let h = own_f32_hash(own_f32_hash(h_in, t.width.to_f32()), t.height.to_f32())
+    let n = t.texels.len()
+    let h2 = own_f32_hash(h, n.to_f32())
+    if n == 0 { return h2 }
+    let step = std.num.max(n / 32, 1)
+    let i: u64 = 0
+    while i < n {
+        h2 = (h2 ^ t.texels[i].to_u64()) * 0x100000001B3
+        i += step
+    }
+    h2
+}
+
+fn look_key(material: u64, s: OwnShader) -> str {
+    let h = own_hash(s.key)
+    let h = own_f32_hash(h, material.to_f32())
+    let h = own_f32_hash(h, if s.bends { 1.0 } else { 0.0 })
+    for c in s.colors {
+        for v in [c.x, c.y, c.z, c.w] { h = own_f32_hash(h, v) }
+    }
+    for v in s.numbers { h = own_f32_hash(h, v) }
+    for t in s.textures { h = own_tex_hash(h, t.clone()) }
+    "${h}"
+}
+
+fn Figures.program(mut f: Figures, key: str, code: str, bends: bool) -> u32 {
+    for i in 0..f.programs.len() {
+        if f.programs[i].key == key && f.programs[i].code == code { return (i + 1).to_u32() }
+    }
+    f.programs.push(OwnProgram { key: key.clone(), code: code.clone(), bends: bends })
+    f.programs.len().to_u32()
+}
+
+fn Figures.own_look(mut f: Figures, mut gpu: artery.gpu.Stream, of: u64, material: u64, s: OwnShader) -> u32 {
+    let key = look_key(material, s)
+    let program = f.program(s.key.clone(), s.code.clone(), s.bends)
+    for i in 0..f.figures[of].own_looks.len() {
+        if f.figures[of].own_looks[i].key == key && f.figures[of].own_looks[i].program == program { return i.to_u32() }
+    }
+    let base = f.figures[of].look_parts[material]
+    let words = base.floats.clone()
+    for i in 0..4u64 {
+        if i < s.colors.len() {
+            let c = s.colors[i]
+            let at = 92u64 + i * 4u64
+            words[at] = c.x; words[at + 1] = c.y; words[at + 2] = c.z; words[at + 3] = c.w
+        }
+    }
+    for i in 0..8u64 {
+        if i < s.numbers.len() { words[108 + i] = s.numbers[i] }
+    }
+    let buffer = gpu.buffer(artery.gpu.UNIFORM, LOOK_FLOATS * 4)
+    gpu.write_floats(buffer, 0, words)
+    let textures: Vec<artery.gpu.Texture> = []
+    let bound: Vec<artery.gpu.Bound> = [.Buffer { it: buffer }]
+    // The five standard maps in their own order: colour, normal, rough-metal, emission, mark.
+    for k in [0u64, 1, 2, 4, 5] { bound.push(.Texture { it: base.maps[k] }) }
+    for k in [0u64, 1, 2, 4, 5] { bound.push(.Sampler { it: f.shared.samplers[base.samplers[k]] }) }
+    for i in 0..4u64 {
+        let tex = if i < s.textures.len() {
+            let t = s.textures[i]
+            if t.width > 0 && t.height > 0 && t.texels.len() == t.width.to_u64() * t.height.to_u64() * 4 {
+                let id = artery.render.add_image(mut gpu, t.width, t.height, t.texels, true, .Color)
+                textures.push(id)
+                id
+            } else { f.shared.white }
+        } else { f.shared.white }
+        bound.push(.Texture { it: tex })
+    }
+    let group = gpu.bind_group(f.shared.own_look_layout, bound)
+    let at = f.figures[of].own_looks.len()
+    f.figures[of].own_looks.push(OwnLook { key: key.clone(), program: program, group: group, buffer: buffer, textures: move textures })
+    at.to_u32()
+}
+
+fn own_copy(s: OwnShader) -> OwnShader {
+    let colors: Vec<math.Vec4> = []
+    for c in s.colors { colors.push(c) }
+    let numbers: Vec<f32> = []
+    for n in s.numbers { numbers.push(n) }
+    let textures: Vec<artery.render.MaterialTexture> = []
+    for t in s.textures { textures.push(artery.render.MaterialTexture { width: t.width, height: t.height, texels: t.texels.clone() }) }
+    OwnShader { key: s.key.clone(), code: s.code.clone(), bends: s.bends, colors: colors, numbers: numbers, textures: textures }
+}
+
+/// Gives an instance an own shader for each named material, replacing any it had before. An
+/// empty list returns every material to the model's own surface. The figure must already be loaded.
+pub fn Figures.set_shaders(mut f: Figures, mut gpu: artery.gpu.Stream, id: InstanceId, list: [(str, OwnShader)]) {
+    let at = f.at(id)
+    let of = f.instances[at].figure.at.to_u64()
+    let n = f.figures[of].material_names.len()
+    let next: Vec<Option<u32>> = Vec.filled(n, .None)
+    for entry in list {
+        for k in 0..n {
+            if f.figures[of].material_names[k] != entry.0 { continue }
+            let li = f.own_look(mut gpu, of, k, own_copy(entry.1.clone()))
+            next[k] = .Some(li)
+        }
+    }
+    f.instances[at].shaders = move next
+}
+
+/// The names of the materials of a figure, in the model's order.
+pub fn Figures.material_names(f: Figures, id: FigureId) -> Vec<str> {
+    if !f.holds(id) { return [] }
+    let out: Vec<str> = []
+    for name in f.figures[id.at.to_u64()].material_names { out.push(name.clone()) }
+    out
+}
+
+/// Starts a host check of a figure own shader's generated code, in a surface that is not drawn
+/// until the host accepts it. `user_line` is the line of the user's source inside `code`, counted
+/// from 1. The caller keeps the returned surface until it is done, then frees it.
+pub fn Figures.check_own(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, code: str, bends: bool, user_line: u32) -> artery.render.SurfaceId {
+    let k = Kind {
+        see: .Solid, cull: .Back, unlit: false, blend: .Over, extras: true, skinned: true, morphed: true, toon: false, own: 1
+    }
+    let full = k.code(code)
+    let at: u32 = 0
+    let found: Option<u64> = try { .Some(full.find(code)?) } catch { std.NotFound => .None }
+    if found is .Some(byte_at) {
+        let before = full[0..byte_at].clone()
+        let lines: u32 = 0
+        for ch in before.split("\n") { lines += 1 }
+        at = lines + user_line - 2
+    }
+    let layouts: Vec<artery.gpu.Layout> = [f.shared.own_look_layout, f.shared.thing_layout, f.shared.delta_layout]
+    let spec = artery.render.SurfaceSpec {
+        code: full, layouts: layouts, vertices: vertex_buffers(true), see: .Solid, cull: .Back, lit: .Standard, blend: .Over
+        user_line: artery.render.user_line_of(at), bends: bends
+    }
+    let id = r.add_surface_checked(mut gpu, spec)
+    let _ = f
+    id
+}
