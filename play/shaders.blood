@@ -6,18 +6,18 @@ const SHADER_COLORS: u64 = 4
 const SHADER_NUMBERS: u64 = 8
 const SHADER_TEXTURES: u64 = 4
 
-@derive(Copy, Eq) enum ShaderKind { Number, Color, Texture }
+@derive(Copy, Eq) pub enum ShaderKind { Number, Color, Texture }
 
-struct ShaderProp {
-    name: str
-    kind: ShaderKind
-    slot: u32
-    number: f32
-    color: math.Vec4
-    texture: str
-    low: f32
-    high: f32
-    limited: bool
+pub struct ShaderProp {
+    pub name: str
+    pub kind: ShaderKind
+    pub slot: u32
+    pub number: f32
+    pub color: math.Vec4
+    pub texture: str
+    pub low: f32
+    pub high: f32
+    pub limited: bool
 }
 
 struct ShaderFile {
@@ -25,6 +25,8 @@ struct ShaderFile {
     props: Vec<ShaderProp>
     code: str
     surface_line: u32
+    bend_line: u32
+    bends: bool
 }
 
 struct ShaderBad { why: str }
@@ -77,10 +79,20 @@ fn parse_shader(path: str, source: str) -> ShaderFile fails { ShaderBad } {
     let (colors, numbers, textures) = (0u64, 0u64, 0u64)
     let line = 0u64
     let surface_line = 0u64
+    let bend_line = 0u64
     for raw in source.split("\n") {
         line += 1
         let row = raw.trim()
-        if surface_line == 0 && row.contains("fn surface(") { surface_line = line }
+        if !row.starts_with("//") {
+            if row.contains("fn surface(") {
+                if surface_line != 0 { fail shader_bad("line $line: fn surface is defined twice") }
+                surface_line = line
+            }
+            if row.contains("fn bend(") {
+                if bend_line != 0 { fail shader_bad("line $line: fn bend is defined twice") }
+                bend_line = line
+            }
+        }
         if !row.starts_with("// property ") { continue }
         let rest = row[12..row.len].trim()
         let pair = try { std.text.split_once(rest, ":")? } catch { std.NotFound { .. } => fail shader_bad("line $line: property needs NAME: TYPE = VALUE") }
@@ -138,7 +150,8 @@ fn parse_shader(path: str, source: str) -> ShaderFile fails { ShaderBad } {
     if surface_line == 0 {
         fail shader_bad("line 1: a shader needs fn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface")
     }
-    ShaderFile { path: path.clone(), props: props, code: source.replace("fn surface(", "fn shader_surface("), surface_line: surface_line.to_u32() }
+    let code = source.replace("fn surface(", "fn shader_surface(").replace("fn bend(", "fn shader_bend(")
+    ShaderFile { path: path.clone(), props: props, code: code, surface_line: surface_line.to_u32(), bend_line: bend_line.to_u32(), bends: bend_line != 0 }
 }
 
 fn shader_find(f: ShaderFile, name: str) -> Option<u64> {
@@ -159,6 +172,12 @@ fn shader_lookup_kind(k: str) -> Option<ShaderKind> {
 }
 
 fn resolve_shader(f: ShaderFile, entries: [ShaderPropertyPart]) -> ShaderResolved fails { ShaderBad } {
+    let rs = resolve_shader_values(f, entries)?
+    let (code, user_line) = shader_code(f)
+    ShaderResolved { code: code, user_line: user_line, colors: rs.colors, numbers: rs.numbers, textures: rs.textures }
+}
+
+fn resolve_shader_values(f: ShaderFile, entries: [ShaderPropertyPart]) -> ShaderResolved fails { ShaderBad } {
     let colors: Vec<math.Vec4> = Vec.filled(SHADER_COLORS, math.Vec4.new(0.0, 0.0, 0.0, 1.0))
     let numbers: Vec<f32> = Vec.filled(SHADER_NUMBERS, 0.0)
     let textures: Vec<str> = Vec.filled(SHADER_TEXTURES, "")
@@ -193,11 +212,10 @@ fn resolve_shader(f: ShaderFile, entries: [ShaderPropertyPart]) -> ShaderResolve
             .Texture => textures[s] = e.texture.clone()
         }
     }
-    let (code, user_line) = shader_code(f)
-    ShaderResolved { code: code, user_line: user_line, colors: colors, numbers: numbers, textures: textures }
+    ShaderResolved { code: "", user_line: 0, colors: colors, numbers: numbers, textures: textures }
 }
 
-fn shader_code(f: ShaderFile) -> (str, u32) {
+fn shader_head(f: ShaderFile) -> str {
     let head = std.text.Builder.new()
     head.push_str("\nstruct ShaderProps {\n")
     let fields = 0u64
@@ -215,27 +233,63 @@ fn shader_code(f: ShaderFile) -> (str, u32) {
             head.push_str("fn sample_${p.name}_level(uv: vec2f, level: f32) -> vec4f { return textureSampleLevel(shader_tex_${slot}, texels, uv, level); }\n")
         }
     }
-    let prefix = head.finish()
-    let user_line = prefix.split("\n").len().to_u32()
+    head.finish()
+}
+
+fn shader_props_args(f: ShaderFile, which: str) -> str {
     let out = std.text.Builder.new()
-    out.push_str(prefix)
-    out.push_str(f.code)
-    out.push_str("\nfn surface(p: Placed, front: bool) -> Surface {\n    let base = material_base_surface(p, front);\n    let props = ShaderProps(")
     let first = true
     for p in f.props {
         if p.kind == .Texture { continue }
         if !first { out.push_str(", ") }
         first = false
         if p.kind == .Color {
-            out.push_str("material.shader_color[${p.slot}]")
+            out.push_str("$which.shader_color[${p.slot}]")
         } else {
             let slot = p.slot.to_u64()
-            out.push_str("material.shader_number[${slot / 4}][${slot % 4}]")
+            out.push_str("$which.shader_number[${slot / 4}][${slot % 4}]")
         }
     }
     if first { out.push_str("0.0") }
-    out.push_str(");\n    return shader_surface(p, front, base, props);\n}\n")
+    out.finish()
+}
+
+fn shader_bend_code(f: ShaderFile, which: str) -> str {
+    if !f.bends { return "" }
+    let args = shader_props_args(f, which)
+    "\nfn shader_apply_bend(p: Placed) -> Placed {\n    var q = p;\n    let props = ShaderProps($args);\n    shader_seconds = frame.time.x;\n    q.world = shader_bend(p, props);\n    if (p.before.x > 1e29) { q.before = q.world; } else {\n        var was = p;\n        was.world = p.before;\n        shader_seconds = frame.time.x - frame.time.y;\n        q.before = shader_bend(was, props);\n    }\n    shader_seconds = frame.time.x;\n    return q;\n}\n"
+}
+
+fn shader_code(f: ShaderFile) -> (str, u32) {
+    let prefix = shader_head(f)
+    let user_line = prefix.split("\n").len().to_u32()
+    let args = shader_props_args(f, "material")
+    let out = std.text.Builder.new()
+    out.push_str(prefix)
+    out.push_str(f.code)
+    out.push_str("\nfn surface(p: Placed, front: bool) -> Surface {\n    shader_seconds = frame.time.x;\n    let base = material_base_surface(p, front);\n    let props = ShaderProps($args);\n    return shader_surface(p, front, base, props);\n}\n")
+    out.push_str(shader_bend_code(f, "material"))
     (out.finish(), user_line)
+}
+
+/// The generated code for a model or figure material's own shader: its declarations and functions,
+/// plus `shader_own_surface`, and `shader_apply_bend` when the file declares `fn bend`. The figure
+/// adds its look bindings and base surface before this and a `surface` wrapper after it.
+fn shader_code_figure(f: ShaderFile) -> (str, u32) {
+    let prefix = shader_head(f)
+    let user_line = prefix.split("\n").len().to_u32()
+    let args = shader_props_args(f, "look")
+    let out = std.text.Builder.new()
+    out.push_str(prefix)
+    out.push_str(f.code)
+    out.push_str("\nfn shader_own_surface(p: Placed, front: bool) -> Surface {\n    shader_seconds = frame.time.x;\n    let base = figure_base_surface(p, front);\n    let props = ShaderProps($args);\n    return shader_surface(p, front, base, props);\n}\n")
+    out.push_str(shader_bend_code(f, "look"))
+    (out.finish(), user_line)
+}
+
+/// The property declarations of a shader source, for the inspector.
+pub fn shader_declarations(path: str, source: str) -> Vec<ShaderProp> {
+    try { parse_shader(path, source)?.props } catch { ShaderBad { .. } => [] }
 }
 
 /// What paint's own shader and its declared values give a material.
