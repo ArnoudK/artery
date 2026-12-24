@@ -1,0 +1,75 @@
+/// How much ground a clip covers, for the figure it was made for and for one that shapes have changed.
+namespace artery.character
+
+/// Times at which a round is looked at, and seconds from one look to the next.
+const PACE_LOOKS: u64 = 64
+const PACE_STEP: f32 = 1.0 / 120.0
+
+/// The metres a second that a clip says it goes at, in its extras as `speed`, or nothing where it says none.
+pub fn clip_speed(c: artery.model.Clip) -> Option<f32> fails { Broken } {
+    let .Some(text) = c.extras else { return .None }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail bad("clip ${c.name}: extras are not JSON") }
+    let root = doc.root()
+    if !root.is_object() || root.get("speed") is .None { return .None }
+    let speed = number_at(root, "speed", "clip ${c.name}: extras")?
+    if !speed.is_finite() || speed <= 0.0 { fail bad("clip ${c.name}: speed must be above 0") }
+    .Some(speed)
+}
+
+/// The metres a second over which a clip carries this very character, in its model's own size: what
+/// the clip says, times how much farther its planted feet go on this character than on the body at rest.
+/// Nothing where the clip does not say how fast it goes.
+pub fn Character.pace(c: Character, name: str) -> Option<f32> fails { Broken } {
+    let .Some(clip) = find_clip(c.model, name) else { fail bad("the model has no clip named $name") }
+    let .Some(speed) = clip_speed(clip)? else { return .None }
+    if c.moves.len() == 0 { return .Some(speed) }
+    let plain: Vec<ShapeKey> = []
+    for k in c.keys { plain.push(ShapeKey { name: k.name.clone(), value: 0.0 }) }
+    // What stands goes back under a figure that faces +Z, as fast as the clip says. Of that, the lowest is a foot.
+    let feet: Vec<(math.Vec2, f32)> = []
+    let floor: f32 = std.f32.MAX
+    let way = speed * PACE_STEP
+    let wide: f32 = (clip.seconds - PACE_STEP) / PACE_LOOKS.to_f32()
+    if wide <= 0.0 { fail bad("clip $name is too short to go at a speed") }
+    for i in 0..PACE_LOOKS {
+        let t = (i.to_f32() + 0.5) * wide
+        let (own, own_next) = (places_at(c, clip, t, plain)?, places_at(c, clip, t + PACE_STEP, plain)?)
+        let foot: i64 = -1
+        for j in 0..own.len() {
+            let gone = own[j].sub(own_next[j])
+            if (gone.z - way).abs() > 0.1 * way || gone.x.abs() > 0.1 * way { continue }
+            if foot < 0 || own[j].y < own[foot.to_u64()].y { foot = j.to_i64() }
+        }
+        if foot < 0 { continue }
+        let j = foot.to_u64()
+        let (new, new_next) = (places_at(c, clip, t, c.keys.view_of())?, places_at(c, clip, t + PACE_STEP, c.keys.view_of())?)
+        floor = floor.min(own[j].y)
+        feet.push((math.Vec2.new(own[j].z - own_next[j].z, new[j].z - new_next[j].z), own[j].y))
+    }
+    let tall: f32 = 0.0
+    for p in places_of(c.skeleton, c.skeleton.rest.view_of()) { tall = tall.max(p.y) }
+    let sum = math.Vec2.ZERO
+    for f in feet { if f.1 <= floor + 0.05 * tall { sum = sum.add(f.0) } }
+    if sum.x <= 0.0 { fail bad("clip $name says it goes at $speed metres a second, but no foot stands while it does") }
+    if sum.y <= 0.0 { fail bad("clip $name: these shapes keep its feet from going anywhere") }
+    .Some(speed * sum.y / sum.x)
+}
+
+/// Where every joint is at a time of a clip, with shape keys at these weights.
+fn places_at(c: Character, clip: artery.model.Clip, seconds: f32, keys: [ShapeKey]) -> Vec<math.Vec3> fails { Broken } {
+    let still = try { artery.animate.Still.of(clip, c.skeleton, seconds)? } catch { artery.animate.Broken { reason } => fail bad(reason) }
+    move_shape_joints(c.moves, keys, c.skeleton.rest.view_of(), mut still.poses)
+    places_of(c.skeleton, still.poses)
+}
+
+fn places_of(s: artery.animate.Skeleton, poses: [artery.world.Pose]) -> Vec<math.Vec3> {
+    let all: Vec<math.Transform> = Vec.filled(poses.len(), math.Transform.IDENTITY)
+    for j in s.order {
+        let own = poses[j.to_u64()].transform()
+        let up = s.parents[j.to_u64()]
+        all[j.to_u64()] = if up == artery.animate.NO_JOINT { own } else { all[up.to_u64()].mul(own) }
+    }
+    let out: Vec<math.Vec3> = Vec.with_capacity(all.len())
+    for t in all { out.push(t.translation) }
+    out
+}

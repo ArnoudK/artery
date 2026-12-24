@@ -32,7 +32,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
 - Sitting: hands sink 26–54 mm into fuller thighs, long legs sit some 40 mm too high, soles are off the floor by 5–13 mm.
-- Feet slide with long or short legs, as walkers do not count leg length yet. Soles sink up to 6 mm with short legs and 11 mm with very large feet.
+- Under a walker, a foot of a changed body still slides up to 9 mm while it stands, as long legs over an unchanged foot do not go back evenly. Figures with a rig set their own rates and do not count leg length. Soles sink up to 6 mm with short legs and 11 mm with very large feet.
 - Very muscular women show a hard edge between shoulder and chest and small holes at the back of the top. Very heavy running men show a small tear in the shorts.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
 - A changed hairstyle or piece takes 1.2 s to show (about 1.0 s re-dressing the worn pieces and 0.1 s baking), more than 2 s the first time.

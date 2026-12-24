@@ -176,11 +176,16 @@ A model posed by clips and a state machine, with morph weights and clothing mode
 | `height` | number | m | metres from feet to top; 0 keeps the model's own size |
 | `rig` | path ending `.rig.json`, or `null` | | the clips and state machine; null plays `clip` or rests |
 | `clip` | text | | a clip of the model to loop when there is no `rig`; empty rests |
-| `speed` | number | | playback speed, 1 as made, 0 holds still |
+| `speed` | number | | playback speed, 1 as made, 0 holds still; on a walker see below |
 | `start` | number | s | seconds into the motion at which it begins |
 | `morphs` | list of groups | | `name` of the morph and its `weight` |
 | `pieces` | list of file paths | | clothing models that ride the same skeleton |
 | `soft_stacks` | list of lists of shape names | `[]` | combine overlapping creator shapes softly |
+
+On an item with a `walker` part, a `clip` that says how fast it goes (a number `speed` above 0 in the extras of the
+glTF animation, metres a second) plays as fast as the walker really goes, so that its feet stand still on
+the ground. How much ground a round covers depends on the figure's size and on creator shapes such as long
+legs; `Character.pace` works it out. `speed` multiplies this. A rig sets its own rates.
 
 For a body with character extras, each model needs its matching `.shapes` file.
 The `morphs` list can name creator shapes too. For example, `"soft_stacks": [["Heavy", "Broad"]]`

@@ -1,0 +1,94 @@
+/// Tests for how much ground a clip covers under a changed character.
+namespace artery.character
+
+const STAND: f32 = 0.6
+
+/// Two legs of thigh and shin, bent by the clip so that each foot stands while it goes back.
+fn walker_model(d: artery.world.Dice, thigh: f32, shin: f32, speed: f32, seconds: f32, long: f32, says: str) -> artery.model.Model {
+    let (names, parents, rest): (Vec<str>, Vec<u32>, Vec<artery.world.Pose>) = ([], [], [])
+    let up = thigh + shin
+    for (n, p, at) in [("root", artery.animate.NO_JOINT, v3(0.0, 0.0, 0.0)), ("middle", 0u32, v3(0.0, up, 0.0)), ("a1", 1u32, v3(0.1, 0.0, 0.0)), ("a2", 2u32, v3(0.0, -thigh, 0.0))
+        ("a3", 3u32, v3(0.0, -shin, 0.0)), ("b1", 1u32, v3(-0.1, 0.0, 0.0)), ("b2", 5u32, v3(0.0, -thigh, 0.0)), ("b3", 6u32, v3(0.0, -shin, 0.0)), ("head", 1u32, v3(0.0, 0.8, 0.0))] {
+        names.push(n.clone())
+        parents.push(p)
+        rest.push(artery.world.Pose { at: at })
+    }
+    let (m, inv) = rested(names, parents, rest)
+    m.nodes[1].extras = .Some("{\"shape_transform\":[{\"key\":\"Long\",\"reach\":$long,\"translation\":[0,${long * up},0]}]}")
+    for (i, l) in [(3u64, thigh), (4u64, shin), (6u64, thigh), (7u64, shin)] {
+        m.nodes[i].extras = .Some("{\"shape_transform\":[{\"key\":\"Long\",\"translation\":[0,${-long * l},0]}]}")
+    }
+    let out = with_skin(m, inv)
+    let tracks: Vec<artery.model.Track> = []
+    for n in [2u32, 3, 5, 6] { tracks.push(artery.model.Track { node: n, channel: .Turn, curve: .Linear, times: [], values: [] }) }
+    let low = 0.93 * up
+    tracks.push(artery.model.Track { node: 1, channel: .At, curve: .Linear, times: [], values: [] })
+    let length = speed * seconds
+    for i in 0..121u64 {
+        let share = i.to_f32() / 120.0
+        for side in 0..2u64 {
+            let q = (share + 0.5 * side.to_f32()).fract()
+            let (z, y): (f32, f32) = if q < STAND { (length * (0.5 * STAND - q), 0.0) } else {
+                let u = (q - STAND) / (1.0 - STAND)
+                (length * STAND * (u * u * (3.0 - 2.0 * u) - 0.5), 0.1 * (u * std.f32.PI).sin())
+            }
+            // The hip turns the thigh, the knee the shin, forward by -X.
+            let (dy, dz) = (low - y, z)
+            let far = (dy * dy + dz * dz).sqrt()
+            let at_hip = ((thigh * thigh + far * far - shin * shin) / (2.0 * thigh * far)).min(1.0).acos()
+            let at_knee = std.f32.PI - ((thigh * thigh + shin * shin - far * far) / (2.0 * thigh * shin)).max(-1.0).acos()
+            for (k, angle) in [(side * 2, -(dz.atan2(dy) + at_hip)), (side * 2 + 1, at_knee)] {
+                let t = math.Quat.from_rotation_x(angle)
+                tracks[k].times.push(share * seconds)
+                for v in [t.x, t.y, t.z, t.w] { tracks[k].values.push(v) }
+            }
+        }
+        tracks[4].times.push(share * seconds)
+        for v in [0.0f32, low, 0.0] { tracks[4].values.push(v) }
+    }
+    out.clips.push(artery.model.Clip { name: "go", seconds: seconds, tracks: tracks, extras: .Some(says.clone()) })
+    out
+}
+
+test "a walk at the pace of a changed character leaves its feet where they stand" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for _ in 0..4 {
+        let (thigh, shin) = (d.between(0.3, 0.6), d.between(0.3, 0.6))
+        let (seconds, long) = (d.between(0.6, 1.4), d.between(-0.2, 0.3))
+        let speed = d.between(0.5, 0.9) * (thigh + shin) / seconds
+        let c = Character.new(walker_model(d, thigh, shin, speed, seconds, long, "{\"speed\":$speed}"))?
+        assert ((c.pace("go")? ?? 0.0) - speed).abs() < 0.001 * speed
+        let key = d.between(0.0, 1.2)
+        c.set_key("Long", key)
+        let size = d.between(0.5, 2.0)
+        let pace = c.pace("go")? ?? 0.0
+        let (poses, weights): (Vec<artery.world.Pose>, Vec<f32>) = (c.skeleton().rest.clone(), [])
+        // Through one stand the foot, carried on at the pace, may not leave its place.
+        for side in 0..2u64 {
+            let (least, most): (f32, f32) = (1000.0, -1000.0)
+            for i in 0..21 {
+                let q = 0.01 + i.to_f32() / 20.0 * (STAND - 0.02)
+                let t = (q + 0.5 * side.to_f32()).fract() * seconds
+                c.play("go", t, mut poses, mut weights)?
+                let foot = c.skeleton().model_pose(poses, 4 + 3 * side.to_u32()).at
+                let z = size * (foot.z + pace * q * seconds)
+                least = least.min(z)
+                most = most.max(z)
+            }
+            assert most - least < 0.005
+        }
+    }
+}
+
+fn saying(d: artery.world.Dice, says: str) -> Character fails { Broken } { Character.new(walker_model(d, 0.4, 0.4, 0.6, 1.0, 0.1, says))? }
+
+test "a clip's pace is nothing where it says none, and a reason where it cannot be" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    assert saying(d, "{\"left\":[0]}")?.pace("go")? is .None
+    for (says, word) in [("{\"speed\":0}", "above 0"), ("{\"speed\":-1}", "above 0"), ("{\"speed\":\"fast\"}", "number"), ("{", "JSON"), ("{\"speed\":3.0}", "no foot stands")] {
+        let why = try { let _ = saying(d, says)?.pace("go")?; "" } catch { Broken { reason } => reason }
+        assert why.contains(word)
+    }
+    let why = try { let _ = saying(d, "{}")?.pace("fly")?; "" } catch { Broken { reason } => reason }
+    assert why.contains("fly")
+}

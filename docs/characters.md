@@ -294,6 +294,11 @@ body fits another:
   legs a tenth longer sink and sway a tenth farther with `0.1`, and the feet stay on the ground.
   Where no entry of a node has it, the clip's own translation of that node is not used.
 
+`Character.pace(clip)` says how many metres a second a clip carries this very character, in the model's own
+size: the `speed` in the clip's extras, times how much farther its standing feet go under these shapes. It
+looks at the posed joints, so it needs no names. The figure must face +Z and one joint of each foot must
+stand on the ground. A walker's clip plays by it.
+
 Every member but `key` may be left out. `shape_transform` accepts the list or
 `{"entries": [...]}`. Both run on every posed joint before `driven`.
 
