@@ -9,3 +9,5 @@
 `leaf.png` was generated for this demo as a small leaf silhouette with transparent holes.
 
 `pulse.wgsl` is a demo surface shader written for this example.
+
+`stone_prefab.level.json` is a small standing-stone prefab generated for this demo.

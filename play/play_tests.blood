@@ -881,3 +881,135 @@ test "paint with an own shader loads its values and reports a wrong property" {
         assert set.records[0].marker && set.records[0].paint_mat is .None
     }
 }
+
+fn prefab_ground(height: f32, slope: f32) -> artery.terrain.Ground {
+    let shape = artery.terrain.Shape { spacing: 4.0, levels: 0 }
+    let g = artery.terrain.Ground.new(shape)
+    let eye = math.Vec3.new(0.0, 1000.0, 0.0)
+    while true {
+        g.tend([eye])
+        if g.missing.len() == 0 { break }
+        for key in g.missing.clone() {
+            let t = artery.terrain.Tile { heights: [], paint: Vec.filled(artery.terrain.SAMPLES * artery.terrain.PAINT, 0) }
+            let (fx, fz) = key.first()
+            for j in 0..artery.terrain.ACROSS {
+                for i in 0..artery.terrain.ACROSS {
+                    let (px, pz) = (shape.at(fx + artery.terrain.doubled(i.to_i64() - artery.terrain.BEFORE.to_i64(), key.level)),
+                        shape.at(fz + artery.terrain.doubled(j.to_i64() - artery.terrain.BEFORE.to_i64(), key.level)))
+                    let _ = pz
+                    t.heights.push(artery.terrain.solid(height + px * slope))
+                }
+            }
+            g.give(key, move t)
+        }
+    }
+    g
+}
+
+fn prefab_scatter_level(k: artery.level.Kinds, seed: i64, prefab: str) -> artery.level.Level {
+    let l = artery.level.Level.new()
+    let terrain = k.list[k.find("terrain") ?? 0].fresh()
+    terrain.value = artery.store.put(terrain.value, "source", artery.store.text("files"))
+    terrain.value = artery.store.put(terrain.value, "folder", artery.store.text("ground"))
+    l.put(artery.level.Item { id: 31, name: "land", parent: 0, parts: [terrain] }, 0)
+    let band = artery.store.object([("low", artery.store.number_f(-100.0)), ("high", artery.store.number_f(100.0)), ("soft", artery.store.number_f(0.1))])
+    let rule = artery.store.object([
+        ("kind", artery.store.text("prefab")), ("variant", artery.store.number_i(0)), ("layer", artery.store.number_i(255)),
+        ("height", band.clone()), ("slope", band.clone()), ("flow", band.clone()), ("curve", band),
+        ("density", artery.store.number_f(0.06)), ("spacing", artery.store.number_f(2.0)),
+        ("cluster_scale", artery.store.number_f(0.0)), ("cluster_cover", artery.store.number_f(1.0)),
+        ("low_size", artery.store.number_f(0.7)), ("high_size", artery.store.number_f(1.3)),
+        ("prefab", artery.store.text(prefab))
+    ])
+    let plants = k.list[k.find("plants") ?? 0].fresh()
+    plants.value = artery.store.put(plants.value, "seed", artery.store.number_i(seed))
+    plants.value = artery.store.put(plants.value, "grass_reach", artery.store.number_f(0.0))
+    plants.value = artery.store.put(plants.value, "plant_reach", artery.store.number_f(30.0))
+    plants.value = artery.store.put(plants.value, "plant_chunk", artery.store.number_f(80.0))
+    plants.value = artery.store.put(plants.value, "plant_budget", artery.store.number_i(1))
+    plants.value = artery.store.put(plants.value, "rules", artery.store.list([rule]))
+    l.put(artery.level.Item { id: 32, name: "stones", parent: 0, parts: [plants] }, 1)
+    l
+}
+
+fn prefab_level_text() -> str {
+    "{\"version\":1,\"items\":[{\"id\":\"0000000000000001\",\"name\":\"post\",\"parent\":null,\"at\":[0,0.5,0],\"turn\":[0,0,0,1],\"scale\":[1,1,1],\"parts\":{\"shape\":{\"form\":\"block\",\"size\":[1,1,1]},\"paint\":{\"color\":[0.5,0.5,0.5],\"roughness\":0.8,\"metal\":0,\"emission\":[0,0,0],\"alpha\":1,\"double_sided\":false,\"texture\":\"\"}}}]}"
+}
+
+fn prefab_keys(s: Set) -> Vec<str> {
+    let out: Vec<str> = []
+    for rec in s.records {
+        if rec.exposed || rec.owner != 32 { continue }
+        let w = rec.world
+        for f in [w.translation.x, w.translation.y, w.translation.z, w.y_axis.x, w.y_axis.y, w.y_axis.z] { out.push("${f.to_bits()}") }
+    }
+    out.sort()
+    out
+}
+
+test "prefab rules scatter copies on the ground, tilt to its slope and keep chunks seeded" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+        stage.work = 100000
+        let k = kinds()
+        let base_seed = (seed & 0xFFFF).to_i64() * 2
+        let l = prefab_scatter_level(k, base_seed + 17, "post.level.json")
+        let set = Set.new()
+        set.want(l, k, [], mut stage, mut out)
+        let text = prefab_level_text()
+        let raw: [u8] = text
+        stage.assets.step([artery.app.Arrival { request: 1, bytes: .Some(raw.to_vec()) }], mut out.ask, 10000000)
+        set.follow(l, [], mut stage, mut out)
+        assert set.problems().len() == 0
+        let ts0 = std.mem.replace(mut set.records[0].terrain, .None) ?? assert false
+        let ts = ts0
+        ts.ground = prefab_ground(1.0, 0.25)
+        set.records[0].terrain = .Some(move ts)
+        let camera = artery.render.Camera { eye: v3(40.0, 9.0, 40.0), target: math.Vec3.ZERO }
+        for _ in 0..5 { set.draw(mut stage, camera, 0.016, mut out) }
+        assert set.problems().len() == 0
+        let copies = 0u64
+        let tilt = 0.0f32
+        let first_ids: Vec<u64> = []
+        let pick_x = 0.0f32
+        let pick_z = 0.0f32
+        for rec in set.records {
+            if rec.exposed || rec.owner != 32 { continue }
+            copies += 1
+            first_ids.push(rec.id)
+            pick_x = rec.world.translation.x
+            pick_z = rec.world.translation.z
+            assert rec.item.find("shape") is .Some(_) && rec.has_shape
+            let up = rec.world.y_axis.normalize_or_zero()
+            tilt = tilt.max(up.x.abs())
+        }
+        let before = prefab_keys(set)
+        assert copies > 0 && before.len() > 0 && tilt > 0.02
+        // Far away the old copies are let go, and coming back gives the same seeded places.
+        let far = artery.render.Camera { eye: v3(300.0, 9.0, 300.0), target: math.Vec3.ZERO }
+        for _ in 0..4 { set.draw(mut stage, far, 0.016, mut out) }
+        for id in first_ids { assert set.by_item.lookup(id) is .None }
+        let camera2 = artery.render.Camera { eye: v3(40.0, 9.0, 40.0), target: math.Vec3.ZERO }
+        for _ in 0..6 { set.draw(mut stage, camera2, 0.016, mut out) }
+        let after = prefab_keys(set)
+        assert after == before
+        // Another seed scatters different places.
+        let l2 = prefab_scatter_level(k, base_seed + 71, "post.level.json")
+        let out2 = artery.app.Output.new()
+        let stage2 = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out2)
+        stage2.work = 100000
+        let set2 = Set.new()
+        set2.want(l2, k, [], mut stage2, mut out2)
+        let raw2: [u8] = text
+        stage2.assets.step([artery.app.Arrival { request: 1, bytes: .Some(raw2.to_vec()) }], mut out2.ask, 10000000)
+        set2.follow(l2, [], mut stage2, mut out2)
+        let ts20 = std.mem.replace(mut set2.records[0].terrain, .None) ?? assert false
+        ts20.ground = prefab_ground(1.0, 0.25)
+        set2.records[0].terrain = .Some(move ts20)
+        for _ in 0..5 { set2.draw(mut stage2, camera, 0.016, mut out2) }
+        let other = prefab_keys(set2)
+        assert other.len() > 0 && other != before
+    }
+}
+

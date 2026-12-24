@@ -310,7 +310,7 @@ Grass, flowers, bushes, trees and rocks planted by rules on a terrain. It needs 
 | `plant_reach`, `plant_chunk` | number | m | distance plants grow from the eye and chunk size |
 | `plant_budget` | whole | | plant chunks grown in a picture |
 | `wind` | number | | how strongly grass bends in wind |
-| `rules` | list of rules | | what grows where: `kind` (`grass`, `flower`, `bush`, `tree`, `rock`), `variant`, `layer` (255 any), bands `height`, `slope`, `flow`, `curve`, `density`, `spacing`, `cluster_scale`, `cluster_cover`, `low_size`, `high_size`; a rule may also give `density_map` (picture path whose red channel scales growth), `density_low` and `density_high` (red levels where scaling goes from zero to full) |
+| `rules` | list of rules | | what grows where: `kind` (`grass`, `flower`, `bush`, `tree`, `rock`, `prefab`), `variant`, `layer` (255 any), bands `height`, `slope`, `flow`, `curve`, `density`, `spacing`, `cluster_scale`, `cluster_cover`, `low_size`, `high_size`; a rule may also give `density_map` (picture path whose red channel scales growth), `density_low` and `density_high` (red levels where scaling goes from zero to full); a `prefab` rule names a `prefab` level file, places seeded copies on the ground tilted to its slope and scaled by `low_size` to `high_size`, and keeps copies within `plant_reach` in chunks of `plant_chunk` built at `plant_budget` a picture |
 
 ## water
 
@@ -454,7 +454,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `core.tags` | `tags` | identical words; `Set.tags` and `Set.items` expose them |
 | `core.terrain` | `terrain` | a `.terrain` asset becomes a `terrain` part with world shape, source (`country` or tile `files`) and layer rules; `core.terrain.layers` textures, linear tints and tile metres become `terrain.layers` (`texture`, `color`, `tile`, up to eight layers); layer 1 is index 0 and unlisted layers keep the engine's defaults |
 | `core.foliage` | `plants`, `terrain` rules | grass/model layer density, scale and draw reach map to scatter `rules` `density`, `low_size`/`high_size` and reach; explicit paint maps become rule `density_map` pictures (red channel 0 to 1) with `density_low`/`density_high`; layer colour, collision cylinder, model path and seed arrangement have no direct counterpart |
-| `core.scatter` | `plants` | scatter rules map to `plants.rules`; prefab scattering has no counterpart |
+| `core.scatter` | `plants` rules with `kind` = `prefab` | plant rules cover density, spacing and seeded clusters on the ground; a `prefab` rule names a level `prefab`, copies it on the terrain with height and slope, scales by `low_size`..`high_size`, and keeps and drops chunks near the eye; a scatter prefab pool is one rule per prefab file |
 | `core.water` | `water` | ocean/size/colours/wave length and speed map to `sea`/`basin` and look fields; a `core.water` entity's transform becomes the water item's place |
 | `core.particle_emitter` | `effect` | ready presets replace per-field emitters; with `preset` = `custom`, `shape`, `life`, `speed`, `size`, `start_color`, `end_color`, `glow`, `shape_radius`, `angle` (degrees become the cosine spread), `box_size`, `gravity`, `drag`, `turbulence`, `blend` (`add`/`alpha`) map to `EmitterSpec`; radius 0 becomes 0.001 and gravity pulls down; `max_particles`, `world_space` and per-emitter seeds have no counterpart |
 | `core.sound` | `sound` | clip, volume, pitch, looping, spatial and reach map; named channel becomes `channel`; play-on-start is `autoplay` |
@@ -768,7 +768,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `plant_chunk` | number 1.0 to 10000.0 m | `96.0` | Metres along a plant chunk |
 | `plant_budget` | whole 0 to 1000 | `4` | Plant chunks grown in a picture |
 | `wind` | number 0.0 to 10.0 | `1.0` | How strongly grass bends in the wind |
-| `rules` | list of group { kind variant layer height slope flow curve density spacing cluster_scale cluster_cover low_size high_size density_map density_low density_high } | `[]` | What grows where |
+| `rules` | list of group { kind variant layer height slope flow curve density spacing cluster_scale cluster_cover low_size high_size density_map density_low density_high prefab } | `[]` | What grows where |
 
 ### water — A body of water: sea, basin or river, with waves and how it looks (World)
 

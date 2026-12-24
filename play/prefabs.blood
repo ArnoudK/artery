@@ -1,0 +1,140 @@
+/// Prefab copies scattered by plants rules: each chunk is gathered on the ground, tilted to its
+/// slope and spawned as owned internal items, then let go when it leaves the eye's reach.
+namespace artery.play
+
+fn prefab_offset(eye: math.Vec3, x0: f32, z0: f32, size: f32) -> f32 {
+    (x0 - eye.x).max(eye.x - x0 - size).max((z0 - eye.z).max(eye.z - z0 - size)).max(0.0)
+}
+
+fn drop_prefabs(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if s.prefab_drop.len() == 0 { return }
+    let ids = std.mem.take(mut s.prefab_drop)
+    for id in ids {
+        if s.by_item.lookup(id) is .Some(_) { remove_record(mut s, id, mut stage, mut out) }
+    }
+}
+
+fn drop_prefab_chunks(mut ps: PlantsState, mut s: Set) {
+    let old = std.mem.take(mut ps.prefab_chunks)
+    for c in old { for id in c.ids { s.prefab_drop.push(id) } }
+}
+
+fn refresh_prefabs(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, item_id: u64, mut ps: PlantsState) -> bool {
+    let waiting = false
+    for di in 0..ps.prefabs.len() {
+        let path = ps.prefabs[di].path.clone()
+        let .Some(ti) = s.texts.lookup_str(path.clone()) else {
+            s.add_fault(item_id, "plants", "$path: the prefab file is not there")
+            waiting = true
+            continue
+        }
+        let ta = s.text_assets[ti]
+        if ta.state == 0 { waiting = true; continue }
+        if ps.prefabs[di].seen && ps.prefabs[di].version == ta.version { continue }
+        drop_prefab_chunks(mut ps, mut s)
+        ps.prefabs[di].seen = true
+        ps.prefabs[di].version = ta.version
+        ps.prefabs[di].level = .None
+        ps.prefabs[di].why = ""
+        if ta.state == 2 {
+            ps.prefabs[di].why = ta.why.clone()
+            s.add_fault(item_id, "plants", "$path: ${ta.why}")
+            continue
+        }
+        let text = ta.content.clone()
+        let parsed: Option<artery.level.Level> = try { .Some(artery.level.Level.read(text)?) } catch {
+            artery.level.Bad { why } => {
+                ps.prefabs[di].why = why.clone()
+                s.add_fault(item_id, "plants", "$path: $why")
+                .None
+            }
+        }
+        let .Some(l) = parsed else { continue }
+        let k = match s.kinds {
+            .Some(k0) => k0.clone()
+            .None => kinds()
+        }
+        let faults = l.faults(k)
+        if faults.len() > 0 {
+            let f = faults[0]
+            let why = "item ${artery.level.id_text(f.item)}: ${f.why}"
+            ps.prefabs[di].why = why.clone()
+            s.add_fault(item_id, "plants", "$path: $why")
+            continue
+        }
+        ps.prefabs[di].level = .Some(l)
+    }
+    !waiting
+}
+
+fn spawn_prefab(mut s: Set, row: u64, mut stage: artery.engine.Stage, mut out: artery.app.Output, ps: PlantsState, p: artery.scatter.Plant, mut ids: Vec<u64>) {
+    let di = p.asset.to_u64()
+    if di >= ps.prefabs.len() { return }
+    let .Some(level) = ps.prefabs[di].level else { return }
+    let up = p.normal.normalize_or_zero()
+    let tilt = if up.y > 0.9999 { math.Quat.IDENTITY } else {
+        let axis = math.Vec3.Y.cross(up).normalize_or_zero()
+        math.Quat.from_axis_angle(axis, math.Vec3.Y.dot(up).max(-1.0).min(1.0).acos())
+    }
+    let turn = tilt.mul(math.Quat.from_rotation_y(p.yaw)).normalize_or_identity()
+    let scale = p.size.max(0.0001)
+    let base = math.Transform.from_scale_rotation_translation(math.Vec3.splat(scale), turn, p.at)
+    let mut_chain = s.records[row].chain.clone()
+    mut_chain.push(ps.prefabs[di].path.clone())
+    for x in level.items() {
+        let local = level.placed(x.id)
+        let id = spawn_nested_item(mut s, row, x.clone(), base.mul(local), mut_chain.clone(), mut stage, mut out)
+        if id != 0 { ids.push(id) }
+    }
+}
+
+fn update_prefabs(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, row: u64, item_id: u64, mut ps: PlantsState, g: artery.terrain.Ground, eye: math.Vec3) {
+    if ps.prefabs.len() == 0 && ps.prefab_chunks.len() == 0 { return }
+    refresh_text_state(mut s, stage)
+    // Far chunks let go of their copies.
+    let kept: Vec<PrefabChunk> = []
+    let old_chunks = std.mem.take(mut ps.prefab_chunks)
+    for c in old_chunks {
+        let off = prefab_offset(eye, c.cx.to_f32() * ps.plants.chunk, c.cz.to_f32() * ps.plants.chunk, ps.plants.chunk)
+        if off > ps.plants.reach + ps.plants.chunk * 0.5 {
+            for id in c.ids { s.prefab_drop.push(id) }
+        } else { kept.push(PrefabChunk { cx: c.cx, cz: c.cz, ids: c.ids.clone() }) }
+    }
+    ps.prefab_chunks = move kept
+    let ready = refresh_prefabs(mut s, mut stage, mut out, item_id, mut ps)
+    if !ready { return }
+    // Missing prefab chunks near the eye, nearest first, within the budget.
+    let reach = ps.plants.reach
+    let chunk = ps.plants.chunk
+    let span = (reach / chunk).ceil().to_i64() + 1
+    let (ex, ez) = ((eye.x / chunk).floor().to_i64(), (eye.z / chunk).floor().to_i64())
+    let wanted: Vec<(i64, i64, i64)> = []
+    for dz in -span..span + 1 {
+        for dx in -span..span + 1 {
+            let cx = ex + dx
+            let cz = ez + dz
+            let off = prefab_offset(eye, cx.to_f32() * chunk, cz.to_f32() * chunk, chunk)
+            if off >= reach { continue }
+            if (ps.prefab_chunks.any { c => c.cx == cx && c.cz == cz }) { continue }
+            let mx = (cx.to_f32() + 0.5) * chunk - eye.x
+            let mz = (cz.to_f32() + 0.5) * chunk - eye.z
+            wanted.push(((mx * mx + mz * mz).to_i64(), cx, cz))
+        }
+    }
+    wanted.sort_by_key { t => t.0 }
+    let made = 0u64
+    for t in wanted {
+        if made >= ps.plants.budget { break }
+        let (cx, cz) = (t.1, t.2)
+        let (x0, z0) = (cx.to_f32() * chunk, cz.to_f32() * chunk)
+        let plants: Vec<artery.scatter.Plant> = []
+        artery.scatter.gather(g, ps.rules, ps.maps, ps.seed, x0, z0, x0 + chunk, z0 + chunk, mut plants)
+        let ids: Vec<u64> = []
+        for p in plants {
+            if p.kind != artery.scatter.PREFAB { continue }
+            spawn_prefab(mut s, row, mut stage, mut out, ps, p, mut ids)
+        }
+        ps.prefab_chunks.push(PrefabChunk { cx: cx, cz: cz, ids: move ids })
+        made += 1
+    }
+}
