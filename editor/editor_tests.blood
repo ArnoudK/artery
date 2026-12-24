@@ -315,10 +315,38 @@ test "files list and write through the host and offer recovery copies and layout
     input.files.push(artery.app.Arrival { request: f.list_req, bytes: .Some(artery.app.result_ok(listing)) })
     input.files.push(artery.app.Arrival { request: write_id, bytes: .Some(artery.app.result_ok("")) })
     f.arrive(input, mut out)
-    assert f.known == [path.clone()]
+    assert f.known == [path.clone()] && f.folders == ["levels"]
     let wrote = f.take_wrote() ?? ("", false, "")
     assert wrote.0 == path && wrote.1 && wrote.2 == ""
     assert f.path == path
+    // Moving refuses an existing destination and asks again with force.
+    f.chosen = path.clone()
+    f.move_to(mut out, path.clone(), "levels/other.json", true, false)
+    let mbad = artery.app.Input.new()
+    mbad.files.push(artery.app.Arrival { request: f.move_req, bytes: .Some(artery.app.result_bad("the destination is already there")) })
+    f.arrive(mbad, mut out)
+    assert f.take_conflict()
+    assert f.move_from == path && f.move_to == "levels/other.json" && f.move_rename
+    f.move_to(mut out, path.clone(), "levels/other.json", true, true)
+    let mok = artery.app.Input.new()
+    mok.files.push(artery.app.Arrival { request: f.move_req, bytes: .Some(artery.app.result_ok("")) })
+    f.arrive(mok, mut out)
+    let moved_notes = f.take_notes()
+    assert moved_notes.len() == 1 && moved_notes[0].contains("Renamed") && f.chosen == "levels/other.json"
+    // Removing clears the choice and says so; imports report their result.
+    f.chosen = path.clone()
+    f.remove_at(mut out, path.clone())
+    let rok = artery.app.Input.new()
+    rok.files.push(artery.app.Arrival { request: f.remove_req, bytes: .Some(artery.app.result_ok("")) })
+    f.arrive(rok, mut out)
+    let rem_notes = f.take_notes()
+    assert rem_notes.len() == 1 && rem_notes[0].contains("Removed") && f.chosen == ""
+    f.import_file(mut out, "new.bin", [1u8, 2, 3], false)
+    let iok = artery.app.Input.new()
+    iok.files.push(artery.app.Arrival { request: f.imports[0].0, bytes: .Some(artery.app.result_ok("")) })
+    f.arrive(iok, mut out)
+    let imp_notes = f.take_notes()
+    assert imp_notes.len() == 1 && imp_notes[0].contains("Imported new.bin") && f.imports.len() == 0
     assert f.has_mark && f.mark == artery.app.content_mark(bytes_of(text))
     // A refused overwrite comes back with its reason.
     f.save(mut out, path.clone(), text.clone(), false)
@@ -921,4 +949,76 @@ test "level light turns on the level surroundings, sun and camera, and gives the
     s.toggle_level_light()
     assert !s.level_light && s.saved_camera is .None
     assert s.core.camera.eye == before.eye && s.core.camera.target == before.target && s.core.camera.fov == before.fov
+}
+
+
+test "file rows nest folders, fold them and search by path" {
+    let f = Files.new()
+    f.known = ["a.json", "models/Fox.glb", "models/Sub/x.png", "pics/a.png"]
+    f.folders = ["models", "models/Sub", "pics"]
+    let rows = file_rows(f)
+    assert rows.len() == 7
+    let seen = (false, false, false)
+    for r in rows {
+        if r.path == "models" { seen.0 = r.folder && r.depth == 0 }
+        if r.path == "models/Fox.glb" { seen.1 = !r.folder && r.depth == 1 }
+        if r.path == "models/Sub/x.png" { seen.2 = r.depth == 2 }
+    }
+    assert seen.0 && seen.1 && seen.2
+    f.folded.push("models")
+    let folded_rows = file_rows(f)
+    assert folded_rows.len() == 4
+    for r in folded_rows { assert !r.path.starts_with("models/") }
+    f.query = "sub"
+    let found = file_rows(f)
+    assert found.len() == 1 && found[0].path == "models/Sub/x.png"
+    f.query = "PICS"
+    assert file_rows(f).len() == 1
+}
+
+test "image and model files make thumbnails with pixels of their shapes" {
+    provide { std.sys.SystemFs } {
+        let image_bytes = std.sys.Fs.read("demos/studio/assets/pictures/badge.png")?
+        let d = artery.model.Decoding.open(move image_bytes)?
+        while !d.is_done() { let _ = d.step(1_000_000)? }
+        let pic = d.finish("badge.png")
+        let pixels = image_thumb_pixels(pic)
+        assert pixels.len() == THUMB.to_u64() * THUMB.to_u64() * 4
+        let varied = false
+        for i in 0..THUMB.to_u64() * THUMB.to_u64() {
+            if pixels[i * 4] > 80 || pixels[i * 4 + 1] > 80 || pixels[i * 4 + 2] > 80 { varied = true }
+        }
+        assert varied
+        let glb = std.sys.Fs.read("demos/studio/assets/models/Fox.glb")?
+        let model = artery.gltf.read(move glb)?
+        let mp = model_thumb_pixels(model)
+        assert mp.len() == THUMB.to_u64() * THUMB.to_u64() * 4
+        let lit = 0u64
+        for i in 0..THUMB.to_u64() * THUMB.to_u64() {
+            let r = mp[i * 4]; let g = mp[i * 4 + 1]; let b = mp[i * 4 + 2]
+            if r > 60 && g > 60 && b > 60 { lit += 1 }
+        }
+        assert lit > 8
+    }
+}
+
+test "dropped files import at the project root and ask before replacing one there" {
+    let out = artery.app.Output.new()
+    let s = Studio.new(artery.app.Host.read(0, 48000), mut out)
+    s.files.known = ["old.txt"]
+    out.begin()
+    s.files.drop_queue.push(("new.txt", [1u8, 2, 3]))
+    pump_imports(mut s, mut out)
+    assert s.files.imports.len() == 1 && s.files.imports[0].1 == "new.txt" && s.dialog == .None
+    assert out.ask.words.len() > 2 && out.ask.words[0] == artery.app.ASK_WRITE && out.ask.words[3] == 0
+    out.begin()
+    s.files.drop_queue.push(("sub/inside.txt", [7u8]))
+    s.files.drop_queue.push(("old.txt", [4u8, 5]))
+    pump_imports(mut s, mut out)
+    assert s.dialog == .ImportOverwrite && s.files.pending_import is .Some(_)
+    let notes = s.files.take_notes()
+    assert notes.len() == 1 && notes[0].contains("project root")
+    confirm_import_overwrite(mut s, mut out)
+    assert s.dialog == .None && s.files.pending_import is .None && s.files.imports.len() == 2
+    assert out.ask.words[0] == artery.app.ASK_WRITE && out.ask.words[3] == 1
 }

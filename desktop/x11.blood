@@ -34,10 +34,15 @@ struct X11 {
     parts: bool = false
     time: u32 = 0
     group: u32 = 0
+    drop_source: u32 = 0
+    drop_wait: bool = false
+    drop_parts: bool = false
+    drop_taken: Vec<u8> = []
 }
 
 @derive(Copy) struct X11Atoms {
     protocols: u32, delete: u32, ping: u32, state: u32, state_full: u32, state_hidden: u32, clipboard: u32, targets: u32, text: u32, incoming: u32, incr: u32
+    xdnd_aware: u32, xdnd_enter: u32, xdnd_position: u32, xdnd_status: u32, xdnd_drop: u32, xdnd_finished: u32, xdnd_leave: u32, xdnd_selection: u32, uri_list: u32
 }
 
 /// Bytes of a request, with room for its length, which libxcb fills in.
@@ -152,11 +157,14 @@ fn X11.open(title: str, id: str, width: u32, height: u32) -> Option<X11> needs {
         protocols: atom("WM_PROTOCOLS"), delete: atom("WM_DELETE_WINDOW"), ping: atom("_NET_WM_PING"), state: atom("_NET_WM_STATE")
         state_full: atom("_NET_WM_STATE_FULLSCREEN"), state_hidden: atom("_NET_WM_STATE_HIDDEN")
         clipboard: atom("CLIPBOARD"), targets: atom("TARGETS"), text: atom("UTF8_STRING"), incoming: atom("ARTERY_CLIPBOARD"), incr: atom("INCR")
+        xdnd_aware: atom("XdndAware"), xdnd_enter: atom("XdndEnter"), xdnd_position: atom("XdndPosition"), xdnd_status: atom("XdndStatus")
+        xdnd_drop: atom("XdndDrop"), xdnd_finished: atom("XdndFinished"), xdnd_leave: atom("XdndLeave"), xdnd_selection: atom("XdndSelection"), uri_list: atom("text/uri-list")
     }
     set_property(window, 39, 31, 8, title)
     set_property(window, atom("_NET_WM_NAME"), atoms.text, 8, title)
     set_property(window, 67, 31, 8, "$id\0$id\0")
     set_property(window, atoms.protocols, 4, 32, bytes_of([atoms.delete, atoms.ping]))
+    set_property(window, atoms.xdnd_aware, 4, 32, bytes_of([5]))
     // Keys, buttons, motion, leaving, entering and touch in the window, and raw motion everywhere.
     let mask: u32 = 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 18 | 1 << 19 | 1 << 20
     send(input, 46, [window, 1, halves(1, 1), mask])
@@ -208,7 +216,7 @@ fn X11.find_wheels(mut x: X11) needs { Native } {
 
 fn X11.wait(mut x: X11, microseconds: u32) needs { Native } { if Native.x11_wait(microseconds) == 0 { x.closed = true } }
 
-fn X11.take(mut x: X11, mut events: Vec<u32>) needs { Native, std.sys.Clock } {
+fn X11.take(mut x: X11, mut events: Vec<u32>) needs { Native, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     let bytes: Vec<u8> = Vec.filled(4096, 0)
     loop {
@@ -219,7 +227,7 @@ fn X11.take(mut x: X11, mut events: Vec<u32>) needs { Native, std.sys.Clock } {
     x.keyboard.tick(now, mut events)
 }
 
-fn X11.event(mut x: X11, e: [u8], now: u64, mut events: Vec<u32>) needs { Native } {
+fn X11.event(mut x: X11, e: [u8], now: u64, mut events: Vec<u32>) needs { Native, std.sys.Fs } {
     match (e[0] & 127).to_u32() {
         // Focus, unless a grab only borrows it.
         9 | 10 => {
@@ -234,17 +242,69 @@ fn X11.event(mut x: X11, e: [u8], now: u64, mut events: Vec<u32>) needs { Native
             x.width = std.num.max(1, u16_at(e, 20))
             x.height = std.num.max(1, u16_at(e, 22))
         }
-        28 => { if u32_at(e, 8) == x.atoms.state { x.read_state(mut events) } else if x.parts && u32_at(e, 8) == x.atoms.incoming && e[16] == 0 { x.receive(mut events) } }
+        28 => {
+            let name = u32_at(e, 8)
+            if name == x.atoms.state { x.read_state(mut events) }
+            else if name == x.atoms.incoming && e[16] == 0 {
+                if x.drop_wait && x.drop_parts { x.receive_drop(mut events) }
+                else if x.parts && !x.drop_wait { x.receive(mut events) }
+            }
+        }
         29 => { x.owns = false }
         30 => { x.give(e) }
-        31 => { if u32_at(e, 20) != 0 { x.receive(mut events) } }
+        31 => {
+            if u32_at(e, 20) != 0 {
+                if x.drop_wait { x.receive_drop(mut events) } else { x.receive(mut events) }
+            } else { x.drop_wait = false }
+        }
         33 => {
-            if u32_at(e, 8) != x.atoms.protocols { return }
-            if u32_at(e, 12) == x.atoms.delete { x.closed = true }
-            if u32_at(e, 12) == x.atoms.ping {
-                let back = e.to_vec()
-                back.put_u32_le(4, x.root)
-                x.send_event(x.root, 0x180000, back)
+            let kind = u32_at(e, 8)
+            if kind == x.atoms.protocols {
+                if u32_at(e, 12) == x.atoms.delete { x.closed = true }
+                if u32_at(e, 12) == x.atoms.ping {
+                    let back = e.to_vec()
+                    back.put_u32_le(4, x.root)
+                    x.send_event(x.root, 0x180000, back)
+                }
+                return
+            }
+            if kind == x.atoms.xdnd_enter {
+                x.drop_source = u32_at(e, 12)
+                return
+            }
+            if kind == x.atoms.xdnd_position {
+                let source = u32_at(e, 12)
+                if source != 0 {
+                    let ev: Vec<u8> = Vec.filled(32, 0)
+                    ev[0] = 33
+                    ev[1] = 32
+                    ev.put_u32_le(4, source)
+                    ev.put_u32_le(8, x.atoms.xdnd_status)
+                    ev.put_u32_le(12, x.window)
+                    ev.put_u32_le(16, 1)
+                    ev.put_u32_le(20, 0)
+                    ev.put_u32_le(24, 0)
+                    ev.put_u32_le(28, 1)
+                    x.send_event(source, 0, ev)
+                    x.drop_source = source
+                }
+                return
+            }
+            if kind == x.atoms.xdnd_drop {
+                let source = u32_at(e, 12)
+                let tm = u32_at(e, 20)
+                if source != 0 && tm != 0 {
+                    x.drop_source = source
+                    x.drop_wait = true
+                    x.drop_parts = false
+                    x.drop_taken.clear()
+                    send(24, 0, [x.window, x.atoms.xdnd_selection, x.atoms.uri_list, x.atoms.incoming, tm])
+                }
+                return
+            }
+            if kind == x.atoms.xdnd_leave {
+                x.drop_source = 0
+                return
             }
         }
         34 => { if Native.keys_from_x11() != 0 { put_labels(mut events) } }
@@ -446,4 +506,34 @@ fn X11.receive(mut x: X11, mut events: Vec<u32>) needs { Native } {
     x.parts = false
     put_bytes(mut events, artery.app.EVENT_PASTE, [], x.taken)
     x.taken.clear()
+}
+
+fn X11.receive_drop(mut x: X11, mut events: Vec<u32>) needs { Native, std.sys.Fs } {
+    let (kind, bytes) = property(x.window, x.atoms.incoming)
+    send(19, 0, [x.window, x.atoms.incoming])
+    if kind == x.atoms.incr {
+        x.drop_parts = true
+        return
+    }
+    for b in bytes { x.drop_taken.push(b) }
+    if x.drop_parts && bytes.len() > 0 { return }
+    x.drop_parts = false
+    x.drop_wait = false
+    let uris = x.drop_taken.clone()
+    x.drop_taken.clear()
+    drop_uris(mut events, uris)
+    let source = x.drop_source
+    if source != 0 {
+        let ev: Vec<u8> = Vec.filled(32, 0)
+        ev[0] = 33
+        ev[1] = 32
+        ev.put_u32_le(4, source)
+        ev.put_u32_le(8, x.atoms.xdnd_finished)
+        ev.put_u32_le(12, x.window)
+        ev.put_u32_le(16, 0)
+        ev.put_u32_le(20, 1)
+        ev.put_u32_le(24, 1)
+        x.send_event(source, 0, ev)
+    }
+    x.drop_source = 0
 }

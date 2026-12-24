@@ -232,17 +232,20 @@ class Project {
     async importZip() {
         try {
             const input = document.createElement("input");
-            input.type = "file"; input.accept = ".zip";
+            input.type = "file"; input.multiple = true;
             input.onchange = async () => {
-                const f = input.files?.[0]; if (!f) return;
-                const entries = zipRead(new Uint8Array(await f.arrayBuffer()));
-                if (!entries) return;
+                const picked = input.files; if (!picked || !picked.length) return;
                 await this.ready;
-                for (const e of entries) if (validRel(e.path, false)) {
-                    if (this.dir) {
-                        const fh = await this.fileHandle(e.path, true);
-                        if (fh) { const w = await fh.createWritable(); await w.write(e.bytes); await w.close(); }
-                    } else await this.privatePut(e.path, e.bytes, true);
+                for (const f of picked) {
+                    const bytes = new Uint8Array(await f.arrayBuffer());
+                    if (f.name.toLowerCase().endsWith(".zip")) {
+                        const entries = zipRead(bytes);
+                        if (entries) {
+                            for (const e of entries) if (validRel(e.path, false)) await this.write(e.path, e.bytes, true, false, 0n);
+                            continue;
+                        }
+                    }
+                    if (validRel(f.name, false)) await this.write(f.name, bytes, true, false, 0n);
                 }
             };
             input.click();

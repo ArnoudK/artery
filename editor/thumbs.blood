@@ -1,0 +1,260 @@
+/// Small previews of image and model files in the project files panel.
+namespace artery.editor
+
+/// Width and height of a file thumbnail, in pixels.
+const THUMB: u32 = 26
+
+/// One file's thumbnail, from the request for its bytes to a picture in the interface atlas.
+struct Thumb {
+    path: str
+    req: u32
+    /// 0 waiting for bytes, 1 bytes are here, 2 working, 3 ready, 4 failed.
+    state: u8 = 0
+    bytes: Vec<u8> = []
+    img: Option<artery.model.Decoding> = .None
+    model: Option<artery.gltf.Import> = .None
+    pic: Option<artery.paint.Picture> = .None
+}
+
+fn thumb_of(s: Studio, path: str) -> Option<u64> {
+    for i in 0..s.files.thumbs.len() { if s.files.thumbs[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn Studio.ensure_thumb(mut s: Studio, mut out: artery.app.Output, path: str) {
+    if !is_image_file(path) && !is_model_file(path) { return }
+    if thumb_of(s, path) is .Some(_) { return }
+    let req = out.ask.read(path)
+    s.files.thumbs.push(Thumb { path: path.clone(), req: req, state: 0 })
+}
+
+fn thumb_pixel(mut out: [u8], at: u64, r: f32, g: f32, b: f32) {
+    let ix = at * 4
+    out[ix] = (r.max(0.0).min(1.0) * 255.0).round().to_u8()
+    out[ix + 1] = (g.max(0.0).min(1.0) * 255.0).round().to_u8()
+    out[ix + 2] = (b.max(0.0).min(1.0) * 255.0).round().to_u8()
+    out[ix + 3] = 255
+}
+
+/// Fits a decoded image into a square thumbnail over a dark backing.
+fn image_thumb_pixels(pic: artery.model.Picture) -> Vec<u8> {
+    let n = THUMB.to_u64()
+    let out: Vec<u8> = Vec.filled(n * n * 4, 0)
+    for i in 0..n * n { thumb_pixel(mut out, i, 22.0 / 255.0, 27.0 / 255.0, 35.0 / 255.0) }
+    let (w, h) = (pic.width.to_u64(), pic.height.to_u64())
+    if w == 0 || h == 0 || pic.texels.len() < w * h * 4 { return out }
+    let scale = (n.to_f32() / w.to_f32()).min(n.to_f32() / h.to_f32())
+    let dw = std.num.min((w.to_f32() * scale).max(1.0).round().to_u64(), n)
+    let dh = std.num.min((h.to_f32() * scale).max(1.0).round().to_u64(), n)
+    let ox = (n - dw) / 2
+    let oy = (n - dh) / 2
+    for dy in 0..dh {
+        let sy = std.num.min(((dy.to_f64() * h.to_f64()) / dh.to_f64()).to_u64(), h - 1)
+        for dx in 0..dw {
+            let sx = std.num.min(((dx.to_f64() * w.to_f64()) / dw.to_f64()).to_u64(), w - 1)
+            let src = (sy * w + sx) * 4
+            let a = pic.texels[src + 3].to_f32() / 255.0
+            let bg = 24.0 / 255.0
+            let r = (pic.texels[src].to_f32() / 255.0) * a + bg * (1.0 - a)
+            let g = (pic.texels[src + 1].to_f32() / 255.0) * a + (29.0 / 255.0) * (1.0 - a)
+            let b = (pic.texels[src + 2].to_f32() / 255.0) * a + (37.0 / 255.0) * (1.0 - a)
+            thumb_pixel(mut out, (oy + dy) * n + (ox + dx), r, g, b)
+        }
+    }
+    out
+}
+
+struct ThumbPart {
+    positions: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    indices: Vec<u32>
+    color: [f32; 3]
+}
+
+fn thumb_rest_joint(m: artery.model.Model, s: artery.model.Skin) -> math.Transform {
+    if s.joints.len() == 0 { return math.Transform.IDENTITY }
+    let (at, way) = (s.joints[0], math.Transform.IDENTITY)
+    while true {
+        let n = m.nodes[at.to_u64()]
+        way = n.rest.transform().mul(way)
+        let .Some(p) = n.parent else { break }
+        at = p
+    }
+    way.mul(s.inverse_rest[0])
+}
+
+fn thumb_collect(m: artery.model.Model, node: u32, parent: math.Transform, mut parts: Vec<ThumbPart>) {
+    let n = m.nodes[node.to_u64()]
+    let here = parent.mul(n.rest.transform())
+    if n.mesh is .Some(x) {
+        let way = if n.skin is .Some(si) { thumb_rest_joint(m, m.skins[si.to_u64()]) } else { here }
+        for p in m.meshes[x.to_u64()].parts {
+            if p.indices.len() < 3 || p.positions.len() == 0 { continue }
+            let positions: Vec<math.Vec3> = []
+            for v in p.positions { positions.push(way.transform_point3(v)) }
+            let normals: Vec<math.Vec3> = []
+            for v in p.normals { normals.push(way.transform_vector3(v).normalize_or_zero()) }
+            let color: [f32; 3] = [0.62f32, 0.64, 0.68]
+            if p.material is .Some(mi) && mi.to_u64() < m.materials.len() {
+                let c = m.materials[mi.to_u64()].color
+                color[0] = c.x; color[1] = c.y; color[2] = c.z
+            }
+            parts.push(ThumbPart { positions: positions, normals: normals, indices: p.indices.clone(), color: color })
+        }
+    }
+    for c in n.children { thumb_collect(m, c, here, mut parts) }
+}
+
+fn thumb_project(p: math.Vec3, center: math.Vec3, half: f32, cy: f32, sy: f32, cx: f32, sx: f32) -> math.Vec3 {
+    let x0 = p.x - center.x; let y0 = p.y - center.y; let z0 = p.z - center.z
+    let x1 = cy * x0 + sy * z0
+    let z1 = -sy * x0 + cy * z0
+    let y2 = cx * y0 - sx * z1
+    let z2 = sx * y0 + cx * z1
+    math.Vec3 { x: x1 / half, y: y2 / half, z: z2 / half }
+}
+
+/// Paints a model with flat shading from a three-quarter view into a square thumbnail.
+fn model_thumb_pixels(m: artery.model.Model) -> Vec<u8> {
+    let n = THUMB.to_u64()
+    let out: Vec<u8> = Vec.filled(n * n * 4, 0)
+    let bg = 22.0 / 255.0
+    for i in 0..n * n { thumb_pixel(mut out, i, bg, 27.0 / 255.0, 35.0 / 255.0) }
+    let parts: Vec<ThumbPart> = []
+    for r in m.roots { thumb_collect(m, r, math.Transform.IDENTITY, mut parts) }
+    let low = math.Vec3 { x: 1e30f32, y: 1e30, z: 1e30 }
+    let high = math.Vec3 { x: -1e30f32, y: -1e30, z: -1e30 }
+    let any = false
+    for pi in 0..parts.len() { for v in parts[pi].positions { low = low.min(v); high = high.max(v); any = true } }
+    if !any { return out }
+    let center = low.add(high).scale(0.5)
+    let extent = (high.x - low.x).max(high.y - low.y).max(high.z - low.z).max(0.0001)
+    let half = extent * 0.56
+    let (sy, cy) = 0.62f32.sin_cos()
+    let (sx, cx) = 0.32f32.sin_cos()
+    let depth: Vec<f32> = Vec.filled(n * n, -1e30f32)
+    // Light from up and ahead of the thumbnail's right side.
+    let lx = -0.35f32; let ly = 0.62f32; let lz = 0.70f32
+    for pi in 0..parts.len() {
+        let p = parts[pi].clone()
+        let cap = 24000u64
+        let count = p.indices.len() / 3
+        if count > 0 {
+            let stride = std.num.max(count / cap, 1)
+            let t = 0u64
+            while t < count {
+                let ia = p.indices[t * 3].to_u64()
+                let ib = p.indices[t * 3 + 1].to_u64()
+                let ic = p.indices[t * 3 + 2].to_u64()
+                if ia < p.positions.len() && ib < p.positions.len() && ic < p.positions.len() {
+                    let wa = p.positions[ia]; let wb = p.positions[ib]; let wc = p.positions[ic]
+                    let mut_n = wb.sub(wa).cross(wc.sub(wa))
+                    if mut_n.length_sq() > 1e-12 {
+                        let nn = mut_n.normalize_or_zero()
+                        let shade = 0.34f32 + 0.66f32 * (nn.x * lx + nn.y * ly + nn.z * lz).abs()
+                        let (r, g, b) = (p.color[0] * shade, p.color[1] * shade, p.color[2] * shade)
+                        let va = thumb_project(wa, center, half, cy, sy, cx, sx); let vb = thumb_project(wb, center, half, cy, sy, cx, sx); let vc = thumb_project(wc, center, half, cy, sy, cx, sx)
+                        let ax = (va.x * 0.5 + 0.5) * n.to_f32(); let ay = (0.5 - va.y * 0.5) * n.to_f32()
+                        let bx = (vb.x * 0.5 + 0.5) * n.to_f32(); let by = (0.5 - vb.y * 0.5) * n.to_f32()
+                        let cx2 = (vc.x * 0.5 + 0.5) * n.to_f32(); let cy2 = (0.5 - vc.y * 0.5) * n.to_f32()
+                        let area = (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax)
+                        if area.abs() > 0.00001 {
+                            let minx = std.num.max(ax.min(bx).min(cx2).floor().to_i64(), 0).to_u64()
+                            let maxx = std.num.min(ax.max(bx).max(cx2).ceil().to_i64(), (n - 1).to_i64()).to_u64()
+                            let miny = std.num.max(ay.min(by).min(cy2).floor().to_i64(), 0).to_u64()
+                            let maxy = std.num.min(ay.max(by).max(cy2).ceil().to_i64(), (n - 1).to_i64()).to_u64()
+                            if maxx >= minx && maxy >= miny {
+                                for py in miny..=maxy {
+                                    for px in minx..=maxx {
+                                        let fx = px.to_f32() + 0.5; let fy = py.to_f32() + 0.5
+                                        let w0 = ((bx - ax) * (fy - ay) - (by - ay) * (fx - ax)) / area
+                                        let w1 = ((cx2 - bx) * (fy - by) - (cy2 - by) * (fx - bx)) / area
+                                        let w2 = 1.0 - w0 - w1
+                                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                                            let z = va.z * w2 + vb.z * w0 + vc.z * w1
+                                            let at = py * n + px
+                                            if z > depth[at] {
+                                                depth[at] = z
+                                                thumb_pixel(mut out, at, linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                t += stride
+            }
+        }
+    }
+    out
+}
+
+/// Steps the thumbnails being decoded or read, within a work budget for a frame.
+fn advance_thumbs(mut s: Studio, budget: u64) {
+    let mut_work = budget
+    for i in 0..s.files.thumbs.len() {
+        if mut_work == 0 { break }
+        if s.files.thumbs[i].state == 1 {
+            let path = s.files.thumbs[i].path.clone()
+            let bytes = std.mem.take(mut s.files.thumbs[i].bytes)
+            if is_image_file(path) {
+                try {
+                    let d = artery.model.Decoding.open(move bytes)?
+                    s.files.thumbs[i].img = .Some(move d)
+                    s.files.thumbs[i].state = 2
+                } catch { artery.model.Unreadable { .. } => { s.files.thumbs[i].state = 4; continue } }
+            } else if is_model_file(path) {
+                if path.ends_with(".gltf") { s.files.thumbs[i].state = 4; continue }
+                try {
+                    let imp = artery.gltf.Import.open(move bytes)?
+                    if imp.wanted().len() > 0 {
+                        s.files.thumbs[i].state = 4
+                        continue
+                    }
+                    s.files.thumbs[i].model = .Some(move imp)
+                    s.files.thumbs[i].state = 2
+                } catch { artery.gltf.Fault { .. } => { s.files.thumbs[i].state = 4; continue } }
+            } else { s.files.thumbs[i].state = 4; continue }
+        }
+        if s.files.thumbs[i].state == 2 {
+            let path = s.files.thumbs[i].path.clone()
+            if s.files.thumbs[i].img is .Some(_) {
+                let .Some(d0) = std.mem.take(mut s.files.thumbs[i].img) else { continue }
+                let d = d0
+                let spent = 0u64
+                let failed = false
+                while !d.is_done() && spent < mut_work {
+                    try { spent += d.step(mut_work - spent)? } catch { artery.model.Unreadable { .. } => { failed = true; break } }
+                }
+                if failed { s.files.thumbs[i].state = 4; continue }
+                mut_work = if spent < mut_work { mut_work - spent } else { 0 }
+                if d.is_done() {
+                    let pic = d.finish(path)
+                    let pixels = image_thumb_pixels(pic)
+                    let made: Option<artery.paint.Picture> = try { .Some(s.ui.painter.add_picture(THUMB, THUMB, pixels)?) } catch { artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => .None }
+                    if made is .Some(pic_id) { s.files.thumbs[i].pic = .Some(pic_id); s.files.thumbs[i].state = 3 }
+                    else { s.files.thumbs[i].state = 4 }
+                } else { s.files.thumbs[i].img = .Some(move d) }
+            } else if s.files.thumbs[i].model is .Some(_) {
+                let .Some(i0) = std.mem.take(mut s.files.thumbs[i].model) else { continue }
+                let imp = i0
+                let spent = 0u64
+                let failed = false
+                while !imp.is_done() && spent < mut_work {
+                    try { spent += imp.step(mut_work - spent)? } catch { artery.gltf.Fault { .. } => { failed = true; break } }
+                }
+                if failed { s.files.thumbs[i].state = 4; continue }
+                mut_work = if spent < mut_work { mut_work - spent } else { 0 }
+                if imp.is_done() {
+                    let model = imp.finish()
+                    let pixels = model_thumb_pixels(model)
+                    let made: Option<artery.paint.Picture> = try { .Some(s.ui.painter.add_picture(THUMB, THUMB, pixels)?) } catch { artery.paint.PaintError.NoRoom | artery.paint.PaintError.BadPicture => .None }
+                    if made is .Some(pic_id) { s.files.thumbs[i].pic = .Some(pic_id); s.files.thumbs[i].state = 3 }
+                    else { s.files.thumbs[i].state = 4 }
+                } else { s.files.thumbs[i].model = .Some(move imp) }
+            }
+        }
+    }
+}

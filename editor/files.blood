@@ -9,6 +9,21 @@ struct PendingWrite { id: u32, path: str, text: str, mark: u64 }
 struct Files {
     path: str = "level.json",
     known: Vec<str> = [],
+    folders: Vec<str> = [],
+    folded: Vec<str> = [],
+    query: str = "",
+    chosen: str = "",
+    thumbs: Vec<Thumb> = [],
+    move_req: u32 = 0,
+    move_from: str = "",
+    move_to: str = "",
+    move_rename: bool = false,
+    move_conflict: bool = false,
+    remove_req: u32 = 0,
+    remove_path: str = "",
+    imports: Vec<(u32, str)> = [],
+    drop_queue: Vec<(str, Vec<u8>)> = [],
+    pending_import: Option<(str, Vec<u8>)> = .None,
     list_note: str = "",
     mode: str = "",
     recovered: Option<(str, str)> = .None,
@@ -50,9 +65,10 @@ fn add_known(mut f: Files, path: str) {
     if !f.known.contains(path) { f.known.push(path.clone()) }
 }
 
-/// The files a listing brought, keeping only files and sorting them by path.
-fn read_listing(text: str) -> (Vec<str>, str) {
+/// The files and folders a listing brought, sorted by path.
+fn read_listing(text: str) -> (Vec<str>, Vec<str>, str) {
     let out: Vec<str> = []
+    let dirs: Vec<str> = []
     let mode = ""
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
     if parsed is .Some(root) {
@@ -62,15 +78,18 @@ fn read_listing(text: str) -> (Vec<str>, str) {
             for i in 0..list.len() {
                 let .Some(x) = list.at_view(i) else { continue }
                 let folder = if x.get_view("folder") is .Some(f) { f.as_bool() ?? false } else { false }
-                if folder { continue }
                 if x.get_view("path") is .Some(p) {
-                    if p.as_str() is .Some(s) && s.len > 0 && !out.contains(s) { out.push(s.clone()) }
+                    let .Some(path) = p.as_str() else { continue }
+                    if path.len == 0 { continue }
+                    if folder && !dirs.contains(path) { dirs.push(path.clone()) }
+                    else if !folder && !out.contains(path) { out.push(path.clone()) }
                 }
             }
         }
     }
     out.sort()
-    (out, mode)
+    dirs.sort()
+    (out, dirs, mode)
 }
 
 /// Starts the editor's file requests: the project's files, the layout, a recovery copy and the level.
@@ -120,10 +139,86 @@ fn Files.save_layout(f: Files, mut out: artery.app.Output, text: str) {
     out.ask.store("studio.layout", bytes_of(text))
 }
 
+fn Files.move_to(mut f: Files, mut out: artery.app.Output, from: str, to: str, rename: bool, force: bool) {
+    f.move_from = from.clone()
+    f.move_to = to.clone()
+    f.move_rename = rename
+    f.move_req = out.ask.move_file(from, to, force)
+}
+
+fn Files.remove_at(mut f: Files, mut out: artery.app.Output, path: str) {
+    f.remove_path = path.clone()
+    f.remove_req = out.ask.remove_file(path)
+}
+
+fn Files.take_notes(mut f: Files) -> Vec<str> { std.mem.take(mut f.notes) }
+
+fn Files.take_conflict(mut f: Files) -> bool { let yes = f.move_conflict; f.move_conflict = false; yes }
+
 fn Files.take_opened(mut f: Files) -> Option<Opened> { std.mem.take(mut f.opened) }
 fn Files.take_external(mut f: Files) -> Option<Opened> { std.mem.take(mut f.external) }
 fn Files.take_wrote(mut f: Files) -> Option<(str, bool, str)> { std.mem.take(mut f.wrote) }
-fn Files.take_notes(mut f: Files) -> Vec<str> { std.mem.take(mut f.notes) }
+fn Files.import_file(mut f: Files, mut out: artery.app.Output, name: str, bytes: [u8], force: bool) {
+    let id = out.ask.write_file(name.clone(), bytes, .None, force)
+    f.imports.push((id, name.clone()))
+}
+
+/// Takes one dropped file at a time into the project, asking before replacing one already there.
+fn pump_imports(mut s: Studio, mut out: artery.app.Output) {
+    if s.dialog != .None || s.files.pending_import is .Some(_) { return }
+    while s.files.drop_queue.len() > 0 {
+        let item: Option<(str, Vec<u8>)> = try { .Some(s.files.drop_queue.remove(0)?) } catch { std.NotFound { .. } => .None }
+        let .Some(pair) = item else { return }
+        let (name, bytes) = pair
+        if name.len == 0 || !artery.level.is_path(name) || name.contains("/") {
+            s.files.notes.push("Cannot import ${name}: only a file at the project root can be dropped in")
+            continue
+        }
+        if s.files.known.contains(name) {
+            s.files.pending_import = .Some((name.clone(), bytes))
+            s.dialog = .ImportOverwrite
+            return
+        }
+        s.files.import_file(mut out, name.clone(), bytes, false)
+        s.status = "Importing ${name}…"
+        return
+    }
+}
+
+fn confirm_import_overwrite(mut s: Studio, mut out: artery.app.Output) {
+    let item = std.mem.take(mut s.files.pending_import)
+    s.dialog = .None
+    if item is .Some(pair) {
+        s.files.import_file(mut out, pair.0.clone(), pair.1, true)
+        s.status = "Importing ${pair.0}…"
+    }
+}
+
+fn confirm_file_move(mut s: Studio, mut out: artery.app.Output) {
+    let from = s.files.chosen.clone()
+    let to = s.dialog_buf.trim()
+    if from.len == 0 || to.len == 0 { s.dialog = .None; return }
+    let rename = s.dialog == .RenameFile
+    s.files.move_to(mut out, from, to, rename, false)
+    s.dialog = .None
+    s.status = if rename { "Renaming…" } else { "Moving…" }
+}
+
+fn confirm_file_remove(mut s: Studio, mut out: artery.app.Output) {
+    let path = s.files.chosen.clone()
+    if path.len == 0 { s.dialog = .None; return }
+    s.files.remove_at(mut out, path)
+    s.dialog = .None
+    s.status = "Removing…"
+}
+
+fn confirm_file_overwrite(mut s: Studio, mut out: artery.app.Output) {
+    let (from, to, rename) = (s.files.move_from.clone(), s.files.move_to.clone(), s.files.move_rename)
+    s.dialog = .None
+    if from.len == 0 || to.len == 0 { return }
+    s.files.move_to(mut out, from, to, rename, true)
+    s.status = "Replacing…"
+}
 
 /// Takes in arrivals for the editor's file requests and watched changes.
 fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Output) {
@@ -141,14 +236,18 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
                     .Some((true, text)) => {
                         let listed = read_listing(text)
                         f.known = listed.0
-                        f.mode = listed.1
+                        f.folders = listed.1
+                        f.mode = listed.2
                         f.list_note = ""
+                        if f.chosen.len > 0 && !f.known.contains(f.chosen) { f.chosen.clear() }
+                        f.thumbs.retain({ t => f.known.contains(t.path) })
                     }
-                    .Some((false, why)) => { f.known.clear(); f.list_note = why }
+                    .Some((false, why)) => { f.known.clear(); f.folders.clear(); f.list_note = why }
                     .None => { f.list_note = "the host gave no answer for the file list" }
                 }
             } else {
                 f.known.clear()
+                f.folders.clear()
                 f.list_note = "this host cannot list project files"
             }
             continue
@@ -198,6 +297,67 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
             } else {
                 let op = Opened { path: path.clone(), level: .None, why: "there is no file ${path}", mark: 0, external: external, request: id }
                 if external { f.external = .Some(op) } else { f.opened = .Some(op) }
+            }
+            continue
+        }
+        let thumb_at: Option<u64> = .None
+        for i in 0..f.thumbs.len() { if f.thumbs[i].req == id { thumb_at = .Some(i); break } }
+        if thumb_at is .Some(ti) {
+            let i = ti
+            if arr.bytes is .Some(b) {
+                f.thumbs[i].bytes = b.clone()
+                f.thumbs[i].state = 1
+            } else {
+                f.thumbs[i].state = 4
+            }
+            continue
+        }
+        let import_at: Option<u64> = .None
+        for i in 0..f.imports.len() { if f.imports[i].0 == id { import_at = .Some(i); break } }
+        if import_at is .Some(ii) {
+            let i = ii
+            let name = f.imports[i].1.clone()
+            let _ = try { f.imports.remove(i)?; 0u64 } catch { std.NotFound { .. } => 0 }
+            let result: (bool, str) = if arr.bytes is .Some(b) {
+                artery.app.result_read(b) ?? (false, "the host gave no answer for the import")
+            } else { (false, "this host cannot import project files") }
+            if result.0 { f.notes.push("Imported ${name}") }
+            else { f.notes.push("Could not import ${name}: ${result.1}") }
+            f.refresh_list(mut out)
+            continue
+        }
+        if id == f.move_req {
+            f.move_req = 0
+            let (from, to, rename) = (f.move_from.clone(), f.move_to.clone(), f.move_rename)
+            let result: (bool, str) = if arr.bytes is .Some(b) {
+                artery.app.result_read(b) ?? (false, "the host gave no answer for the move")
+            } else { (false, "this host cannot move project files") }
+            if result.0 {
+                f.chosen = to.clone()
+                f.notes.push(if rename { "Renamed ${from} to ${to}" } else { "Moved ${from} to ${to}" })
+                f.refresh_list(mut out)
+            } else if result.1 == "the destination is already there" {
+                f.move_conflict = true
+                f.move_from = from
+                f.move_to = to
+                f.move_rename = rename
+            } else {
+                f.notes.push(if rename { "Could not rename ${from}: ${result.1}" } else { "Could not move ${from}: ${result.1}" })
+            }
+            continue
+        }
+        if id == f.remove_req {
+            f.remove_req = 0
+            let path = f.remove_path.clone()
+            let result: (bool, str) = if arr.bytes is .Some(b) {
+                artery.app.result_read(b) ?? (false, "the host gave no answer for the removal")
+            } else { (false, "this host cannot remove project files") }
+            if result.0 {
+                if f.chosen == path { f.chosen.clear() }
+                f.notes.push("Removed ${path}")
+                f.refresh_list(mut out)
+            } else {
+                f.notes.push("Could not remove ${path}: ${result.1}")
             }
             continue
         }
