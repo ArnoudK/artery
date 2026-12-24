@@ -32,6 +32,12 @@ Sky, time of day, fog, exposure and film of the scene. One surroundings part set
 | `auto_exposure` | true/false | | let the lens find its own exposure |
 | `glow` | number | | share of light spread around bright things |
 
+## light_grid
+
+One `light_grid` can gather light from nearby walls, floors and objects as the sun and lamps change. Put its centre in the room or street. The probes follow the item's position and run along the world axes regardless of its rotation or scale. Leave the outer probes inside the walls, with the bottom row half a spacing above the floor.
+
+For a room five metres across, three high and five deep, put `"light_grid":{"spacing":1,"across":5,"high":3,"deep":5}` at its centre. Outside the box the light fades back to the sky. A few probes update each picture, so a large box takes longer to follow a change. The editor shows this light with Level light on.
+
 ## environment_volume
 
 A local volume that blends its light, exposure and fog inward from its boundary. Volumes are applied in ascending `priority`; a camera inside several takes each in turn. `shape` is `box` with full `size` or `sphere` with `radius`, in the item's space. `blend_distance` is metres inward over which its weight fades from 0 to 1 (0 is abrupt).
@@ -678,6 +684,15 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `film` | one of agx, aces, neutral, none | `"agx"` | Tone mapping of the picture |
 | `auto_exposure` | true/false | `true` | Let the lens find its own exposure |
 | `glow` | number 0.0 to 5.0 | `0.04` | Share of light spread around bright things |
+
+### light_grid — Bounced light from the walls and ground around this item (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `spacing` | number 0.1 to 100.0 m | `1.0` | Distance between probes |
+| `across` | whole 2 to 16 | `6` | Probes along world X |
+| `high` | whole 2 to 8 | `3` | Probes along world Y |
+| `deep` | whole 2 to 16 | `6` | Probes along world Z |
 
 ### environment_volume — A box or ball of local light, fog and exposure that blends inward from its boundary (Look)
 
