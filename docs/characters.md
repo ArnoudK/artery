@@ -93,10 +93,12 @@ wins over both. Option keys (body keys and chosen part keys) are applied in orde
 values; zero weights are omitted. Unknown pins and parts that do not fit the chosen body are
 refused with a fault on the `appearance` part that names the slot or part and the reason.
 
-A colour choice reaches material names by multiplying the material colour of every figure
-instance. Colours are per instance, so changing only colours updates the standing instance
-without a new bake or figure and characters with the same body, parts, shape weights, marks and
-soft stacks share one bake and figure even when their colours differ. A slot or slider change
+A colour choice reaches material names and replaces the material's own colour on every figure
+instance; textures and vertex colours still multiply that choice, so the same linear choice
+means the same colour on any body. Colours are per instance, so changing only colours updates the
+standing instance without a new bake or figure, characters with the same body, parts, shape
+weights, marks and soft stacks share one bake and figure even when their colours differ, and a
+reloaded model keeps an instance's chosen colours by material name. A slot or slider change
 builds the new look while the old figure stays standing and its clip continues; the new figure
 takes over once its bake, GPU upload and coverage are ready.
 
