@@ -136,7 +136,7 @@ velocity, colour `Ramp`, stretch, blend, bounce, stick), a `Shape` (point, spher
 triangle surface added with `Sim.add_surface`), direction and spread as the cosine of its half-angle,
 rate, initial burst, duration, `Forces` (gravity, wind, drag, turbulence) and LOD near and far. `Sim.add`
 takes the spec where the emitter stands and `Sim.place`, `Sim.set_at`, `Sim.set_rate`, `Sim.burst`,
-`Sim.stop` and `Sim.remove` drive it from the game. `Sim.add_collider` takes planes, spheres and boxes;
+`Sim.stop` and `Sim.remove` drive it from the game. An emitter's `max_particles` bounds its own live particles; `world_space` particles stay in the world while others follow the emitter as it moves and turns; a `seed` gives an emitter its own deterministic stream instead of the shared simulation stream. `Sim.add_collider` takes planes, spheres and boxes;
 `add_vortex` and `add_attractor` add fields that act on every particle. `cap` is the hard array bound and
 `max_alive` the budget; `dropped` counts births refused. `Sim.look_from` turns on LOD by distance. `Sim.snapshot` writes
 all state as words and `Sim.restore` refuses anything that is not a whole, valid snapshot. A steady

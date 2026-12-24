@@ -354,6 +354,9 @@ A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `spark
 | `drag` | number | | share of speed lost a second |
 | `turbulence` | number | | strength of wandering acceleration |
 | `blend` | `add` or `alpha` | | how particles mix with what is behind |
+| `max_particles` | whole 0 to 100000 | | most particles this emitter keeps alive at once |
+| `world_space` | true/false | | whether particles stay behind when the emitter moves |
+| `seed` | whole 0 to 16777216 | | seed of this emitter's own particle pattern |
 
 ## sound
 
@@ -457,7 +460,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `core.foliage` | `plants`, `terrain` rules | grass/model layer density, scale and draw reach map to scatter `rules` `density`, `low_size`/`high_size` and reach; explicit paint maps become rule `density_map` pictures (red channel 0 to 1) with `density_low`/`density_high`; tree trunks and rock boulders become static colliders near walkers within `collider_reach`; layer colour, foliage collision cylinder shape, model path and seed arrangement have no direct counterpart |
 | `core.scatter` | `plants` rules with `kind` = `prefab` | plant rules cover density, spacing and seeded clusters on the ground; a `prefab` rule names a level `prefab`, copies it on the terrain with height and slope, scales by `low_size`..`high_size`, and keeps and drops chunks near the eye; a scatter prefab pool is one rule per prefab file |
 | `core.water` | `water` | ocean/size/colours/wave length and speed map to `sea`/`basin` and look fields; a `core.water` entity's transform becomes the water item's place |
-| `core.particle_emitter` | `effect` | ready presets replace per-field emitters; with `preset` = `custom`, `shape`, `life`, `speed`, `size`, `start_color`, `end_color`, `glow`, `shape_radius`, `angle` (degrees become the cosine spread), `box_size`, `gravity`, `drag`, `turbulence`, `blend` (`add`/`alpha`) map to `EmitterSpec`; radius 0 becomes 0.001 and gravity pulls down; `max_particles`, `world_space` and per-emitter seeds have no counterpart |
+| `core.particle_emitter` | `effect` | ready presets replace per-field emitters; with `preset` = `custom`, `shape`, `life`, `speed`, `size`, `start_color`, `end_color`, `glow`, `shape_radius`, `angle` (degrees become the cosine spread), `box_size`, `gravity`, `drag`, `turbulence`, `blend` (`add`/`alpha`) map to `EmitterSpec`; radius 0 becomes 0.001 and gravity pulls down; `max_particles`, `world_space` and `seed` map to `EmitterSpec` fields and limit or seed each emitter |
 | `core.sound` | `sound` | clip, volume, pitch, looping, spatial and reach map; named channel becomes `channel`; play-on-start is `autoplay` |
 | `core.animator` / `core.appearance` / `core.shape_keys` | `figure` (partly) | `figure.rig` gives clips, parameters and layer state machines; fixed `morphs` weights by name; appearance templates, blendshape animation, and character helper bones are not here yet (see `artery.character`) |
 | `core.motion` | `motion` | `spin` degrees a second becomes radians a second about item X/Y/Z; bob and orbit speeds are cycles a second (`bob_speed`, `orbit_speed` in Hz); `bob_height`, `orbit_radius` metres and `phase` seconds map; phase begins the cycle and edits restart from the authored place |
@@ -824,6 +827,9 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `drag` | number 0.0 to 100.0 | `0.0` | Share of speed lost a second; may be left out |
 | `turbulence` | number 0.0 to 100.0 | `0.0` | Strength of wandering acceleration; may be left out |
 | `blend` | one of add, alpha | `"add"` | How particles mix with the picture; may be left out |
+| `max_particles` | whole 0 to 100000 | `400` | Most particles this emitter keeps alive at once; may be left out |
+| `world_space` | true/false | `true` | Whether particles stay behind when the emitter moves; may be left out |
+| `seed` | whole 0 to 16777216 | `1` | Seed of this emitter's own particle pattern; may be left out |
 
 ### sound — A sound played at the item's place, once or looping (Audio)
 
