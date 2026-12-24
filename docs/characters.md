@@ -355,6 +355,10 @@ sets them for that garment.
 A clip moves the morphs of the body's own meshes. Worn meshes (brows, lashes, clothes) take the
 weight of the body's morph of the same name, unless a clip moves the worn mesh itself.
 
+A morph named after several others of its mesh with `*` between them, such as `Blink*Surprised`, is a
+combination: its weight is theirs multiplied, whatever a clip or a level says of it. It holds the
+difference that both together need, as lids that a surprise has opened must still close in a blink.
+
 Every picture shows bodies wearing their base layer. A garment that fails to load is a fault
 to report, never a reason to draw the bare body.
 

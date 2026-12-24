@@ -28,7 +28,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## People
 
 - With extreme mixes of head size, weight or posture and long hair, tips can sink up to 13 mm into neck or shoulders.
-- A blink during full `Surprised` leaves a slit. Fear and disgust have no shape of their own.
+- Fear and disgust have no shape of their own.
 - The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
 - Sitting: hands sink 26–54 mm into fuller thighs, long legs sit some 40 mm too high, soles are off the floor by 5–13 mm.
