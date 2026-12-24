@@ -8,6 +8,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Skin in open shade turns blue under a blue sky.
 - Beards and curls show small grey dashes in the sun.
 - Cloth uses the ordinary surface: no fabric kinds yet.
+- `unlit` colours come out far too dark in daylight, as the exposure of the picture still counts for them.
+- A highlight stretched by `stretch` bends into a hook on balls.
 - Eyes without a `cornea` material have no bending front or catchlight.
 - Skin wet and dry places follow the model's thickness, not a painted roughness map.
 - Own `.wgsl` shaders on models and figures leave out the material's occlusion map (occlusion stays 1) so four shader textures fit WebGPU's limit.
@@ -17,6 +19,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - The first pictures are too dark until the exposure settles.
 - Contact shadows leave a stipple on cloth and hair.
+- Half-smooth metal (roughness near 0.3) mirrors its surroundings with coarse grain at the lower edge.
 - Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
 
 ## Drawing
