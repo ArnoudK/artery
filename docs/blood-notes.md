@@ -1,4 +1,4 @@
-# Notes on Blood 0.0.20
+# Notes on Blood 0.0.22
 
 What the compiler expects, beyond `blood guide`.
 
@@ -8,6 +8,8 @@ What the compiler expects, beyond `blood guide`.
 - Give literals a type where nothing else does: `0u64`, `0.0f32`, `[0u32, 1]`. Convert with `.to_f32()`; there is no `as`.
 - `let` inside functions is mutable, and there is no local `const`. Shadowing works.
 - Closures are passed as arguments and never stored. Write a named `fn` instead of a local helper.
+- `if x is .Some(g)` gives `g` as a copy, so what changes in it is lost. Put it back with `x = .Some(move g)`.
+- `workspace.blood` names the compiler version, and each checkout uses its own. `blood toolchain install 0.0.22` adds one beside the others.
 - A closure cannot read a structure whose field the call changes. Take the field out with `std.mem.take(mut x.list)`, work on it, and put it back.
 - Strings interpolate with `$name` and `${expression}`. Raw strings are `r"..."`, and WGSL goes in those. No file can be embedded.
 - Hand `v.view_of()` to a generic that wants `[T]` when `v` is a view of a `Vec`. Take a part of a `str` inside each branch of `if`, `match` or `??`, not of what comes out.
