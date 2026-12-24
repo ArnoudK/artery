@@ -1,0 +1,207 @@
+/// Character files and appearance parts on the stage: resolving, faults and material colours.
+namespace artery.play
+
+struct AppearanceState {
+    path: str = ""
+    /// The text file version last read into `parsed`.
+    parsed_version: u64 = 0
+    /// The text file version last resolved from `parsed`.
+    seen_version: u64 = 0
+    parsed: Option<artery.appearance.CharacterFile> = .None
+    /// The last look that resolved, kept while a newer pin is bad or loading.
+    look: Option<artery.appearance.Look> = .None
+    why: str = ""
+}
+
+fn pins_of(part: AppearancePart) -> artery.appearance.Pins {
+    let out = artery.appearance.Pins { body: part.body.clone(), seed: part.seed, height: part.height }
+    for p in part.parts {
+        out.parts.push(artery.appearance.PartPin { slot: p.slot.clone(), part: p.part.clone() })
+    }
+    for c in part.controls {
+        out.controls.push(artery.appearance.ControlPin { name: c.name.clone(), value: c.value })
+    }
+    for c in part.colours {
+        out.colours.push(artery.appearance.ColourPin { name: c.name.clone(), choice: c.choice })
+    }
+    for m in part.marks {
+        out.marks.push(artery.appearance.MarkPin { mark: m.mark.clone(), on: m.on })
+    }
+    out
+}
+
+fn clear_part_fault(mut s: Set, id: u64, part: str) {
+    let owner = fault_owner(s, id)
+    let rest: Vec<artery.level.Fault> = []
+    for f in s.faults { if f.item == owner && f.part != part { rest.push(f.clone()) } }
+    s.put_faults(id, move rest)
+}
+
+fn set_part_fault(mut s: Set, id: u64, part: str, why: str) {
+    clear_part_fault(mut s, id, part)
+    if why != "" { s.add_fault(id, part, why) }
+}
+
+/// Resolves an appearance part into the record's state. Returns 0 none, 1 waiting, 2 failed
+/// (with the reason in `state.why`) and 3 ready (with the look in `state.look`).
+fn refresh_appearance(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, row: u64, part: Option<AppearancePart>) -> u8 {
+    let .Some(ap) = part else {
+        s.records[row].appearance = .None
+        return 0
+    }
+    if ap.character == "" {
+        let old = std.mem.replace(mut s.records[row].appearance, .None) ?? AppearanceState {}
+        old.why = "no character file chosen"
+        s.records[row].appearance = .Some(move old)
+        return 2
+    }
+    let _ = ensure_text(mut s, mut stage, mut out, ap.character.clone())
+    refresh_text_state(mut s, stage)
+    let .Some(ti) = s.texts.lookup_str(ap.character) else {
+        let old = std.mem.replace(mut s.records[row].appearance, .None) ?? AppearanceState {}
+        old.why = ""
+        s.records[row].appearance = .Some(move old)
+        return 1
+    }
+    let ta = s.text_assets[ti]
+    if ta.state == 0 {
+        let old = std.mem.replace(mut s.records[row].appearance, .None) ?? AppearanceState {}
+        old.why = ""
+        s.records[row].appearance = .Some(move old)
+        return 1
+    }
+    if ta.state == 2 {
+        let old = std.mem.replace(mut s.records[row].appearance, .None) ?? AppearanceState {}
+        old.path = ap.character.clone()
+        old.why = "${ap.character}: ${ta.why}"
+        s.records[row].appearance = .Some(move old)
+        return 2
+    }
+    let old = std.mem.replace(mut s.records[row].appearance, .None) ?? AppearanceState {}
+    let state = old
+    if state.path != ap.character || state.parsed_version != ta.version || state.parsed is .None {
+        state.path = ap.character.clone()
+        state.parsed_version = ta.version
+        let parsed: Option<artery.appearance.CharacterFile> = try {
+            .Some(artery.appearance.CharacterFile.read(ta.content.clone())?)
+        } catch { artery.appearance.Bad { why } => { state.why = "${ap.character}: $why"; .None } }
+        if parsed is .None {
+            // Keep the last good parse only until the text changes again.
+            state.parsed = .None
+            state.seen_version = ta.version
+            s.records[row].appearance = .Some(move state)
+            return 2
+        }
+        state.parsed = parsed
+    }
+    let .Some(character) = state.parsed else {
+        state.why = "${ap.character}: no character file read"
+        s.records[row].appearance = .Some(move state)
+        return 2
+    }
+    let pins = pins_of(ap)
+    let resolved: Option<artery.appearance.Look> = try { .Some(character.resolve(pins)?) } catch {
+        artery.appearance.Bad { why } => { state.why = why; .None }
+    }
+    if resolved is .None {
+        state.seen_version = ta.version
+        s.records[row].appearance = .Some(move state)
+        return 2
+    }
+    state.look = resolved
+    state.why = ""
+    state.seen_version = ta.version
+    s.records[row].appearance = .Some(move state)
+    3
+}
+
+fn appearance_why(s: Set, row: u64) -> str {
+    if s.records[row].appearance is .Some(st) { return st.why.clone() }
+    ""
+}
+
+fn appearance_look(s: Set, row: u64) -> Option<artery.appearance.Look> {
+    if s.records[row].appearance is .Some(st) {
+        if st.look is .Some(look) { return .Some(look.clone()) }
+    }
+    .None
+}
+
+fn palette_of(look: Option<artery.appearance.Look>) -> Vec<(str, math.Vec3)> {
+    let out: Vec<(str, math.Vec3)> = []
+    let .Some(l) = look else { return out }
+    for m in l.materials { out.push((m.0.clone(), v3(m.1[0], m.1[1], m.1[2]))) }
+    out
+}
+
+fn apply_record_colours(mut s: Set, mut stage: artery.engine.Stage, row: u64) {
+    let lookup = appearance_look(s, row)
+    let palette = palette_of(lookup)
+    let .Some(fig) = s.records[row].figure else { return }
+    for inst in fig.instances { stage.figures.set_materials(inst, palette.view_of()) }
+}
+
+fn raw_figure_part(x: artery.level.Item) -> Option<FigurePart> {
+    let .Some(k) = x.find("figure") else { return .None }
+    try { .Some(x.parts[k].read<FigurePart>()?) } catch { artery.level.Bad { .. } => .None }
+}
+
+fn set_morph(mut xs: Vec<MorphWeight>, name: str, weight: f32) {
+    for i in 0..xs.len() {
+        if xs[i].name == name { xs[i].weight = weight; return }
+    }
+    xs.push(MorphWeight { name: name.clone(), weight: weight })
+}
+
+fn figure_from_look(look: artery.appearance.Look, anim: Option<FigurePart>) -> FigurePart {
+    let base = anim ?? FigurePart {
+        file: "", height: 0.0, rig: .None, clip: "", speed: 1.0, start: 0.0, morphs: [], pieces: [], soft_stacks: []
+    }
+    let morphs: Vec<MorphWeight> = []
+    for w in look.weights { morphs.push(MorphWeight { name: w.0.clone(), weight: w.1 }) }
+    for m in base.morphs { set_morph(mut morphs, m.name.clone(), m.weight) }
+    FigurePart {
+        file: look.body_file.clone(), height: look.height, rig: base.rig, clip: base.clip, speed: base.speed, start: base.start,
+        morphs: move morphs, pieces: look.pieces.clone(), soft_stacks: look.soft_stacks.clone()
+    }
+}
+
+/// The figure part an item stands with: from its appearance when it has one, plus the animation
+/// fields of its figure part, or its own figure part.
+fn effective_figure_at(s: Set, row: u64, x: artery.level.Item) -> Option<FigurePart> {
+    if x.find("appearance") is .Some(_) {
+        let .Some(look) = appearance_look(s, row) else { return .None }
+        return .Some(figure_from_look(look, raw_figure_part(x)))
+    }
+    raw_figure_part(x)
+}
+
+/// Marks records whose character file changed on disk so they resolve again.
+fn changed_characters(mut s: Set) {
+    for row in 0..s.records.len() {
+        if s.records[row].item.find("appearance") is .None { continue }
+        let .Some(st) = s.records[row].appearance else { continue }
+        if st.path == "" { continue }
+        let .Some(ti) = s.texts.lookup_str(st.path) else { continue }
+        if s.text_assets[ti].state == 1 && s.text_assets[ti].version != st.seen_version {
+            let id = s.records[row].id
+            if !s.pending_figures.contains(id) { s.pending_figures.push(id) }
+        }
+    }
+}
+
+/// Models an appearance look names, for keeping loaded and shared.
+fn appearance_model_paths(look: artery.appearance.Look) -> Vec<str> {
+    let out: Vec<str> = [look.body_file.clone()]
+    for p in look.pieces { out.push(p.clone()) }
+    out
+}
+
+fn appearance_model_ready(s: Set, path: str) -> bool {
+    if s.models.lookup_str(path) is .None { return false }
+    if s.models.lookup_str(path) is .Some(at) {
+        let a = s.model_assets[at]
+        if a.state == 1 || a.state == 2 { return true }
+    }
+    false
+}

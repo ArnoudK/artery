@@ -46,6 +46,53 @@ differ. Give the viewer’s stacks as `soft_stacks` in the level. While a slider
 the old outfit keeps playing its clip with provisional vertices and joint positions.
 The full bake replaces it once coverage, normals and the GPU upload are ready.
 
+## Character files and appearance
+
+A `.character.json` file lists what may be chosen and is checked strictly when read. Every
+unknown or missing member, wrong kind (numbers, text, whole, flag, list or object), duplicate
+id or cross reference that names nothing is refused with the member or name.
+
+- `version` is `1`.
+- `bodies` lists `id`, `label`, `file`, `height` (`[low, high]` metres), `weight`, optional
+  `keys` (shape key weights that fit parts to this body, such as `BodyMale`) and optional
+  `defaults` (slot id to part id, or `null` for an empty slot).
+- `slots` lists `id`, `label`, optional `group`, `may_be_empty`, optional `none_weight`, and
+  `parts`. A part has `id`, `label`, `file`, `bodies` (the body ids it fits), `weight`, and
+  optional `keys`. A slot may be empty only when `may_be_empty` is true; a part id is unique.
+- `controls` lists `id`, `label`, optional `group`, optional `bodies`, `low`, `high`, optional
+  `roll` (defaults to the full bounds), and either `key` (one shape key, `low` at least 0) or
+  `negative` and `positive` (opposing keys with a range that spans 0).
+- `presets` lists `id`, `label`, optional `group`, and `controls` mapping control ids to values
+  inside their bounds.
+- `colours` lists `id`, `label`, `reaches` (material names it multiplies) and `choices` (RGB
+  linear triples). No material may be reached by two colours.
+- `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture in the same UV space as the
+  reached material's colour map), `reaches`, `colour`, `opacity` and `chance`.
+- `soft_stacks` lists groups of at least two shape names that add softly together.
+
+An `appearance` part names the character file (`character`), a pinned `body` id or empty, a
+`seed` from 0 to 9007199254740991, pinned `parts` (`slot`, `part`; an empty part pins the slot
+empty), `controls` (`name`, `value`), `colours` (`name`, `choice` index), `marks` (`mark`, `on`),
+and `height` in metres or 0 to roll within the body's range. An item with an appearance may
+also have a `figure` for its rig, clip, speed and start, or stand in its rest pose without one.
+The figure's own file, pieces, morphs, height and soft stacks are ignored while an appearance
+is present.
+
+What is not pinned is rolled from the seed, each choice from its own hash stream keyed by the
+choice's kind and name (body, height, each slot by slot id, each control, each colour, each
+mark). Adding a slot therefore never changes any other roll. The same input gives the same
+bits on desktop and in the browser. A body default slot wins over a slot roll; a pinned part
+wins over both. Option keys (body keys and chosen part keys) are applied in order, then control
+values; zero weights are omitted. Unknown pins and parts that do not fit the chosen body are
+refused with a fault on the `appearance` part that names the slot or part and the reason.
+
+A colour choice reaches material names by multiplying the material colour of every figure
+instance. Colours are per instance, so changing only colours updates the standing instance
+without a new bake or figure and characters with the same body, parts, shape weights, marks and
+soft stacks share one bake and figure even when their colours differ. A slot or slider change
+builds the new look while the old figure stays standing and its clip continues; the new figure
+takes over once its bake, GPU upload and coverage are ready.
+
 ## Node extras
 
 Extras are a JSON object on a glTF node. Unknown members (`tissue`, `muscles`, toon and material

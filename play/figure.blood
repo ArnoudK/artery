@@ -389,7 +389,15 @@ fn collect_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
                 }
             }
         }
-        if rec.item.find("figure") is .Some(_) {
+        if rec.item.find("appearance") is .Some(_) {
+            if rec.appearance is .Some(st) {
+                if st.look is .Some(look) {
+                    for path in appearance_model_paths(look) {
+                        if s.models.lookup_str(path) is .Some(mi) { used_model[mi] = true }
+                    }
+                }
+            }
+        } else if rec.item.find("figure") is .Some(_) {
             if read_part<FigurePart>(rec.item, "figure") is .Some(fp) {
                 if fp.file != "" {
                     if s.models.lookup_str(fp.file) is .Some(mi) { used_model[mi] = true }
@@ -465,21 +473,25 @@ fn make_figure_spec(s: Set, fp: FigurePart, key: str, dressed: Option<u64>) -> F
     }
 }
 
-fn fail_figure(mut s: Set, row: u64, item_id: u64, why: str, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
-    if s.records[row].figure is .Some(_) { s.add_fault(item_id, "figure", why); return }
+fn fail_figure(mut s: Set, row: u64, item_id: u64, part: str, why: str, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    set_part_fault(mut s, item_id, part, why)
+    if s.records[row].figure is .Some(_) { return }
     s.records[row].marker = true
     s.records[row].has_model_box = false
-    s.add_fault(item_id, "figure", why)
     refresh_bounds(mut s, row)
     refresh_prop(mut s, mut stage, mut out, row)
 }
 
 fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
-    changed_outfits(mut s, stage)
-    for d in mut s.dressed { d.wanted = false }
-    if s.pending_figures.len() == 0 { return }
     refresh_model_state(mut s, stage)
     refresh_text_state(mut s, stage)
+    changed_characters(mut s)
+    changed_outfits(mut s, stage)
+    for d in mut s.dressed { d.wanted = false }
+    if s.pending_figures.len() == 0 {
+        if s.dressed.len() > 0 || s.figures_dirty { collect_figures(mut s, mut stage, mut out); s.figures_dirty = false }
+        return
+    }
     let budget = stage.work
     let ids = std.mem.take(mut s.pending_figures)
     let waiting: Vec<u64> = []
@@ -488,10 +500,27 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         let row = at
         if s.records[row].quiet > 0 { s.records[row].quiet -= 1; waiting.push(id); continue }
         let item = s.records[row].item.clone()
-        let fp_opt: Option<FigurePart> = read_part_checked(mut s, s.records[row].id, item, "figure")
+        let has_app = item.find("appearance") is .Some(_)
+        let fault_part = if has_app { "appearance" } else { "figure" }
+        let fp_opt: Option<FigurePart> = if has_app {
+            let ap_opt: Option<AppearancePart> = read_part_checked(mut s, id, item, "appearance")
+            if ap_opt is .None { continue }
+            let ap = ap_opt ?? AppearancePart { character: "", body: "", seed: 0, parts: [], controls: [], colours: [], marks: [], height: 0.0 }
+            let status = refresh_appearance(mut s, mut stage, mut out, row, .Some(ap))
+            if status == 1 { waiting.push(id); continue }
+            if status == 2 {
+                let why = appearance_why(s, row)
+                fail_figure(mut s, row, id, "appearance", why, mut stage, mut out)
+                continue
+            }
+            clear_part_fault(mut s, id, "appearance")
+            effective_figure_at(s, row, item)
+        } else {
+            read_part_checked(mut s, id, item, "figure")
+        }
         let .Some(fp) = fp_opt else { continue }
         if fp.file == "" { continue }
-        figure_assets(mut s, mut stage, mut out, fp)
+        figure_assets(mut s, mut stage, mut out, fp.clone())
         refresh_model_state(mut s, stage)
         refresh_text_state(mut s, stage)
         let paths: Vec<str> = [fp.file.clone()].to_vec()
@@ -514,13 +543,13 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
             } else { is_waiting = true }
         }
         if is_waiting { waiting.push(id); continue }
-        if failed { fail_figure(mut s, row, id, why.clone(), mut stage, mut out); continue }
+        if failed { fail_figure(mut s, row, id, fault_part, why.clone(), mut stage, mut out); continue }
         let .Some(body) = s.models.lookup_str(fp.file) else { continue }
         let dressed: Option<u64> = .None
         let key = figure_part_key(fp)
         if character_rules(stage.assets.look_model(s.model_assets[body].asset)) {
             dressed = try { prepare_dressed(mut s, row, mut stage, mut out, paths, fp, mut budget)? } catch {
-                artery.animate.Broken { reason } => { fail_figure(mut s, row, id, reason, mut stage, mut out); continue }
+                artery.animate.Broken { reason } => { fail_figure(mut s, row, id, fault_part, reason, mut stage, mut out); continue }
             }
             let .Some(index) = dressed else { waiting.push(id); continue }
             if s.records[row].figure is .Some(_) && s.dressed[index].figure is .Some(next) && !stage.figures.is_ready(next) {
@@ -534,7 +563,7 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
                 let .Some(mi) = s.models.lookup_str(path) else { continue }
                 if !load_model_figure(mut s, mut stage, mut out, mi) { failed = true; why = s.model_assets[mi].why.clone(); break }
             }
-            if failed { fail_figure(mut s, row, id, why, mut stage, mut out); continue }
+            if failed { fail_figure(mut s, row, id, fault_part, why, mut stage, mut out); continue }
         }
         // The editor can request a refresh while other instances still use the old spec.
         if fp.rig is .Some(path) && s.texts.lookup_str(path) is .Some(ti) {
@@ -548,7 +577,7 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         let spec_at: Option<u64> = s.figure_keys.lookup_str(key)
         if spec_at is .None {
             let built: Option<FigureSpec> = try { Option.Some(make_figure_spec(s, fp, key, dressed)?) } catch { artery.animate.Broken { reason } => { why = reason.clone(); Option.None } }
-            if built is .None { fail_figure(mut s, row, id, why.clone(), mut stage, mut out); continue }
+            if built is .None { fail_figure(mut s, row, id, fault_part, why.clone(), mut stage, mut out); continue }
             let at = for k in 0..s.figure_specs.len() { if s.figure_specs[k] is .None { break k } } else { s.figure_specs.len() }
             if at == s.figure_specs.len() { s.figure_specs.push(.None) }
             s.figure_specs[at] = built
@@ -564,8 +593,10 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         let main_inst = stage.figures.spawn(spec.main_figure, place)
         instances.push(main_inst)
         for pi in spec.piece_figures { instances.push(stage.figures.spawn(pi, place)) }
-        if s.records[row].toon is .Some(t) {
-            for inst in instances { stage.figures.set_toon(inst, .Some(t.clone())) }
+        let palette = palette_of(appearance_look(s, row))
+        for inst in instances {
+            if s.records[row].toon is .Some(t) { stage.figures.set_toon(inst, .Some(t.clone())) }
+            stage.figures.set_materials(inst, palette.view_of())
         }
         let animation = "${fp.file}|${fp.rig ?? ""}|${fp.clip}|${fp.start.to_bits()}"
         let elapsed = if s.records[row].figure is .Some(old) && old.animation == animation { old.elapsed } else { fp.start }
@@ -579,7 +610,8 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
             motion = .Some(move m)
         }
         despawn_figure(mut s, row, mut stage)
-        clear_figure_fault(mut s, id)
+        clear_part_fault(mut s, id, "figure")
+        clear_part_fault(mut s, id, "appearance")
         let springs: Option<artery.animate.Springs> = .None
         let spring_opt: Option<SpringsPart> = read_part_checked(mut s, s.records[row].id, item, "springs")
         if spring_opt is .Some(sp) { springs = make_springs(mut s, row, sp, spec.skeleton) }
@@ -617,8 +649,12 @@ pub struct FigureProfile {
 fn figure_model_asset(s: Set, item: u64) -> Option<(u64, FigurePart)> {
     let .Some(row) = s.by_item.lookup(item) else { return .None }
     let it = s.records[row].item
-    let .Some(pi) = it.find("figure") else { return .None }
-    let fp: Option<FigurePart> = try { .Some(it.parts[pi].read<FigurePart>()?) } catch { artery.level.Bad { .. } => .None }
+    let fp: Option<FigurePart> = if it.find("appearance") is .Some(_) {
+        effective_figure_at(s, row, it)
+    } else {
+        let .Some(pi) = it.find("figure") else { return .None }
+        try { .Some(it.parts[pi].read<FigurePart>()?) } catch { artery.level.Bad { .. } => .None }
+    }
     let .Some(fp) = fp else { return .None }
     if fp.file == "" { return .None }
     let .Some(mi) = s.models.lookup_str(fp.file) else { return .None }

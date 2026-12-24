@@ -533,6 +533,19 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `pieces` | list of path ending .glb, .gltf | `[]` | Clothing models that ride on the same skeleton |
 | `soft_stacks` | list of list of text | `[]` | Groups of creator shapes that add softly; may be left out |
 
+### appearance — A character resolved from a character file, a seed and what is pinned (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `character` | path ending .character.json | `""` | The character file; empty means none chosen |
+| `body` | text | `""` | Body id to pin; empty rolls a body from the seed |
+| `seed` | whole 0 to 9007199254740991 | `0` | Seed of every choice not pinned |
+| `parts` | list of group { slot part } | `[]` | Parts pinned by slot; an empty part pins the slot empty |
+| `controls` | list of group { name value } | `[]` | Control values pinned by control id |
+| `colours` | list of group { name choice } | `[]` | Colour choices pinned by colour id |
+| `marks` | list of group { mark on } | `[]` | Skin marks pinned on or off by mark id |
+| `height` | number 0.0 to 1000.0 m | `0.0` | Metres from feet to top; 0 rolls within the body's range |
+
 ### collider — A shape that collides or senses, in the item's space (Play)
 
 | Field | Form | First | Help |
