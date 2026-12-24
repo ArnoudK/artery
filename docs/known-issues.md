@@ -6,7 +6,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - Cotton, knit and denim look nearly the same; silk and satin break into small patches of light on coarse folds.
 - See-through `unlit` surfaces mix with the light behind them before exposure. Only solid and cut-out surfaces keep their exact display colour.
-- A highlight stretched by `stretch` bends into a hook on balls.
 - Eyes without a `cornea` material have no bending front or catchlight.
 - Skin wet and dry places follow the model's thickness, not a painted roughness map.
 - Own `.wgsl` shaders on models and figures leave out the material's occlusion map (occlusion stays 1) so four shader textures fit WebGPU's limit.
