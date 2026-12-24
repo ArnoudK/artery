@@ -315,6 +315,12 @@ to the changed normal. A vertex split for normals or tangents in glTF moves all 
 A file with a wrong magic, early end, trailing bytes, unknown order, out-of-range vertex or
 non-finite number is refused.
 
+A name such as `HairLong*HairTied` is a combination: its weight is that of the shapes it names,
+multiplied. Moves of single shapes only add up, so where two of them reach the same vertices the
+file gives the difference as a combination, and at full weight of both the vertices stand exactly
+where the file wants them. Each name must be a shape of the same file and may occur once in the
+combination. No look or level sets a combination; it follows from the others.
+
 `Character.set_stacks` names soft stacks such as `["Heavy", "BellyFull", "ChestDeep"]`: shapes
 that add at one vertex instead of taking turns. The largest single move counts in full, and
 what the sum adds beyond it counts at half, so layered shapes stay sculpted. A shape can be in
