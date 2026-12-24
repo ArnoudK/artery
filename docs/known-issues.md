@@ -13,7 +13,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Light
 
-- Contact shadows leave a stipple on cloth and hair.
 - Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
 
 ## Drawing
