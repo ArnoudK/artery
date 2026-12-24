@@ -62,15 +62,22 @@ id or cross reference that names nothing is refused with the member or name.
   `keys` (shape key weights that fit parts to this body, such as `BodyMale`) and optional
   `defaults` (slot id to part id, or `null` for an empty slot).
 - `slots` lists `id`, `label`, optional `group`, `may_be_empty`, optional `none_weight`, and
-  `parts`. A part has `id`, `label`, `file`, `bodies` (the body ids it fits), `weight`, and
-  optional `keys`. A slot may be empty only when `may_be_empty` is true; a part id is unique.
+  `parts`. A part has `id`, `label`, `file`, `bodies` (the body ids it fits), `weight`,
+  optional `keys`, and optional `keys_when` (an object mapping another slot id to shape weights
+  that apply while that slot holds a part, such as `TuckBangs` on a main hair style only while
+  bangs are worn). A slot may be empty only when `may_be_empty` is true; a part id is unique.
 - `controls` lists `id`, `label`, optional `group`, optional `bodies`, `low`, `high`, optional
-  `roll` (defaults to the full bounds), and either `key` (one shape key, `low` at least 0) or
-  `negative` and `positive` (opposing keys with a range that spans 0).
+  `roll` (defaults to the full bounds), either `key` (one shape key, `low` at least 0) or
+  `negative` and `positive` (opposing keys with a range that spans 0), and optional `when`
+  (a list of conditions). Each condition names a `slot` and optionally `parts` (part-id
+  templates where `{body}` becomes the chosen body id). A control whose condition fails is not
+  rolled or applied, so creators hide sliders that do nothing for the worn style; a pinned
+  control whose condition fails is refused with a reason. Each listed part must exist and fit
+  every body when the file is read.
 - `presets` lists `id`, `label`, optional `group`, and `controls` mapping control ids to values
   inside their bounds.
-- `colours` lists `id`, `label`, `reaches` and `choices` (RGB linear triples, each channel 0 to
-  1). Each entry in `reaches` is either a material name, which reaches that material on every
+- `colours` lists `id`, `label`, `reaches`, `choices` (RGB linear triples, each channel 0 to 1)
+  and optional `link_chance` (from 0 to 1, default 1). Each entry in `reaches` is either a material name, which reaches that material on every
   slot, or an object with `material` and either `slot` (one slot id) or `slots` (a non-empty list
   of slot ids), which reaches that material only on the named slots. An object with neither
   names all slots like a plain material name. Two colours may not reach the same material on the
@@ -78,9 +85,10 @@ id or cross reference that names nothing is refused with the member or name.
   twice on overlapping slots. Unknown slot names and both `slot` and `slots` together are
   refused.
 - `colour_links` is an optional object mapping a colour id to another colour id in the file.
-  An unpinned colour with a link takes the resolved colour of the colour it follows; pinning it
-  by palette choice or free value keeps its own colour. Unknown ids, following itself and rings
-  of links are refused.
+  An unpinned colour with a link takes the resolved colour of the colour it follows while an
+  independent roll of its own stream, `colour_link`, falls below the link's `link_chance`;
+  otherwise it rolls its own palette choice. Pinning it by palette choice or free value keeps
+  its own colour. Unknown ids, following itself and rings of links are refused.
 - `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
   `opacity` and `chance`. Optional `body_chance` maps a body id to a chance from 0 to 1 that
   replaces `chance` on that body; optional `skin_lighten` from 0 to 1 makes an active mark's
@@ -94,6 +102,17 @@ id or cross reference that names nothing is refused with the member or name.
   atlas, while pieces without texture coordinates are left as they are. If no surface with
   texture coordinates uses any material a mark reaches, the bake fails with a fault naming the
   mark and the material.
+- `part_rules` is an optional list of compatibility rules. Each rule has `slot`, optional
+  `parts` (part-id templates; empty means every part of the slot), `needs` and optional
+  `allowed` (part-id templates; empty means any part). While a matching part of `slot` is
+  chosen, `needs` must hold a part (not empty), and when `allowed` is present that part must be
+  one of the templates. `{body}` in a template becomes the chosen body's id. The `needs` slot
+  must come before `slot` in the file, and every template must exist and fit every body when
+  the file is read. A pinned part that breaks a rule fails with a reason; unpinned slots roll
+  only options that fit the chosen parts, and a pinned part in `slot` constrains what `needs`
+  may roll. `artery.creator` hides parts that break a rule for the current pins and look, and
+  `applied_explained` drops pinned parts and controls that a style change makes unfit, saying
+  what was dropped.
 - `slot_sets` is an optional list of weighted sets (`weight` from 0, `slots` mapping slot ids to
   part ids; `{body}` in a part id becomes the chosen body's id). One set is rolled per seed and
   every unpinned slot named by any set takes the chosen set's part, or is empty when the chosen
@@ -116,7 +135,9 @@ is present.
 
 What is not pinned is rolled from the seed, each choice from its own hash stream keyed by the
 choice's kind and name (body, height, each slot by slot id, each control, each colour, each
-mark, and the slot set). Adding a slot therefore never changes any other roll. The same input
+mark, and the slot set). Unpinned slots use only parts allowed by `part_rules` and the parts
+already chosen (or pinned) in the slots they need; unpinned controls whose `when` conditions
+fail are skipped without rolling. Adding a slot therefore never changes any other roll. The same input
 gives the same bits on desktop and in the browser. A body default slot wins over a slot set and
 a slot roll; a pinned part wins over all of them. Option keys (body keys and chosen part keys) are applied in order, then control
 values; zero weights are omitted. Unknown pins and parts that do not fit the chosen body are
