@@ -85,11 +85,15 @@ pub struct Preset {
     pub body_weight: Vec<(str, f32)> = []
 }
 
-/// How often random people roll a preset hairstyle first, and then vary one of its pieces.
-pub struct HairRoll {
-    /// Chance per body to roll a preset hairstyle instead of rolling hair slots apart.
+/// How often random people roll a preset of one group first, and then vary one of its slots.
+pub struct StyleRoll {
+    /// The group whose slots and presets this roll chooses.
+    pub group: str = ""
+    /// Slots of this group never varied after a style is chosen.
+    pub keep: Vec<str> = []
+    /// Chance per body to roll a preset of this group instead of rolling its slots apart.
     pub style_chance: Vec<(str, f32)> = []
-    /// Chance per body to replace one piece of the rolled hairstyle with another fitting one.
+    /// Chance per body to replace one piece of the rolled style with another fitting one.
     pub vary_chance: Vec<(str, f32)> = []
 }
 
@@ -152,7 +156,7 @@ pub struct CharacterFile {
     /// Coupled slot choices rolled together instead of slot by slot, when present.
     pub slot_sets: Vec<SlotSet> = []
     pub part_rules: Vec<PartRule> = []
-    pub hair_roll: Option<HairRoll> = .None
+    pub style_rolls: Vec<StyleRoll> = []
     pub soft_stacks: Vec<Vec<str>>
 }
 
@@ -552,13 +556,25 @@ fn parse_chance_object(x: std.json.Value, key: str, what: str) -> Vec<(str, f32)
     out
 }
 
-fn parse_hair_roll(root: std.json.Value) -> Option<HairRoll> fails { Bad } {
-    let .Some(x) = opt_value(root, "hair_roll") else { return .None }
-    let what = "the character file hair_roll"
-    only(x, ["style_chance", "vary_chance"], what)?
-    let style = parse_chance_object(req_value(x, "style_chance", what)?, "style_chance", what)?
-    let vary = parse_chance_object(req_value(x, "vary_chance", what)?, "vary_chance", what)?
-    .Some(HairRoll { style_chance: style, vary_chance: vary })
+fn parse_style_rolls(root: std.json.Value) -> Vec<StyleRoll> fails { Bad } {
+    let items = opt_list(root, "style_rolls", "the character file")?
+    let out: Vec<StyleRoll> = []
+    for i in 0..items.len() {
+        let v = items[i]
+        let what = "the character file style_roll ${i + 1}"
+        only(v, ["group", "keep", "style_chance", "vary_chance"], what)?
+        let group = req_text(v, "group", what)?
+        valid_name(group, "$what group")?
+        let keep = text_list(v, "keep", what, false)?
+        for k in 0..keep.len() {
+            valid_name(keep[k].clone(), "$what keep slot")?
+            for j in 0..k { if keep[k] == keep[j] { fail bad("$what keep names slot ${keep[k]} twice") } }
+        }
+        let style = parse_chance_object(req_value(v, "style_chance", what)?, "style_chance", what)?
+        let vary = parse_chance_object(req_value(v, "vary_chance", what)?, "vary_chance", what)?
+        out.push(StyleRoll { group: group, keep: keep, style_chance: style, vary_chance: vary })
+    }
+    out
 }
 
 fn parse_preset(v: std.json.Value, what: str) -> Preset fails { Bad } {
@@ -905,29 +921,61 @@ fn validate(c: CharacterFile) fails { Bad } {
         }
         if mut_weighted {
             any_weighted = true
-            if p.slots.len() == 0 { fail bad("preset ${p.id} is rolled as a hairstyle and needs slots") }
+            if p.group == "" { fail bad("preset ${p.id} is rolled as a style and needs a group") }
+            if p.slots.len() == 0 { fail bad("preset ${p.id} is rolled as a style and needs slots") }
+            let group_slots = false
             for slot in c.slots {
-                if slot.group == "hair" && !has_slot_choice(p.clone(), slot.id.clone()) {
-                    fail bad("hairstyle preset ${p.id} has no choice for hair slot ${slot.id}")
+                if slot.group == p.group { group_slots = true }
+                if slot.group == p.group && !has_slot_choice(p.clone(), slot.id.clone()) {
+                    fail bad("style preset ${p.id} has no choice for slot ${slot.id} in group ${p.group}")
                 }
             }
+            if !group_slots { fail bad("style preset ${p.id} names group ${p.group}, which has no slots") }
+            for pair in p.slots {
+                let .Some(si) = find_slot_index(c.slots, pair.0) else { fail bad("preset ${p.id} names the unknown slot ${pair.0}") }
+                if c.slots[si].group != p.group { fail bad("style preset ${p.id} sets slot ${pair.0}, which is not in group ${p.group}") }
+            }
+            let has_roll = false
+            for sr in c.style_rolls { if sr.group == p.group { has_roll = true } }
+            if !has_roll { fail bad("weighted preset ${p.id} has no style_roll for group ${p.group}") }
         }
     }
     check_unique_text(preset_ids, "the character file presets")?
-    if any_weighted && c.hair_roll is .None { fail bad("the character file has weighted hairstyles but no hair_roll") }
-    if c.hair_roll is .Some(hr) {
-        for pair in hr.style_chance {
-            if find_body_index(c.bodies, pair.0) is .None { fail bad("hair_roll style_chance names the unknown body ${pair.0}") }
+    if any_weighted && c.style_rolls.len() == 0 { fail bad("the character file has weighted presets but no style_rolls") }
+    let roll_groups: Vec<str> = []
+    for sr in c.style_rolls {
+        if roll_groups.contains(sr.group) { fail bad("style_rolls name group ${sr.group} twice") }
+        roll_groups.push(sr.group.clone())
+        let group_slots = false
+        for slot in c.slots {
+            if slot.group == sr.group { group_slots = true; break }
         }
-        for pair in hr.vary_chance {
-            if find_body_index(c.bodies, pair.0) is .None { fail bad("hair_roll vary_chance names the unknown body ${pair.0}") }
+        if !group_slots { fail bad("style_roll group ${sr.group} has no slots") }
+        for kid in sr.keep {
+            let .Some(si) = find_slot_index(c.slots, kid.clone()) else { fail bad("style_roll group ${sr.group} keeps unknown slot $kid") }
+            if c.slots[si].group != sr.group { fail bad("style_roll group ${sr.group} keeps slot $kid, which is not in that group") }
+        }
+        for pair in sr.style_chance {
+            if find_body_index(c.bodies, pair.0) is .None { fail bad("style_roll group ${sr.group} style_chance names the unknown body ${pair.0}") }
+        }
+        for pair in sr.vary_chance {
+            if find_body_index(c.bodies, pair.0) is .None { fail bad("style_roll group ${sr.group} vary_chance names the unknown body ${pair.0}") }
         }
         for b in c.bodies {
-            if !has_pair(hr.style_chance.clone(), b.id.clone()) { fail bad("hair_roll style_chance has no chance for body ${b.id}") }
-            if !has_pair(hr.vary_chance.clone(), b.id.clone()) { fail bad("hair_roll vary_chance has no chance for body ${b.id}") }
+            if !has_pair(sr.style_chance.clone(), b.id.clone()) { fail bad("style_roll group ${sr.group} style_chance has no chance for body ${b.id}") }
+            if !has_pair(sr.vary_chance.clone(), b.id.clone()) { fail bad("style_roll group ${sr.group} vary_chance has no chance for body ${b.id}") }
             let any = false
-            for p in c.presets { if preset_weight(p.clone(), b.id.clone()) > 0.0 { any = true } }
-            if !any { fail bad("hair_roll has no weighted hairstyle for body ${b.id}") }
+            for p in c.presets {
+                if p.group == sr.group && preset_weight(p.clone(), b.id.clone()) > 0.0 { any = true }
+            }
+            if !any { fail bad("style_roll group ${sr.group} has no weighted preset for body ${b.id}") }
+        }
+    }
+    for p in c.presets {
+        let mut_weighted = p.weight > 0.0
+        for pair in p.body_weight { if pair.1 > 0.0 { mut_weighted = true } }
+        if mut_weighted && !roll_groups.contains(p.group.clone()) {
+            fail bad("weighted preset ${p.id} has no style_roll for group ${p.group}")
         }
     }
     let colour_ids: Vec<str> = []
@@ -1028,7 +1076,7 @@ fn find_control(controls: [Control], id: str) -> Option<u64> {
 /// Reads a `.character.json` file and checks all of it.
 pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail bad("the character file is not JSON") }
-    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "slot_sets", "part_rules", "hair_roll", "soft_stacks"], "the character file")?
+    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "slot_sets", "part_rules", "style_rolls", "soft_stacks"], "the character file")?
     let version = as_whole(req_value(root, "version", "the character file")?, "version", "the character file")?
     if version != 1 { fail bad("the character file version must be 1, not $version") }
     let bodies: Vec<Body> = []
@@ -1056,11 +1104,11 @@ pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     if mark_limit < 0 { fail bad("the character file mark_limit must not be negative") }
     let slot_sets = parse_slot_sets(root)?
     let part_rules = parse_part_rules(root)?
-    let hair_roll = parse_hair_roll(root)?
+    let style_rolls = parse_style_rolls(root)?
     let soft_stacks = parse_stacks(root, "the character file")?
     let c = CharacterFile {
         version: version, bodies: bodies, slots: slots, controls: controls, presets: presets, colours: colours, colour_links: colour_links, marks: marks,
-        mark_limit: mark_limit, slot_sets: slot_sets, part_rules: part_rules, hair_roll: hair_roll, soft_stacks: soft_stacks
+        mark_limit: mark_limit, slot_sets: slot_sets, part_rules: part_rules, style_rolls: style_rolls, soft_stacks: soft_stacks
     }
     validate(c)?
     c

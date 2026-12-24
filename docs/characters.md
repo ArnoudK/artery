@@ -70,8 +70,11 @@ id or cross reference that names nothing is refused with the member or name.
   for one shape on one slot want different weights at the same time, resolving fails with a
   reason naming the slot, shape and weights. A weight of zero sets the shape to zero. An active
   ask aimed at an empty slot fails, and a named shape must exist on the target part's
-  `.shapes` file or loading the figure fails with a reason. A slot may be empty only when
-  `may_be_empty` is true; a part id is unique.
+  `.shapes` file or loading the figure fails with a reason. An asked weight is local to the
+  target slot's own part: it does not enter the shared shape weights, so another part with the
+  same shape is unaffected, two target slots can be asked different weights for one shape,
+  and an ask of zero overrides a slider or part key on that target part only. A slot may be
+  empty only when `may_be_empty` is true; a part id is unique.
 - `controls` lists `id`, `label`, optional `group`, optional `bodies`, `low`, `high`, optional
   `roll` (defaults to the full bounds), either `key` (one shape key, `low` at least 0) or
   `negative` and `positive` (opposing keys with a range that spans 0), and optional `when`
@@ -81,6 +84,8 @@ id or cross reference that names nothing is refused with the member or name.
   control whose condition fails is refused with a reason. Each listed part must exist and fit
   every body when the file is read. Shape names with `*` are combinations that follow from
   their factors and are refused as control keys, so they are never offered as sliders.
+- Weighted presets belong to a `style_rolls` group and must set every slot in their own group
+  and only slots in it; each roll's group needs a weighted preset for every body.
 - `presets` lists `id`, `label`, optional `group`, `controls` mapping control ids to values
   inside their bounds, and optional `slots` mapping slot ids to part-id templates (`{body}`
   becomes the chosen body id, `""` or `null` pins the slot empty). Applying a preset sets its
@@ -89,14 +94,17 @@ id or cross reference that names nothing is refused with the member or name.
   A preset may also have optional `weight` (relative random hairstyle chance; default zero
   means manual only) and `body_weight` mapping body ids to weights that replace `weight` for
   those bodies. A preset with a positive weight must set slots and must cover every slot in
-  the `hair` group, so a weighted Bald preset is simply every hair slot pinned empty.
-- `hair_roll` is an optional object with `style_chance` and `vary_chance`. Each maps every
-  body id to a chance from 0 to 1. When resolving an unpinned random look, `style_chance`
-  first decides whether to choose one weighted preset hairstyle for that body by weight; its
-  slots and controls then fill what is unpinned. `vary_chance` then decides whether to replace
-  exactly one non-base hair piece from that preset with another fitting rolled piece, never
-  breaking a rule. Pins still win over the preset, and without `hair_roll` hair slots roll
-  one by one as usual.
+  its roll's group, so a weighted Bald preset is simply every slot in that group pinned empty.
+- `style_rolls` is an optional list of random style rolls. Each entry has `group` (naming both
+  the slots and the weighted presets it rolls), optional `keep` (slot ids in that group never
+  varied after a style is chosen), `style_chance` and `vary_chance`. Both chances map every
+  body id to a chance from 0 to 1. When resolving an unpinned random look, each roll first
+  decides from `style_chance` whether to choose one weighted preset of its group for that
+  body by weight; its slots and controls then fill what is unpinned. `vary_chance` then decides
+  whether to replace exactly one non-`keep` slot of that group from the chosen preset with
+  another fitting rolled piece, never breaking a rule. Each group uses its own random streams
+  keyed by the group name, so two groups rolled on one person stay independent. Pins still win
+  over presets, and without a roll those slots roll one by one as usual.
 - `colours` lists `id`, `label`, `reaches`, `choices` (RGB linear triples, each channel 0 to 1)
   and optional `link_chance` (from 0 to 1, default 1). Each entry in `reaches` is either a material name, which reaches that material on every
   slot, or an object with `material` and either `slot` (one slot id) or `slots` (a non-empty list

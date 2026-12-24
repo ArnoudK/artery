@@ -560,21 +560,28 @@ fn style_control(preset: Preset, name: str) -> Option<f32> {
     .None
 }
 
-fn choose_style(c: CharacterFile, seed: u64, body: str) -> Option<u64> {
-    let .Some(hr) = c.hair_roll else { return .None }
-    let chance = pair_f32(hr.style_chance.clone(), body) ?? 0.0
+struct StylePick {
+    group: str
+    preset: Preset
+    vary_slot: str
+    vary_part: str
+}
+
+fn choose_roll_preset(c: CharacterFile, seed: u64, body: str, roll: StyleRoll) -> Option<u64> {
+    let chance = pair_f32(roll.style_chance.clone(), body) ?? 0.0
     if chance <= 0.0 { return .None }
-    if !(unit_of(stream(seed, "hair_style", "")) < chance.to_f64()) { return .None }
+    if !(unit_of(stream(seed, "style", roll.group.clone())) < chance.to_f64()) { return .None }
     let indices: Vec<u64> = []
     let weights: Vec<f64> = []
     for i in 0..c.presets.len() {
-        let w = preset_weight(c.presets[i].clone(), body)
+        if c.presets[i].group != roll.group { continue }
+        let w = preset_weight(c.presets[i].clone(), body.clone())
         if w > 0.0 {
             indices.push(i)
             weights.push(w.to_f64())
         }
     }
-    let .Some(pick) = pick_weighted(stream(seed, "hair_style_pick", ""), weights.view_of()) else { return .None }
+    let .Some(pick) = pick_weighted(stream(seed, "style_pick", roll.group), weights.view_of()) else { return .None }
     .Some(indices[pick])
 }
 
@@ -622,12 +629,13 @@ fn slot_fits_choice(c: CharacterFile, slot: Slot, body: str, cand: str, chosen: 
     candidate_refusal(c, body, slot.id.clone(), cand, chosen, p) == ""
 }
 
-fn choose_variation(c: CharacterFile, p: Pins, seed: u64, preset: Preset, body: str) -> (str, str) {
+fn choose_variation(c: CharacterFile, p: Pins, seed: u64, preset: Preset, body: str, roll: StyleRoll) -> (str, str) {
     let chosen = style_combination(c, p.clone(), preset.clone(), body.clone())
     let slot_ids: Vec<str> = []
     let slot_weights: Vec<f64> = []
     for slot in c.slots {
-        if slot.group != "hair" || slot.id == "hair_base" { continue }
+        if slot.group != roll.group { continue }
+        if roll.keep.contains(slot.id.clone()) { continue }
         if find_pin_part(p.clone(), slot.id.clone()) is .Some(_) { continue }
         if style_slot(preset.clone(), body.clone(), slot.id.clone()) is .None { continue }
         let current = chosen_part(chosen.clone(), slot.id.clone())
@@ -651,7 +659,7 @@ fn choose_variation(c: CharacterFile, p: Pins, seed: u64, preset: Preset, body: 
         }
     }
     if slot_ids.len() == 0 { return ("", "") }
-    let pick = pick_index(stream(seed, "hair_vary_slot", ""), slot_ids.len())
+    let pick = pick_index(stream(seed, "style_vary_slot", roll.group.clone()), slot_ids.len())
     let slot_id = slot_ids[pick].clone()
     let .Some(slot) = find_slot_def(c, slot_id.clone()) else { return ("", "") }
     let current = chosen_part(chosen.clone(), slot_id.clone())
@@ -666,7 +674,8 @@ fn choose_variation(c: CharacterFile, p: Pins, seed: u64, preset: Preset, body: 
         let map = replace_chosen(chosen.clone(), slot_id.clone(), part.id.clone())
         if rules_hold(c, body.clone(), map) { parts.push(part.id.clone()); weights.push(part.weight.to_f64()) }
     }
-    let .Some(which) = pick_weighted(stream(seed, "hair_vary_part", slot_id.clone()), weights.view_of()) else { return ("", "") }
+    let stream_key = "${roll.group}/${slot_id}"
+    let .Some(which) = pick_weighted(stream(seed, "style_vary_part", stream_key), weights.view_of()) else { return ("", "") }
     (slot_id, parts[which].clone())
 }
 
@@ -722,19 +731,19 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
         let .Some(pick) = pick_weighted(stream(seed, "slot_set", ""), options.view_of()) else { fail bad("slot sets have no weight to roll") }
         .Some(pick)
     } else { .None }
-    let style_idx: Option<u64> = choose_style(c, seed, body.id.clone())
-    let style: Option<Preset> = if style_idx is .Some(i) { .Some(c.presets[i].clone()) } else { .None }
-    let vary_slot = ""
-    let vary_part = ""
-    if style is .Some(st) {
-        if c.hair_roll is .Some(hr) {
-            let vary_chance = pair_f32(hr.vary_chance.clone(), body.id.clone()) ?? 0.0
-            if vary_chance > 0.0 && unit_of(stream(seed, "hair_vary", "")) < vary_chance.to_f64() {
-                let (vs, vp) = choose_variation(c, p.clone(), seed, st.clone(), body.id.clone())
-                vary_slot = vs
-                vary_part = vp
-            }
+    let picks: Vec<StylePick> = []
+    for roll in c.style_rolls {
+        let .Some(idx) = choose_roll_preset(c, seed, body.id.clone(), roll.clone()) else { continue }
+        let preset = c.presets[idx].clone()
+        let vary_slot = ""
+        let vary_part = ""
+        let vary_chance = pair_f32(roll.vary_chance.clone(), body.id.clone()) ?? 0.0
+        if vary_chance > 0.0 && unit_of(stream(seed, "style_vary", roll.group.clone())) < vary_chance.to_f64() {
+            let (vs, vp) = choose_variation(c, p.clone(), seed, preset.clone(), body.id.clone(), roll.clone())
+            vary_slot = vs
+            vary_part = vp
         }
+        picks.push(StylePick { group: roll.group.clone(), preset: preset, vary_slot: vary_slot, vary_part: vary_part })
     }
     let weights: Vec<(str, f32)> = []
     for k in body.keys { set_weight(mut weights, k.0.clone(), k.1) }
@@ -772,13 +781,14 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
         } else {
             let style_part = ""
             let has_style = false
-            if style is .Some(st) {
-                if style_slot(st.clone(), body.id.clone(), slot.id.clone()) is .Some(x) {
-                    let cand = if slot.id == vary_slot { vary_part.clone() } else { x }
+            for pick in picks.clone() {
+                if style_slot(pick.preset.clone(), body.id.clone(), slot.id.clone()) is .Some(x) {
+                    let cand = if pick.vary_slot == slot.id { pick.vary_part.clone() } else { x }
                     if slot_fits_choice(c, slot.clone(), body.id.clone(), cand.clone(), chosen_all.clone(), p.clone()) {
                         has_style = true
                         style_part = cand
                     }
+                    break
                 }
             }
             if has_style {
@@ -864,10 +874,8 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
         for j in 0..slots_out.len() { if slots_out[j].slot == ask.0 { ti = j.to_i64(); break } }
         if ti >= 0 {
             let t = ti.to_u64()
-            slots_out[t].keys = set_slot_key(slots_out[t].keys.clone(), ask.1.clone(), ask.2)
             slots_out[t].asked = set_slot_key(slots_out[t].asked.clone(), ask.1.clone(), ask.2)
         }
-        set_weight(mut weights, ask.1.clone(), ask.2)
     }
     let height = if p.height > 0.0 { p.height } else {
         roll_range(stream(seed, "height", ""), body.height[0], body.height[1])
@@ -888,10 +896,13 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             let v = p.controls[i].value
             if v < ctl.low || v > ctl.high { fail bad("control \"${ctl.id}\": $v is outside ${ctl.low} to ${ctl.high}") }
             v
-        } else if style is .Some(st) && style_control(st.clone(), ctl.id.clone()) is .Some(sv) && sv.is_finite() && sv >= ctl.low && sv <= ctl.high {
-            sv
         } else {
-            roll_range(stream(seed, "control", ctl.id), ctl.roll[0], ctl.roll[1])
+            let style_value: Option<f32> = .None
+            for pick in picks.clone() {
+                if style_control(pick.preset.clone(), ctl.id.clone()) is .Some(sv) { style_value = .Some(sv); break }
+            }
+            if style_value is .Some(sv) && sv.is_finite() && sv >= ctl.low && sv <= ctl.high { sv }
+            else { roll_range(stream(seed, "control", ctl.id), ctl.roll[0], ctl.roll[1]) }
         }
         apply_control(ctl, value, mut weights)
     }
