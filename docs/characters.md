@@ -116,6 +116,19 @@ colours by material name and slot. A slot or slider change
 builds the new look while the old figure stays standing and its clip continues; the new figure
 takes over once its bake, GPU upload and coverage are ready.
 
+### Saving a look as text
+
+`Look.text(look)` writes a resolved look as version 1 JSON text: `body`, `body_file`, `height`,
+`pieces`, `slots` (with each slot's `keys`), `weights`, `soft_stacks`, `colours`, `materials`,
+`paints` and `marks`. Every `f32` is written as the eight lowercase hex digits of its 32-bit
+value, so awkward values such as negative zero, subnormals and quiet NaNs survive too. The same
+look always gives the same text.
+
+`Look.read(text)` reads that text back and checks every member, kind, hex string, array length
+and colour triple; a missing field, unknown or repeated member, wrong kind, bad hex or trailing
+trouble fails with a reason and no default is put in its place. Reading and writing again gives
+the same look bit for bit and the same text.
+
 ## Node extras
 
 Extras are a JSON object on a glTF node. Unknown members (`tissue`, `muscles`, toon and material

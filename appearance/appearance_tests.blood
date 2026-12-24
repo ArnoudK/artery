@@ -72,6 +72,15 @@ fn read_model(text: str) -> CharacterFile fails { Bad } { CharacterFile.read(tex
 fn same_look(a: Look, b: Look) -> bool {
     if a.body != b.body || a.body_file != b.body_file || a.height.to_bits() != b.height.to_bits() { return false }
     if !same_texts(a.pieces.view_of(), b.pieces.view_of()) { return false }
+    if a.slots.len() != b.slots.len() { return false }
+    for i in 0..a.slots.len() {
+        let x = a.slots[i]
+        let y = b.slots[i]
+        if x.slot != y.slot || x.part != y.part || x.file != y.file || x.keys.len() != y.keys.len() { return false }
+        for j in 0..x.keys.len() {
+            if x.keys[j].0 != y.keys[j].0 || x.keys[j].1.to_bits() != y.keys[j].1.to_bits() { return false }
+        }
+    }
     if a.weights.len() != b.weights.len() { return false }
     for i in 0..a.weights.len() { if a.weights[i].0 != b.weights[i].0 || a.weights[i].1.to_bits() != b.weights[i].1.to_bits() { return false } }
     if a.soft_stacks.len() != b.soft_stacks.len() { return false }
@@ -303,4 +312,73 @@ test "a colour reaches a material on named slots, so garments with one material 
         let why = try { let _ = read_model(slot_file(case.0))?; "" } catch { Bad { why } => why }
         assert why.len() > 0 && why.contains(case.1)
     }
+}
+
+
+test "a look saves as text and reads back bit for bit for every seeded choice" (seed: u64) {
+    let c = read_model(MODEL)?
+    for i in 0..16u64 {
+        let s = ((seed + i * 7919) % 4294967296).to_i64()
+        let body = if i % 2 == 0 { "a" } else { "b" }
+        let base = if i % 2 == 0 { "a_base" } else { "b_base" }
+        let pins = Pins {
+            seed: s, body: body, height: 1.6 + i.to_f32() * 0.013,
+            parts: [PartPin { slot: "base", part: base }, PartPin { slot: "ears", part: if i % 3 == 0 { "a_ears1" } else { "a_ears2" } }].to_vec(),
+            controls: [ControlPin { name: "size", value: -0.5 + i.to_f32() * 0.1 }, ControlPin { name: "smile", value: (i % 5).to_f32() * 0.2 }].to_vec(),
+            colours: [ColourPin { name: "skin", choice: (i % 2).to_i64() }].to_vec(),
+            colour_values: [ColourValuePin { name: "hair", colour: [i.to_f32() * 0.03125, 0.25, 0.75] }].to_vec(),
+            marks: [MarkPin { mark: "freckles", on: true }].to_vec(),
+            mark_colours: [MarkColourPin { mark: "freckles", colour: [0.1, 0.2, 0.3] }].to_vec(),
+            mark_opacities: [MarkOpacityPin { mark: "freckles", opacity: 0.33 }].to_vec()
+        }
+        let look = c.resolve(pins)?
+        let text = look.text()
+        let back: Option<Look> = try { .Some(Look.read(text.clone())?) } catch { Bad { .. } => .None }
+        let .Some(copy) = back else { assert false; return }
+        assert same_look(look, copy)
+        assert copy.text() == text
+    }
+}
+
+test "look text keeps awkward float bits exactly and refuses damaged text" {
+    let look = Look {
+        body: "a", body_file: "a.glb", height: std.f32.from_bits(0x80000000), pieces: ["piece.glb"].to_vec(),
+        slots: [LookSlot { slot: "top", part: "top1", file: "piece.glb", keys: [("Key", std.f32.from_bits(0x7fc00001))].to_vec() }].to_vec(),
+        weights: [("Weight", std.f32.from_bits(0x00000001))].to_vec(), soft_stacks: [["Small", "Large"].to_vec()].to_vec(),
+        colours: [("skin", [std.f32.from_bits(0x80000000), 1.0, std.f32.from_bits(0x7fa00000)])].to_vec(),
+        materials: [("skin", [std.f32.from_bits(0x80000000), 1.0, std.f32.from_bits(0x7fa00000)])].to_vec(),
+        paints: [LookPaint { slot: "top", material: "cloth", colour: [0.1, 0.2, 0.3] }].to_vec(),
+        marks: [LookMark { id: "m", file: "m.png", reaches: ["skin"].to_vec(), colour: [0.4, 0.5, 0.6], opacity: std.f32.from_bits(0x3f800001) }].to_vec()
+    }
+    let text = look.text()
+    let copy = Look.read(text.clone())?
+    assert same_look(look, copy)
+    assert copy.text() == text
+
+    let plain = Look {
+        body: "Ada", body_file: "body.glb", height: 1.5, pieces: ["p.glb"].to_vec(),
+        slots: [LookSlot { slot: "top", part: "t", file: "p.glb", keys: [] }].to_vec(),
+        weights: [], soft_stacks: [], colours: [], materials: [], paints: [], marks: []
+    }
+    let good = plain.text()
+    let bads: Vec<(str, str)> = [
+        ("{", "not JSON"),
+        (good.replace("\"version\":1", "\"version\":2"), "version"),
+        (good.replace("\"body\":\"Ada\"", "\"body\":7"), "must be text"),
+        (good.replace("\"height\":\"3fc00000\",\n", ""), "height"),
+        (good.replace("\"height\":\"3fc00000\"", "\"height\":\"3fc0000\""), "eight hex"),
+        (good.replace("\"height\":\"3fc00000\"", "\"height\":\"zzzzzzzz\""), "hex digit"),
+        (good.replace("\"pieces\":[\"p.glb\"]", "\"pieces\":\"p.glb\""), "pieces"),
+        (good.replace("\"body\":\"Ada\"", "\"body\":\"Ada\",\"body\":\"Ada\""), "twice"),
+        (good.replace("\"body\":\"Ada\"", "\"body\":\"Ada\",\"extra\":1"), "not known"),
+        (good.replace("\"colours\":[]", "\"colours\":[{\"name\":\"c\",\"colour\":[\"3f800000\"]}]"), "three"),
+        (good.replace("\"colours\":[]", "\"colours\":[{\"name\":\"c\"}]"), "colour"),
+        (good.replace("\"marks\":[\n]", "\"marks\":[{\"id\":\"m\"}]"), "file")
+    ].to_vec()
+    for case in bads {
+        let why = try { let _ = Look.read(case.0)?; "" } catch { Bad { why } => why }
+        assert why.len > 0 && why.contains(case.1)
+    }
+    let good_back = Look.read(good)?
+    assert good_back.text() == good
 }
