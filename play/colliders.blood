@@ -41,6 +41,58 @@ fn drop_collider_chunk(mut stage: artery.engine.Stage, c: ColliderChunk) {
     for p in c.bodies { if stage.space.has(p.body) { stage.space.remove_body(p.body) } }
 }
 
+fn chunk_key(cx: i64, cz: i64) -> str { "$cx,$cz" }
+
+fn walker_hits_segment(w: artery.physics.Walker, x: f32, z: f32, lo: f32, hi: f32, radius: f32) -> bool {
+    let height = if w.low { w.crouched } else { w.standing }
+    let (wlo, whi) = (w.feet.y + w.radius, w.feet.y + height - w.radius)
+    let gap = if hi < wlo { wlo - hi } else if whi < lo { lo - whi } else { 0.0 }
+    let (dx, dz) = (x - w.feet.x, z - w.feet.z)
+    let reach = radius + w.radius
+    dx * dx + dz * dz + gap * gap < reach * reach
+}
+
+fn walker_hits_ball(w: artery.physics.Walker, x: f32, z: f32, cy: f32, radius: f32) -> bool {
+    let height = if w.low { w.crouched } else { w.standing }
+    let (wlo, whi) = (w.feet.y + w.radius, w.feet.y + height - w.radius)
+    let dy = cy - cy.max(wlo).min(whi)
+    let (dx, dz) = (x - w.feet.x, z - w.feet.z)
+    let reach = radius + w.radius
+    dx * dx + dz * dz + dy * dy < reach * reach
+}
+
+/// Whether a plant's collider would appear inside a walker.
+fn plant_hits_walker(stage: artery.engine.Stage, p: artery.scatter.Plant) -> bool {
+    if p.kind == artery.scatter.TREE {
+        let radius = (p.size * 0.035).max(0.10)
+        let height = (p.size * 0.55).max(1.2)
+        let half = (height * 0.5 - radius).max(0.01)
+        let center = p.at.y + height * 0.5
+        for i in 0..stage.walkers.rows.len() {
+            if walker_hits_segment(stage.walkers.rows[i].it, p.at.x, p.at.z, center - half, center + half, radius) { return true }
+        }
+        return false
+    }
+    if p.kind == artery.scatter.ROCK {
+        if p.variant == 11 {
+            let radius = (p.size * 0.10).max(0.14)
+            let height = (p.size * 0.70).max(1.0)
+            let half = (height * 0.5 - radius).max(0.01)
+            let center = p.at.y + height * 0.5
+            for i in 0..stage.walkers.rows.len() {
+                if walker_hits_segment(stage.walkers.rows[i].it, p.at.x, p.at.z, center - half, center + half, radius) { return true }
+            }
+            return false
+        }
+        let radius = (p.size * 0.34).max(0.16)
+        let cy = p.at.y + radius * 0.62
+        for i in 0..stage.walkers.rows.len() {
+            if walker_hits_ball(stage.walkers.rows[i].it, p.at.x, p.at.z, cy, radius) { return true }
+        }
+    }
+    false
+}
+
 fn update_plant_colliders(mut stage: artery.engine.Stage, mut ps: PlantsState, g: artery.terrain.Ground) {
     let reach = ps.collider_reach
     let chunk = ps.collider_chunk
@@ -51,10 +103,7 @@ fn update_plant_colliders(mut stage: artery.engine.Stage, mut ps: PlantsState, g
     }
     // Walker feet decide which chunks stay.
     let feet: Vec<math.Vec3> = []
-    for i in 0..stage.walkers.rows.len() {
-        if feet.len() >= 16 { break }
-        feet.push(stage.walkers.rows[i].it.feet)
-    }
+    for i in 0..stage.walkers.rows.len() { feet.push(stage.walkers.rows[i].it.feet) }
     let kept: Vec<ColliderChunk> = []
     let old = std.mem.take(mut ps.collider_chunks)
     for c in old {
@@ -69,9 +118,12 @@ fn update_plant_colliders(mut stage: artery.engine.Stage, mut ps: PlantsState, g
     }
     ps.collider_chunks = move kept
     if feet.len() == 0 { return }
-    // Missing chunks near a walker, nearest first, within the budget.
-    let span = (reach / chunk).ceil().to_i64() + 1
+    // Missing chunks near any walker are gathered once by where they are, nearest first.
+    let have: Map<str, bool> = Map.new()
+    for c in ps.collider_chunks { let _ = have.insert(chunk_key(c.cx, c.cz), true) }
+    let seen: Map<str, u64> = Map.new()
     let wanted: Vec<(i64, i64, i64)> = []
+    let span = (reach / chunk).ceil().to_i64() + 1
     for f in feet {
         let (wx, wz) = ((f.x / chunk).floor().to_i64(), (f.z / chunk).floor().to_i64())
         for dz in -span..span + 1 {
@@ -81,24 +133,36 @@ fn update_plant_colliders(mut stage: artery.engine.Stage, mut ps: PlantsState, g
                 let x0 = cx.to_f32() * chunk
                 let z0 = cz.to_f32() * chunk
                 if collider_gap(f, x0, z0, chunk) >= reach { continue }
-                if (ps.collider_chunks.any { c => c.cx == cx && c.cz == cz }) { continue }
-                if (wanted.any { w => w.1 == cx && w.2 == cz }) { continue }
+                let key = chunk_key(cx, cz)
+                if have.contains(key) { continue }
                 let mx = (cx.to_f32() + 0.5) * chunk - f.x
                 let mz = (cz.to_f32() + 0.5) * chunk - f.z
-                wanted.push(((mx * mx + mz * mz).to_i64(), cx, cz))
+                let d = (mx * mx + mz * mz).to_i64()
+                if seen.lookup(key) is .Some(at) {
+                    let slot = at
+                    if d < wanted[slot].2 { wanted[slot].2 = d }
+                } else {
+                    let at = wanted.len()
+                    let _ = seen.insert(key, at)
+                    wanted.push((cx, cz, d))
+                }
             }
         }
     }
-    wanted.sort_by_key { t => t.0 }
+    wanted.sort_by_key { t => t.2 }
     let made = 0u64
     for t in wanted {
         if made >= ps.collider_budget { break }
-        let (cx, cz) = (t.1, t.2)
+        let (cx, cz) = (t.0, t.1)
         let (x0, z0) = (cx.to_f32() * chunk, cz.to_f32() * chunk)
         let plants: Vec<artery.scatter.Plant> = []
         artery.scatter.gather(g, ps.rules, ps.maps, ps.seed, x0, z0, x0 + chunk, z0 + chunk, mut plants)
+        // A chunk with a trunk or boulder over a walker waits until the walker steps clear.
+        let blocked = for i in 0..plants.len() { if plant_hits_walker(stage, plants[i]) { break true } } else { false }
+        if blocked { continue }
         let bodies: Vec<PlantCollider> = []
-        for p in plants {
+        for i in 0..plants.len() {
+            let p = plants[i]
             if p.kind == artery.scatter.TREE {
                 bodies.push(add_trunk(mut stage, p))
             } else if p.kind == artery.scatter.ROCK {
