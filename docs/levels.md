@@ -451,7 +451,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `start` | number 0.0 to 100000.0 s | `0.0` | Seconds into the motion at which it begins |
 | `morphs` | list of group { name weight } | `[]` | Morph weights by morph name |
 | `pieces` | list of path ending .glb, .gltf | `[]` | Clothing models that ride on the same skeleton |
-| `soft_stacks` | list of list of text | `[]` | Groups of creator shapes that add softly |
+| `soft_stacks` | list of list of text | `[]` | Groups of creator shapes that add softly; may be left out |
 
 ### collider — A shape that collides or senses, in the item's space (Play)
 
