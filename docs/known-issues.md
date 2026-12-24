@@ -34,7 +34,9 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - A blink during full `Surprised` leaves a slit. Fear and disgust have no shape of their own.
 - The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
-- Motions were only looked at on the four base bodies, not on changed ones.
+- Sitting: hands sink 26–54 mm into fuller thighs, long legs sit some 40 mm too high, soles are off the floor by 5–13 mm.
+- Feet slide with long or short legs, as walkers do not count leg length yet. Soles sink up to 6 mm with short legs and 11 mm with very large feet.
+- Very muscular women show a hard edge between shoulder and chest and small holes at the back of the top. Very heavy running men show a small tear in the shorts.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
 - A changed hairstyle or piece takes 1.2 s to show (about 1.0 s re-dressing the worn pieces and 0.1 s baking), more than 2 s the first time.
 - The heaviest hair with a full beard has about 27,000 triangles; hair base shape files are 9–13 MB each.
@@ -48,6 +50,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Walkers on different floors or on and under a bridge dodge each other through the floor.
 - A level larger than memory cannot be loaded in parts yet.
 - Land views take 1.5–15 s to load.
+- A played level draws pink boxes for a person whose file is wrong, without saying why.
 - A plants rule names one prefab file; several need a rule each. Copies do not open levels nested in them. Bushes are not solid.
 
 ## Effects, sound and animation
