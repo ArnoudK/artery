@@ -55,7 +55,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Browser and network
 
-- **Six different people in one level stop the browser**: its memory ends at 4 GB. Three of them take 2.4 GB and four 2.5 GB, with peaks while they are dressed.
+- A browser's memory ends at 4 GB. Six different people take 2.1 GB and sixteen 2.7 GB, so a level of some dozens of different people may still stop the page. Every model and shapes file that was read stays in memory.
 - Opening things while playing stops the browser for 0.2–1.1 s.
 - A game in the browser always joins `127.0.0.1:8765`; no address can be typed.
 - The view in the browser and on the desktop may differ by a few steps of 255 with water and effects.
