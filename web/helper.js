@@ -236,17 +236,23 @@ class Project {
             input.onchange = async () => {
                 const picked = input.files; if (!picked || !picked.length) return;
                 await this.ready;
+                const files = [], faults = [];
                 for (const f of picked) {
                     const bytes = new Uint8Array(await f.arrayBuffer());
-                    if (f.name.toLowerCase().endsWith(".zip")) {
-                        const entries = zipRead(bytes);
-                        if (entries) {
-                            for (const e of entries) if (validRel(e.path, false)) await this.write(e.path, e.bytes, true, false, 0n);
-                            continue;
-                        }
-                    }
-                    if (validRel(f.name, false)) await this.write(f.name, bytes, true, false, 0n);
+                    if (!f.name.toLowerCase().endsWith(".zip")) { files.push({ path: f.name, bytes }); continue; }
+                    const entries = zipRead(bytes);
+                    if (entries) files.push(...entries); else faults.push(`${f.name}: not a zip that can be read`);
                 }
+                const there = [];
+                for (const e of files) if (validRel(e.path, false) && await this.read(e.path)) there.push(e.path);
+                const names = there.slice(0, 10).join("\n") + (there.length > 10 ? `\nand ${there.length - 10} more` : "");
+                const replace = there.length > 0 && confirm(`Replace these project files? This cannot be undone.\n\n${names}\n\nCancel keeps them and imports only the rest.`);
+                for (const e of files) {
+                    if (!replace && there.includes(e.path)) continue;
+                    const [ok, why] = await this.write(e.path, e.bytes, replace, false, 0n);
+                    if (!ok) faults.push(`${e.path}: ${why}`);
+                }
+                if (faults.length) alert(`Not imported:\n\n${faults.slice(0, 10).join("\n")}${faults.length > 10 ? `\nand ${faults.length - 10} more` : ""}`);
             };
             input.click();
         } catch {}
