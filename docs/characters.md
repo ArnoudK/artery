@@ -79,7 +79,8 @@ id or cross reference that names nothing is refused with the member or name.
   templates where `{body}` becomes the chosen body id). A control whose condition fails is not
   rolled or applied, so creators hide sliders that do nothing for the worn style; a pinned
   control whose condition fails is refused with a reason. Each listed part must exist and fit
-  every body when the file is read.
+  every body when the file is read. Shape names with `*` are combinations that follow from
+  their factors and are refused as control keys, so they are never offered as sliders.
 - `presets` lists `id`, `label`, optional `group`, `controls` mapping control ids to values
   inside their bounds, and optional `slots` mapping slot ids to part-id templates (`{body}`
   becomes the chosen body id, `""` or `null` pins the slot empty). Applying a preset sets its
