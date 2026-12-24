@@ -1590,3 +1590,95 @@ test "model own shaders check material and properties, draw with bend, and reloa
         assert set.records[0].shader_applied is .Some(_)
     }
 }
+
+test "resolve_own_shaders skips parsing and texel copies when the key has not changed" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+        stage.work = 1000000
+        let k = kinds()
+        let l = artery.level.Level.new()
+        let glb = std.sys.Fs.read("demos/creator/assets/models/creator_body.glb")?
+        let sh_text = "// property glow: number = 1.0 range(0.0, 4.0)\n// property pattern: texture = \"pat.png\"\nfn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface {\n    var s = base;\n    s.emission = sample_pattern(p.uv).rgb * props.glow;\n    return s;\n}\n"
+        let pat_png: Vec<u8> = std.sys.Fs.read("demos/levels/assets/checker.png")?
+        let pat_png2 = pat_png.clone()
+        let model = k.list[k.find("model") ?? 0].fresh()
+        let entry = artery.store.object([
+            ("material", artery.store.text("skin")),
+            ("shader", artery.store.text("pat.wgsl")),
+            ("shader_properties", artery.store.list([
+                artery.store.object([
+                    ("name", artery.store.text("glow")), ("kind", artery.store.text("number")), ("number", artery.store.number_f(1.5)),
+                    ("color", artery.store.list([artery.store.number_f(1.0), artery.store.number_f(1.0), artery.store.number_f(1.0)])), ("texture", artery.store.text(""))
+                ])
+            ]))
+        ])
+        model.value = artery.store.put(model.value, "file", artery.store.text("body.glb"))
+        model.value = artery.store.put(model.value, "shaders", artery.store.list([entry]))
+        let set = Set.new()
+        l.put(artery.level.Item { id: 61, name: "person", parent: 0, parts: [model] }, 0)
+        set.want(l, k, [], mut stage, mut out)
+        let raw_sh: [u8] = sh_text
+        stage.assets.step([
+            artery.app.Arrival { request: 1, bytes: .Some(glb) },
+            artery.app.Arrival { request: 2, bytes: .Some(raw_sh.to_vec()) }
+        ], mut out.ask, 1000000)
+        out.ask.words.clear()
+        set.follow(l, [], mut stage, mut out)
+        for _ in 0..8 { let _ = stage.figures.load(mut stage.renderer, mut out.gpu, 1000000); set.follow(l, [], mut stage, mut out) }
+        // The shader-default texture was asked for once the shader parsed; deliver it now.
+        let pat_req = first_asked_read(out.ask.words)
+        let camera = artery.render.Camera { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 1.0, 0.0) }
+        if pat_req == 0 {
+            out.ask.words.clear()
+            set.draw(mut stage, camera, 0.016, mut out)
+            pat_req = first_asked_read(out.ask.words)
+        }
+        assert pat_req != 0
+        // Waiting frames while the default texture loads do not re-parse either.
+        let waiting_resolves = set.own_shader_resolves
+        for _ in 0..5u64 { set.draw(mut stage, camera, 0.016, mut out) }
+        assert set.own_shader_resolves == waiting_resolves
+        stage.assets.step([artery.app.Arrival { request: pat_req, bytes: .Some(pat_png) }], mut out.ask, 1000000)
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert answer_own_checks(set, mut stage, mut out, "") >= 1
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert set.problems().len() == 0
+        assert set.records[0].shader_applied is .Some(_)
+        let settled_count = set.own_shader_resolves
+        // Thirty unchanged frames must not re-parse or clone texels.
+        for _ in 0..30u64 { set.draw(mut stage, camera, 0.016, mut out) }
+        assert set.own_shader_resolves == settled_count
+        // Changing a slider number resolves once and applies without a new preflight check.
+        let entry2 = artery.store.object([
+            ("material", artery.store.text("skin")),
+            ("shader", artery.store.text("pat.wgsl")),
+            ("shader_properties", artery.store.list([
+                artery.store.object([
+                    ("name", artery.store.text("glow")), ("kind", artery.store.text("number")), ("number", artery.store.number_f(2.5)),
+                    ("color", artery.store.list([artery.store.number_f(1.0), artery.store.number_f(1.0), artery.store.number_f(1.0)])), ("texture", artery.store.text(""))
+                ])
+            ]))
+        ])
+        let model2 = k.list[k.find("model") ?? 0].fresh()
+        model2.value = artery.store.put(model2.value, "file", artery.store.text("body.glb"))
+        model2.value = artery.store.put(model2.value, "shaders", artery.store.list([entry2]))
+        l.put(artery.level.Item { id: 61, name: "person", parent: 0, parts: [model2] }, 0)
+        set.follow(l, [61], mut stage, mut out)
+        assert set.own_shader_resolves == settled_count + 1
+        assert set.records[0].shader_try is .None
+        for _ in 0..15u64 { set.draw(mut stage, camera, 0.016, mut out) }
+        assert set.own_shader_resolves == settled_count + 1
+        // Reloading the shader-default picture bumps its version and triggers one resolve.
+        stage.assets.watch(mut out.ask, true)
+        out.ask.words.clear()
+        stage.assets.changes([pat_req], mut out.ask)
+        let again = first_asked_read(out.ask.words)
+        assert again != 0
+        stage.assets.step([artery.app.Arrival { request: again, bytes: .Some(pat_png2) }], mut out.ask, 1000000)
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert set.own_shader_resolves == settled_count + 2
+        for _ in 0..10u64 { set.draw(mut stage, camera, 0.016, mut out) }
+        assert set.own_shader_resolves == settled_count + 2
+    }
+}
