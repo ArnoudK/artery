@@ -20,6 +20,7 @@ pub struct Plants {
     priv group_imp: artery.gpu.BindGroup,
     priv leaf_tex: artery.gpu.Texture,
     priv imp_tex: artery.gpu.Texture,
+    priv sizes: artery.gpu.Buffer,
     priv quad: SpeciesMesh,
     priv species: Vec<PlantSpecies>,
     priv chunks: Vec<PlantChunk>,
@@ -91,9 +92,9 @@ fn surface(p: Placed, front: bool) -> Surface {
     } else {
         // Leaves are thin: sunlight and sky shine through the far side and the card edges glow.
         s.roughness = 0.76;
-        s.occlusion = 0.86;
-        s.thin = s.color * 0.62;
-        s.sheen = s.color * 0.10;
+        s.occlusion = 0.90;
+        s.thin = s.color * 0.88;
+        s.sheen = s.color * 0.16;
         s.sheen_roughness = 0.55;
     }
     return s;
@@ -110,17 +111,7 @@ struct Vertex {
 }
 
 @group(1) @binding(0) var impostors: texture_2d_array<f32>;
-
-fn species_width(variant: i32) -> f32 {
-    if (variant == 1 || variant == 7) { return 0.68; }
-    if (variant == 2) { return 0.58; }
-    if (variant == 3 || variant == 4) { return 1.05; }
-    if (variant == 8) { return 0.82; }
-    if (variant == 9) { return 0.78; }
-    if (variant == 10) { return 1.15; }
-    if (variant >= 5) { return 1.04; }
-    return 1.00;
-}
+@group(1) @binding(1) var<uniform> species_dims: array<vec4f, 16>;
 
 fn place(v: Vertex, instance: u32) -> Placed {
     var p = new_placed();
@@ -132,11 +123,13 @@ fn place(v: Vertex, instance: u32) -> Placed {
     let flen = length(flat);
     let toward = select(vec3f(0.0, 0.0, 1.0), flat / max(flen, 0.001), flen > 0.001);
     let right = normalize(cross(vec3f(0.0, 1.0, 0.0), toward));
-    let wide = scale * species_width(variant);
-    let world = at + right * v.corner.x * wide + vec3f(0.0, v.corner.y * scale, 0.0);
+    let dims = species_dims[u32(clamp(variant, 0, 15))];
+    let wide = scale * dims.x;
+    let tall = scale * dims.y;
+    let world = at + right * v.corner.x * wide + vec3f(0.0, v.corner.y * tall, 0.0);
     p.world = world;
     p.before = world;
-    p.normal = vec3f(0.0, 1.0, 0.0);
+    p.normal = normalize(toward * 0.45 + vec3f(0.0, 0.8, 0.0));
     p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
     p.uv = vec2f(v.corner.x + 0.5, 1.0 - v.corner.y);
     p.color = vec4f(v.tint.rgb, 1.0);
@@ -148,13 +141,16 @@ fn surface(p: Placed, front: bool) -> Surface {
     var s = new_surface(p, front);
     let layer = i32(p.data.x + 0.5);
     let t = textureSample(impostors, texels_clamped, p.uv, layer);
-    s.color = t.rgb * p.color.rgb;
+    s.color = t.rgb * p.color.rgb * 1.04;
     s.alpha = t.a;
-    s.normal = vec3f(0.0, 1.0, 0.0);
+    s.normal = normalize(p.normal);
     s.shape_normal = s.normal;
-    s.roughness = 0.9;
+    s.roughness = 0.86;
     s.metal = 0.0;
-    s.occlusion = 0.9;
+    s.occlusion = 0.92;
+    s.thin = s.color * 0.46;
+    s.sheen = s.color * 0.09;
+    s.sheen_roughness = 0.55;
     return s;
 }
 "
@@ -187,22 +183,31 @@ fn make_quad(mut gpu: artery.gpu.Stream) -> SpeciesMesh {
 /// Builds the species meshes, leaf atlas and billboard atlas, and the surfaces that draw them.
 pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Plants {
     let leaf_layout = gpu.layout([artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }])
-    let imp_layout = gpu.layout([artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT }])
+    let imp_layout = gpu.layout([
+        artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT },
+        artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }
+    ])
     let atlas = leaf_pixels()
     let leaf_tex = make_leaf_texture(mut gpu, atlas)
     let imp_layers: Vec<Vec<u8>> = []
     let species: Vec<PlantSpecies> = []
+    let dims: Vec<f32> = []
     for s in 0..SPECIES {
         let near_built = make_species(s.to_u32(), 0)
         let mid_built = make_species(s.to_u32(), 1)
+        let (wide, tall) = species_size(near_built)
+        for f in [wide, tall, 0.0, 0.0] { dims.push(f) }
         // Bake the close model before it moves onto the GPU.
         let baked = bake_impostor(near_built, atlas)
         imp_layers.push(move baked)
         species.push(PlantSpecies { near: upload_mesh(mut gpu, near_built), mid: upload_mesh(mut gpu, mid_built) })
     }
+    while dims.len() < 16 * 4 { for f in [0.0f32, 0.0, 0.0, 0.0] { dims.push(f) } }
+    let sizes = gpu.buffer(artery.gpu.UNIFORM, 16 * 4 * 4)
+    gpu.write_floats(sizes, 0, dims)
     let imp_tex = make_impostor_texture(mut gpu, imp_layers)
     let group_leaf = gpu.bind_group(leaf_layout, [.Texture { it: leaf_tex }])
-    let group_imp = gpu.bind_group(imp_layout, [.Texture { it: imp_tex }])
+    let group_imp = gpu.bind_group(imp_layout, [.Texture { it: imp_tex }, .Buffer { it: sizes }])
     let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
         code: PLANT_WGSL, layouts: [leaf_layout], vertices: [
             artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float2, .Float4] },
@@ -218,7 +223,7 @@ pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> 
     let quad = make_quad(mut gpu)
     Plants {
         surface: surface, impostor: impostor, group_leaf: group_leaf, group_imp: group_imp, leaf_tex: leaf_tex, imp_tex: imp_tex
-        quad: quad, species: species, chunks: []
+        quad: quad, species: species, chunks: [], sizes: sizes
     }
 }
 
