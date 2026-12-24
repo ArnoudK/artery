@@ -141,7 +141,8 @@ id or cross reference that names nothing is refused with the member or name.
   only options that fit the chosen parts, and a pinned part in `slot` constrains what `needs`
   may roll. `artery.creator` hides parts that break a rule for the current pins and look, and
   `applied_explained` drops pinned parts and controls that a style change makes unfit, saying
-  what was dropped.
+  what was dropped. `applied` and `applied_explained` take the chosen body id explicitly so a
+  preset template that needs it is applied only when the body is known.
 - `slot_sets` is an optional list of weighted sets (`weight` from 0, `slots` mapping slot ids to
   part ids; `{body}` in a part id becomes the chosen body's id). One set is rolled per seed and
   every unpinned slot named by any set takes the chosen set's part, or is empty when the chosen
