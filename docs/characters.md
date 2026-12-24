@@ -337,6 +337,12 @@ warm light spreads under it. `eye` names one of `sclera`, `limbus`, `iris`, `pup
 plain `smooth` or `metal` finish. A wrong kind or an unknown name is refused with the material
 and the name.
 
+Eyes use `sclera`, `limbus`, `iris`, `pupil` and a clear `cornea` dome. The sclera shades under
+the upper lid with a soft wet line; the limbus is a dark glossy ring; the iris carries radial
+fibres and a darker outer ring; the pupil is dark and glossy. The cornea bends the solid picture
+behind it so the iris shifts with the view, and carries one lively catchlight that remains in
+dull light. Models without a cornea still shade the four opaque parts.
+
 A model may carry `_DETAIL`, four values from 0 to 1 per vertex. On hair it holds the share of
 its length from root to tip, a number of its own lock, and how deep it lies from scalp to
 outside; a combed sheet without single locks has 0.5 for the first two. On skin it holds the
