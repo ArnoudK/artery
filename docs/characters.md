@@ -74,6 +74,10 @@ id or cross reference that names nothing is refused with the member or name.
   same slot or with either one reaching all slots; a colour may not reach the same material
   twice on overlapping slots. Unknown slot names and both `slot` and `slots` together are
   refused.
+- `colour_links` is an optional object mapping a colour id to another colour id in the file.
+  An unpinned colour with a link takes the resolved colour of the colour it follows; pinning it
+  by palette choice or free value keeps its own colour. Unknown ids, following itself and rings
+  of links are refused.
 - `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
   `opacity` and `chance`. Marks resolve into the look and are selected by pins and seed. Active
   marks are composed in file order into a per-material overlay texture using the mark picture's
