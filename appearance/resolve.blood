@@ -115,6 +115,18 @@ fn roll_range(h: u64, low: f32, high: f32) -> f32 {
     (lo + (hi - lo) * t).to_f32()
 }
 
+/// Triangular bell roll over `[low, high]` using two independent hash streams of the same control.
+fn roll_bell(seed: u64, id: str, low: f32, high: f32) -> f32 {
+    let t = (unit_of(stream(seed, "control", id)) + unit_of(stream(seed, "control_b", id))) * 0.5
+    let lo = low.to_f64()
+    let hi = high.to_f64()
+    (lo + (hi - lo) * t).to_f32()
+}
+
+fn clamp_zero(low: f32, high: f32) -> f64 {
+    if low > 0.0 { low.to_f64() } else if high < 0.0 { high.to_f64() } else { 0.0 }
+}
+
 fn set_weight(mut xs: Vec<(str, f32)>, name: str, value: f32) {
     for i in 0..xs.len() {
         if xs[i].0 == name { xs[i].1 = value; return }
@@ -211,8 +223,9 @@ fn check_pins(c: CharacterFile, p: Pins) fails { Bad } {
         for j in 0..i { if p.controls[j].name == pin.name { fail bad("control \"${pin.name}\": pinned twice") } }
         let .Some(ci) = find_control(c.controls, pin.name) else { fail bad("control \"${pin.name}\": not in the character file") }
         let ctl = c.controls[ci]
-        if !pin.value.is_finite() || pin.value < ctl.low || pin.value > ctl.high {
-            fail bad("control \"${pin.name}\": ${pin.value} is outside ${ctl.low} to ${ctl.high}")
+        let bounds = if p.body != "" { ctl.bounds_for(p.body) } else { [ctl.low, ctl.high] }
+        if !pin.value.is_finite() || (p.body != "" && (pin.value < bounds[0] || pin.value > bounds[1])) {
+            fail bad("control \"${pin.name}\": ${pin.value} is outside ${bounds[0]} to ${bounds[1]}")
         }
     }
     for i in 0..p.colours.len() {
@@ -358,8 +371,9 @@ pub fn Look.pins(look: Look, file: CharacterFile, seed: i64) -> Pins fails { Bad
         } else if look_weight(look, ctl.positive) is .Some(w) && w != 0.0 {
             w
         } else { 0.0 }
-        if value < ctl.low || value > ctl.high {
-            fail bad("the look puts control \"${ctl.id}\" at $value, outside ${ctl.low} to ${ctl.high}")
+        let bounds = ctl.bounds_for(look.body)
+        if value < bounds[0] || value > bounds[1] {
+            fail bad("the look puts control \"${ctl.id}\" at $value, outside ${bounds[0]} to ${bounds[1]}")
         }
         out.controls.push(ControlPin { name: ctl.id.clone(), value: value })
     }
@@ -512,8 +526,18 @@ pub fn CharacterFile.prune_pins(c: CharacterFile, body: str, pins: Pins) -> (Pin
     for pin in out.controls {
         let mut_drop = false
         let mut_why = ""
+        let clamped_val = pin.value
+        let mut_clamped = false
         for ctl in c.controls {
             if ctl.id != pin.name { continue }
+            if ctl.bodies.len() > 0 && !ctl.bodies.contains(body) {
+                mut_drop = true
+                mut_why = "does not fit body $body"
+                break
+            }
+            let bounds = ctl.bounds_for(body)
+            if clamped_val < bounds[0] { clamped_val = bounds[0]; mut_clamped = true }
+            else if clamped_val > bounds[1] { clamped_val = bounds[1]; mut_clamped = true }
             for cond in ctl.when {
                 let .Some(got) = find_pin_part(out, cond.slot) else { continue }
                 if got == "" {
@@ -532,7 +556,10 @@ pub fn CharacterFile.prune_pins(c: CharacterFile, body: str, pins: Pins) -> (Pin
         if mut_drop {
             notes.push("Dropped ${pin.name} control: $mut_why")
         } else {
-            kept_controls.push(pin.clone())
+            if mut_clamped {
+                notes.push("Clamped ${pin.name} control to body $body range")
+            }
+            kept_controls.push(ControlPin { name: pin.name.clone(), value: clamped_val })
         }
     }
     out.controls = kept_controls
@@ -880,7 +907,14 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
     let height = if p.height > 0.0 { p.height } else {
         roll_range(stream(seed, "height", ""), body.height[0], body.height[1])
     }
-    for ctl in c.controls {
+    let n_ctls = c.controls.len()
+    let ctl_active = Vec.filled(n_ctls, false)
+    let ctl_pinned = Vec.filled(n_ctls, false)
+    let ctl_vals = Vec.filled(n_ctls, 0.0f32)
+    let ctl_roll_lo = Vec.filled(n_ctls, 0.0f32)
+    let ctl_roll_hi = Vec.filled(n_ctls, 0.0f32)
+    for ci in 0..n_ctls {
+        let ctl = c.controls[ci]
         if ctl.bodies.len() > 0 && !ctl.bodies.contains(body.id) {
             if find_control_pin(p, ctl.id) is .Some(_) {
                 fail bad("control \"${ctl.id}\": does not fit body ${body.id}")
@@ -892,19 +926,53 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             if find_control_pin(p, ctl.id) is .Some(_) { fail bad("control \"${ctl.id}\": $why") }
             continue
         }
-        let value = if find_control_pin(p, ctl.id) is .Some(i) {
+        let bounds = ctl.bounds_for(body.id)
+        let r = ctl.roll_for(body.id)
+        ctl_active[ci] = true
+        ctl_roll_lo[ci] = r[0]
+        ctl_roll_hi[ci] = r[1]
+        if find_control_pin(p, ctl.id) is .Some(i) {
             let v = p.controls[i].value
-            if v < ctl.low || v > ctl.high { fail bad("control \"${ctl.id}\": $v is outside ${ctl.low} to ${ctl.high}") }
-            v
+            if v < bounds[0] || v > bounds[1] { fail bad("control \"${ctl.id}\": $v is outside ${bounds[0]} to ${bounds[1]} for body ${body.id}") }
+            ctl_vals[ci] = v
+            ctl_pinned[ci] = true
         } else {
             let style_value: Option<f32> = .None
             for pick in picks.clone() {
                 if style_control(pick.preset.clone(), ctl.id.clone()) is .Some(sv) { style_value = .Some(sv); break }
             }
-            if style_value is .Some(sv) && sv.is_finite() && sv >= ctl.low && sv <= ctl.high { sv }
-            else { roll_range(stream(seed, "control", ctl.id), ctl.roll[0], ctl.roll[1]) }
+            if style_value is .Some(sv) && sv.is_finite() && sv >= bounds[0] && sv <= bounds[1] {
+                ctl_vals[ci] = sv
+                ctl_pinned[ci] = true
+            } else {
+                ctl_vals[ci] = roll_bell(seed, ctl.id, r[0], r[1])
+            }
         }
-        apply_control(ctl, value, mut weights)
+    }
+    // Scale unpinned rolled controls within each budget toward neutral so a group cannot stack extremes at once.
+    for budget in c.control_budgets {
+        let lim = budget.limit_for(body.id).to_f64()
+        let idxs: Vec<u64> = []
+        let sum_sq: f64 = 0.0
+        for cid in budget.controls {
+            let .Some(ci) = find_control(c.controls, cid) else { continue }
+            if !ctl_active[ci] || ctl_pinned[ci] { continue }
+            let anchor = clamp_zero(ctl_roll_lo[ci], ctl_roll_hi[ci])
+            let d = ctl_vals[ci].to_f64() - anchor
+            sum_sq += d * d
+            idxs.push(ci)
+        }
+        if sum_sq > lim * lim {
+            let scale = lim / sum_sq.sqrt()
+            for ci in idxs {
+                let anchor = clamp_zero(ctl_roll_lo[ci], ctl_roll_hi[ci])
+                let v = (anchor + (ctl_vals[ci].to_f64() - anchor) * scale).to_f32()
+                ctl_vals[ci] = v.max(ctl_roll_lo[ci]).min(ctl_roll_hi[ci])
+            }
+        }
+    }
+    for ci in 0..n_ctls {
+        if ctl_active[ci] { apply_control(c.controls[ci], ctl_vals[ci], mut weights) }
     }
     let colours: Vec<(str, [f32; 3])> = []
     let materials: Vec<(str, [f32; 3])> = []

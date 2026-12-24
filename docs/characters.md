@@ -76,7 +76,10 @@ id or cross reference that names nothing is refused with the member or name.
   and an ask of zero overrides a slider or part key on that target part only. A slot may be
   empty only when `may_be_empty` is true; a part id is unique.
 - `controls` lists `id`, `label`, optional `group`, optional `bodies`, `low`, `high`, optional
-  `roll` (defaults to the full bounds), either `key` (one shape key, `low` at least 0) or
+  `roll` (defaults to the full bounds), optional `body_bounds` (body id to `[low, high]` hard
+  slider and pin bounds overriding `low` and `high` for that body), optional `body_roll` (body
+  id to `[low, high]` random range overriding `roll` for that body; each body's roll range must
+  lie inside its hard bounds), either `key` (one shape key, `low` at least 0) or
   `negative` and `positive` (opposing keys with a range that spans 0), and optional `when`
   (a list of conditions). Each condition names a `slot` and optionally `parts` (part-id
   templates where `{body}` becomes the chosen body id). A control whose condition fails is not
@@ -84,6 +87,19 @@ id or cross reference that names nothing is refused with the member or name.
   control whose condition fails is refused with a reason. Each listed part must exist and fit
   every body when the file is read. Shape names with `*` are combinations that follow from
   their factors and are refused as control keys, so they are never offered as sliders.
+- `control_budgets` is an optional list of soft magnitude caps across related rolled controls
+  (`id`, `controls` naming at least two controls, `limit` above 0, and optional `body_limit`
+  mapping body ids to positive limits that replace `limit` on those bodies). Each unpinned
+  control rolls with a bell-shaped distribution across its body's `roll` range (averaging two
+  independent streams keyed by the control id); then, for each budget in file order, if the
+  Euclidean norm of its active unpinned controls' departures from neutral (the nearest point
+  to 0 inside each control's roll range) exceeds the budget's limit, those unpinned controls
+  are scaled together toward neutral so the norm matches the limit. Individual features can
+  still be prominent while a group of jaw, cheek or facial sliders cannot all hit extreme values
+  at once. Pinned controls and preset values are untouched. Because controls now use bell-shaped
+  rolls, per-body ranges and budgets, existing seeds roll different faces than before; the same
+  seed still resolves bit for bit the same on desktop and browser, and adding a slot never
+  changes any other roll.
 - Weighted presets belong to a `style_rolls` group and must set every slot in their own group
   and only slots in it; each roll's group needs a weighted preset for every body.
 - `presets` lists `id`, `label`, optional `group`, `controls` mapping control ids to values

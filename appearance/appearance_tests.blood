@@ -1632,3 +1632,110 @@ test "combination shapes are never named by controls or asks" {
     let why2 = try { let _ = read_model(bad_ask)?; "" } catch { Bad { why } => why }
     assert why2.contains("combination") && why2.contains("HairLong*HairCombHigh")
 }
+
+const BODY_RANGE_MODEL: str = r#"{
+ "version": 1,
+ "bodies": [
+  {"id": "slim", "label": "Slim", "file": "slim.glb", "height": [1.6, 1.8], "weight": 1, "keys": {}, "defaults": {"base": "base"}},
+  {"id": "heavy", "label": "Heavy", "file": "heavy.glb", "height": [1.7, 1.9], "weight": 1, "keys": {}, "defaults": {"base": "base"}}
+ ],
+ "slots": [
+  {"id": "base", "label": "Base", "may_be_empty": false, "parts": [
+   {"id": "base", "label": "Base", "file": "base.glb", "bodies": ["slim", "heavy"], "weight": 1, "keys": {}}
+  ]}
+ ],
+ "controls": [
+  {"id": "jaw_w", "label": "Jaw width", "group": "jaw", "low": -1, "high": 1, "roll": [-0.6, 0.6],
+   "body_bounds": {"heavy": [-1.0, 0.5]}, "body_roll": {"heavy": [-0.45, 0.15]},
+   "negative": "JawNarrow", "positive": "JawWide"},
+  {"id": "jaw_sq", "label": "Jaw square", "group": "jaw", "low": 0, "high": 1, "roll": [0.0, 0.6],
+   "body_bounds": {"heavy": [0.0, 0.45]}, "body_roll": {"heavy": [0.0, 0.25]},
+   "key": "JawSquare"},
+  {"id": "chin_w", "label": "Chin width", "group": "jaw", "low": -1, "high": 1, "roll": [-0.6, 0.6],
+   "body_roll": {"heavy": [-0.4, 0.2]},
+   "negative": "ChinNarrow", "positive": "ChinWide"},
+  {"id": "chin_d", "label": "Chin depth", "group": "jaw", "low": -1, "high": 1, "roll": [-0.6, 0.6],
+   "body_roll": {"heavy": [-0.35, 0.2]},
+   "negative": "ChinWeak", "positive": "ChinStrong"}
+ ],
+ "presets": [
+  {"id": "balanced", "label": "Balanced", "group": "jaw", "controls": {"jaw_w": 0.2, "jaw_sq": 0.1}}
+ ],
+ "colours": [],
+ "control_budgets": [
+  {"id": "jaw_group", "controls": ["jaw_w", "jaw_sq", "chin_w", "chin_d"], "limit": 0.65, "body_limit": {"heavy": 0.36}}
+ ]
+}"#
+
+fn look_ctl_val(look: Look, ctl: Control) -> f32 {
+    if ctl.key != "" {
+        for w in look.weights { if w.0 == ctl.key { return w.1 } }
+        return 0.0
+    }
+    let pos = 0.0f32
+    let neg = 0.0f32
+    for w in look.weights {
+        if w.0 == ctl.positive { pos = w.1 }
+        if w.0 == ctl.negative { neg = w.1 }
+    }
+    pos - neg
+}
+
+test "per-body control bounds, rolls and control budgets cap group extremes and stay slot-independent" (seed: u64) {
+    let c = read_model(BODY_RANGE_MODEL)?
+    let s = (seed % 50000).to_i64()
+    for body in ["slim", "heavy"] {
+        let look = c.resolve(Pins { body: body.clone(), seed: s })?
+        // Bit-for-bit deterministic across repeated resolves.
+        let again = c.resolve(Pins { body: body.clone(), seed: s })?
+        assert look.text() == again.text()
+        let sum_sq: f64 = 0.0
+        for ctl in c.controls {
+            let r = ctl.roll_for(body.clone())
+            let v = look_ctl_val(look.clone(), ctl)
+            assert v >= r[0] - 0.0001 && v <= r[1] + 0.0001
+            let anchor: f64 = if r[0] > 0.0 { r[0].to_f64() } else if r[1] < 0.0 { r[1].to_f64() } else { 0.0 }
+            let d = v.to_f64() - anchor
+            sum_sq += d * d
+        }
+        let lim = c.control_budgets[0].limit_for(body.clone()).to_f64()
+        assert sum_sq.sqrt() <= lim + 0.0002
+    }
+    // Hard per-body bounds: slim accepts 0.85, heavy refuses 0.85 and prune_pins clamps it to 0.5.
+    let slim_ok = c.resolve(Pins { body: "slim", seed: s, controls: [ControlPin { name: "jaw_w", value: 0.85 }].to_vec() })?
+    assert (look_ctl_val(slim_ok, c.controls[0]) - 0.85).abs() < 0.0001
+    let heavy_bad = try { let _ = c.resolve(Pins { body: "heavy", seed: s, controls: [ControlPin { name: "jaw_w", value: 0.85 }].to_vec() })?; "" } catch { Bad { why } => why }
+    assert heavy_bad.contains("jaw_w") && heavy_bad.contains("0.5")
+    let (pruned, note) = c.prune_pins("heavy", Pins { body: "heavy", seed: s, controls: [ControlPin { name: "jaw_w", value: 0.85 }].to_vec() })
+    assert pruned.controls.len() == 1 && (pruned.controls[0].value - 0.5).abs() < 0.0001 && note.contains("Clamped")
+    // Adding a new slot never changes any rolled control value.
+    let with_extra_slot = BODY_RANGE_MODEL.replace(
+        "\"slots\": [\n  {\"id\": \"base\"",
+        "\"slots\": [\n  {\"id\": \"extra\", \"label\": \"Extra\", \"may_be_empty\": true, \"none_weight\": 1, \"parts\": []},\n  {\"id\": \"base\""
+    )
+    let c2 = read_model(with_extra_slot)?
+    let l1 = c.resolve(Pins { body: "heavy", seed: s })?
+    let l2 = c2.resolve(Pins { body: "heavy", seed: s })?
+    assert l1.weights.len() == l2.weights.len()
+    for i in 0..l1.weights.len() {
+        assert l1.weights[i].0 == l2.weights[i].0 && l1.weights[i].1.to_bits() == l2.weights[i].1.to_bits()
+    }
+}
+
+test "bad per-body control bounds, rolls and control budgets are refused with reasons" {
+    let bad_body = BODY_RANGE_MODEL.replace("\"body_roll\": {\"heavy\": [-0.45, 0.15]}", "\"body_roll\": {\"ghost\": [-0.4, 0.1]}")
+    let w1 = try { let _ = read_model(bad_body)?; "" } catch { Bad { why } => why }
+    assert w1.contains("ghost")
+    let bad_roll_out = BODY_RANGE_MODEL.replace("\"body_roll\": {\"heavy\": [-0.45, 0.15]}", "\"body_roll\": {\"heavy\": [-0.45, 0.8]}")
+    let w2 = try { let _ = read_model(bad_roll_out)?; "" } catch { Bad { why } => why }
+    assert w2.contains("outside") && w2.contains("heavy")
+    let bad_budget_ctl = BODY_RANGE_MODEL.replace("\"chin_d\"]", "\"missing_ctl\"]")
+    let w3 = try { let _ = read_model(bad_budget_ctl)?; "" } catch { Bad { why } => why }
+    assert w3.contains("missing_ctl")
+    let bad_budget_lim = BODY_RANGE_MODEL.replace("\"limit\": 0.65", "\"limit\": 0.0")
+    let w4 = try { let _ = read_model(bad_budget_lim)?; "" } catch { Bad { why } => why }
+    assert w4.contains("above zero")
+    let bad_preset = BODY_RANGE_MODEL.replace("\"jaw_w\": 0.2", "\"jaw_w\": 0.8")
+    let w5 = try { let _ = read_model(bad_preset)?; "" } catch { Bad { why } => why }
+    assert w5.contains("preset balanced") && w5.contains("heavy")
+}
