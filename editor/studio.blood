@@ -111,6 +111,8 @@ struct Shot {
     camera: [f32; 7] = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75],
     frame: str = "",
     applied_camera: bool = false,
+    level_loaded: bool = false,
+    failed: bool = false,
 }
 
 struct Studio {
@@ -155,7 +157,7 @@ struct Studio {
     play_request: bool = false
     play_step: bool = false
     play_problems: Vec<Problem> = []
-    problems_open: bool = true
+    problems_open: bool = false
     file_drag: str = ""
     file_dragging: bool = false
     tour: bool = false
@@ -182,6 +184,7 @@ struct Studio {
     place_req: u32 = 0,
     place_path: str = "",
     place_at: math.Vec3 = math.Vec3.ZERO,
+    frame_pending: bool = false,
 }
 
 fn studio_theme(a: artery.text.FontId, b: artery.text.FontId, d: artery.text.FontId) -> artery.ui.Theme {
@@ -233,10 +236,10 @@ fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
         tree: TreeState { rows: [], query: "", dirty: true, renaming: .None, rename_focus: false, drag_from: 0, dragging: false, drag_start: math.Vec2.ZERO, drop_on: 0, list_rect: artery.paint.Rect.empty(), scroll_off: 0.0 }, dialog: .None, dialog_buf: "", real_height: "1.0", pending_action: 0, pending_path: "", recover_offered: false
         palette_open: false, palette_query: "", palette_sel: 0, palette_hits: [], help_open: false, menu: -1, typing: false
         notes: [], status: "", pending_all: true, pending_sync: [], never_saved: false, autosave_wait: 0.0, view_rect: artery.paint.Rect.empty()
-        playing: 0, play_request: false, play_step: false, play_problems: [], problems_open: true, file_drag: "", file_dragging: false
+        playing: 0, play_request: false, play_step: false, play_problems: [], problems_open: false, file_drag: "", file_dragging: false
         tour: host.shot, tour_time: 0.0, shot_cfg: Shot {}, host: host, shot: host.shot, left_down: false, history_show_all: false, tour_seg: 999,
         gizmo: Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false }, gizmo_hover: 0, pick: PickRequest {}, layout_save: false, font_missing: false, disk_change: .None, write_why: "", save_target: "level.json", list_retry: 0, nums: [], color_pick: ColorPick {}
-        figure: FigureView {}, assets_watch: false, place_req: 0, place_path: "", place_at: math.Vec3.ZERO
+        figure: FigureView {}, assets_watch: false, place_req: 0, place_path: "", place_at: math.Vec3.ZERO, frame_pending: false
     }
 }
 
@@ -409,10 +412,38 @@ fn editor_pick(s: Studio, from: math.Vec3, dir: math.Vec3) -> Option<(u64, f32, 
     if best_id == 0 { .None } else { .Some((best_id, best_t, math.Vec3.Y)) }
 }
 
-fn frame_selection(mut s: Studio) {
+fn item_bounds_ready(s: Studio, id: u64) -> bool {
+    if s.view_set.bounds(id) is .None { return false }
+    if s.core.item(id) is .Some(item) && item.find("figure") is .Some(fi) {
+        let file = if item.parts[fi].value.get_view("file") is .Some(f) && f.as_str() is .Some(t) { t.clone() } else { "" }
+        if file.len > 0 && artery.play.Set.figure_version(s.view_set, id) == 0 { return false }
+    }
+    true
+}
+
+fn frame_fit(mut s: Studio) {
     let boxes = selected_boxes(s)
     let bx = s.core.selection_bounds(boxes)
-    if bx is .Some(b) { s.core.camera.frame(b.0, b.1) }
+    if bx is .Some(b) {
+        let rects = layout_rects(s)
+        let aspect = rects.view.w.max(1.0) / rects.view.h.max(1.0)
+        s.core.camera.frame(b.0, b.1, aspect)
+    }
+}
+
+fn frame_selection(mut s: Studio) {
+    let all_ready = true
+    for id in s.core.selected { if !item_bounds_ready(s, id) { all_ready = false } }
+    s.frame_pending = !all_ready && s.core.selected.len() > 0
+    if all_ready { frame_fit(mut s) }
+}
+
+fn Studio.apply_pending_frame(mut s: Studio) {
+    if !s.frame_pending { return }
+    if s.core.selected.len() == 0 { s.frame_pending = false; return }
+    for id in s.core.selected { if !item_bounds_ready(s, id) { return } }
+    s.frame_pending = false
+    frame_fit(mut s)
 }
 
 /// Runs a command. The one table of keys drives menus, help, the search box and shortcuts.
@@ -450,10 +481,10 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
         .Step => { if s.playing == 2 { s.playing = 3 }; if s.playing == 3 { s.play_step = true } }
         .Stop => { stop_play(mut s); note(mut s, "Stopped") }
         .Frame => frame_selection(mut s)
-        .ViewTop => s.core.camera.look_axis(.Top)
-        .ViewFront => s.core.camera.look_axis(.Front)
-        .ViewSide => s.core.camera.look_axis(.Side)
-        .ViewPerspective => s.core.camera.look_axis(.Free)
+        .ViewTop => { s.frame_pending = false; s.core.camera.look_axis(.Top) }
+        .ViewFront => { s.frame_pending = false; s.core.camera.look_axis(.Front) }
+        .ViewSide => { s.frame_pending = false; s.core.camera.look_axis(.Side) }
+        .ViewPerspective => { s.frame_pending = false; s.core.camera.look_axis(.Free) }
         .ToggleGrid => s.core.toggle_grid()
         .ToggleSnap => s.core.toggle_snap()
         .ToggleLocal => s.core.toggle_local()
@@ -517,31 +548,44 @@ fn sync_view(mut s: Studio, mut out: artery.app.Output) {
 }
 
 /// What a frame does before it draws: files, keys, camera and dragging.
+fn Studio.fail_shot(mut s: Studio, mut out: artery.app.Output, why: str) {
+    if s.shot_cfg.failed { return }
+    s.shot_cfg.failed = true
+    if s.shot { out.ask.fail(why) } else { note(mut s, why) }
+}
+
 fn Studio.handle_option(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
     if input.option.len == 0 { return }
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(input.option.clone())?) } catch { std.json.Bad { .. } => .None }
-    let .Some(root) = parsed else { note(mut s, "Shot options are not JSON"); return }
-    if root.get_view("level") is .Some(v) && v.as_str() is .Some(path) && path.len > 0 {
+    let .Some(root) = parsed else { s.fail_shot(mut out, "shot options are not valid JSON"); return }
+    if !root.is_object() { s.fail_shot(mut out, "shot options must be a JSON object"); return }
+    if root.get_view("level") is .Some(v) {
+        let .Some(path) = v.as_str() else { s.fail_shot(mut out, "level must be the path of a level file"); return }
+        if path.len == 0 { s.fail_shot(mut out, "level must be the path of a level file"); return }
         s.shot_cfg.active = true
         s.shot_cfg.level = path.clone()
         s.files.path = path.clone()
         s.files.open(mut out, path.clone())
     }
-    if root.get_view("camera") is .Some(arr) && arr.is_array() && (arr.len() == 6 || arr.len() == 7) {
+    if root.get_view("camera") is .Some(arr) {
+        let good = arr.is_array() && (arr.len() == 6 || arr.len() == 7)
         let vals: [f32; 7] = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75]
-        let ok = true
-        for i in 0..arr.len() {
-            let .Some(x) = arr.at_view(i) else { ok = false; continue }
-            let .Some(n) = x.as_f64() else { ok = false; continue }
-            if !n.is_finite() { ok = false } else { vals[i] = n.to_f32() }
+        if good {
+            for i in 0..arr.len() {
+                let .Some(x) = arr.at_view(i) else { good = false; continue }
+                let .Some(n) = x.as_f64() else { good = false; continue }
+                if !n.is_finite() { good = false } else { vals[i] = n.to_f32() }
+            }
         }
-        if ok {
-            s.shot_cfg.active = true
-            s.shot_cfg.has_camera = true
-            s.shot_cfg.camera = vals
-        }
+        if !good { s.fail_shot(mut out, "camera must be six or seven finite numbers"); return }
+        if !(vals[6] > 0.0) { s.fail_shot(mut out, "camera field of view must be greater than zero"); return }
+        s.shot_cfg.active = true
+        s.shot_cfg.has_camera = true
+        s.shot_cfg.camera = vals
     }
-    if root.get_view("frame") is .Some(v) && v.as_str() is .Some(name) && name.len > 0 {
+    if root.get_view("frame") is .Some(v) {
+        let .Some(name) = v.as_str() else { s.fail_shot(mut out, "frame must be the name or id of an item"); return }
+        if name.len == 0 { s.fail_shot(mut out, "frame must be the name or id of an item"); return }
         s.shot_cfg.active = true
         s.shot_cfg.frame = name.clone()
     }
@@ -552,8 +596,8 @@ fn Studio.handle_option(mut s: Studio, input: artery.app.Input, mut out: artery.
     }
 }
 
-fn Studio.apply_shot(mut s: Studio) {
-    if !s.shot_cfg.active || s.playing > 0 || s.dialog != .None { return }
+fn Studio.apply_shot(mut s: Studio, mut out: artery.app.Output) {
+    if !s.shot_cfg.active || s.shot_cfg.failed || s.playing > 0 || s.dialog != .None { return }
     if s.shot_cfg.has_camera && !s.shot_cfg.applied_camera {
         s.core.camera.eye = v3(s.shot_cfg.camera[0], s.shot_cfg.camera[1], s.shot_cfg.camera[2])
         s.core.camera.target = v3(s.shot_cfg.camera[3], s.shot_cfg.camera[4], s.shot_cfg.camera[5])
@@ -571,6 +615,8 @@ fn Studio.apply_shot(mut s: Studio) {
         if want != 0 {
             if s.core.selected.len() != 1 || s.core.selected[0] != want { s.core.select_only(want) }
             if !s.shot_cfg.has_camera { frame_selection(mut s) }
+        } else if s.shot_cfg.level_loaded {
+            s.fail_shot(mut out, "no item named '${s.shot_cfg.frame}' is in ${s.files.path}")
         }
     }
 }
@@ -603,9 +649,11 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
                 s.files.watched = true
             }
             if s.tour { s.tour_seg = 999 }
+            if s.shot_cfg.active { s.shot_cfg.level_loaded = true }
             note(mut s, "Opened ${op.path}")
         } else {
             note(mut s, op.why)
+            if s.shot_cfg.active { s.fail_shot(mut out, "the level ${op.path} could not be opened: ${op.why}") }
         }
     }
     if s.files.take_external() is .Some(op) {
@@ -722,7 +770,8 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
         s.handle_file_drop(input, mut out, rects)
     }
     sync_view(mut s, mut out)
-    s.apply_shot()
+    s.apply_pending_frame()
+    s.apply_shot(mut out)
     s.tree.dirty = s.tree.dirty || s.pending_all
 }
 
@@ -860,6 +909,7 @@ fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.ap
     let right = input.button(.Right)
     // Fly with the right button held.
     if right {
+        s.frame_pending = false
         let fwd = (if input.key(artery.app.KEY_W) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_S) { 1.0 } else { 0.0 })
         let side = (if input.key(artery.app.KEY_D) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_A) { 1.0 } else { 0.0 })
         let up = (if input.key(artery.app.KEY_E) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_Q) { 1.0 } else { 0.0 })
@@ -872,10 +922,12 @@ fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.ap
     let alt = input.key(artery.app.KEY_LEFT_ALT) || input.key(artery.app.KEY_RIGHT_ALT)
     let orbit_btn = input.button(.Middle) || (input.button(.Left) && alt)
     if orbit_btn && (input.moved.x != 0.0 || input.moved.y != 0.0) {
+        s.frame_pending = false
         if shift_down(input) { s.core.camera.pan(input.moved.x, input.moved.y) }
         else { s.core.camera.orbit(input.moved.x, input.moved.y) }
     }
     if !right && inside && input.wheel.y != 0.0 {
+        s.frame_pending = false
         s.core.camera.zoom(input.wheel.y)
     }
     // Handles under the pointer.
@@ -1156,9 +1208,7 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
             s.core.tool = .Move
             s.layout.tab = 0
             s.core.camera.look_axis(.Free)
-            let boxes = selected_boxes(s)
-            let bx = s.core.selection_bounds(boxes)
-            if bx is .Some(b) { s.core.camera.frame(b.0, b.1) }
+            frame_selection(mut s)
         }
         1 => {
             let pick = tour_pick(s)
@@ -1216,9 +1266,7 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
             let pick = tour_pick(s)
             if pick != 0 { s.core.select_only(pick) }
             s.core.snap = true
-            let boxes = selected_boxes(s)
-            let bx = s.core.selection_bounds(boxes)
-            if bx is .Some(b) { s.core.camera.frame(b.0, b.1) }
+            frame_selection(mut s)
         }
         _ => {
             s.layout.tab = 0
