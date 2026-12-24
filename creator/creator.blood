@@ -1,0 +1,481 @@
+/// Pins, dice and reset behind the character creator panel. Everything here is plain data, so a
+/// game can apply actions itself and the editor can keep undo and level writes around it.
+namespace artery.creator
+
+/// A camera target on the character. The panel asks the host view to frame one.
+@derive(Copy, Eq) pub enum Region { Face, Body, Hands, Feet }
+
+/// What the creator panel can ask for. The panel changes only its own query, group and open
+/// custom rows; every look change comes back as one of these for the host to apply.
+@derive(Copy, Eq) pub enum Kind {
+    None, SetBody, ReleaseBody, SetHeight, ReleaseHeight, SetPart, ReleaseSlot,
+    SetControl, ReleaseControl, SetColour, ReleaseColour, SetColourValue,
+    SetMark, ReleaseMark, SetMarkColour, SetMarkOpacity, ApplyPreset,
+    DiceGroup, DiceAll, Reset, Frame
+}
+
+pub struct Action {
+    pub kind: Kind = .None
+    pub group: str = ""
+    pub name: str = ""
+    pub text: str = ""
+    pub value: f32 = 0.0
+    pub index: i64 = 0
+    pub colour: [f32; 3] = [0.0f32, 0.0, 0.0]
+    pub on: bool = false
+    pub join: u64 = 0
+    pub view: Region = .Body
+}
+
+/// The panel's own state: search, active group, last view frame and open custom rows. It holds
+/// nothing of a level or an editor.
+pub struct State {
+    pub query: str = ""
+    pub group: str = ""
+    pub view: Region = .Body
+    pub custom_colour: str = ""
+    pub custom_mark: str = ""
+}
+
+pub fn region_name(r: Region) -> str {
+    match r { .Face => "Face", .Body => "Body", .Hands => "Hands", .Feet => "Feet" }
+}
+
+pub fn region_at(i: u64) -> Region {
+    match i { 0 => .Face, 1 => .Body, 2 => .Hands, _ => .Feet }
+}
+
+pub fn region_index(r: Region) -> u64 {
+    match r { .Face => 0, .Body => 1, .Hands => 2, .Feet => 3 }
+}
+
+/// The view a group naturally asks for.
+pub fn region_for_group(group: str) -> Region {
+    let g = group.trim()
+    if g == "face" || g.contains("head") || g.contains("hair") || g.contains("brow") || g.contains("lash") || g.contains("ear") { return .Face }
+    if g.contains("hand") || g.contains("arm") || g.contains("wrist") { return .Hands }
+    if g.contains("feet") || g.contains("foot") || g.contains("leg") || g.contains("shoe") || g.contains("ankle") { return .Feet }
+    .Body
+}
+
+fn group_or_other(g: str) -> str { if g.len() == 0 { "other" } else { g.clone() } }
+
+pub fn slot_group(s: artery.appearance.Slot) -> str { group_or_other(s.group.clone()) }
+pub fn control_group(c: artery.appearance.Control) -> str { group_or_other(c.group.clone()) }
+pub fn preset_group(p: artery.appearance.Preset) -> str { group_or_other(p.group.clone()) }
+
+fn add_group(mut out: Vec<(str, str)>, id: str, label: str) {
+    for g in out { if g.0 == id { return } }
+    out.push((id.clone(), label.clone()))
+}
+
+/// The groups the panel offers, in a steady order: body first, then groups named by the file,
+/// then colours and marks when the file has them.
+pub fn groups(file: artery.appearance.CharacterFile) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    add_group(mut out, "body", "Body")
+    for s in file.slots {
+        let id = slot_group(s)
+        let label = if id == "other" { "Other" } else { id.clone() }
+        add_group(mut out, id, label)
+    }
+    for c in file.controls {
+        let id = control_group(c)
+        let label = if id == "other" { "Other" } else { id.clone() }
+        add_group(mut out, id, label)
+    }
+    for p in file.presets {
+        let id = preset_group(p)
+        let label = if id == "other" { "Other" } else { id.clone() }
+        add_group(mut out, id, label)
+    }
+    if file.colours.len() > 0 { add_group(mut out, "colours", "Colours") }
+    if file.marks.len() > 0 { add_group(mut out, "marks", "Marks") }
+    out
+}
+
+pub fn group_known(file: artery.appearance.CharacterFile, id: str) -> bool {
+    for g in groups(file) { if g.0 == id { return true } }
+    false
+}
+
+pub fn group_label(file: artery.appearance.CharacterFile, id: str) -> str {
+    for g in groups(file) { if g.0 == id { return g.1.clone() } }
+    id.clone()
+}
+
+fn fits_body(p: artery.appearance.SlotPart, body: str) -> bool {
+    for b in p.bodies { if b == body { return true } }
+    false
+}
+
+fn control_applies(c: artery.appearance.Control, body: str) -> bool {
+    if c.bodies.len() == 0 { return true }
+    for b in c.bodies { if b == body { return true } }
+    false
+}
+
+fn find_part_pin(p: artery.appearance.Pins, slot: str) -> Option<u64> {
+    for i in 0..p.parts.len() { if p.parts[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+fn find_control_pin(p: artery.appearance.Pins, name: str) -> Option<u64> {
+    for i in 0..p.controls.len() { if p.controls[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn find_colour_pin(p: artery.appearance.Pins, name: str) -> Option<u64> {
+    for i in 0..p.colours.len() { if p.colours[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn find_colour_value(p: artery.appearance.Pins, name: str) -> Option<u64> {
+    for i in 0..p.colour_values.len() { if p.colour_values[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn find_mark_pin(p: artery.appearance.Pins, id: str) -> Option<u64> {
+    for i in 0..p.marks.len() { if p.marks[i].mark == id { return .Some(i) } }
+    .None
+}
+
+fn find_mark_colour(p: artery.appearance.Pins, id: str) -> Option<u64> {
+    for i in 0..p.mark_colours.len() { if p.mark_colours[i].mark == id { return .Some(i) } }
+    .None
+}
+
+fn find_mark_opacity(p: artery.appearance.Pins, id: str) -> Option<u64> {
+    for i in 0..p.mark_opacities.len() { if p.mark_opacities[i].mark == id { return .Some(i) } }
+    .None
+}
+
+fn remove_part(mut p: artery.appearance.Pins, slot: str) {
+    let kept: Vec<artery.appearance.PartPin> = []
+    for x in p.parts { if x.slot != slot { kept.push(x.clone()) } }
+    p.parts = kept
+}
+
+fn set_part(mut p: artery.appearance.Pins, slot: str, part: str) {
+    remove_part(mut p, slot.clone())
+    p.parts.push(artery.appearance.PartPin { slot: slot.clone(), part: part.clone() })
+}
+
+fn remove_control(mut p: artery.appearance.Pins, name: str) {
+    let kept: Vec<artery.appearance.ControlPin> = []
+    for x in p.controls { if x.name != name { kept.push(x.clone()) } }
+    p.controls = kept
+}
+
+fn set_control(mut p: artery.appearance.Pins, name: str, value: f32) {
+    let kept: Vec<artery.appearance.ControlPin> = []
+    for x in p.controls {
+        if x.name == name { kept.push(artery.appearance.ControlPin { name: name.clone(), value: value }) }
+        else { kept.push(x.clone()) }
+    }
+    if find_control_pin(p, name) is .None { kept.push(artery.appearance.ControlPin { name: name.clone(), value: value }) }
+    p.controls = kept
+}
+
+fn remove_colour(mut p: artery.appearance.Pins, name: str) {
+    let cs: Vec<artery.appearance.ColourPin> = []
+    for x in p.colours { if x.name != name { cs.push(x.clone()) } }
+    p.colours = cs
+    let vs: Vec<artery.appearance.ColourValuePin> = []
+    for x in p.colour_values { if x.name != name { vs.push(x.clone()) } }
+    p.colour_values = vs
+}
+
+fn set_colour(mut p: artery.appearance.Pins, name: str, choice: i64) {
+    remove_colour(mut p, name.clone())
+    p.colours.push(artery.appearance.ColourPin { name: name.clone(), choice: choice })
+}
+
+fn set_colour_value(mut p: artery.appearance.Pins, name: str, colour: [f32; 3]) {
+    remove_colour(mut p, name.clone())
+    p.colour_values.push(artery.appearance.ColourValuePin { name: name.clone(), colour: clamp_colour(colour) })
+}
+
+fn remove_mark(mut p: artery.appearance.Pins, id: str) {
+    let ms: Vec<artery.appearance.MarkPin> = []
+    for x in p.marks { if x.mark != id { ms.push(x.clone()) } }
+    p.marks = ms
+    let cs: Vec<artery.appearance.MarkColourPin> = []
+    for x in p.mark_colours { if x.mark != id { cs.push(x.clone()) } }
+    p.mark_colours = cs
+    let os: Vec<artery.appearance.MarkOpacityPin> = []
+    for x in p.mark_opacities { if x.mark != id { os.push(x.clone()) } }
+    p.mark_opacities = os
+}
+
+fn remove_mark_pin(mut p: artery.appearance.Pins, id: str) {
+    let ms: Vec<artery.appearance.MarkPin> = []
+    for x in p.marks { if x.mark != id { ms.push(x.clone()) } }
+    p.marks = ms
+}
+
+fn set_mark(mut p: artery.appearance.Pins, id: str, on: bool) {
+    remove_mark_pin(mut p, id.clone())
+    p.marks.push(artery.appearance.MarkPin { mark: id.clone(), on: on })
+}
+
+fn set_mark_colour(mut p: artery.appearance.Pins, id: str, colour: [f32; 3]) {
+    let cs: Vec<artery.appearance.MarkColourPin> = []
+    for x in p.mark_colours {
+        if x.mark == id { cs.push(artery.appearance.MarkColourPin { mark: id.clone(), colour: clamp_colour(colour) }) }
+        else { cs.push(x.clone()) }
+    }
+    if find_mark_colour(p, id) is .None { cs.push(artery.appearance.MarkColourPin { mark: id.clone(), colour: clamp_colour(colour) }) }
+    p.mark_colours = cs
+}
+
+fn set_mark_opacity(mut p: artery.appearance.Pins, id: str, opacity: f32) {
+    let o = opacity.max(0.0).min(1.0)
+    let os: Vec<artery.appearance.MarkOpacityPin> = []
+    for x in p.mark_opacities {
+        if x.mark == id { os.push(artery.appearance.MarkOpacityPin { mark: id.clone(), opacity: o }) }
+        else { os.push(x.clone()) }
+    }
+    if find_mark_opacity(p, id) is .None { os.push(artery.appearance.MarkOpacityPin { mark: id.clone(), opacity: o }) }
+    p.mark_opacities = os
+}
+
+fn clamp_colour(c: [f32; 3]) -> [f32; 3] {
+    [clamp01(c[0]), clamp01(c[1]), clamp01(c[2])]
+}
+
+fn clamp01(v: f32) -> f32 {
+    if !v.is_finite() { 0.0 } else if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn lookup_weight(weights: Vec<(str, f32)>, name: str) -> f32 {
+    for w in weights { if w.0 == name { return w.1 } }
+    0.0
+}
+
+fn shown_weight_value(c: artery.appearance.Control, look: artery.appearance.Look) -> f32 {
+    if c.key != "" { lookup_weight(look.weights, c.key) }
+    else { lookup_weight(look.weights, c.positive) - lookup_weight(look.weights, c.negative) }
+}
+
+/// The control value on show: its pin, or what the resolved look's weights say, or its roll start.
+pub fn control_shown(c: artery.appearance.Control, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> f32 {
+    let .Some(i) = find_control_pin(pins, c.id) else {
+        if look is .Some(l) { return shown_weight_value(c, l).max(c.low).min(c.high) }
+        return c.roll[0].max(c.low).min(c.high)
+    }
+    pins.controls[i].value
+}
+
+pub fn body_shown(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> str {
+    if pins.body != "" { return pins.body.clone() }
+    if look is .Some(l) { return l.body.clone() }
+    if file.bodies.len() > 0 { return file.bodies[0].id.clone() }
+    ""
+}
+
+pub fn body_of(file: artery.appearance.CharacterFile, id: str) -> Option<artery.appearance.Body> {
+    for b in file.bodies { if b.id == id { return .Some(b.clone()) } }
+    .None
+}
+
+pub fn height_shown(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> f32 {
+    if pins.height > 0.0 { return pins.height }
+    if look is .Some(l) { return l.height }
+    let b = body_of(file, body_shown(file, pins, look))
+    if b is .Some(body) { return (body.height[0] + body.height[1]) * 0.5 }
+    1.7
+}
+
+pub fn slot_part_shown(file: artery.appearance.CharacterFile, slot: artery.appearance.Slot, body: str, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> str {
+    if find_part_pin(pins, slot.id) is .Some(i) { return pins.parts[i].part.clone() }
+    if look is .Some(l) {
+        for s in l.slots { if s.slot == slot.id { return s.part.clone() } }
+    }
+    if body_of(file, body) is .Some(b) {
+        for pair in b.defaults { if pair.0 == slot.id { return pair.1.clone() } }
+    }
+    ""
+}
+
+pub fn colour_index_shown(col: artery.appearance.Colour, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> i64 {
+    if find_colour_value(pins, col.id) is .Some(_) { return -1 }
+    if find_colour_pin(pins, col.id) is .Some(i) { return pins.colours[i].choice }
+    if look is .Some(l) {
+        for pair in l.colours {
+            if pair.0 != col.id { continue }
+            for i in 0..col.choices.len() {
+                if same_rgb(col.choices[i], pair.1) { return i.to_i64() }
+            }
+        }
+    }
+    -1
+}
+
+pub fn colour_shown(col: artery.appearance.Colour, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> [f32; 3] {
+    if find_colour_value(pins, col.id) is .Some(i) { return pins.colour_values[i].colour }
+    let idx = colour_index_shown(col, pins, look)
+    if idx >= 0 && idx.to_u64() < col.choices.len() { return col.choices[idx.to_u64()] }
+    if col.choices.len() > 0 { return col.choices[0] }
+    [0.0f32, 0.0, 0.0]
+}
+
+pub fn mark_on(mark: artery.appearance.Mark, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> bool {
+    if find_mark_pin(pins, mark.id) is .Some(i) { return pins.marks[i].on }
+    if look is .Some(l) {
+        for m in l.marks { if m.id == mark.id { return true } }
+    }
+    false
+}
+
+pub fn mark_colour_shown(mark: artery.appearance.Mark, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> [f32; 3] {
+    if find_mark_colour(pins, mark.id) is .Some(i) { return pins.mark_colours[i].colour }
+    if look is .Some(l) {
+        for m in l.marks { if m.id == mark.id { return m.colour } }
+    }
+    mark.colour
+}
+
+pub fn mark_opacity_shown(mark: artery.appearance.Mark, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> f32 {
+    if find_mark_opacity(pins, mark.id) is .Some(i) { return pins.mark_opacities[i].opacity }
+    if look is .Some(l) {
+        for m in l.marks { if m.id == mark.id { return m.opacity } }
+    }
+    mark.opacity
+}
+
+fn same_rgb(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits() && a[2].to_bits() == b[2].to_bits()
+}
+
+/// Applies one pin edit, preset or reset to pins. Answers none when the action needs dice, a
+/// view frame, or names a preset the file does not hold.
+pub fn applied(file: Option<artery.appearance.CharacterFile>, pins: artery.appearance.Pins, action: Action) -> Option<artery.appearance.Pins> {
+    let out = pins.clone()
+    match action.kind {
+        .SetBody => { out.body = action.name.clone() }
+        .ReleaseBody => { out.body = "" }
+        .SetHeight => { out.height = if action.value.is_finite() { action.value.max(0.0) } else { 0.0 } }
+        .ReleaseHeight => { out.height = 0.0 }
+        .SetPart => { set_part(mut out, action.name.clone(), action.text.clone()) }
+        .ReleaseSlot => { remove_part(mut out, action.name.clone()) }
+        .SetControl => { set_control(mut out, action.name.clone(), action.value) }
+        .ReleaseControl => { remove_control(mut out, action.name.clone()) }
+        .SetColour => { set_colour(mut out, action.name.clone(), action.index) }
+        .ReleaseColour => { remove_colour(mut out, action.name.clone()) }
+        .SetColourValue => { set_colour_value(mut out, action.name.clone(), action.colour) }
+        .SetMark => { set_mark(mut out, action.name.clone(), action.on) }
+        .ReleaseMark => { remove_mark(mut out, action.name.clone()) }
+        .SetMarkColour => { set_mark_colour(mut out, action.name.clone(), action.colour) }
+        .SetMarkOpacity => { set_mark_opacity(mut out, action.name.clone(), action.value) }
+        .ApplyPreset => {
+            let .Some(f) = file else { return .None }
+            let found = false
+            for preset in f.presets {
+                if preset.id != action.name { continue }
+                found = true
+                for pair in preset.controls { set_control(mut out, pair.0.clone(), pair.1) }
+            }
+            if !found { return .None }
+        }
+        .Reset => { out.body = ""; out.seed = 0; out.height = 0.0; out.parts = []; out.controls = []; out.colours = []; out.colour_values = []; out.marks = []; out.mark_colours = []; out.mark_opacities = [] }
+        _ => { return .None }
+    }
+    .Some(out)
+}
+
+fn colour_palette_index(col: artery.appearance.Colour, rgb: [f32; 3]) -> i64 {
+    for i in 0..col.choices.len() {
+        if same_rgb(col.choices[i], rgb) { return i.to_i64() }
+    }
+    -1
+}
+
+fn slot_part_covers_all(file: artery.appearance.CharacterFile, slot: artery.appearance.Slot, part_id: str) -> bool {
+    if part_id == "" { return slot.may_be_empty }
+    for part in slot.parts {
+        if part.id != part_id { continue }
+        for b in file.bodies {
+            let found = false
+            for x in part.bodies { if x == b.id { found = true; break } }
+            if !found { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Rolls a new seed. With no group every unpinned choice rolls and pins stay as locks. With a
+/// group, fields outside it are pinned to what the look shows and fields inside it release their
+/// pins, so only that group rolls. Answers the pins for the host to write.
+pub fn diced(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>, group: str, seed: i64) -> artery.appearance.Pins {
+    let out = pins.clone()
+    if group != "" && !group_known(file, group) { return out }
+    if group == "" {
+        out.seed = seed
+        return out
+    }
+    let .Some(l) = look else {
+        out.seed = seed
+        return out
+    }
+    // Body and height belong to the body group.
+    if group == "body" {
+        out.body = ""
+        out.height = 0.0
+    } else {
+        if out.body == "" { out.body = l.body.clone() }
+        if out.height <= 0.0 { out.height = l.height }
+    }
+    for slot in file.slots {
+        let in_group = slot_group(slot) == group
+        if group == "body" {
+            let current = slot_part_shown(file, slot, l.body.clone(), pins, .Some(l.clone()))
+            if in_group || !slot_part_covers_all(file, slot, current) {
+                remove_part(mut out, slot.id.clone())
+            } else if find_part_pin(out, slot.id) is .None {
+                out.parts.push(artery.appearance.PartPin { slot: slot.id.clone(), part: current })
+            }
+        } else if in_group {
+            remove_part(mut out, slot.id.clone())
+        } else if find_part_pin(out, slot.id) is .None {
+            let part = slot_part_shown(file, slot, l.body.clone(), pins, .Some(l.clone()))
+            out.parts.push(artery.appearance.PartPin { slot: slot.id.clone(), part: part })
+        }
+    }
+    for ctl in file.controls {
+        let in_group = control_group(ctl) == group
+        let body_dep = group == "body" && ctl.bodies.len() > 0
+        if in_group || body_dep {
+            remove_control(mut out, ctl.id.clone())
+        } else if find_control_pin(out, ctl.id) is .None && control_applies(ctl, l.body.clone()) {
+            let v = control_shown(ctl, pins, .Some(l.clone()))
+            out.controls.push(artery.appearance.ControlPin { name: ctl.id.clone(), value: v })
+        }
+    }
+    if group == "colours" {
+        out.colours = []
+        out.colour_values = []
+    } else {
+        for col in file.colours {
+            if find_colour_pin(out, col.id) is .Some(_) || find_colour_value(out, col.id) is .Some(_) { continue }
+            let rgb = colour_shown(col, pins, .Some(l.clone()))
+            let idx = colour_palette_index(col, rgb)
+            if idx >= 0 { out.colours.push(artery.appearance.ColourPin { name: col.id.clone(), choice: idx }) }
+            else { out.colour_values.push(artery.appearance.ColourValuePin { name: col.id.clone(), colour: rgb }) }
+        }
+    }
+    if group == "marks" {
+        out.marks = []
+        out.mark_colours = []
+        out.mark_opacities = []
+    } else {
+        for m in file.marks {
+            if find_mark_pin(out, m.id) is .Some(_) { continue }
+            let on = mark_on(m, pins, .Some(l.clone()))
+            out.marks.push(artery.appearance.MarkPin { mark: m.id.clone(), on: on })
+        }
+    }
+    out.seed = seed
+    out
+}
