@@ -29,8 +29,9 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## People
 
-- Faces look too much alike and stern at rest; smiles hardly show at two metres.
-- The full woman's short and full beards reach too far down the throat.
+- With extreme mixes of head size, weight or posture and long hair, tips can sink up to 13 mm into neck or shoulders.
+- Heavy men with several strong jaw shapes look like caricatures. A control has one random range for all bodies, so soft and strong faces cannot lean by body.
+- A blink during full `Surprised` leaves a slit. Fear and disgust have no shape of their own.
 - The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
 - Motions were only looked at on the four base bodies, not on changed ones.
