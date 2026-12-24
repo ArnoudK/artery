@@ -6,14 +6,14 @@
 #include <string.h>
 #include <wgpu.h>
 
-enum { VERSION = 4, NONE = 0xFFFFFFFFu, MAX_SLOTS = 24, MAX_COLORS = 8, MAX_BUFFERS = 8, MAX_PARTS = 16 };
+enum { VERSION = 5, NONE = 0xFFFFFFFFu, MAX_SLOTS = 24, MAX_COLORS = 8, MAX_BUFFERS = 8, MAX_PARTS = 16 };
 enum {
     OP_VERSION = 1, OP_BUFFER, OP_WRITE_BUFFER, OP_TEXTURE, OP_WRITE_TEXTURE, OP_VIEW, OP_SAMPLER, OP_SHADER, OP_LAYOUT,
     OP_BIND_GROUP, OP_PIPELINE, OP_COMPUTE_PIPELINE, OP_FREE, OP_COPY_BUFFER, OP_COPY_TEXTURE, OP_READ_BUFFER, OP_TIME,
     OP_LABEL = 19, OP_BEGIN_PASS, OP_SET_PIPELINE, OP_SET_BIND_GROUP, OP_SET_VERTICES, OP_SET_INDICES, OP_DRAW, OP_DRAW_INDEXED,
     OP_END_PASS, OP_DRAW_INDIRECT, OP_DRAW_INDEXED_INDIRECT, OP_SCISSOR, OP_VIEWPORT,
     OP_BEGIN_COMPUTE = 40, OP_DISPATCH, OP_DISPATCH_INDIRECT, OP_END_COMPUTE,
-    OP_CHECK_BEGIN = 44, OP_CHECK_END,
+    OP_CHECK_BEGIN = 44, OP_CHECK_END, OP_WRITE_TEXTURE_REGION = 46,
 };
 
 typedef enum { EMPTY, BUFFER, TEXTURE, SAMPLER, SHADER, LAYOUT, BIND_GROUP, PIPELINE, COMPUTE_PIPELINE } Kind;
@@ -789,6 +789,23 @@ static bool make_step(uint32_t op, const uint32_t *w, uint32_t n) {
         uint32_t side = f >= WGPUTextureFormat_BC1RGBAUnorm && f <= WGPUTextureFormat_BC7RGBAUnormSrgb ? 4 : 1;
         WGPUExtent3D size = {(w[3] + side - 1) / side * side, (w[4] + side - 1) / side * side, 1};
         wgpuQueueWriteTexture(queue, &to, w + 7, (size_t)(n - 7) * 4, &from, &size);
+        return true;
+    }
+    case OP_WRITE_TEXTURE_REGION: {
+        if (!(t = find(w[0], TEXTURE)) || !t->texture) return fail("a view is written to");
+        WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        to.texture = t->texture;
+        to.mipLevel = w[1];
+        to.origin.x = w[3];
+        to.origin.y = w[4];
+        to.origin.z = w[2];
+        WGPUTexelCopyBufferLayout from = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        from.bytesPerRow = w[7];
+        from.rowsPerImage = w[8];
+        WGPUTextureFormat f = wgpuTextureGetFormat(t->texture);
+        uint32_t side = f >= WGPUTextureFormat_BC1RGBAUnorm && f <= WGPUTextureFormat_BC7RGBAUnormSrgb ? 4 : 1;
+        WGPUExtent3D size = {(w[5] + side - 1) / side * side, (w[6] + side - 1) / side * side, 1};
+        wgpuQueueWriteTexture(queue, &to, w + 9, (size_t)(n - 9) * 4, &from, &size);
         return true;
     }
     case OP_VIEW: {

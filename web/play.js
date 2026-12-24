@@ -1,5 +1,5 @@
 // Plays `artery.gpu` streams with the browser's WebGPU. `gpu/stream.blood` says what the words mean.
-const VERSION = 4, NONE = 0xffffffff;
+const VERSION = 5, NONE = 0xffffffff;
 const FORMATS = [null, "r8unorm", "rg8unorm", "rgba8unorm", "rgba8unorm-srgb", "rgb10a2unorm", "r16float", "rg16float", "rgba16float", "r32float",
     "rg32float", "rgba32float", "r32uint", "rg11b10ufloat", "depth32float", "bc1-rgba-unorm-srgb", "bc3-rgba-unorm-srgb", "bc4-r-unorm",
     "bc5-rg-unorm", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb", "bc6h-rgb-ufloat"];
@@ -155,6 +155,13 @@ export class Player {
             const [, mip, layer, width, height, row, rows] = words.subarray(w, w + 7);
             const { texture } = things[id], side = texture.format.startsWith("bc") ? 4 : 1;
             device.queue.writeTexture({ texture, mipLevel: mip, origin: [0, 0, layer] }, this.bytes.subarray((w + 7) * 4, end * 4),
+                { bytesPerRow: row, rowsPerImage: rows }, [Math.ceil(width / side) * side, Math.ceil(height / side) * side]);
+            break;
+        }
+        case 46: {
+            const [, mip, layer, x, y, width, height, row, rows] = words.subarray(w, w + 9);
+            const { texture } = things[id], side = texture.format.startsWith("bc") ? 4 : 1;
+            device.queue.writeTexture({ texture, mipLevel: mip, origin: [x, y, layer] }, this.bytes.subarray((w + 9) * 4, end * 4),
                 { bytesPerRow: row, rowsPerImage: rows }, [Math.ceil(width / side) * side, Math.ceil(height / side) * side]);
             break;
         }

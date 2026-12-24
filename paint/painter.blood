@@ -67,6 +67,8 @@ pub struct Painter {
     priv atlas: Vec<u8>
     priv atlas_tex: artery.gpu.Texture
     priv atlas_dirty: bool
+    priv dirty_regions: Vec<(u32, u32, u32, u32)>
+    priv dirty_bytes: Vec<u8>
     priv pack_x: u32
     priv pack_y: u32
     priv pack_row: u32
@@ -143,7 +145,7 @@ pub fn Painter.new(mut gpu: artery.gpu.Stream) -> Painter {
         has_behind: false, canvas: canvas, item_buf: item_buf, extra_buf: extra_buf, curve_buf: curve_buf, item_cap: item_cap
         extra_cap: extra_cap, curve_cap: curve_cap, layout0: layout0, layout1: layout1, layout2: layout2, pipeline: pipeline
         shrink_layout: shrink_layout, shrink_pipeline: shrink_pipeline, sampler: sampler, group0: group0, group1: group1, group2: group2
-        atlas: atlas, atlas_tex: atlas_tex, atlas_dirty: false, pack_x: 0, pack_y: 0, pack_row: 0, pictures: [], blank: blank, backdrop: [],
+        atlas: atlas, atlas_tex: atlas_tex, atlas_dirty: false, dirty_regions: [], dirty_bytes: [], pack_x: 0, pack_y: 0, pack_row: 0, pictures: [], blank: blank, backdrop: [],
         flat_pass: flat_pass, blur_pass: blur_pass
     }
 }
@@ -171,11 +173,28 @@ pub fn Painter.begin(mut p: Painter, pixels_w: u32, pixels_h: u32, scale: f32, s
 }
 
 /// Sends this frame's words to the GPU without drawing them, for panels in the world.
-pub fn Painter.upload(mut p: Painter, mut gpu: artery.gpu.Stream) {
-    if p.atlas_dirty {
-        gpu.write_texture(p.atlas_tex, .Rgba8, 0, 0, ATLAS, ATLAS, p.atlas)
-        p.atlas_dirty = false
+fn Painter.send_atlas(mut p: Painter, mut gpu: artery.gpu.Stream) {
+    if !p.atlas_dirty { return }
+    for r in p.dirty_regions {
+        p.dirty_bytes.clear()
+        let row_bytes = r.2.to_u64() * 4
+        for y in 0..r.3.to_u64() {
+            let src = ((r.1.to_u64() + y) * ATLAS.to_u64() + r.0.to_u64()) * 4
+            for k in 0..row_bytes { p.dirty_bytes.push(p.atlas[src + k]) }
+        }
+        gpu.write_texture_region(p.atlas_tex, .Rgba8, 0, 0, r.0, r.1, r.2, r.3, p.dirty_bytes.view_of())
     }
+    p.dirty_regions.clear()
+    p.atlas_dirty = false
+}
+
+fn Painter.mark_dirty(mut p: Painter, x: u32, y: u32, w: u32, h: u32) {
+    p.dirty_regions.push((x, y, w, h))
+    p.atlas_dirty = true
+}
+
+pub fn Painter.upload(mut p: Painter, mut gpu: artery.gpu.Stream) {
+    p.send_atlas(mut gpu)
     if p.count == 0 { return }
     p.fit(mut gpu)
     let (m, seen): ([f32; 9], bool) = match p.vision {
@@ -197,10 +216,7 @@ pub fn Painter.upload(mut p: Painter, mut gpu: artery.gpu.Stream) {
 /// Stops drawing and puts everything made this frame onto the screen. `scene` is the finished
 /// picture for blur behind panels.
 pub fn Painter.finish(mut p: Painter, mut gpu: artery.gpu.Stream, scene: Option<artery.gpu.Texture>) {
-    if p.atlas_dirty {
-        gpu.write_texture(p.atlas_tex, .Rgba8, 0, 0, ATLAS, ATLAS, p.atlas)
-        p.atlas_dirty = false
-    }
+    p.send_atlas(mut gpu)
     if p.count == 0 { return }
     p.upload(mut gpu)
     if p.has_behind && scene is .Some(src) {
@@ -572,7 +588,7 @@ pub fn Painter.add_picture(mut p: Painter, width: u32, height: u32, texels: [u8]
     }
     p.pack_x += width + 1
     p.pack_row = std.num.max(p.pack_row, height)
-    p.atlas_dirty = true
+    p.mark_dirty(x0, y0, width, height)
     let place = PicPlace { u: x0.to_f32() / ATLAS.to_f32(), v: y0.to_f32() / ATLAS.to_f32(), du: width.to_f32() / ATLAS.to_f32(),
         dv: height.to_f32() / ATLAS.to_f32(), w: width, h: height }
     p.pictures.push(place)
@@ -605,7 +621,7 @@ pub fn Painter.replace_picture(mut p: Painter, pic: Picture, width: u32, height:
         let dst = (y0.to_u64() + y) * ATLAS.to_u64() * 4 + x0.to_u64() * 4
         for k in 0..width.to_u64() * 4 { p.atlas[dst + k] = texels[src + k] }
     }
-    p.atlas_dirty = true
+    p.mark_dirty(x0, y0, width, height)
     if width != old.w || height != old.h {
         p.pictures[id] = PicPlace { u: x0.to_f32() / ATLAS.to_f32(), v: y0.to_f32() / ATLAS.to_f32(), du: width.to_f32() / ATLAS.to_f32(),
             dv: height.to_f32() / ATLAS.to_f32(), w: width, h: height }
