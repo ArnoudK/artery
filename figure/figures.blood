@@ -153,6 +153,8 @@ pub struct Figures {
     pub largest_texture: u32
     priv packed: bool
     priv programs: Vec<OwnProgram>
+    priv own_textures: Vec<OwnTex>
+    priv own_sweep_dirty: bool
     priv figures: Vec<Figure>
     priv instances: Vec<Instance>
     priv unused: Vec<u32>
@@ -165,14 +167,24 @@ pub struct Figures {
     priv keys: Vec<u64>
 }
 
-/// What all figures use.
+/// One shader texture uploaded for figure own-shaders, shared by its key across looks.
+struct OwnTex {
+    live: bool,
+    key: str,
+    texture: artery.gpu.Texture,
+    uses: u32,
+}
+
 /// An own-shader look built for one material of a figure.
 struct OwnLook {
+    live: bool,
     key: str,
+    bindings_key: str,
     program: u32,
     group: artery.gpu.BindGroup,
     buffer: artery.gpu.Buffer,
-    textures: Vec<artery.gpu.Texture>,
+    textures: Vec<u32>,
+    uses: u32,
 }
 
 /// One own shader program, shared by all figures that use the same source.
@@ -215,7 +227,7 @@ pub fn Figures.new(mut gpu: artery.gpu.Stream, host: artery.app.Host) -> Figures
         ]
     }
     Figures {
-        detail: 1.0, largest_texture: 4096, packed: host.packed_textures, programs: [], figures: [], instances: [], unused: [], kinds: [], shared: shared
+        detail: 1.0, largest_texture: 4096, packed: host.packed_textures, programs: [], own_textures: [], own_sweep_dirty: false, figures: [], instances: [], unused: [], kinds: [], shared: shared
         moving: Moving.new(mut gpu), rows: [], words: [], items: [], keys: []
     }
 }
@@ -262,10 +274,8 @@ fn Figure.empty(age: u32) -> Figure {
 
 fn Figures.drop_gpu(mut f: Figures, mut gpu: artery.gpu.Stream, at: u64) {
     for g in f.figures[at].looks { gpu.free_bind_group(g) }
-    for o in f.figures[at].own_looks {
-        gpu.free_bind_group(o.group)
-        gpu.free_buffer(o.buffer)
-        for t in o.textures { gpu.free_texture(t) }
+    for i in 0..f.figures[at].own_looks.len() {
+        if f.figures[at].own_looks[i].live { f.free_own_look(mut gpu, at, i) }
     }
     f.figures[at].own_looks.clear()
     f.figures[at].look_parts.clear()
@@ -304,6 +314,23 @@ pub fn Figures.reload(mut f: Figures, mut gpu: artery.gpu.Stream, id: FigureId, 
 }
 
 fn Figures.drop_instance(mut f: Figures, at: u64) {
+    let fig = f.instances[at].figure
+    if f.holds(fig) {
+        let of = fig.at.to_u64()
+        let shaders = std.mem.take(mut f.instances[at].shaders)
+        for s in shaders {
+            if s is .Some(li) && li.to_u64() < f.figures[of].own_looks.len() && f.figures[of].own_looks[li.to_u64()].live {
+                if f.figures[of].own_looks[li.to_u64()].uses > 0 {
+                    f.figures[of].own_looks[li.to_u64()].uses -= 1
+                }
+                if f.figures[of].own_looks[li.to_u64()].uses == 0 {
+                    f.own_sweep_dirty = true
+                }
+            }
+        }
+    } else {
+        f.instances[at].shaders = []
+    }
     f.instances[at].live = false
     f.instances[at].offsets = []
     f.instances[at].age += 1

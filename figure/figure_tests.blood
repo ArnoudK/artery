@@ -704,3 +704,147 @@ test "whose own shader mixes with morphs, bones, hiding and reloads" (seed: u64)
     c.read(gpu)?
     gpu.begin()
 }
+
+fn live_own_looks(f: Figures, id: FigureId) -> u64 {
+    let n = 0u64
+    for o in f.figures[id.at.to_u64()].own_looks { if o.live { n += 1 } }
+    n
+}
+
+fn live_own_textures(f: Figures) -> u64 {
+    let n = 0u64
+    for t in f.own_textures { if t.live { n += 1 } }
+    n
+}
+
+fn solid_tex(r: u8, g: u8, b: u8) -> artery.render.MaterialTexture {
+    artery.render.MaterialTexture { width: 2, height: 2, texels: [r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255] }
+}
+
+test "own shader slider drags reuse the uniform buffer, share textures and free unused looks" {
+    let (gpu, c) = (artery.gpu.Stream.new(), artery.gpu.Checker.new())
+    let r = artery.render.Renderer.new(mut gpu)
+    let f = Figures.new(mut gpu, artery.app.Host { packed_textures: false, sound_rate: 48000.0, touch: false })
+    let id = f.add(named_material_model("skin"))?
+    let a = f.spawn(id, math.Transform.IDENTITY)
+    let b = f.spawn(id, math.Transform.from_translation(v3(2.0, 0.0, 0.0)))
+    while !f.is_finished(id) { f.load(mut r, mut gpu, 100000); c.read(gpu)?; gpu.begin() }
+    let tex1 = solid_tex(200, 80, 40)
+    let tex2 = solid_tex(40, 180, 220)
+    let shader_a = OwnShader {
+        key: "slider".clone(), code: own_test_code(), bends: false, colors: [math.Vec4.new(1.0, 0.5, 0.2, 1.0)], numbers: [0.1], textures: [tex1.clone()]
+    }
+    f.set_shaders(mut gpu, a, [("skin", shader_a.clone())])
+    let look0 = f.instances[a.at.to_u64()].shaders[0] ?? 99u32
+    let buf0 = f.figures[id.at.to_u64()].own_looks[look0.to_u64()].buffer
+    let grp0 = f.figures[id.at.to_u64()].own_looks[look0.to_u64()].group
+    assert live_own_looks(f, id) == 1 && live_own_textures(f) == 1
+    // Dragging a slider on one instance writes in place without creating buffers, bind groups or textures.
+    for step in 1..60u64 {
+        let v = step.to_f32() * 0.05
+        f.set_shaders(mut gpu, a, [("skin", OwnShader {
+            key: "slider".clone(), code: own_test_code(), bends: false
+            colors: [math.Vec4.new(1.0, v * 0.1, 0.2, 1.0)], numbers: [v], textures: [tex1.clone()]
+        })])
+        assert live_own_looks(f, id) == 1 && live_own_textures(f) == 1
+        assert f.figures[id.at.to_u64()].own_looks.len() == 1
+        let li = f.instances[a.at.to_u64()].shaders[0] ?? 99u32
+        assert li == look0
+        assert f.figures[id.at.to_u64()].own_looks[li.to_u64()].buffer == buf0
+        assert f.figures[id.at.to_u64()].own_looks[li.to_u64()].group == grp0
+        c.read(gpu)?
+        gpu.begin()
+    }
+    // A second instance with the same values shares both look and texture.
+    let shared = OwnShader {
+        key: "slider".clone(), code: own_test_code(), bends: false
+        colors: [math.Vec4.new(1.0, 0.2, 0.2, 1.0)], numbers: [1.0], textures: [tex1.clone()]
+    }
+    f.set_shaders(mut gpu, a, [("skin", shared.clone())])
+    f.set_shaders(mut gpu, b, [("skin", shared.clone())])
+    assert live_own_looks(f, id) == 1 && live_own_textures(f) == 1
+    assert f.instances[a.at.to_u64()].shaders[0] == f.instances[b.at.to_u64()].shaders[0]
+    let shared_li = f.instances[b.at.to_u64()].shaders[0] ?? 99u32
+    // Changing `a` splits its look so `b` stays untouched, still sharing the texture.
+    f.set_shaders(mut gpu, a, [("skin", OwnShader {
+        key: "slider".clone(), code: own_test_code(), bends: false
+        colors: [math.Vec4.new(1.0, 0.2, 0.2, 1.0)], numbers: [2.0], textures: [tex1.clone()]
+    })])
+    assert live_own_looks(f, id) == 2 && live_own_textures(f) == 1
+    assert f.instances[b.at.to_u64()].shaders[0] == .Some(shared_li)
+    assert f.instances[a.at.to_u64()].shaders[0] != .Some(shared_li)
+    let a_li = f.instances[a.at.to_u64()].shaders[0] ?? 99u32
+    let a_buf = f.figures[id.at.to_u64()].own_looks[a_li.to_u64()].buffer
+    // Further drags on `a` now update `a`'s exclusive buffer in place.
+    for step in 1..20u64 {
+        f.set_shaders(mut gpu, a, [("skin", OwnShader {
+            key: "slider".clone(), code: own_test_code(), bends: false
+            colors: [math.Vec4.new(1.0, 0.2, 0.2, 1.0)], numbers: [2.0 + step.to_f32() * 0.1], textures: [tex1.clone()]
+        })])
+        assert live_own_looks(f, id) == 2 && live_own_textures(f) == 1
+        assert f.figures[id.at.to_u64()].own_looks[a_li.to_u64()].buffer == a_buf
+    }
+    // Swapping `a`'s texture uploads the new one and frees it again when `a` reverts.
+    f.set_shaders(mut gpu, a, [("skin", OwnShader {
+        key: "slider".clone(), code: own_test_code(), bends: false
+        colors: [math.Vec4.new(1.0, 0.2, 0.2, 1.0)], numbers: [3.0], textures: [tex2.clone()]
+    })])
+    assert live_own_looks(f, id) == 2 && live_own_textures(f) == 2
+    // Returning `a` to `b`'s values merges them and frees `a`'s old look and texture.
+    f.set_shaders(mut gpu, a, [("skin", shared.clone())])
+    assert live_own_looks(f, id) == 1 && live_own_textures(f) == 1
+    // Clearing `a` keeps `b`'s look; despawning `b` frees the last look and texture on settle.
+    f.set_shaders(mut gpu, a, [])
+    assert live_own_looks(f, id) == 1 && live_own_textures(f) == 1
+    f.despawn(b)
+    f.settle(mut gpu)
+    assert live_own_looks(f, id) == 0 && live_own_textures(f) == 0
+    c.read(gpu)?
+    gpu.begin()
+}
+
+test "seeded own shader changes keep looks and textures bounded and checked" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (gpu, c) = (artery.gpu.Stream.new(), artery.gpu.Checker.new())
+    let r = artery.render.Renderer.new(mut gpu)
+    let f = Figures.new(mut gpu, artery.app.Host { packed_textures: false, sound_rate: 48000.0, touch: false })
+    let id = f.add(named_material_model("skin"))?
+    while !f.is_finished(id) { f.load(mut r, mut gpu, 100000); c.read(gpu)?; gpu.begin() }
+    let texs = [solid_tex(250, 30, 30), solid_tex(30, 250, 30), solid_tex(30, 30, 250)]
+    let insts: Vec<InstanceId> = []
+    let camera = artery.render.Camera { eye: v3(0.0, 0.4, 4.0), target: v3(0.0, 0.4, 0.0) }
+    for _ in 0..40u64 {
+        let act = d.below(5u32)
+        if act == 0 && insts.len() < 5 {
+            insts.push(f.spawn(id, math.Transform.from_translation(v3(insts.len().to_f32(), 0.0, 0.0))))
+        } else if act == 1 && insts.len() > 0 {
+            let pick = d.below(insts.len().to_u32()).to_u64()
+            f.despawn(insts[pick])
+            let _ = insts.swap_remove(pick)?
+        } else if insts.len() > 0 {
+            let pick = d.below(insts.len().to_u32()).to_u64()
+            if d.below(4u32) == 0 {
+                f.set_shaders(mut gpu, insts[pick], [])
+            } else {
+                let ti = d.below(3u32).to_u64()
+                let val = d.below(4u32).to_f32() * 0.25
+                f.set_shaders(mut gpu, insts[pick], [("skin", OwnShader {
+                    key: "seed".clone(), code: own_test_code(), bends: false
+                    colors: [math.Vec4.new(1.0, val, 0.5, 1.0)], numbers: [val], textures: [texs[ti].clone()]
+                })])
+            }
+        }
+        f.settle(mut gpu)
+        let draws: Vec<artery.render.Draw> = []
+        f.draws(mut r, mut gpu, camera, 720, mut draws)
+        assert live_own_looks(f, id) <= insts.len()
+        assert live_own_textures(f) <= 3
+        c.read(gpu)?
+        gpu.begin()
+    }
+    for inst in insts { f.despawn(inst) }
+    f.settle(mut gpu)
+    assert live_own_looks(f, id) == 0 && live_own_textures(f) == 0
+    c.read(gpu)?
+    gpu.begin()
+}
