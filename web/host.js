@@ -232,18 +232,19 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
         if (broken) throw broken;
     };
 
+    const encoder = new TextEncoder();
+    const with_option = (all, text) => {
+        const bytes = encoder.encode(text), words = [];
+        for (let at = 0; at < bytes.length; at += 4) {
+            let word = 0;
+            for (let k = 0; k < 4 && at + k < bytes.length; k++) word |= bytes[at + k] << (k * 8);
+            words.push(word >>> 0);
+        }
+        return [...all, 26, 1 + words.length, bytes.length, ...words];
+    };
+
     if (shot !== null) {
         const wait = () => new Promise(done => setTimeout(done, 1));
-        const encoder = new TextEncoder();
-        const with_option = (all, text) => {
-            const bytes = encoder.encode(text), words = [];
-            for (let at = 0; at < bytes.length; at += 4) {
-                let word = 0;
-                for (let k = 0; k < 4 && at + k < bytes.length; k++) word |= bytes[at + k] << (k * 8);
-                words.push(word >>> 0);
-            }
-            return [...all, 26, 1 + words.length, bytes.length, ...words];
-        };
         for (let i = 0; i <= shot * 60 && !helper.quit; i++) {
             hearGpu();
             let all = await gather(i === 0 ? 0 : 1 / 60, wait);
@@ -272,8 +273,9 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
             do now = await picture(); while (!free && now < began + least - 2);
             hearGpu();
             // Before the clock is read, so that a wait for files is no part of it.
-            const all = await gather(free ? pacer.step(now, false) : pacer.step(now, true), picture);
+            let all = await gather(free ? pacer.step(now, false) : pacer.step(now, true), picture);
             if (!all) break;
+            if (first && option && !played) all = with_option(all, option);
             began = !free && now < began + least * 2 ? began + least : now;
             const start = performance.now();
             Object.assign(times, { wait: Math.max(0, start - waiting) / 1000, refresh: pacer.refresh, sound: speakers.late, gaps: speakers.gaps });

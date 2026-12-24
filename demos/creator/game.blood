@@ -19,12 +19,21 @@ const FOV: f32 = 0.62
 
 pub struct CreatorGame {
     actor: u64 = 0
-    actor_y: f32 = 0.0
+    actor_at: math.Vec3 = math.Vec3.ZERO
     level: artery.level.Level = artery.level.Level.new()
     pins: artery.appearance.Pins = artery.appearance.Pins {}
     history: Vec<artery.appearance.Pins> = []
     last_join: u64 = 0
-    clip: str = "Idle"
+    clip: str = ""
+    /// Clips the figure's model carries, once its figure is ready.
+    clips: Vec<str> = []
+    /// Rest joint places of the fitted figure in the item's local space.
+    joints: Vec<(str, math.Vec3)> = []
+    profile_version: u64 = 0
+    profile_height: f32 = 0.0
+    profile_file: str = ""
+    profile_loaded: bool = false
+    hair_group_chosen: bool = false
     name: str = "Pip"
     look_path: str = "look.json"
     status: str = ""
@@ -63,21 +72,99 @@ fn bytes_of(s: str) -> Vec<u8> {
 pub fn CreatorGame.look_height(g: CreatorGame, set: artery.play.Set) -> f32 {
     if g.pins.height > 0.0 { return g.pins.height }
     if set.appearance_look(g.actor) is .Some(look) { return look.height }
-    1.55
+    if set.bounds(g.actor) is .Some(box) { return box.1.y - box.0.y }
+    0.0
+}
+
+fn joint_named(joints: Vec<(str, math.Vec3)>, name: str) -> Option<math.Vec3> {
+    for pair in joints { if pair.0 == name { return .Some(pair.1) } }
+    .None
+}
+
+fn profile_key_changed(g: CreatorGame, set: artery.play.Set) -> bool {
+    if !g.profile_loaded { return true }
+    let version = set.figure_version(g.actor)
+    if version != g.profile_version { return true }
+    let .Some(look) = set.appearance_look(g.actor) else { return true }
+    (look.height - g.profile_height).abs() > 0.001 || look.body_file != g.profile_file
+}
+
+pub fn CreatorGame.sync_profile(mut g: CreatorGame, set: artery.play.Set) {
+    if !profile_key_changed(g, set) { return }
+    let version = set.figure_version(g.actor)
+    if version == 0 { return }
+    let .Some(profile) = set.figure_profile(g.actor) else { return }
+    let names: Vec<str> = []
+    for c in profile.clips { names.push(c.0.clone()) }
+    g.clips = names
+    g.joints = profile.joints.clone()
+    g.profile_version = version
+    g.profile_loaded = true
+    g.profile_height = profile.height
+    if set.appearance_look(g.actor) is .Some(look) {
+        g.profile_file = look.body_file.clone()
+    }
+    if g.clip != "" {
+        let known = false
+        for c in g.clips { if c == g.clip { known = true } }
+        if !known { note(mut g, "The model has no clip ${g.clip}", true) }
+    }
 }
 
 impl artery.play.LevelGame for CreatorGame {
     fn level_file() -> str { "level.json" }
 
+    fn configure(mut level: artery.level.Level, option: str) -> str {
+        let option_text = option.trim()
+        let char_path = ""
+        if option_text.len > 0 {
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(option_text.clone())?) } catch { std.json.Bad { .. } => .None }
+            let .Some(root) = parsed else { return "the creator option is not JSON".clone() }
+            if !root.is_object() { return "the creator option must be an object".clone() }
+            if root.get_view("character") is .Some(v) {
+                let .Some(path) = v.as_str() else { return "the character option must be a file name".clone() }
+                if path.trim().len == 0 { return "the character option needs a file name".clone() }
+                char_path = path.trim().clone()
+            }
+        }
+        // The creator edits one character; other appearances in the level are not shown.
+        let first = 0u64
+        let remove: Vec<u64> = []
+        for it in level.items() {
+            if it.find("appearance") is .None { continue }
+            if first == 0 { first = it.id } else { remove.push(it.id) }
+        }
+        for id in remove { let _ = level.take(id) }
+        if first == 0 { return "level.json has no item with an appearance part".clone() }
+        if char_path != "" {
+            let .Some(row) = level.row(first) else { return "the character item is missing".clone() }
+            let item = level.items()[row].clone()
+            let .Some(ak) = item.find("appearance") else { return "the character has no appearance part".clone() }
+            let ap: Option<artery.play.AppearancePart> = try { .Some(item.parts[ak].read<artery.play.AppearancePart>()?) } catch { artery.level.Bad { .. } => .None }
+            let .Some(ap0) = ap else { return "the character appearance could not be read".clone() }
+            let new_ap = artery.play.AppearancePart {
+                character: char_path.clone(), body: ap0.body.clone(), seed: ap0.seed,
+                parts: ap0.parts.clone(), controls: ap0.controls.clone(), colours: ap0.colours.clone(), marks: ap0.marks.clone(),
+                colour_values: ap0.colour_values.clone(), mark_colours: ap0.mark_colours.clone(), mark_opacities: ap0.mark_opacities.clone(),
+                height: ap0.height
+            }
+            let part: Option<artery.level.Part> = try { .Some(artery.level.Part.of("appearance", new_ap)?) } catch { artery.level.Bad { .. } => .None }
+            let .Some(part) = part else { return "the character appearance could not be written".clone() }
+            item.parts[ak] = part
+            level.put(item, row)
+        }
+        "".clone()
+    }
+
     fn start(mut s: artery.engine.Stage, mut set: artery.play.Set, level: artery.level.Level, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
         let _ = set
         let actor: u64 = 0
-        let actor_y: f32 = 0.22
+        let actor_at = math.Vec3.ZERO
         let item_found = false
         for it in level.items() {
             if it.find("appearance") is .Some(_) {
                 actor = it.id
-                actor_y = it.pose.at.y
+                actor_at = it.pose.at
                 item_found = true
                 break
             }
@@ -90,22 +177,41 @@ impl artery.play.LevelGame for CreatorGame {
             artery.level.Bad { why } => fail artery.engine.Broken { why: why }
         }
         let pins = ap.pins()
-        let clip = "Idle"
+        let clip = ""
         if item.find("figure") is .Some(fk) {
             let fig: Option<FigPartJson> = try { .Some(item.parts[fk].read<FigPartJson>()?) } catch { artery.level.Bad { .. } => .None }
-            if fig is .Some(f) { if f.clip.len() > 0 { clip = f.clip.clone() } }
+            let .Some(f) = fig else { fail artery.engine.Broken { why: "the character figure part could not be read" } }
+            clip = f.clip.clone()
+        }
+        let view = artery.creator.Region.Body
+        let option_text = s.option.trim()
+        if option_text.len > 0 {
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(option_text.clone())?) } catch { std.json.Bad { .. } => .None }
+            let .Some(root) = parsed else { fail artery.engine.Broken { why: "the creator option is not JSON" } }
+            if root.get_view("view") is .Some(v) {
+                let .Some(name) = v.as_str() else { fail artery.engine.Broken { why: "the view option must be face, body, hands or feet" } }
+                match name.trim() {
+                    "face" => view = .Face
+                    "body" => view = .Body
+                    "hands" => view = .Hands
+                    "feet" => view = .Feet
+                    _ => fail artery.engine.Broken { why: "the view option must be face, body, hands or feet, not ${name}" }
+                }
+            }
         }
         let ui = artery.ui.Ui.new(mut out.gpu)
         let f0 = out.ask.read("fonts/AlegreyaSans-Regular.ttf")
         let f1 = out.ask.read("fonts/AlegreyaSans-Bold.ttf")
         CreatorGame {
-            actor: actor, actor_y: actor_y, level: level.clone(), pins: pins, clip: clip, name: item.name.clone(), ui: ui,
+            actor: actor, actor_at: actor_at, level: level.clone(), pins: pins, clip: clip, view: view,
+            creator: artery.creator.State { view: view }, name: item.name.clone(), ui: ui,
             font_req0: f0, font_req1: f1
         }
     }
 
     fn step(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output) {
         let _ = g.name.len
+        g.sync_profile(set);
     }
 
     fn draw(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, input: artery.app.Input, mut out: artery.app.Output) {
@@ -120,26 +226,60 @@ impl artery.play.LevelGame for CreatorGame {
 
 pub fn CreatorGame.place_camera(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, input: artery.app.Input) {
     let h = g.look_height(set)
-    let base = g.actor_y
-    let cy: f32 = 0.0
-    let base_dist: f32 = 1.0
+    let hh = if h > 0.01 { h } else { 1.0 }
+    let vr = g.view_rect
+    let view_aspect = if vr.w > 1.0 && vr.h > 1.0 { (vr.w / vr.h).max(0.2) } else { input.width.to_f32() / input.height.to_f32().max(1.0) }
+    let cy = hh * 0.52
+    let base_dist = hh * 2.08
     match g.view {
-        .Face => { cy = base + h * 0.875; base_dist = h * 0.62 }
-        .Hands => { cy = base + h * 0.465; base_dist = h * 0.95 }
-        .Feet => { cy = base + h * 0.085; base_dist = h * 0.78 }
-        _ => { cy = base + h * 0.52; base_dist = h * 2.08 }
+        .Face => {
+            if joint_named(g.joints.clone(), "Head") is .Some(head) {
+                if joint_named(g.joints.clone(), "Eye.L") is .Some(eye_l) && joint_named(g.joints.clone(), "Eye.R") is .Some(eye_r) {
+                    cy = (eye_l.y + eye_r.y) * 0.5 + hh * 0.005
+                    base_dist = hh * 0.42
+                } else {
+                    cy = head.y + hh * 0.08
+                    base_dist = hh * 0.62
+                }
+            } else {
+                cy = hh * 0.875
+                base_dist = hh * 0.62
+            }
+        }
+        .Hands => {
+            if joint_named(g.joints.clone(), "Hand.L") is .Some(hl) && joint_named(g.joints.clone(), "Hand.R") is .Some(hr) {
+                cy = (hl.y + hr.y) * 0.5
+                let span = hl.sub(hr).length() + hh * 0.15
+                base_dist = span / (2.0 * (FOV * 0.5).tan() * view_aspect) * 1.0
+            } else {
+                cy = hh * 0.465
+                base_dist = hh * 0.95
+            }
+        }
+        .Feet => {
+            if joint_named(g.joints.clone(), "Foot.L") is .Some(fl) && joint_named(g.joints.clone(), "Foot.R") is .Some(fr) {
+                cy = (fl.y + fr.y) * 0.5 - hh * 0.025
+                base_dist = hh * 0.45
+            } else {
+                cy = hh * 0.085
+                base_dist = hh * 0.78
+            }
+        }
+        _ => {
+            cy = hh * 0.52
+            base_dist = hh * 2.08
+        }
     }
-    let fit_y = if g.ui.height > 1.0 { (g.view_rect.h / g.ui.height).max(0.2).min(1.0) } else { 1.0 }
+    let fit_y = if g.ui.height > 1.0 { (vr.h / g.ui.height).max(0.2).min(1.0) } else { 1.0 }
     let fit = if fit_y > 0.7 { 1.0 } else { 1.0 / fit_y }
     let dist = base_dist * g.zoom * fit
     let cp = g.pitch.cos()
     let dir = v3(g.yaw.sin() * cp, g.pitch.sin(), g.yaw.cos() * cp)
-    let center = v3(0.0, cy, 0.0)
+    let center = g.actor_at.add(v3(0.0, cy, 0.0))
     let w = g.ui.width.max(1.0)
-    let hh = g.ui.height.max(1.0)
-    let vr = g.view_rect
+    let hh_screen = g.ui.height.max(1.0)
     let vx = if vr.w > 1.0 { (vr.x + vr.w * 0.5) / w } else { 0.5 }
-    let vy = if vr.h > 1.0 { (vr.y + vr.h * 0.5) / hh } else { 0.5 }
+    let vy = if vr.h > 1.0 { (vr.y + vr.h * 0.5) / hh_screen } else { 0.5 }
     let ndc_x = vx * 2.0 - 1.0
     let ndc_y = 1.0 - vy * 2.0
     let right = v3(g.yaw.cos(), 0.0, -g.yaw.sin())
@@ -255,6 +395,10 @@ pub fn CreatorGame.take_creator_action(mut g: CreatorGame, mut s: artery.engine.
 }
 
 pub fn CreatorGame.set_clip(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output, name: str) {
+    let .Some(profile) = set.figure_profile(g.actor) else { note(mut g, "The figure is not ready for a clip", true); return }
+    let exists = false
+    for c in profile.clips { if c.0 == name { exists = true } }
+    if !exists { note(mut g, "The model has no clip ${name}", true); return }
     if g.clip == name { return }
     let .Some(row) = g.level.row(g.actor) else { return }
     let item = g.level.items()[row].clone()
@@ -326,6 +470,12 @@ pub fn CreatorGame.load_look(mut g: CreatorGame, mut out: artery.app.Output) {
 }
 
 pub fn CreatorGame.take_arrivals(mut g: CreatorGame, input: artery.app.Input, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output) {
+    if !g.hair_group_chosen {
+        if set.appearance_file(g.actor) is .Some(file) {
+            g.hair_group_chosen = true
+            if artery.creator.group_known(file, "hair") { g.creator.group = "hair".clone() }
+        }
+    }
     for arr in input.files {
         if !g.got0 && arr.request == g.font_req0 && g.font_req0 != 0 {
             g.got0 = true
