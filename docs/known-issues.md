@@ -1,0 +1,65 @@
+# Known issues
+
+What is wrong, weak or missing and known. Whoever finds something adds a line; whoever mends it takes the line out in the same commit. Worst first in each part. What needs a decision says so.
+
+## Shaders and materials
+
+- Hair turns nearly black where the sun does not reach it, most of all inside tails and under long hair.
+- Skin, eyes and cloth use the ordinary surface: skin looks a little like plastic close up, eyes have no depth.
+- Own `.wgsl` shaders work on `paint` only, not on `model`, `figure` or `appearance`, and cannot move vertices.
+- The inspector shows `shader_properties` as a plain list, not the properties the file declares.
+- `paint` and `model` have no fields for coat, sheen, stretch, glass or unlit, though the renderer can draw them.
+- The words of a shader fault differ between desktop and browser, as their compilers do.
+
+## Light
+
+- The first pictures are too dark until the exposure settles.
+- Contact shadows leave a stipple on cloth and hair.
+- Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
+- The player creator's light is dim and flat.
+
+## Drawing
+
+- What cannot be seen behind something near is still drawn (no culling by depth).
+- Soft sprites of effects are not sorted by depth among each other.
+- See-through models cost a draw each. Detail levels switch without a fade.
+- Water: rivers and the light patterns under water are simple.
+
+## People
+
+- Faces look too much alike and stern at rest; smiles hardly show at two metres.
+- The full woman's short and full beards reach too far down the throat.
+- A beard always has the colour of the hair; it needs one of its own. The length and wave sliders of short beards do nothing and are hidden.
+- Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
+- Motions were only looked at on the four base bodies, not on changed ones.
+- Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
+- A changed hairstyle or piece takes 1.2 s to show, more than 2 s the first time.
+- The heaviest hair with a full beard has about 27,000 triangles; hair base shape files are 9–13 MB each.
+
+## Creator
+
+- The Face view is too close and sits too low.
+- Only Idle, Walk and Wave can be played.
+
+## World and walkers
+
+- Walkers on different floors or on and under a bridge dodge each other through the floor.
+- A level larger than memory cannot be loaded in parts yet.
+- Land views take 1.5–15 s to load.
+- A plants rule names one prefab file; several need a rule each. Copies do not open levels nested in them. Bushes are not solid.
+
+## Effects, sound and animation
+
+- Trails are not kept in a snapshot, and particles cannot leave trails by themselves.
+- Springs of hair and tails do not know the ground or other people.
+- Mouth movement while talking comes from loudness alone, with five shapes.
+
+## Browser and network
+
+- Opening things while playing stops the browser for 0.2–1.1 s.
+- A game in the browser always joins `127.0.0.1:8765`; no address can be typed.
+- The view in the browser and on the desktop may differ by a few steps of 255 with water and effects.
+
+## Coming from game2
+
+- No counterpart yet for: `core.prefab_instance` with its own changes, `core.soft_body`, choosing at random from a pool in one scatter rule, all of `core.animator`.

@@ -201,7 +201,7 @@ The browser uses the same `level`, `frame` and comma-separated `camera` (six num
 | `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour or a level with a camera and an item to frame, `--edit` lets it change project files |
 | `demos/toon` | A toon look with ink: shapes, a walking fox, a lamp, day and dusk (`toon.main`, `toon_web`) |
 
-[docs/design.md](docs/design.md) has the rules the packages follow, [docs/characters.md](docs/characters.md) how to make and look at bodies and garments, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
+[docs/design.md](docs/design.md) has the rules the packages follow, [docs/known-issues.md](docs/known-issues.md) what is known to be wrong or missing, [docs/characters.md](docs/characters.md) how to make and look at bodies and garments, and [docs/blood-notes.md](docs/blood-notes.md) what to know of Blood.
 
 The engine never calls a graphics API. Each frame it fills an `artery.gpu.Stream`, and the host plays it: `desktop/play.c` or `web/play.js`. Those two are the only code that differs between desktop and browser. `gpu/stream.blood` defines every command; change it, both players and `VERSION` together.
 
