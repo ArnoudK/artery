@@ -344,7 +344,9 @@ beards and their strand cards; opaque and masked hair needs vertex detail (below
 `BLEND` shadow card stays an ordinary surface. `skin_wrap` from 0 to 1 marks skin and sets how
 warm light spreads under it. `eye` names one of `sclera`, `limbus`, `iris`, `pupil` or `cornea`.
 `surface` names cloth as `cotton`, `wool`, `knit`, `denim`, `leather`, `silk` or `satin`, or a
-plain `smooth` or `metal` finish. A wrong kind or an unknown name is refused with the material
+plain `smooth` or `metal` finish. Use `surface: "fibre"` with zero metal for short hair such as
+brows and lashes. It needs no strand direction or `_DETAIL` and cannot be combined with
+`hair: true`, `skin_wrap` or `eye`. A wrong kind or an unknown name is refused with the material
 and the name. Cotton is dry and matte with a little lint, wool thick and fuzzy, knit soft with
 a broad sheen, denim a firm matte twill with light lint, leather smooth waxy gloss, silk a fine
 flowing sheen and satin smoother and brighter. Fuzzy cloth gathers a soft halo of fibres at its
