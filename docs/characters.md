@@ -363,13 +363,18 @@ still loads: skin takes closed thickness, ordinary surfaces ignore it, and opaqu
 hair is refused with the reason that its part has no detail. Blended hair layers without detail
 go on drawing as ordinary surfaces.
 
+Hair shades along its strand with a white highlight beside one in the hair's colour, light
+that crosses it between strands, and soft light through its depth and tips from behind. Where
+the strand direction turns quickly across a highlight or between neighbouring locks, as on
+curls and beards, the highlights widen into a soft sheen instead of breaking into dashes.
+
 Skin shades with a soft broad sheen and a smaller oily one in the thinner places, warm light
 round the edge of shadow, red light through thin ears, nose and fingers, fine relief that
 fades with distance, and slight colour variation. In open shade the sky's colour is calmed
-and warmed through the skin so pale faces stay alive instead of turning blue. Without `_DETAIL` it keeps closed thickness
-and the old warm scatter. Where the sun is behind, thin skin lets light through by its
-thickness from `_DETAIL`, and hair by its depth and lock ends, both checking how thick the
-shadow blocker is so a thick head or inner hair blocks it.
+and warmed through the skin so pale faces stay alive instead of turning blue. Without
+`_DETAIL` it keeps closed thickness and the old warm scatter. Where the sun is behind, thin
+skin lets light through by its thickness from `_DETAIL`, and hair by its depth and lock ends,
+both checking how thick the shadow blocker is so a thick head or inner hair blocks it.
 
 ## `.shapes` files
 
