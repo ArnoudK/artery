@@ -6,7 +6,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - Hair takes the blue of the sky strongly: black hair and beards look navy in shade, white hair light blue.
 - Cotton, knit and denim look nearly the same; silk and satin break into small patches of light on coarse folds.
-- `unlit` colours come out far too dark in daylight, as the exposure of the picture still counts for them.
+- See-through `unlit` surfaces mix with the light behind them before exposure. Only solid and cut-out surfaces keep their exact display colour.
 - A highlight stretched by `stretch` bends into a hook on balls.
 - Eyes without a `cornea` material have no bending front or catchlight.
 - Skin wet and dry places follow the model's thickness, not a painted roughness map.
@@ -15,7 +15,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Light
 
-- The first pictures are too dark until the exposure settles.
 - Contact shadows leave a stipple on cloth and hair.
 - Half-smooth metal (roughness near 0.3) mirrors its surroundings with coarse grain at the lower edge.
 - Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
