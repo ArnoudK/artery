@@ -64,8 +64,9 @@ id or cross reference that names nothing is refused with the member or name.
   `negative` and `positive` (opposing keys with a range that spans 0).
 - `presets` lists `id`, `label`, optional `group`, and `controls` mapping control ids to values
   inside their bounds.
-- `colours` lists `id`, `label`, `reaches` (material names it multiplies) and `choices` (RGB
-  linear triples). No material may be reached by two colours.
+- `colours` lists `id`, `label`, `reaches` (material names whose own colour it replaces) and
+  `choices` (RGB linear triples, each channel 0 to 1). No material may be reached by two
+  colours.
 - `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
   `opacity` and `chance`. Marks resolve into the look and are selected by pins and seed. Active
   marks are composed in file order into a per-material overlay texture using the mark picture's
@@ -80,7 +81,11 @@ id or cross reference that names nothing is refused with the member or name.
 An `appearance` part names the character file (`character`), a pinned `body` id or empty, a
 `seed` from 0 to 9007199254740991, pinned `parts` (`slot`, `part`; an empty part pins the slot
 empty), `controls` (`name`, `value`), `colours` (`name`, `choice` index), `marks` (`mark`, `on`),
-and `height` in metres or 0 to roll within the body's range. An item with an appearance may
+and `height` in metres or 0 to roll within the body's range. Optional later pins may give a free
+value: `colour_values` (`name`, `colour` linear triple) outside the palette, `mark_colours`
+(`mark`, `colour`) and `mark_opacities` (`mark`, `opacity`). A free colour or opacity outside 0
+to 1, an unknown name, a pin given twice or a colour pinned both by choice and by value is
+refused with a fault. An item with an appearance may
 also have a `figure` for its rig, clip, speed and start, or stand in its rest pose without one.
 The figure's own file, pieces, morphs, height and soft stacks are ignored while an appearance
 is present.

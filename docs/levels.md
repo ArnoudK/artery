@@ -544,6 +544,9 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `controls` | list of group { name value } | `[]` | Control values pinned by control id |
 | `colours` | list of group { name choice } | `[]` | Colour choices pinned by colour id |
 | `marks` | list of group { mark on } | `[]` | Skin marks pinned on or off by mark id |
+| `colour_values` | list of group { name colour } | `[]` | Free linear colours pinned by colour id, instead of a palette choice; may be left out |
+| `mark_colours` | list of group { mark colour } | `[]` | Free linear colours pinned by mark id; may be left out |
+| `mark_opacities` | list of group { mark opacity } | `[]` | Free opacities pinned by mark id; may be left out |
 | `height` | number 0.0 to 1000.0 m | `0.0` | Metres from feet to top; 0 rolls within the body's range |
 
 ### collider — A shape that collides or senses, in the item's space (Play)
