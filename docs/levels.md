@@ -421,7 +421,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | game2 part | here | What changes |
 | --- | --- | --- |
 | `core.primitive_mesh` | `shape` | `size` is full extents as in game2; `form` maps cube/ball/cylinder/capsule/cone/plane to block/ball/cylinder/capsule/cone/plane |
-| `core.material` | `paint` | `base_color` sRGB becomes linear `color` and its alpha `alpha`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `base_color_texture` is `texture`; `normal_map` is `normal_map`; `roughness`/`metallic` are scalars and `roughness_map`/`emission_map` are extras here; `double_sided` maps; `alpha_mode` opaque/blend map to `alpha` and see-through, while cutout and additive modes, `alpha_cutoff`, `uv_scale`, unlit and shader properties have no counterpart yet |
+| `core.material` | `paint` | `base_color` sRGB becomes linear `color` and its alpha `alpha`; `emissive` times `emissive_strength` becomes linear `emission` in kilonits; `base_color_texture` is `texture`; `normal_map` is `normal_map`; `roughness`/`metallic` are scalars and `roughness_map`/`emission_map` are extras here; `double_sided` maps; `alpha_mode` opaque/blend map to `alpha`, cutout maps to `alpha_cutoff`, additive maps to `additive`, and `uv_scale`/`uv_offset` map on both `paint` and `model`; unlit and shader properties have no counterpart yet |
 | `core.toon` | `toon` | shade colour, bands, threshold, softness, highlight, rim colour/strength/width and outline colour/width map to `shade_color`, `bands`, `threshold`, `softness`, `highlight`, `rim_color`, `rim_strength`, `rim_width`, `outline_color`, `outline_width`; colours become linear; `outline_thin` and `outline_inner` may be added |
 | `core.model` | `model`, `figure` | `model` is identical in meaning; a rigged/animated model uses `figure` with `height` and `rig`; details map to `details` files and distances |
 | `core.point_light` | `lamp` with `kind` = `ball` | `intensity` lumens is `lumens`, `range` is `reach`; colour becomes linear |
@@ -493,6 +493,10 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `normal_map` | path ending .png, .jpg, .jpeg | `""` | A tangent-space normal map, RGB; empty keeps the surface flat; may be left out |
 | `roughness_map` | path ending .png, .jpg, .jpeg | `""` | A picture whose red channel scales roughness and green metalness; may be left out |
 | `emission_map` | path ending .png, .jpg, .jpeg | `""` | A picture whose RGB scales the light given off; may be left out |
+| `alpha_cutoff` | number 0.0 to 1.0 | `0.0` | Alpha below this is cut away; 0 draws every texel; may be left out |
+| `additive` | true/false | `false` | Whether its light adds onto what is behind it; may be left out |
+| `uv_scale` | 2 numbers | `[1.0,1.0]` | How many times the texture repeats; may be left out |
+| `uv_offset` | 2 numbers | `[0.0,0.0]` | Shift of the texture coordinates; may be left out |
 
 ### toon — Flat cel light bands, shade tint, highlight, rim and ink for the item's shapes, model or figure (Look)
 
@@ -518,6 +522,10 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `file` | path ending .glb, .gltf | `""` | The model file; empty means none chosen |
 | `details` | list of group { file distance } | `[]` | Coarser models shown from a distance on |
 | `draw_distance` | number 0.0 to 100000000.0 m | `0.0` | Distance beyond which it is not drawn; 0 draws at any distance |
+| `alpha_cutoff` | number 0.0 to 1.0 | `0.0` | Alpha below this is cut away in its materials; 0 keeps the model's own modes; may be left out |
+| `additive` | true/false | `false` | Whether its light adds onto what is behind it; may be left out |
+| `uv_scale` | 2 numbers | `[1.0,1.0]` | Extra repeat of its materials' textures; may be left out |
+| `uv_offset` | 2 numbers | `[0.0,0.0]` | Extra shift of its materials' textures; may be left out |
 
 ### figure — A model that moves by clips, a state machine, morphs and layers of clothing (Look)
 

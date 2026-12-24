@@ -5,3 +5,5 @@
 `checker.png` was generated for this demo as a small checker pattern.
 
 `ground/` holds five tiles of a made-up country generated for this demo with `artery.terrain.Country` (seed 5, 32 nodes, 16 m peaks, 0.15 land, 1 m spacing, two levels), shifted so the ground at the origin is at height 0. The world is 512 m across.
+
+`leaf.png` was generated for this demo as a small leaf silhouette with transparent holes.

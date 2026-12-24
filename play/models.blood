@@ -46,8 +46,62 @@ fn model_mesh_box(t: TriMesh) -> (math.Vec3, math.Vec3) {
 }
 
 /// One model file that items use, and what came of it.
+/// How a level part changes every material of a model.
+@derive(Copy) struct ModelStyle {
+    alpha_cutoff: f32
+    additive: bool
+    uv_scale: math.Vec2
+    uv_offset: math.Vec2
+}
+
+fn model_style(p: ModelPart) -> ModelStyle {
+    let (sx, sy): (f32, f32) = if p.uv_scale.len() >= 2 { (p.uv_scale[0], p.uv_scale[1]) } else { (1.0, 1.0) }
+    let (ox, oy): (f32, f32) = if p.uv_offset.len() >= 2 { (p.uv_offset[0], p.uv_offset[1]) } else { (0.0, 0.0) }
+    ModelStyle { alpha_cutoff: p.alpha_cutoff.max(0.0), additive: p.additive, uv_scale: math.Vec2.new(sx, sy), uv_offset: math.Vec2.new(ox, oy) }
+}
+
+fn model_style_key(path: str, style: ModelStyle) -> str {
+    if style.alpha_cutoff == 0.0 && !style.additive && style.uv_scale == math.Vec2.ONE && style.uv_offset == math.Vec2.ZERO { return path.clone() }
+    "$path|cut=${style.alpha_cutoff.to_bits()}|add=${style.additive}|scale=${style.uv_scale.x.to_bits()},${style.uv_scale.y.to_bits()}|offset=${style.uv_offset.x.to_bits()},${style.uv_offset.y.to_bits()}"
+}
+
+fn model_part_key(path: str, p: ModelPart) -> str { model_style_key(path, model_style(p)) }
+
+fn model_part_keys(p: ModelPart) -> Vec<(str, str, f32)> {
+    let out: Vec<(str, str, f32)> = []
+    for x in model_lods_of(p) {
+        out.push((model_part_key(x.0, p), x.0.clone(), x.1))
+    }
+    out
+}
+
+fn alter_map(mut t: artery.model.TextureUse, scale: math.Vec2, offset: math.Vec2) {
+    if scale == math.Vec2.ONE && offset == math.Vec2.ZERO { return }
+    let (sin, cos) = t.turn.sin_cos()
+    let shifted = math.Vec2.new(offset.x * t.scale.x, offset.y * t.scale.y)
+    let moved = math.Vec2.new(cos * shifted.x + sin * shifted.y, cos * shifted.y - sin * shifted.x)
+    t.scale = math.Vec2.new(t.scale.x * scale.x, t.scale.y * scale.y)
+    t.offset = t.offset.add(moved)
+}
+
+fn apply_model_style(mut m: artery.model.Model, style: ModelStyle) {
+    for k in 0..m.materials.len() {
+        let x = m.materials[k].clone()
+        if style.alpha_cutoff > 0.0 { x.alpha = .Holes { cutoff: style.alpha_cutoff } }
+        if style.additive { x.additive = true }
+        if x.color_map is .Some(t) { let t = t; alter_map(mut t, style.uv_scale, style.uv_offset); x.color_map = .Some(t) }
+        if x.normal_map is .Some(t) { let t = t; alter_map(mut t, style.uv_scale, style.uv_offset); x.normal_map = .Some(t) }
+        if x.rough_metal_map is .Some(t) { let t = t; alter_map(mut t, style.uv_scale, style.uv_offset); x.rough_metal_map = .Some(t) }
+        if x.occlusion_map is .Some(t) { let t = t; alter_map(mut t, style.uv_scale, style.uv_offset); x.occlusion_map = .Some(t) }
+        if x.emission_map is .Some(t) { let t = t; alter_map(mut t, style.uv_scale, style.uv_offset); x.emission_map = .Some(t) }
+        if x.mark_map is .Some(t) { let t = t; alter_map(mut t, style.uv_scale, style.uv_offset); x.mark_map = .Some(t) }
+        m.materials[k] = x
+    }
+}
+
 struct ModelAsset {
     path: str
+    style: ModelStyle
     asset: artery.assets.ModelId
     /// 0 waiting, 1 ready, 2 failed.
     state: u32
@@ -83,16 +137,22 @@ fn model_waiting(s: Set) -> bool {
 }
 
 /// Asks for a model file and returns its place in `model_assets`.
-fn ensure_model(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, path: str) -> u64 {
-    if s.models.lookup_str(path) is .Some(at) { return at }
+fn ensure_model_style(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, path: str, style: ModelStyle) -> u64 {
+    let key = model_style_key(path, style)
+    if s.models.lookup_str(key) is .Some(at) { return at }
     let id = stage.assets.model(mut out.ask, path)
     let at = s.model_assets.len()
     s.model_assets.push(ModelAsset {
-        path: path.clone(), asset: id, state: 0, why: "", version: 0, figure: .None
+        path: path.clone(), style: style, asset: id, state: 0, why: "", version: 0, figure: .None
         skeleton: .None, clips: [], trio: TriMesh { positions: [], indices: [] }, low: math.Vec3.ZERO, high: math.Vec3.ZERO, rigged: false
     })
-    let _ = s.models.insert(path.clone(), at)
+    let _ = s.models.insert(key, at)
     at
+}
+
+fn ensure_model(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, path: str) -> u64 {
+    let style = ModelStyle { alpha_cutoff: 0.0, additive: false, uv_scale: math.Vec2.ONE, uv_offset: math.Vec2.ZERO }
+    ensure_model_style(mut s, mut stage, mut out, path, style)
 }
 
 fn load_model_figure(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, at: u64) -> bool {
@@ -102,6 +162,7 @@ fn load_model_figure(mut s: Set, mut stage: artery.engine.Stage, mut out: artery
     let version = stage.assets.model_version(id)
     if !(stage.assets.model_state(id) is .Ready) { return false }
     let m = stage.assets.look_model(id).to_owned()
+    apply_model_style(mut m, s.model_assets[at].style)
     let trio = model_tri_mesh(m)
     let (low, high) = model_mesh_box(trio)
     let skeleton: Option<artery.animate.Skeleton> = try { .Some(artery.animate.Skeleton.of(m)?) } catch { artery.animate.Broken { .. } => .None }
@@ -135,6 +196,7 @@ fn reload_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app
         let .Some(fig) = a.figure else { continue }
         let id = a.asset
         let m = stage.assets.look_model(id).to_owned()
+        apply_model_style(mut m, s.model_assets[i].style)
         let trio = model_tri_mesh(m)
         let (low, high) = model_mesh_box(trio)
         let skeleton: Option<artery.animate.Skeleton> = try { .Some(artery.animate.Skeleton.of(m)?) } catch { artery.animate.Broken { .. } => .None }
@@ -157,20 +219,22 @@ fn reload_models(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app
             s.model_assets[i].clips = move clips
             s.model_assets[i].rigged = rigged
             s.model_assets[i].why = ""
-            let path = s.model_assets[i].path.clone()
-            refresh_model_bounds(mut s, path)
+            let key = model_style_key(s.model_assets[i].path.clone(), s.model_assets[i].style)
+            refresh_model_bounds(mut s, key)
         }
     }
 }
 
-fn refresh_model_bounds(mut s: Set, path: str) {
-    let .Some(mi) = s.models.lookup_str(path) else { return }
+fn refresh_model_bounds(mut s: Set, key: str) {
+    let .Some(mi) = s.models.lookup_str(key) else { return }
     let (lo, hi) = (s.model_assets[mi].low, s.model_assets[mi].high)
     for row in 0..s.records.len() {
         let item = s.records[row].item.clone()
         if item.find("model") is .Some(_) {
             if read_part_checked<ModelPart>(mut s, item.id, item, "model") is .Some(mp) {
-                if mp.file == path {
+                let match_key = false
+                for x in model_part_keys(mp) { if x.0 == key { match_key = true } }
+                if match_key {
                     s.records[row].model_low = lo
                     s.records[row].model_high = hi
                     s.records[row].has_model_box = hi.x >= lo.x
