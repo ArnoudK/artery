@@ -35,6 +35,8 @@ export class Player {
         this.readings = [];
         this.canTime = device.features.has("timestamp-query");
         this.checks = [];
+        // How many shader and pipeline checks are still waiting for the GPU to answer.
+        this.checking = 0;
         context.configure({ device, format: this.format, alphaMode: "opaque" });
     }
 
@@ -178,7 +180,7 @@ export class Player {
                 shader.getCompilationInfo().then(info => {
                     for (const m of info.messages) {
                         if (m.type !== "error") continue;
-                        const line = m.lineNum >= check.userLine ? m.lineNum - check.userLine + 1 : m.lineNum;
+                        const line = m.lineNum >= check.userLine ? m.lineNum - check.userLine + 1 : 1;
                         const said = `line ${line}:${m.linePos}: ${m.message}`;
                         if (!check.compile.includes(said)) check.compile.push(said);
                     }
@@ -220,6 +222,7 @@ export class Player {
         case 44: {
             const check = { request: words[w], userLine: words[w + 1], shaders: 0, scope: false, reported: false, compile: [], why: [] };
             this.checks.push(check);
+            this.checking++;
             device.pushErrorScope("validation");
             break;
         }
@@ -245,7 +248,8 @@ export class Player {
     finishCheck(check) {
         if (!check.scope || check.shaders > 0 || check.reported) return;
         check.reported = true;
-        const sourceLine = n => +n >= check.userLine ? +n - check.userLine + 1 : +n;
+        this.checking--;
+        const sourceLine = n => +n >= check.userLine ? +n - check.userLine + 1 : 1;
         const translated = check.why.map(t => t
             .replace(/wgsl:(\d+):(\d+)/g, (_, l, c) => `wgsl:${sourceLine(l)}:${c}`)
             .replace(/\bline (\d+)\b/gi, (_, l) => `line ${sourceLine(l)}`)).join("\n");

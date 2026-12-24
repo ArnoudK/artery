@@ -253,6 +253,16 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
             while (helper.waiting) await wait();
             if (!played) helper.deliver();
         }
+        // Take in checks that answered after the last frame, without moving the clock on.
+        for (let tries = 0; !played && tries < 240 && (player.checking > 0 || player.told.length > 0); tries++) {
+            if (player.checking > 0) { await wait(); continue; }
+            hearGpu();
+            const all = await gather(0, wait);
+            if (!all) break;
+            step(performance.now(), all);
+            while (helper.waiting) await wait();
+            helper.deliver();
+        }
         shown();
         await device.queue.onSubmittedWorkDone();
         if (broken) throw broken;

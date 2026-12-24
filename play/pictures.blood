@@ -113,6 +113,9 @@ fn prepare_paint(mut s: Set, row: u64, p: PaintPart, mut stage: artery.engine.St
     let id = s.records[row].id
     clear_part_fault(mut s, id, "paint")
     s.records[row].paint_mat = .None
+    s.records[row].marker = false
+    s.records[row].paint_picture_done = false
+    s.records[row].paint_shader_version = 0
     if p.shader == "" && p.shader_properties.len() > 0 {
         s.add_fault(id, "paint", "shader_properties needs a shader")
         s.records[row].marker = true
@@ -168,13 +171,99 @@ fn shader_look(s: Set, rs: ShaderResolved) -> MaterialLook {
         }
         textures.push(artery.render.MaterialTexture { width: 0, height: 0, texels: [] })
     }
-    MaterialLook { code: rs.code.clone(), colors: rs.colors.clone(), numbers: rs.numbers.clone(), textures: textures }
+    MaterialLook { code: rs.code.clone(), user_line: rs.user_line, colors: rs.colors.clone(), numbers: rs.numbers.clone(), textures: textures }
+}
+
+/// Starts a new paint check when a shader file's text has changed since its material was built.
+fn refresh_paint_versions(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if s.paint_shader_rows.len() == 0 { return }
+    let rows = s.paint_shader_rows.clone()
+    for row in rows {
+        if row >= s.records.len() { row_drop(mut s.paint_shader_rows, row); continue }
+        let id = s.records[row].id
+        let item = s.records[row].item.clone()
+        let pp: Option<PaintPart> = read_part_checked(mut s, id, item, "paint")
+        let .Some(p) = pp else { row_drop(mut s.paint_shader_rows, row); continue }
+        if p.shader == "" { row_drop(mut s.paint_shader_rows, row); continue }
+        let .Some(ti) = s.texts.lookup_str(p.shader) else { continue }
+        if s.text_assets[ti].state == 0 { continue }
+        let version = s.text_assets[ti].version
+        if version == s.records[row].paint_shader_version { continue }
+        prepare_paint(mut s, row, p, mut stage, mut out)
+        s.records[row].paint_shader_version = version
+        refresh_prop(mut s, mut stage, mut out, row)
+    }
+}
+
+fn shader_found(text: str, what: str) -> Option<u64> { try { .Some(text.find(what)?) } catch { std.NotFound => .None } }
+
+/// Finds the line in a shader file where a redefined name is declared, or 0.
+fn shader_decl_line(content: str, name: str) -> u32 {
+    let line = 0u32
+    for raw in content.split("\n") {
+        line += 1
+        let row = raw.trim()
+        if row.starts_with("//") { continue }
+        let starts = row.starts_with("fn $name") || row.starts_with("struct $name") || row.starts_with("alias $name")
+            || row.starts_with("const $name") || row.starts_with("let $name") || row.starts_with("var $name")
+        if starts { return line }
+        if row.starts_with("var<") && (row.contains(" $name:") || row.contains(" $name=") || row.contains(" $name ")) { return line }
+    }
+    0
+}
+
+/// Tidies a host reason so it names a line in the user's own shader file.
+fn shader_paint_reason(s: Set, file: str, why: str) -> str {
+    let reason = why.clone()
+    let .Some(ti) = s.texts.lookup_str(file) else { return reason }
+    let content = s.text_assets[ti].content.clone()
+    let key = "redefinition of `"
+    if shader_found(reason, key) is .Some(at) {
+        let rest = reason[at + key.len..reason.len]
+        if shader_found(rest, "`") is .Some(end) {
+            let name = rest[0..end].clone()
+            let where = shader_decl_line(content, name)
+            if where > 0 && reason.contains("line 1:") { return reason.replace("line 1:", "line $where:") }
+        }
+    }
+    if !reason.contains("line ") { return "line ${shader_surface_line(content)}: $reason" }
+    reason
+}
+
+fn settle_paint(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, row: u64, mat: artery.render.MaterialId, p: PaintPart) {
+    if stage.renderer.material_ready(mat) {
+        s.records[row].paint_mat = .Some(mat)
+        s.records[row].paint_picture_done = true
+        s.records[row].marker = false
+        row_drop(mut s.picture_rows, row)
+        refresh_bounds(mut s, row)
+        refresh_prop(mut s, mut stage, mut out, row)
+        return
+    }
+    if stage.renderer.material_refused(mat) is .Some(why) {
+        let id = s.records[row].id
+        let reason = shader_paint_reason(s, p.shader, why)
+        s.records[row].paint_mat = .None
+        s.records[row].paint_picture_done = true
+        s.records[row].marker = true
+        s.add_fault(id, "paint", "${p.shader}: $reason")
+        row_drop(mut s.picture_rows, row)
+        refresh_bounds(mut s, row)
+        refresh_prop(mut s, mut stage, mut out, row)
+        return
+    }
+    // Still compiling: hide the item and keep checking next picture.
+    s.records[row].paint_mat = .None
+    s.records[row].paint_picture_done = false
+    s.records[row].marker = false
+    refresh_prop(mut s, mut stage, mut out, row)
 }
 
 fn resolve_pictures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
-    if s.picture_rows.len() == 0 { return }
     refresh_picture_state(mut s, stage)
     refresh_text_state(mut s, stage)
+    refresh_paint_versions(mut s, mut stage, mut out)
+    if s.picture_rows.len() == 0 { return }
     let rows = s.picture_rows.clone()
     for row in rows {
         if row >= s.records.len() { continue }
@@ -197,6 +286,7 @@ fn resolve_pictures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.
             let .Some(ti) = s.texts.lookup_str(p.shader) else { continue }
             let ta = s.text_assets[ti]
             if ta.state == 0 { continue }
+            s.records[row].paint_shader_version = ta.version
             if ta.state == 2 {
                 s.add_fault(id, "paint", "${p.shader}: ${ta.why}")
                 s.records[row].marker = true
@@ -250,12 +340,7 @@ fn resolve_pictures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.
         let look = if resolved is .Some(rs) { shader_look(s, rs) } else { empty_look() }
         if maps.len() == 0 {
             let mat = paint_material(mut s, mut stage, mut out, p, s.records[row].toon, look)
-            s.records[row].paint_mat = .Some(mat)
-            s.records[row].paint_picture_done = true
-            s.records[row].marker = false
-            row_drop(mut s.picture_rows, row)
-            refresh_bounds(mut s, row)
-            refresh_prop(mut s, mut stage, mut out, row)
+            settle_paint(mut s, mut stage, mut out, row, mat, p)
             continue
         }
         // All maps are ready. Resample them to the colour texture's size, or the first map's.
@@ -301,10 +386,6 @@ fn resolve_pictures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.
             px
         } else { Vec.new() }
         let mat = textured_material(mut s, mut stage, mut out, p, s.records[row].toon, width, height, move color, move normal, move surface, move emission, look)
-        s.records[row].paint_mat = .Some(mat)
-        s.records[row].paint_picture_done = true
-        s.records[row].marker = false
-        row_drop(mut s.picture_rows, row)
-        refresh_prop(mut s, mut stage, mut out, row)
+        settle_paint(mut s, mut stage, mut out, row, mat, p)
     }
 }

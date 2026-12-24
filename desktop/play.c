@@ -717,7 +717,7 @@ static void check_report(Check *c, const char *text, size_t len) {
                 located = true;
                 if (cur_len) {
                     uint32_t src = ln;
-                    if (c->user_line > 1 && ln >= c->user_line) src = ln - c->user_line + 1;
+                    if (c->user_line > 1) src = ln >= c->user_line ? ln - c->user_line + 1 : 1;
                     char head[64];
                     int hn = snprintf(head, sizeof head, "line %u:%u: ", src, col);
                     check_newline(c);

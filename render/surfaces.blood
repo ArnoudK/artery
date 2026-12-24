@@ -44,6 +44,9 @@ pub struct SurfaceSpec {
     /// onto themselves, like ground, need more than the default.
     pub shadow_bias: i32 = 1
     pub shadow_slope: f32 = 1.5
+    /// The line of `code` that starts the user's own source, for error line numbers; 0 uses the
+    /// start of the whole surface code.
+    pub user_line: u32 = 0
 }
 
 /// Something to draw with a surface of one's own. The caller keeps its buffers; the renderer
@@ -186,16 +189,36 @@ fn vertex_buffers(vs: [artery.gpu.VertexBuffer]) -> Vec<artery.gpu.VertexBuffer>
     out
 }
 
+fn surface_of(spec: SurfaceSpec) -> SurfaceSpec {
+    SurfaceSpec {
+        code: spec.code.clone(), layouts: layouts_of(spec.layouts), vertices: vertex_buffers(spec.vertices), see: spec.see, cull: spec.cull
+        lit: spec.lit, blend: spec.blend, tests_depth: spec.tests_depth, sinks: spec.sinks, shadow_bias: spec.shadow_bias, shadow_slope: spec.shadow_slope
+        user_line: if spec.user_line == 0 { USER_LINE } else { spec.user_line }
+    }
+}
+
+fn Renderer.checked_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, spec: SurfaceSpec, made: [Option<artery.gpu.Pipeline>; 8], shaders: Vec<artery.gpu.Shader>, request: u32) -> SurfaceId {
+    if spec.lit is .Toon { r.toon_surfaces += 1 }
+    let kept = SurfaceOnGpu { alive: true, spec: spec.clone(), made: [.None, .None, .None, .None, .None, .None, .None, .None], trying: .Some(Trial { request: request, spec: spec.clone(), made: made, shaders: shaders.clone() }), why: "" }
+    let at: u64 = if r.free_surfaces.len() > 0 {
+        let n = r.free_surfaces.len() - 1
+        let i = r.free_surfaces[n]
+        r.free_surfaces.truncate(n)
+        r.surfaces[i] = kept
+        i
+    } else {
+        r.surfaces.push(kept)
+        r.surfaces.len() - 1
+    }
+    SurfaceId { at: at }
+}
+
 /// Adds a surface. Its shaders are built at once, so do this while loading.
 pub fn Renderer.add_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, spec: SurfaceSpec) -> SurfaceId {
-    if spec.lit is .Toon { r.toon_surfaces += 1 }
+    let shaped = surface_of(spec)
+    if shaped.lit is .Toon { r.toon_surfaces += 1 }
     let made = SurfaceOnGpu {
-        alive: true
-        spec: SurfaceSpec {
-            code: spec.code.clone(), layouts: layouts_of(spec.layouts), vertices: vertex_buffers(spec.vertices), see: spec.see, cull: spec.cull
-            lit: spec.lit, blend: spec.blend, tests_depth: spec.tests_depth, sinks: spec.sinks, shadow_bias: spec.shadow_bias, shadow_slope: spec.shadow_slope
-        }
-        made: [.None, .None, .None, .None, .None, .None, .None, .None], trying: .None, why: ""
+        alive: true, spec: shaped, made: [.None, .None, .None, .None, .None, .None, .None, .None], trying: .None, why: ""
     }
     let at: u64 = if r.free_surfaces.len() > 0 {
         let n = r.free_surfaces.len() - 1
@@ -209,6 +232,25 @@ pub fn Renderer.add_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, spec: S
     }
     r.build_surface(mut gpu, at)
     SurfaceId { at: at }
+}
+
+/// Adds a surface whose shaders and pipelines are checked by the host first. Draws with it are
+/// skipped until an empty `shader_report` accepts it; a failure is kept in its `why`.
+pub fn Renderer.add_surface_checked(mut r: Renderer, mut gpu: artery.gpu.Stream, spec: SurfaceSpec) -> SurfaceId {
+    let shaped = surface_of(spec)
+    let request = r.next_check
+    r.next_check += 1
+    let made: [Option<artery.gpu.Pipeline>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+    let shaders: Vec<artery.gpu.Shader> = []
+    gpu.check_begin(request, shaped.user_line)
+    for w in 0..8u64 {
+        let way = way_of(w)
+        let shader = gpu.shader(shaped.shader(way, r.quality.shadow_taps))
+        shaders.push(shader)
+        made[w] = .Some(gpu.pipeline(r.pipeline_spec(shaped, way, shader)))
+    }
+    gpu.check_end(request)
+    r.checked_surface(mut gpu, shaped, made, shaders, request)
 }
 
 /// Lets a surface go at once. Nothing may draw with it afterwards.
@@ -239,13 +281,13 @@ pub fn Renderer.replace_shader(mut r: Renderer, mut gpu: artery.gpu.Stream, id: 
         code: code.clone(), layouts: layouts_of(r.surfaces[i].spec.layouts), vertices: vertex_buffers(r.surfaces[i].spec.vertices)
         see: r.surfaces[i].spec.see, cull: r.surfaces[i].spec.cull, lit: r.surfaces[i].spec.lit, blend: r.surfaces[i].spec.blend
         tests_depth: r.surfaces[i].spec.tests_depth, sinks: r.surfaces[i].spec.sinks
-        shadow_bias: r.surfaces[i].spec.shadow_bias, shadow_slope: r.surfaces[i].spec.shadow_slope
+        shadow_bias: r.surfaces[i].spec.shadow_bias, shadow_slope: r.surfaces[i].spec.shadow_slope, user_line: r.surfaces[i].spec.user_line
     }
     let request = r.next_check
     r.next_check += 1
     let made: [Option<artery.gpu.Pipeline>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
     let shaders: Vec<artery.gpu.Shader> = []
-    gpu.check_begin(request, USER_LINE)
+    gpu.check_begin(request, spec.user_line)
     for w in 0..8u64 {
         let way = way_of(w)
         let shader = gpu.shader(spec.shader(way, r.quality.shadow_taps))
@@ -292,6 +334,27 @@ pub fn Renderer.shader_report(mut r: Renderer, mut gpu: artery.gpu.Stream, reque
 /// Why the latest replacement of a surface was refused, or empty when there is none.
 pub fn Renderer.surface_error(r: Renderer, id: SurfaceId) -> str { r.surfaces[id.at].why.clone() }
 
+/// Whether a material's surface is built and may draw.
+pub fn Renderer.material_ready(r: Renderer, id: MaterialId) -> bool {
+    let s = r.surfaces[r.materials[id.at.to_u64()].surface.at]
+    s.made[1].is_some()
+}
+
+/// Why a material's surface was refused, while it has never been accepted.
+pub fn Renderer.material_refused(r: Renderer, id: MaterialId) -> Option<str> {
+    let s = r.surfaces[r.materials[id.at.to_u64()].surface.at]
+    if s.made[1].is_none() && s.why != "" { .Some(s.why.clone()) } else { .None }
+}
+
+/// The request of a material's surface while the host is checking it.
+pub fn Renderer.material_request(r: Renderer, id: MaterialId) -> Option<u32> {
+    let s = r.surfaces[r.materials[id.at.to_u64()].surface.at]
+    if s.made[1].is_none() {
+        if s.trying is .Some(t) { return .Some(t.request) }
+    }
+    .None
+}
+
 /// What is wrong with the shaders of surfaces, one line each, for developers.
 pub fn Renderer.problems(r: Renderer) -> Vec<str> {
     let out: Vec<str> = []
@@ -314,6 +377,7 @@ fn Renderer.build_surface(mut r: Renderer, mut gpu: artery.gpu.Stream, i: u64) {
 fn Renderer.rebuild_surfaces(mut r: Renderer, mut gpu: artery.gpu.Stream) {
     for i in 0..r.surfaces.len() {
         if !r.surfaces[i].alive { continue }
+        if r.surfaces[i].made[1].is_none() { continue }
         if r.surfaces[i].trying is .Some(_) {
             let old = std.mem.take(mut r.surfaces[i].trying)
             if old is .Some(trial) { drop_trial(mut gpu, trial) }
@@ -385,6 +449,8 @@ fn Renderer.record(mut r: Renderer, mut gpu: artery.gpu.Stream, shot: Shot, scen
         let item = r.items[n]
         let own = item.draw != artery.gpu.NONE
         let which = if own { draws[item.draw.to_u64()].surface.at } else { r.materials[item.material.to_u64()].surface.at }
+        let pending = r.surfaces[which].made[way_at(shot.way)].is_none()
+        if pending && (r.surfaces[which].trying is .Some(_) || r.surfaces[which].why != "") { continue }
         let through = r.surfaces[which].spec.see is .Through
         if through && shot.way is .Shadow { continue }
         if (shot.way is .Facts || shot.way is .Depth || shot.way is .Light || shot.way is .Look) && through != shot.through { continue }

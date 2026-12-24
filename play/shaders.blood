@@ -24,6 +24,7 @@ struct ShaderFile {
     path: str
     props: Vec<ShaderProp>
     code: str
+    surface_line: u32
 }
 
 struct ShaderBad { why: str }
@@ -39,6 +40,15 @@ fn shader_ident(name: str) -> bool {
         if !(letter || (i > 0 && digit)) { return false }
     }
     true
+}
+
+fn shader_keyword(name: str) -> bool {
+    for word in [
+        "alias", "break", "case", "const", "const_assert", "continue", "continuing", "default", "diagnostic", "discard",
+        "else", "enable", "false", "fn", "for", "if", "let", "loop", "override", "requires", "return", "struct", "switch",
+        "true", "var", "while"
+    ] { if name == word { return true } }
+    false
 }
 
 fn kind_name(k: ShaderKind) -> str {
@@ -66,15 +76,18 @@ fn parse_shader(path: str, source: str) -> ShaderFile fails { ShaderBad } {
     let props: Vec<ShaderProp> = []
     let (colors, numbers, textures) = (0u64, 0u64, 0u64)
     let line = 0u64
+    let surface_line = 0u64
     for raw in source.split("\n") {
         line += 1
         let row = raw.trim()
+        if surface_line == 0 && row.contains("fn surface(") { surface_line = line }
         if !row.starts_with("// property ") { continue }
         let rest = row[12..row.len].trim()
         let pair = try { std.text.split_once(rest, ":")? } catch { std.NotFound { .. } => fail shader_bad("line $line: property needs NAME: TYPE = VALUE") }
         let name = pair.before.trim()
         let rhs = pair.after.trim()
         if !shader_ident(name) { fail shader_bad("line $line: $name is not a property name") }
+        if shader_keyword(name) { fail shader_bad("line $line: property $name is a WGSL keyword") }
         for p in props { if p.name == name { fail shader_bad("line $line: property $name is declared twice") } }
         let eq = try { std.text.split_once(rhs, "=")? } catch { std.NotFound { .. } => fail shader_bad("line $line: property $name needs a default value") }
         let kind = eq.before.trim()
@@ -122,10 +135,10 @@ fn parse_shader(path: str, source: str) -> ShaderFile fails { ShaderBad } {
             fail shader_bad("line $line: property $name has unknown type $kind; use number, color or texture")
         }
     }
-    if !source.contains("fn surface(") {
+    if surface_line == 0 {
         fail shader_bad("line 1: a shader needs fn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface")
     }
-    ShaderFile { path: path.clone(), props: props, code: source.replace("fn surface(", "fn shader_surface(") }
+    ShaderFile { path: path.clone(), props: props, code: source.replace("fn surface(", "fn shader_surface("), surface_line: surface_line.to_u32() }
 }
 
 fn shader_find(f: ShaderFile, name: str) -> Option<u64> {
@@ -135,6 +148,7 @@ fn shader_find(f: ShaderFile, name: str) -> Option<u64> {
 
 struct ShaderResolved {
     code: str
+    user_line: u32
     colors: Vec<math.Vec4>
     numbers: Vec<f32>
     textures: Vec<str>
@@ -179,28 +193,32 @@ fn resolve_shader(f: ShaderFile, entries: [ShaderPropertyPart]) -> ShaderResolve
             .Texture => textures[s] = e.texture.clone()
         }
     }
-    let code = shader_code(f)
-    ShaderResolved { code: code, colors: colors, numbers: numbers, textures: textures }
+    let (code, user_line) = shader_code(f)
+    ShaderResolved { code: code, user_line: user_line, colors: colors, numbers: numbers, textures: textures }
 }
 
-fn shader_code(f: ShaderFile) -> str {
-    let out = std.text.Builder.new()
-    out.push_str("\nstruct ShaderProps {\n")
+fn shader_code(f: ShaderFile) -> (str, u32) {
+    let head = std.text.Builder.new()
+    head.push_str("\nstruct ShaderProps {\n")
     let fields = 0u64
     for p in f.props {
         if p.kind == .Texture { continue }
-        if p.kind == .Color { out.push_str("    ${p.name}: vec4f,\n") } else { out.push_str("    ${p.name}: f32,\n") }
+        if p.kind == .Color { head.push_str("    ${p.name}: vec4f,\n") } else { head.push_str("    ${p.name}: f32,\n") }
         fields += 1
     }
-    if fields == 0 { out.push_str("    unused: f32,\n") }
-    out.push_str("}\n")
+    if fields == 0 { head.push_str("    unused: f32,\n") }
+    head.push_str("}\n")
     for p in f.props {
         if p.kind == .Texture {
             let slot = p.slot
-            out.push_str("fn sample_${p.name}(uv: vec2f) -> vec4f { return textureSampleBias(shader_tex_${slot}, texels, uv, frame.soft.w); }\n")
-            out.push_str("fn sample_${p.name}_level(uv: vec2f, level: f32) -> vec4f { return textureSampleLevel(shader_tex_${slot}, texels, uv, level); }\n")
+            head.push_str("fn sample_${p.name}(uv: vec2f) -> vec4f { return textureSampleBias(shader_tex_${slot}, texels, uv, frame.soft.w); }\n")
+            head.push_str("fn sample_${p.name}_level(uv: vec2f, level: f32) -> vec4f { return textureSampleLevel(shader_tex_${slot}, texels, uv, level); }\n")
         }
     }
+    let prefix = head.finish()
+    let user_line = prefix.split("\n").len().to_u32()
+    let out = std.text.Builder.new()
+    out.push_str(prefix)
     out.push_str(f.code)
     out.push_str("\nfn surface(p: Placed, front: bool) -> Surface {\n    let base = material_base_surface(p, front);\n    let props = ShaderProps(")
     let first = true
@@ -217,18 +235,19 @@ fn shader_code(f: ShaderFile) -> str {
     }
     if first { out.push_str("0.0") }
     out.push_str(");\n    return shader_surface(p, front, base, props);\n}\n")
-    out.finish()
+    (out.finish(), user_line)
 }
 
 /// What paint's own shader and its declared values give a material.
 struct MaterialLook {
     code: str
+    user_line: u32
     colors: Vec<math.Vec4>
     numbers: Vec<f32>
     textures: Vec<artery.render.MaterialTexture>
 }
 
-fn empty_look() -> MaterialLook { MaterialLook { code: "", colors: [], numbers: [], textures: [] } }
+fn empty_look() -> MaterialLook { MaterialLook { code: "", user_line: 0, colors: [], numbers: [], textures: [] } }
 
 @overflow(wrap)
 fn look_hash(s: str) -> u64 {
@@ -239,7 +258,7 @@ fn look_hash(s: str) -> u64 {
 
 fn look_key(look: MaterialLook) -> str {
     if look.code == "" { return "" }
-    let out = "shader:${look_hash(look.code)}"
+    let out = "shader:${look_hash(look.code)}:line=${look.user_line}"
     for c in look.colors { out = "$out:${c.x.to_bits()},${c.y.to_bits()},${c.z.to_bits()},${c.w.to_bits()}" }
     for n in look.numbers { out = "$out:${n.to_bits()}" }
     for t in look.textures { out = "$out:${texture_hash(t.texels)}" }
@@ -249,8 +268,19 @@ fn look_key(look: MaterialLook) -> str {
 fn apply_look(mut m: artery.render.Material, look: MaterialLook) {
     if look.code != "" {
         m.shader_code = look.code.clone()
+        m.shader_line = look.user_line
         m.shader_colors = look.colors.clone()
         m.shader_numbers = look.numbers.clone()
         m.shader_textures = look.textures.clone()
     }
+}
+
+
+fn shader_surface_line(source: str) -> u32 {
+    let line = 0u32
+    for raw in source.split("\n") {
+        line += 1
+        if raw.trim().contains("fn surface(") { return line }
+    }
+    1
 }

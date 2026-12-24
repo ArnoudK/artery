@@ -802,6 +802,28 @@ fn shader_text_source() -> str {
     "// property tint: color = (1.0, 0.5, 0.25, 1.0)\n// property glow: float = 1.5 range(0.0, 8.0)\n// property pattern: texture = \"\"\nfn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface {\n    var s = base;\n    s.color = base.color * props.tint.rgb;\n    s.emission = props.tint.rgb * props.glow * sample_pattern(p.uv).rgb;\n    return s;\n}\n"
 }
 
+fn answer_shader_checks(set: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, why: str) -> u64 {
+    let answered = 0u64
+    for id in set.material_ids {
+        if stage.renderer.material_request(id) is .Some(request) {
+            stage.renderer.shader_report(mut out.gpu, request, why)
+            answered += 1
+        }
+    }
+    answered
+}
+
+fn first_asked_read(words: [u32]) -> u32 {
+    let at = 0u64
+    while at < words.len {
+        let kind = words[at]
+        let count = words[at + 1].to_u64()
+        if kind == artery.app.ASK_READ { return words[at + 2] }
+        at += 2 + count
+    }
+    0
+}
+
 test "own shaders declare named typed properties and wrong ones say why with their line" (seed: u64) {
     let d = artery.world.Dice { state: seed }
     let sf = try { parse_shader("test.wgsl", shader_text_source())? } catch { ShaderBad { why } => { assert false; return } }
@@ -833,6 +855,16 @@ test "own shaders declare named typed properties and wrong ones say why with the
     assert bad_kind.contains("line 1") && bad_kind.contains("unknown type")
     let no_surface = try { parse_shader("bad.wgsl", "// property a: float = 1\n")?; "" } catch { ShaderBad { why } => why }
     assert no_surface.contains("fn surface")
+    let empty = try { parse_shader("empty.wgsl", "")?; "" } catch { ShaderBad { why } => why }
+    assert empty.contains("line 1") && empty.contains("fn surface")
+    for word in ["let", "fn", "var"] {
+        let refused = try { parse_shader("word.wgsl", "// property $word: float = 1\nfn surface() {}")?; "" } catch { ShaderBad { why } => why }
+        assert refused.contains("line 1") && refused.contains("WGSL keyword")
+    }
+    let crlf = try { parse_shader("crlf.wgsl", shader_text_source().replace("\n", "\r\n"))? } catch { ShaderBad { why } => { assert false; return } }
+    assert crlf.props.len() == 3 && crlf.surface_line == 4
+    let sf3 = try { parse_shader("several.wgsl", "\n\n// property value: float = 1\nfn surface() {}\n")? } catch { ShaderBad { why } => { assert false; return } }
+    assert sf3.props[0].name == "value" && sf3.surface_line == 4
 }
 
 test "paint with an own shader loads its values and reports a wrong property" {
@@ -863,6 +895,10 @@ test "paint with an own shader loads its values and reports a wrong property" {
             artery.app.Arrival { request: 2, bytes: .Some(png) }
         ], mut out.ask, 100000)
         set.follow(l, [], mut stage, mut out)
+        // While the host checks the shader the item draws nothing.
+        assert !set.records[0].paint_picture_done && set.records[0].paint_mat is .None && !set.records[0].marker
+        assert !stage.props.has(set.records[0].entity)
+        assert answer_shader_checks(set, mut stage, mut out, "") == 1
         let camera = artery.render.Camera { eye: v3(0.0, 2.0, 5.0), target: math.Vec3.ZERO }
         for _ in 0..4 { set.draw(mut stage, camera, 0.016, mut out) }
         assert set.problems().len() == 0
@@ -879,6 +915,75 @@ test "paint with an own shader loads its values and reports a wrong property" {
         let ps = set.problems()
         assert ps.len() >= 1 && ps[0].item == 91 && ps[0].part == "paint" && ps[0].why.contains("no property nope")
         assert set.records[0].marker && set.records[0].paint_mat is .None
+    }
+}
+
+test "a refused shader shows its file and line and reloads when fixed" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let d = artery.world.Dice { state: seed }
+        let out = artery.app.Output.new()
+        let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+        stage.work = 100000
+        let k = kinds()
+        let l = artery.level.Level.new()
+        let shape = k.list[k.find("shape") ?? 0].fresh()
+        let shader_paint = k.list[k.find("paint") ?? 0].fresh()
+        let plain_paint = k.list[k.find("paint") ?? 0].fresh()
+        shader_paint.value = artery.store.put(shader_paint.value, "shader", artery.store.text("own.wgsl"))
+        l.put(artery.level.Item { id: 92, name: "lit", parent: 0, parts: [shape.clone(), shader_paint] }, 0)
+        l.put(artery.level.Item { id: 93, name: "plain", parent: 0, parts: [shape, plain_paint] }, 1)
+        let set = Set.new()
+        set.want(l, k, [], mut stage, mut out)
+        let pad = ""
+        for _ in 0..d.below(5) { pad = "$pad\n" }
+        let bad = shader_text_source().replace("return s;", "${pad}return missing + s;")
+        let bad_line = 8 + (pad.split("\n").len() - 1)
+        let raw: [u8] = bad
+        stage.assets.step([artery.app.Arrival { request: 1, bytes: .Some(raw.to_vec()) }], mut out.ask, 100000)
+        set.follow(l, [], mut stage, mut out)
+        assert !set.records[0].paint_picture_done && !set.records[0].marker && set.records[0].paint_mat is .None
+        assert set.records[1].paint_mat is .Some(_) && !set.records[1].marker
+        assert answer_shader_checks(set, mut stage, mut out, "line $bad_line:12: Shader '' parsing error: missing") == 1
+        let camera = artery.render.Camera { eye: v3(0.0, 2.0, 5.0), target: math.Vec3.ZERO }
+        set.draw(mut stage, camera, 0.016, mut out)
+        let found = false
+        for f in set.problems() {
+            if f.item == 92 && f.part == "paint" && f.why.contains("own.wgsl: line $bad_line:12") { found = true }
+        }
+        assert found
+        assert set.records[0].marker && set.records[0].paint_picture_done && set.records[0].paint_mat is .None
+        assert stage.props.has(set.records[0].entity)
+        // The other item still draws its own paint.
+        assert set.records[1].paint_mat is .Some(_) && !set.records[1].marker && stage.props.has(set.records[1].entity)
+        // A reason without a line gets the line of fn surface in the user's file.
+        let fallback = shader_paint_reason(set, "own.wgsl", "Shader validation error: missing return")
+        assert fallback.contains("line 4:")
+        // A name the engine already uses is reported on the user's declaration, not the generated one.
+        let probe = Set.new()
+        let _ = probe.texts.insert("clash.wgsl", 0)
+        probe.text_assets.push(TextAsset {
+            path: "clash.wgsl", asset: artery.assets.TextId { at: 0 }, state: 1, why: "", version: 1,
+            content: "// header\nstruct Frame { x: f32 }\nfn surface() {}\n"
+        })
+        let mapped = shader_paint_reason(probe, "clash.wgsl", "line 1: Shader error: redefinition of `Frame`")
+        assert mapped.contains("line 2:") && !mapped.contains("line 1:")
+        // Writing a corrected shader asks for it anew and brings the item back once accepted.
+        stage.assets.watch(mut out.ask, true)
+        out.ask.words.clear()
+        stage.assets.changes([1], mut out.ask)
+        let again = first_asked_read(out.ask.words)
+        assert again != 0
+        let fixed = shader_text_source().replace("props.glow", "props.glow + 0.125")
+        let raw2: [u8] = fixed
+        stage.assets.step([artery.app.Arrival { request: again, bytes: .Some(raw2.to_vec()) }], mut out.ask, 100000)
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert set.problems().len() == 0
+        assert !set.records[0].marker && !set.records[0].paint_picture_done && set.records[0].paint_mat is .None
+        assert answer_shader_checks(set, mut stage, mut out, "") == 1
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert set.problems().len() == 0
+        assert set.records[0].paint_picture_done && set.records[0].paint_mat is .Some(_) && !set.records[0].marker
+        assert set.records[1].paint_mat is .Some(_) && !set.records[1].marker
     }
 }
 
