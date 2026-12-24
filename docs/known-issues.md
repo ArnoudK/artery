@@ -18,7 +18,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Fog fades the sky into its light only where the fog volume is drawn; with no fog cells the horizon sky stays clear.
 - Rooms without a `light_grid` stay flat: only the sky lights their shade.
 - Contact shadows see a margin 75% wider than the picture; a caster further past the edge still fades.
-- There are no sharp shafts of light.
+- Fog shafts are carried on the fog volume, so very narrow openings still blur through its cells, and low quality draws no fog volume.
 
 ## Drawing
 
