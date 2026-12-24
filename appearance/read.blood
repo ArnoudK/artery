@@ -79,7 +79,12 @@ pub struct Mark {
     pub colour: [f32; 3]
     pub opacity: f32
     pub chance: f32
+    /// Per-body chances that override `chance` for the named body.
+    pub body_chance: Vec<(str, f32)> = []
+    /// When above zero, the resolved mark colour is skin colour lifted toward white by this share.
+    pub skin_lighten: f32 = 0.0
 }
+
 
 pub struct CharacterFile {
     pub version: i64
@@ -91,6 +96,8 @@ pub struct CharacterFile {
     /// Colour ids that follow another colour unless pinned, in file order.
     pub colour_links: Vec<(str, str)>
     pub marks: Vec<Mark>
+    /// At most this many chance-rolled marks may be on at once; zero means no limit.
+    pub mark_limit: i64 = 0
     pub soft_stacks: Vec<Vec<str>>
 }
 
@@ -437,7 +444,7 @@ fn parse_colour(v: std.json.Value, what: str) -> Colour fails { Bad } {
 }
 
 fn parse_mark(v: std.json.Value, what: str) -> Mark fails { Bad } {
-    only(v, ["id", "label", "file", "reaches", "colour", "opacity", "chance"], what)?
+    only(v, ["id", "label", "file", "reaches", "colour", "opacity", "chance", "body_chance", "skin_lighten"], what)?
     let id = req_text(v, "id", what)?
     valid_name(id, "$what id")?
     let label = req_text(v, "label", what)?
@@ -452,7 +459,27 @@ fn parse_mark(v: std.json.Value, what: str) -> Mark fails { Bad } {
     if opacity < 0.0 || opacity > 1.0 { fail bad("$what opacity must be from 0 to 1") }
     let chance = req_num(v, "chance", what)?
     if chance < 0.0 || chance > 1.0 { fail bad("$what chance must be from 0 to 1") }
-    Mark { id: id, label: label, file: file, reaches: reaches, colour: colour, opacity: opacity, chance: chance }
+    let body_chance: Vec<(str, f32)> = []
+    if opt_value(v, "body_chance") is .Some(bc) {
+        if !bc.is_object() { fail bad("$what \"body_chance\" must be an object") }
+        let .Object { keys, .. } = bc else { fail bad("$what \"body_chance\" must be an object") }
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            valid_name(name, "$what body_chance body")?
+            for j in 0..i { if keys[j] == name { fail bad("$what body_chance names $name twice") } }
+            let .Some(raw) = bc.get_view(name) else { fail bad("$what body_chance has no $name") }
+            let value = as_num(raw.to_owned(), name, "$what body_chance")?
+            if value < 0.0 || value > 1.0 { fail bad("$what body_chance for $name must be from 0 to 1") }
+            body_chance.push((name, value))
+        }
+    }
+    let skin_lighten = if opt_value(v, "skin_lighten") is .Some(x) {
+        as_num(x, "skin_lighten", what)?
+    } else { 0.0 }
+    if !skin_lighten.is_finite() || skin_lighten < 0.0 || skin_lighten > 1.0 {
+        fail bad("$what skin_lighten must be from 0 to 1")
+    }
+    Mark { id: id, label: label, file: file, reaches: reaches, colour: colour, opacity: opacity, chance: chance, body_chance: body_chance, skin_lighten: skin_lighten }
 }
 
 fn parse_stacks(v: std.json.Value, what: str) -> Vec<Vec<str>> fails { Bad } {
@@ -637,8 +664,13 @@ fn validate(c: CharacterFile) fails { Bad } {
     for m in c.marks {
         mark_ids.push(m.id.clone())
         for r in m.reaches { if r.len == 0 { fail bad("mark ${m.id} reaches an empty material name") } }
+        for pair in m.body_chance {
+            let .Some(bi) = find_body_index(c.bodies, pair.0) else { fail bad("mark ${m.id} body_chance names the unknown body ${pair.0}") }
+            let _ = bi
+        }
     }
     check_unique_text(mark_ids, "the character file marks")?
+
 }
 
 fn find_control(controls: [Control], id: str) -> Option<u64> {
@@ -649,7 +681,7 @@ fn find_control(controls: [Control], id: str) -> Option<u64> {
 /// Reads a `.character.json` file and checks all of it.
 pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail bad("the character file is not JSON") }
-    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "soft_stacks"], "the character file")?
+    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "soft_stacks"], "the character file")?
     let version = as_whole(req_value(root, "version", "the character file")?, "version", "the character file")?
     if version != 1 { fail bad("the character file version must be 1, not $version") }
     let bodies: Vec<Body> = []
@@ -671,9 +703,14 @@ pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     let marks: Vec<Mark> = []
     let raw_marks = opt_list(root, "marks", "the character file")?
     for i in 0..raw_marks.len() { marks.push(parse_mark(raw_marks[i], "mark ${i + 1}")?) }
+    let mark_limit = if opt_value(root, "mark_limit") is .Some(x) {
+        as_whole(x, "mark_limit", "the character file")?
+    } else { 0 }
+    if mark_limit < 0 { fail bad("the character file mark_limit must not be negative") }
     let soft_stacks = parse_stacks(root, "the character file")?
     let c = CharacterFile {
-        version: version, bodies: bodies, slots: slots, controls: controls, presets: presets, colours: colours, colour_links: colour_links, marks: marks, soft_stacks: soft_stacks
+        version: version, bodies: bodies, slots: slots, controls: controls, presets: presets, colours: colours, colour_links: colour_links, marks: marks,
+        mark_limit: mark_limit, soft_stacks: soft_stacks
     }
     validate(c)?
     c

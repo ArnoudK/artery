@@ -82,7 +82,11 @@ id or cross reference that names nothing is refused with the member or name.
   by palette choice or free value keeps its own colour. Unknown ids, following itself and rings
   of links are refused.
 - `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
-  `opacity` and `chance`. Marks resolve into the look and are selected by pins and seed. Active
+  `opacity` and `chance`. Optional `body_chance` maps a body id to a chance from 0 to 1 that
+  replaces `chance` on that body; optional `skin_lighten` from 0 to 1 makes an active mark's
+  default colour the resolved `skin` colour lifted that share toward white, unless the mark's
+  colour is pinned; optional top-level `mark_limit` caps how many chance-rolled marks (not pins)
+  turn on at once. Marks resolve into the look and are selected by pins and seed. Active
   marks are composed in file order into a per-material overlay texture using the mark picture's
   alpha as its mask and the mark's linear colour and opacity, and the overlay is laid over the
   material after its own colour and vertex colours and textures. A mark lies on every surface

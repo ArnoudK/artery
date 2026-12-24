@@ -1,6 +1,6 @@
 # Character mark textures
 
-These thirteen 1024 × 1024 RGBA mark masks were generated for this project from the V5
+These thirteen 2048 × 2048 RGBA mark masks were generated for this project from the V5
 body skin UV atlas with a fixed seed. They are our own work, released under CC0 1.0.
 
 Each mask was evaluated on the body's 3D skin surface in rest pose and rasterised into
