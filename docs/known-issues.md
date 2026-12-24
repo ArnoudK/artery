@@ -31,9 +31,9 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Fear and disgust have no shape of their own.
 - The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
-- Sitting: very short arms do not reach over a big belly; the hands then lie up to 30 mm in or above the thighs, and the forearms of the heaviest go some 70 mm into the belly.
+- Sitting: very short arms do not reach over a big belly; the hands then lie up to 50 mm in or 30 mm above the thighs. Seats of the most changed people are up to 25 mm too low or too high, and the forearms of the heaviest go some 70 mm into the belly.
 - Under a walker, a foot of a changed body still slides up to 9 mm while it stands, as long legs over an unchanged foot do not go back evenly. Figures with a rig set their own rates and do not count leg length. Soles sink up to 6 mm with short legs and 11 mm with very large feet.
-- Very muscular women show a hard edge between shoulder and chest and small holes at the back of the top. Very heavy running men show a small tear in the shorts.
+- In a few strides of very heavy people, women and men, a hair-thin line of skin shows in the front groin fold of the shorts. In the armpit of the most muscular, the cut edge of the top is ragged where the arm presses on it.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
 - A changed hairstyle or piece takes 1.2 s to show (about 1.0 s re-dressing the worn pieces and 0.1 s baking), more than 2 s the first time.
 - The heaviest hair with a full beard has about 27,000 triangles; shape files of hair bases and long hair are 9–14 MB each.
