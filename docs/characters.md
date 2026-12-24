@@ -36,6 +36,9 @@ correctives, shape movements or bounce extras uses the character loader. It expe
 `.shapes` file next to each model, replacing the `.glb` or `.gltf` extension. Missing files
 and unknown weights are errors. Models without these rules keep the usual figure loader.
 
+Flesh, hair, ears and tails that carry `bounce` extras swing in a level without anything set. A
+`springs` part is for joints the model does not mark; a strand over a marked joint is a fault.
+
 ```json
 {"figure":{"file":"person.glb","pieces":["base_layer.glb"],"height":1.8,
   "clip":"Walk","start":0.2,"speed":1,"rig":null,
@@ -223,7 +226,9 @@ A bounce bone swings its tip on a damped spring anchored to where its clip puts 
   `stiffness` for each metre per second. `drag` defaults to 0.
 - `droop` is the share of gravity it feels, at least 0. `down` is where world gravity points in
   the bone's rest axes; it is normalized, and at rest the modelled shape already hangs that way.
-- `reach` is the farthest its tip may stray, in metres, and `length` is the bone's length along
+- `reach` is the farthest its tip may stray, in metres. A bone without `radius` nears it ever more
+  slowly, as flesh does, and never stops short at it.
+- `length` is the bone's length along
   its own +Y, above 0.
 - `turn` must be `true`: the bone turns about its head towards its tip. A bone with `turn`
   false shifts instead, which is not done yet and is refused.
@@ -330,8 +335,9 @@ with the desktop one.
 
 ## Not done yet
 
-- Soft flesh (`tissue`, `muscles`) and the toon look are outside this package; their extras are
-  ignored.
+- `tissue` and `muscles` extras and the toon look are outside this package; they are ignored. Soft
+  flesh is made with `bounce` bones that hang in belly, chest, seat, thighs and upper arms and take
+  their skin weight from one parent each.
 - Bounce bones with `turn` false are refused. Per-character `core.bounce` overrides and an
   overall softness amount are not read, and a run of more than a few frames without drawing is
   capped rather than replayed.

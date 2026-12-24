@@ -355,7 +355,7 @@ A sound played at the item's place. Files are WAV, FLAC, Ogg Vorbis, MP3 or QOA;
 
 ## springs
 
-Hanging strands of joints on a figure that swing like weights on springs: tails, hair, ears, straps and cloth. They apply to the `figure` part on the same item.
+Hanging strands of joints on a figure that swing like weights on springs: tails, hair, ears, straps and cloth. They apply to the `figure` part on the same item. Joints that the model itself marks with `bounce` extras, such as soft flesh and the hair of a dressed figure, swing without this part; a strand over one of them is a fault.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
@@ -434,7 +434,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `core.character` | `walker` | radius, height and step height map to `radius`, `standing`, `stair`; slope degrees become `max_slope`; named layers become bit masks |
 | `core.collider` | `collider` | box/sphere/capsule/cylinder map; sphere/cylinder sizes use diameters like game2; named layer becomes a bit number and `layer`/`touches`; restitution and friction map |
 | `core.rigid_body` | `body` | dynamic/kinematic/static becomes moving/carried/fixed; mass, damping, gravity scale and lock rotation map; angular damping is `spin_damping` |
-| `core.bounce` | `springs` | global amount and per-bone spring settings have no direct counterpart; strands and capsules describe swinging joints directly |
+| `core.bounce` | none, `springs` | the model's own `bounce` extras swing by themselves; global amount and per-bone settings have no counterpart; `springs` adds strands and capsules for joints the model does not mark |
 | `core.tags` | `tags` | identical words; `Set.tags` and `Set.items` expose them |
 | `core.terrain` | `terrain` | a `.terrain` asset becomes a `terrain` part with world shape, source (`country` or tile `files`) and layer rules; `core.terrain.layers` textures, linear tints and tile metres become `terrain.layers` (`texture`, `color`, `tile`, up to eight layers); layer 1 is index 0 and unlisted layers keep the engine's defaults |
 | `core.foliage` | `plants`, `terrain` rules | grass/model layer density, scale and draw reach map to scatter `rules` `density`, `low_size`/`high_size` and reach; explicit paint maps become rule `density_map` pictures (red channel 0 to 1) with `density_low`/`density_high`; layer colour, collision cylinder, model path and seed arrangement have no direct counterpart |

@@ -27,12 +27,15 @@ pub struct StrandSpec {
     pub collide: bool = true
     /// Whether a tip that already lies in a capsule where its clip puts it may stay that deep.
     pub inside: bool = false
+    /// Comes to `most` ever more slowly instead of stopping short there, as flesh does. Only for a
+    /// single joint that no capsule keeps out.
+    pub ease: bool = false
 }
 
 /// Part of the body that strands stay out of: a line between two points in a joint's space, and all within `radius`.
 @derive(Copy) pub struct Capsule { pub joint: u32, pub from: math.Vec3, pub to: math.Vec3, pub radius: f32 }
 
-struct Strand { joints: Vec<u32>, tip: math.Vec3, round: f32, calm: f32, air: f32, gravity: f32, radius: f32, most: f32, first: u64, down: Option<math.Vec3>, collide: bool, inside: bool }
+struct Strand { joints: Vec<u32>, tip: math.Vec3, round: f32, calm: f32, air: f32, gravity: f32, radius: f32, most: f32, first: u64, down: Option<math.Vec3>, collide: bool, inside: bool, ease: bool }
 /// The end of a joint of a strand, and where its clip would have it.
 @derive(Copy) struct Bob { at: math.Vec3, speed: math.Vec3, goal: math.Vec3 }
 
@@ -64,6 +67,7 @@ pub fn Springs.new(s: Skeleton, strands: [StrandSpec], capsules: [Capsule]) -> S
         let (top, at) = (s.joint(x.first)?, s.joint(x.last)?)
         if !s.within(at, top) { fail Broken { reason: "${x.last} does not hang from ${x.first}" } }
         if !(x.swings > 0.0 && x.calm >= 0.0 && x.air >= 0.0 && x.air <= 1.0 && x.radius >= 0.0 && x.most > 0.0) { fail Broken { reason: "the strand at ${x.first} has no sound numbers" } }
+        if x.ease && (at != top || x.collide) { fail Broken { reason: "the strand at ${x.first} can only ease as a single joint without capsules" } }
         let joints: Vec<u32> = [at]
         while at != top {
             at = s.parents[at.to_u64()]
@@ -85,7 +89,7 @@ pub fn Springs.new(s: Skeleton, strands: [StrandSpec], capsules: [Capsule]) -> S
             .Some(d.normalize_or_zero())
         } else { .None }
         for j in 1..joints.len() { if s.rest[joints[j].to_u64()].at.length() < 0.0001 { fail Broken { reason: "the strand at ${x.first} has a joint without length" } } }
-        out.strands.push(Strand { joints: joints.clone(), tip: tip, round: x.swings * std.f32.TAU, calm: x.calm, air: x.air, gravity: x.gravity, radius: x.radius, most: x.most, first: out.bobs.len(), down: down, collide: x.collide, inside: x.inside })
+        out.strands.push(Strand { joints: joints.clone(), tip: tip, round: x.swings * std.f32.TAU, calm: x.calm, air: x.air, gravity: x.gravity, radius: x.radius, most: x.most, first: out.bobs.len(), down: down, collide: x.collide, inside: x.inside, ease: x.ease })
         for _ in joints { out.bobs.push(Bob { at: math.Vec3.ZERO, speed: math.Vec3.ZERO, goal: math.Vec3.ZERO }) }
         out.roots.push(artery.world.Pose {})
     }
@@ -122,7 +126,9 @@ pub fn Springs.swing(mut w: Springs, s: Skeleton, mut poses: [artery.world.Pose]
             let at = x.joints[j].to_u64()
             let here = onto(up, poses[at])
             let bone = here.turn.mul_vec3(here.scale.mul(x.bone(poses, j)))
-            let turn = math.Quat.from_rotation_arc(bone.normalize_or_zero(), bobs[x.first + j].at.sub(here.at).normalize_or_zero())
+            let (along, to) = (bone.normalize_or_zero(), bobs[x.first + j].at.sub(here.at).normalize_or_zero())
+            if x.ease { to = eased(along, to, x.most) }
+            let turn = math.Quat.from_rotation_arc(along, to)
             poses[at].turn = up.turn.conjugate().mul(turn).mul(here.turn).normalize_or_identity()
             up = onto(up, poses[at])
         }
@@ -156,7 +162,7 @@ fn Springs.swing_one(w: Springs, x: Strand, poses: [artery.world.Pose], root: ar
             let to = goal.add(sag).add(off.scale(way.stay)).add(speed.scale(way.go))
             let free = to
             let after = carried.add(off.scale(-x.round * x.round * way.go)).add(speed.scale(way.keep))
-            to = here.at.add(bend_within(bone, to.sub(here.at), x.most).scale(long))
+            to = here.at.add(bend_within(bone, to.sub(here.at), if x.ease { (x.most * EASY).min(x.most.max(1.5)) } else { x.most }).scale(long))
             if x.collide {
                 for _ in 0..6 {
                     let .Some(out) = w.pushed_out(to, x.radius, if x.inside { .Some(goal) } else { .None }) else { break }
@@ -191,6 +197,19 @@ fn bend_within(bone: math.Vec3, v: math.Vec3, most: f32) -> math.Vec3 {
     if a.dot(b) >= most.min(std.f32.PI).cos() { return b }
     let angle: f32 = a.cross(b).length().atan2(a.dot(b))
     if angle <= most { b } else { math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(a, b), most / angle).mul_vec3(a).normalize_or_zero() }
+}
+
+/// How many times its `most` a weight may go before the bend that is shown, which stays within `most`, no longer follows.
+/// Never so far round that it would come out on the other side.
+const EASY: f32 = 4.0
+
+/// The direction `to`, brought nearer to `along` the farther it is off, and always by less than `most` radians.
+fn eased(along: math.Vec3, to: math.Vec3, most: f32) -> math.Vec3 {
+    let angle: f32 = along.cross(to).length().atan2(along.dot(to))
+    if angle < 0.0001 { return to }
+    let less: f32 = 1.0 - (-2.0 * angle / most).exp()
+    let shown: f32 = most * less / (2.0 - less)
+    math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(along, to), shown / angle).mul_vec3(along).normalize_or_zero()
 }
 
 /// Puts the capsules where they are at a share of the way from the last picture to this one.
