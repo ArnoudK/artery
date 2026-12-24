@@ -132,13 +132,13 @@ build/studio --assets demos/studio/assets --edit \
   --level level.json --camera 6 4.4 8 0 0.5 0 0.75 --frame Pillar
 ```
 
-`--frame` without `--camera` keeps the current viewing direction and moves the camera to fit the item, so it also works for a character or model whose feet must be in the picture. `--shot FILE [SECONDS [WIDTH HEIGHT]]` runs that many seconds at 60 steps a second (one second if omitted) and writes a PNG; the defaults are 1280 by 720. Files are read from `--assets`; `--edit` allows the Files panel to list and watch the project during the shot. The same picture is available in a browser from the query string on the page, for example:
+`--frame` without `--camera` keeps the current viewing direction and moves the camera to fit the item, so it also works for a character or model whose feet must be in the picture. `--level-light` draws an editor shot with the level's own sky, sun, lamps and film instead of the editor's calm working light; a level's own camera or follower also applies unless `--camera` overrides it. `--shot FILE [SECONDS [WIDTH HEIGHT]]` runs that many seconds at 60 steps a second (one second if omitted) and writes a PNG; the defaults are 1280 by 720. Files are read from `--assets`; `--edit` allows the Files panel to list and watch the project during the shot. The same picture is available in a browser from the query string on the page, for example:
 
 ```text
 index.html?shot=3&width=1280&height=720&level=level.json&frame=Pillar&camera=6,4.4,8,0,0.5,0,0.75
 ```
 
-The browser uses the same `level`, `frame` and comma-separated `camera` (six numbers, or seven with the field of view in radians after them, 0.75 by default) and stops after `shot` seconds. A missing level, an item that is not in it, or camera values that are missing, not finite or out of range end the shot with a reason and a nonzero code on the desktop, and with that reason shown in the page in the browser. Both hosts draw the same picture for the same options and assets.
+The browser uses the same `level`, `frame` and comma-separated `camera` (six numbers, or seven with the field of view in radians after them, 0.75 by default), stops after `shot` seconds, and uses the level's own light when `level_light=1` is given. A missing level, an item that is not in it, or camera values that are missing, not finite or out of range end the shot with a reason and a nonzero code on the desktop, and with that reason shown in the page in the browser. Both hosts draw the same picture for the same options and assets.
 
 ## How it fits together
 
