@@ -53,6 +53,7 @@ struct Plan {
     ink_to: u32
     ink_shot: u32
     see_through: bool
+    flat: bool
     /// Whether something reads the solid scene's light in this picture.
     reads_color: bool
     effects: bool
@@ -232,7 +233,6 @@ fn Renderer.draw_picture(mut r: Renderer, mut gpu: artery.gpu.Stream, which: u64
     let solid_bind = r.graph.bind(r.scene_layout, r.scene_takes(shared, metres, shared.blank, screen, fog), .None)
     r.graph.add("light", .Scene { from: p.shots + 1, to: p.shots + 2 }, .None, [.Some(solid_bind), .None], [To { tex: color, resolve: resolve, keep: !many || p.see_through }],
         .Some(DepthTo { tex: color_depth, clear: if many { .Some(0.0) } else { .None }, keep: !many || p.see_through }))
-    let _ = samples
     // Meter the scene before smoothing needs its exposure.
     let look = p.look
     if look.exposure is .Auto { darkest, brightest } {
@@ -247,12 +247,21 @@ fn Renderer.draw_picture(mut r: Renderer, mut gpu: artery.gpu.Stream, which: u64
         r.kept[which].measured = false
     }
 
+    // Give flat surfaces the scene brightness of their requested display
+    // colour. Glass, particles and veils then all see light in the same units.
+    if p.flat {
+        let prepare = r.fx(mut gpu, .FlatLight, .Screen, samples)
+        let raw = light
+        light = r.graph.texture(light_spec(w, h))
+        if many { resolve = .Some(light) } else { color = light }
+        r.graph.cover("flat light", prepare, [.Whole { it: raw }, .Buffer { it: k.seen }], [To { tex: color, resolve: resolve, keep: !many || p.see_through }])
+    }
     if p.reads_color || p.mirrored {
         r.graph.add("light kept", .Copy { from: light, to: solid }, .None, [.None, .None], [], .None)
         let half = r.fx(mut gpu, .Half, .Screen, 1)
         for mip in 1..color_levels {
             let how = r.graph.numbers([0.0, 0.0, 0.0, 0.0])
-            r.graph.cover("light kept", half, [smooth, color_level(solid, mip - 1), how], [To { tex: solid, mip: mip }])
+            r.graph.cover("light kept", half, [smooth, color_level(solid, mip - 1), how, .Whole { it: shared.blank }], [To { tex: solid, mip: mip }])
         }
         r.kept[which].solid_count = k.count + 1
     }
@@ -276,6 +285,7 @@ fn Renderer.draw_picture(mut r: Renderer, mut gpu: artery.gpu.Stream, which: u64
         return
     }
 
+    let coverage = if p.flat { light } else { shared.blank }
     // Over time.
     let now = light
     if steady {
@@ -312,8 +322,8 @@ fn Renderer.draw_picture(mut r: Renderer, mut gpu: artery.gpu.Stream, which: u64
         r.graph.cover("motion blur", blur, [frame, smooth, .Whole { it: now }, .Whole { it: motion }, metres_level(metres, 0), .Whole { it: tiles }, how], [To { tex: blurred }])
         now = blurred
     }
-    let glow = if look.glow > 0.0 { r.draw_glow(mut gpu, now, ow, oh, if look.exposure is .Fixed { p.light.exposure } else { 1.0 }) } else { shared.blank }
-    r.draw_film(mut gpu, p, now, glow, metres, frame, ow, oh, k.seen, shared, first_on_screen, lines)
+    let glow = if look.glow > 0.0 { r.draw_glow(mut gpu, now, coverage, p.flat, ow, oh, if look.exposure is .Fixed { p.light.exposure } else { 1.0 }) } else { shared.blank }
+    r.draw_film(mut gpu, p, now, glow, coverage, metres, frame, ow, oh, k.seen, shared, first_on_screen, lines)
 }
 
 fn metres_level(t: Tex, mip: u32) -> Take { .Level { it: t, shape: .Flat, mip: mip, mips: 1, layer: 0, layers: 1 } }
@@ -337,7 +347,7 @@ fn Renderer.draw_lens(mut r: Renderer, mut gpu: artery.gpu.Stream, sharp: Tex, m
 }
 
 /// Spreads the light over ever smaller pictures and joins them again, keeping its sum.
-fn Renderer.draw_glow(mut r: Renderer, mut gpu: artery.gpu.Stream, from: Tex, w: u32, h: u32, exposure: f32) -> Tex {
+fn Renderer.draw_glow(mut r: Renderer, mut gpu: artery.gpu.Stream, from: Tex, coverage: Tex, flat: bool, w: u32, h: u32, exposure: f32) -> Tex {
     let smooth: Take = .Sampler { it: r.clamped }
     let (half, join) = (r.fx(mut gpu, .Half, .Screen, 1), r.fx(mut gpu, .Glow, .Screen, 1))
     let levels: Vec<Tex> = []
@@ -346,8 +356,8 @@ fn Renderer.draw_glow(mut r: Renderer, mut gpu: artery.gpu.Stream, from: Tex, w:
         lw = half_of(lw)
         lh = half_of(lh)
         let to = r.graph.texture(light_spec(lw, lh))
-        let how = r.graph.numbers([if i == 0 { 1.0 } else { 0.0 }, exposure, 0.0, 0.0])
-        r.graph.cover("glow", half, [smooth, .Whole { it: last }, how], [To { tex: to }])
+        let how = r.graph.numbers([if i == 0 { 1.0 } else { 0.0 }, exposure, if flat && i == 0 { 1.0 } else { 0.0 }, 0.0])
+        r.graph.cover("glow", half, [smooth, .Whole { it: last }, how, .Whole { it: coverage }], [To { tex: to }])
         levels.push(to)
         last = to
     }
@@ -361,7 +371,7 @@ fn Renderer.draw_glow(mut r: Renderer, mut gpu: artery.gpu.Stream, from: Tex, w:
 }
 
 /// From light to the target's colours, by as many steps as the look asks for.
-fn Renderer.draw_film(mut r: Renderer, mut gpu: artery.gpu.Stream, p: Plan, light: Tex, glow: Tex, metres: Tex, frame: Take, w: u32, h: u32, seen: artery.gpu.Buffer,
+fn Renderer.draw_film(mut r: Renderer, mut gpu: artery.gpu.Stream, p: Plan, light: Tex, glow: Tex, coverage: Tex, metres: Tex, frame: Take, w: u32, h: u32, seen: artery.gpu.Buffer,
     shared: Shared, first_on_screen: bool, lines: u64)
 {
     let look = p.look
@@ -383,14 +393,14 @@ fn Renderer.draw_film(mut r: Renderer, mut gpu: artery.gpu.Stream, p: Plan, ligh
     let table = if film is .Some(t) { r.graph.outside(t, TexSpec { format: .Rgba8, width: 1, height: 1, shape: .Volume }) } else { shared.blank_volume }
     let (cx, cy): (f32, f32) = if finish { (0.0, 0.0) } else { (area[0], area[1]) }
     let white = look.white
-    let numbers = r.graph.numbers([1.0 / white.x.max(0.001), 1.0 / white.y.max(0.001), 1.0 / white.z.max(0.001), 0.0
+    let numbers = r.graph.numbers([1.0 / white.x.max(0.001), 1.0 / white.y.max(0.001), 1.0 / white.z.max(0.001), if p.flat { 1.0 } else { 0.0 }
         look.lift.x, look.lift.y, look.lift.z, cx
         1.0 / look.gamma.x.max(0.01), 1.0 / look.gamma.y.max(0.01), 1.0 / look.gamma.z.max(0.01), cy
         look.gain.x, look.gain.y, look.gain.z, 0.0
         p.light.contrast, p.light.saturation, look.glow, look.vignette
         look.grain, match look.film { .Agx => 0.0f32, .Aces => 1.0, .Neutral => 2.0, .None => 3.0 }, if film is .Some(_) { look.grade_share } else { 0.0 }, r.time])
     let develop = r.fx(mut gpu, .Film, if finish { .Rgb10a2 } else { format }, 1)
-    let takes: [Take; 6] = [numbers, smooth, .Buffer { it: seen }, .Whole { it: light }, .Whole { it: glow }, .Whole { it: table }]
+    let takes: [Take; 7] = [numbers, smooth, .Buffer { it: seen }, .Whole { it: light }, .Whole { it: glow }, .Whole { it: table }, .Whole { it: coverage }]
     if !finish {
         r.graph.cover_area("film", develop, takes, [on_target], area)
     } else {
