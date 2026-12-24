@@ -9,7 +9,9 @@ seconds; +Y is up and a bone points along its own +Y.
 
 `Character.new(body)` checks the body's extras and skeleton. Then, in any order:
 
-- `Character.dress(mut c, garment, keys)` joins a garment model and sets its tuck keys.
+- `Character.dress(mut c, garment, keys)` joins a garment model and sets its tuck keys;
+  `Character.dress_slot(mut c, garment, keys, slot)` also records the appearance slot its
+  materials came from, so a colour can reach that slot apart from another with the same material.
 - `Character.shapes(mut c, mesh_base, Shapes.read(bytes)?)` attaches a `.shapes` file to the body
   (`mesh_base` 0) or to a garment (`mesh_base` was `Character.mesh_base(c)` before dressing).
 - `Character.set_stacks(mut c, stacks)` makes named shapes add softly together.
@@ -64,9 +66,14 @@ id or cross reference that names nothing is refused with the member or name.
   `negative` and `positive` (opposing keys with a range that spans 0).
 - `presets` lists `id`, `label`, optional `group`, and `controls` mapping control ids to values
   inside their bounds.
-- `colours` lists `id`, `label`, `reaches` (material names whose own colour it replaces) and
-  `choices` (RGB linear triples, each channel 0 to 1). No material may be reached by two
-  colours.
+- `colours` lists `id`, `label`, `reaches` and `choices` (RGB linear triples, each channel 0 to
+  1). Each entry in `reaches` is either a material name, which reaches that material on every
+  slot, or an object with `material` and either `slot` (one slot id) or `slots` (a non-empty list
+  of slot ids), which reaches that material only on the named slots. An object with neither
+  names all slots like a plain material name. Two colours may not reach the same material on the
+  same slot or with either one reaching all slots; a colour may not reach the same material
+  twice on overlapping slots. Unknown slot names and both `slot` and `slots` together are
+  refused.
 - `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
   `opacity` and `chance`. Marks resolve into the look and are selected by pins and seed. Active
   marks are composed in file order into a per-material overlay texture using the mark picture's
@@ -98,12 +105,14 @@ wins over both. Option keys (body keys and chosen part keys) are applied in orde
 values; zero weights are omitted. Unknown pins and parts that do not fit the chosen body are
 refused with a fault on the `appearance` part that names the slot or part and the reason.
 
-A colour choice reaches material names and replaces the material's own colour on every figure
-instance; textures and vertex colours still multiply that choice, so the same linear choice
-means the same colour on any body. Colours are per instance, so changing only colours updates the
-standing instance without a new bake or figure, characters with the same body, parts, shape
-weights, marks and soft stacks share one bake and figure even when their colours differ, and a
-reloaded model keeps an instance's chosen colours by material name. A slot or slider change
+A colour choice reaches material names on every slot or on named slots and replaces the
+material's own colour on every figure instance; textures and vertex colours still multiply that
+choice, so the same linear choice means the same colour on any body. When garments share a
+material name such as `cloth`, slot reaches colour top, trousers, coat and belt apart. Colours
+are per instance, so changing only colours updates the standing instance without a new bake or
+figure, characters with the same body, parts, shape weights, marks and soft stacks share one bake
+and figure even when their colours differ, and a reloaded model keeps an instance's chosen
+colours by material name and slot. A slot or slider change
 builds the new look while the old figure stays standing and its clip continues; the new figure
 takes over once its bake, GPU upload and coverage are ready.
 
