@@ -14,7 +14,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## Light
 
 - Blue hour's deep blue leans on a strong cool white balance; the air's twilight by itself is violet.
-- A probe inside a figure or another custom draw is not known to be in a solid; made shapes, balls, cylinders, capsules and cones are.
+- A probe inside a model or a figure is not known to be in a solid, by the picture or by Add Light Grid; those inside plain shapes are.
 - Fog fades the sky into its light only where the fog volume is drawn; with no fog cells the horizon sky stays clear.
 - Rooms without a `light_grid` stay flat: only the sky lights their shade.
 - Contact shadows see a margin 75% wider than the picture; a caster further past the edge still fades.
