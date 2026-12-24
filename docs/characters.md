@@ -63,9 +63,15 @@ id or cross reference that names nothing is refused with the member or name.
   `defaults` (slot id to part id, or `null` for an empty slot).
 - `slots` lists `id`, `label`, optional `group`, `may_be_empty`, optional `none_weight`, and
   `parts`. A part has `id`, `label`, `file`, `bodies` (the body ids it fits), `weight`,
-  optional `keys`, and optional `keys_when` (an object mapping another slot id to shape weights
-  that apply while that slot holds a part, such as `TuckBangs` on a main hair style only while
-  bangs are worn). A slot may be empty only when `may_be_empty` is true; a part id is unique.
+  optional `keys`, and optional `asks` (a list of shapes the part asks of another worn slot).
+  Each ask has `slot` (the other slot whose worn part takes the shape), `shape`, `weight`,
+  and optional `when` (`{"slot": id, "filled": true|false}`) so an ask only applies while that
+  slot holds a part or is empty. Active asks are gathered across the worn parts: if two asks
+  for one shape on one slot want different weights at the same time, resolving fails with a
+  reason naming the slot, shape and weights. A weight of zero sets the shape to zero. An active
+  ask aimed at an empty slot fails, and a named shape must exist on the target part's
+  `.shapes` file or loading the figure fails with a reason. A slot may be empty only when
+  `may_be_empty` is true; a part id is unique.
 - `controls` lists `id`, `label`, optional `group`, optional `bodies`, `low`, `high`, optional
   `roll` (defaults to the full bounds), either `key` (one shape key, `low` at least 0) or
   `negative` and `positive` (opposing keys with a range that spans 0), and optional `when`
@@ -74,8 +80,22 @@ id or cross reference that names nothing is refused with the member or name.
   rolled or applied, so creators hide sliders that do nothing for the worn style; a pinned
   control whose condition fails is refused with a reason. Each listed part must exist and fit
   every body when the file is read.
-- `presets` lists `id`, `label`, optional `group`, and `controls` mapping control ids to values
-  inside their bounds.
+- `presets` lists `id`, `label`, optional `group`, `controls` mapping control ids to values
+  inside their bounds, and optional `slots` mapping slot ids to part-id templates (`{body}`
+  becomes the chosen body id, `""` or `null` pins the slot empty). Applying a preset sets its
+  slots and controls as pins in one action, so a player picks a ready-made hairstyle such as
+  Bob or Bald with one click and then changes one piece, and the editor undoes it in one step.
+  A preset may also have optional `weight` (relative random hairstyle chance; default zero
+  means manual only) and `body_weight` mapping body ids to weights that replace `weight` for
+  those bodies. A preset with a positive weight must set slots and must cover every slot in
+  the `hair` group, so a weighted Bald preset is simply every hair slot pinned empty.
+- `hair_roll` is an optional object with `style_chance` and `vary_chance`. Each maps every
+  body id to a chance from 0 to 1. When resolving an unpinned random look, `style_chance`
+  first decides whether to choose one weighted preset hairstyle for that body by weight; its
+  slots and controls then fill what is unpinned. `vary_chance` then decides whether to replace
+  exactly one non-base hair piece from that preset with another fitting rolled piece, never
+  breaking a rule. Pins still win over the preset, and without `hair_roll` hair slots roll
+  one by one as usual.
 - `colours` lists `id`, `label`, `reaches`, `choices` (RGB linear triples, each channel 0 to 1)
   and optional `link_chance` (from 0 to 1, default 1). Each entry in `reaches` is either a material name, which reaches that material on every
   slot, or an object with `material` and either `slot` (one slot id) or `slots` (a non-empty list
@@ -85,9 +105,9 @@ id or cross reference that names nothing is refused with the member or name.
   twice on overlapping slots. Unknown slot names and both `slot` and `slots` together are
   refused.
 - `colour_links` is an optional object mapping a colour id to another colour id in the file.
-  An unpinned colour with a link takes the resolved colour of the colour it follows while an
-  independent roll of its own stream, `colour_link`, falls below the link's `link_chance`;
-  otherwise it rolls its own palette choice. Pinning it by palette choice or free value keeps
+  An unpinned colour with a link takes the resolved colour of the colour it follows only while
+  an independent roll of its own stream, `colour_link`, falls below the link's `link_chance`
+  (the chance to follow the linked colour); otherwise it rolls its own palette choice. Pinning it by palette choice or free value keeps
   its own colour. Unknown ids, following itself and rings of links are refused.
 - `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
   `opacity` and `chance`. Optional `body_chance` maps a body id to a chance from 0 to 1 that
@@ -397,6 +417,7 @@ through. The toon look keeps its bands and narrows the bright rim on skin.
 ### Loading a look back
 
 `Look.pins(c, seed)` turns a resolved look back into pins for the character file `c`: the body,
-height, every slot part, every supported control value, every colour as a free value, every mark's
-on or off state, and the colour and opacity of each active mark. Resolving those pins gives the same
+height, every slot part, every control that does something for the look's worn parts, every
+colour as a free value, every mark's on or off state, and the colour and opacity of each active
+mark. Resolving those pins gives the same
 look again bit for bit, so load, copy and paste keep exact colours, marks and rolls.

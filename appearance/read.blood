@@ -18,6 +18,17 @@ pub struct Body {
     pub defaults: Vec<(str, str)>
 }
 
+/// One shape a worn part asks of the part in another slot.
+pub struct Ask {
+    /// The slot whose worn part takes the shape.
+    pub slot: str
+    pub shape: str
+    pub weight: f32
+    /// Only ask while `when_slot` is filled or empty; empty means always.
+    pub when_slot: str = ""
+    pub when_filled: bool = true
+}
+
 pub struct SlotPart {
     pub id: str
     pub label: str
@@ -25,8 +36,8 @@ pub struct SlotPart {
     pub bodies: Vec<str>
     pub weight: f32
     pub keys: Vec<(str, f32)>
-    /// Shape weights added only while another named slot holds a part.
-    pub keys_when: Vec<(str, Vec<(str, f32)>)> = []
+    /// Shapes this part asks for on the worn part of another slot, and their weights.
+    pub asks: Vec<Ask> = []
 }
 
 pub struct Slot {
@@ -66,6 +77,20 @@ pub struct Preset {
     pub label: str
     pub group: str
     pub controls: Vec<(str, f32)>
+    /// Slot pins the preset sets, as slot id to part id or empty for a pinned empty slot.
+    pub slots: Vec<(str, str)> = []
+    /// Relative chance of being rolled as a random hairstyle; zero stays manual only.
+    pub weight: f32 = 0.0
+    /// Per-body relative chance that replaces `weight` for the named body.
+    pub body_weight: Vec<(str, f32)> = []
+}
+
+/// How often random people roll a preset hairstyle first, and then vary one of its pieces.
+pub struct HairRoll {
+    /// Chance per body to roll a preset hairstyle instead of rolling hair slots apart.
+    pub style_chance: Vec<(str, f32)> = []
+    /// Chance per body to replace one piece of the rolled hairstyle with another fitting one.
+    pub vary_chance: Vec<(str, f32)> = []
 }
 
 /// One material a colour reaches, on every slot or on the named slots only.
@@ -127,6 +152,7 @@ pub struct CharacterFile {
     /// Coupled slot choices rolled together instead of slot by slot, when present.
     pub slot_sets: Vec<SlotSet> = []
     pub part_rules: Vec<PartRule> = []
+    pub hair_roll: Option<HairRoll> = .None
     pub soft_stacks: Vec<Vec<str>>
 }
 
@@ -249,6 +275,11 @@ fn valid_name(name: str, what: str) fails { Bad } {
     }
 }
 
+fn valid_shape_name(name: str, what: str) fails { Bad } {
+    valid_name(name, what)?
+    if name.contains("*") { fail bad("$what $name is a combination shape, which is never set by name") }
+}
+
 fn path_ok(p: str) -> bool {
     if p.len == 0 || p.contains("\\") || p.contains(":") { return false }
     for name in p.split("/") { if name == "" || name == "." || name == ".." { return false } }
@@ -334,29 +365,29 @@ fn parse_body(v: std.json.Value, what: str) -> Body fails { Bad } {
     Body { id: id, label: label, file: file, height: height, weight: weight, keys: keys, defaults: defaults }
 }
 
-fn keys_when_map(v: std.json.Value, key: str, what: str) -> Vec<(str, Vec<(str, f32)>)> fails { Bad } {
-    let .Some(x) = opt_value(v, key) else { return Vec.new<(str, Vec<(str, f32)>)>() }
-    if !x.is_object() { fail bad("$what \"$key\" must be an object") }
-    let .Object { keys, .. } = x else { fail bad("$what \"$key\" must be an object") }
-    let out: Vec<(str, Vec<(str, f32)>)> = []
-    for i in 0..keys.len() {
-        let slot = keys[i].clone()
+fn parse_ask_when(v: std.json.Value, what: str) -> (str, bool) fails { Bad } {
+    let .Some(w) = opt_value(v, "when") else { return ("", true) }
+    only(w, ["slot", "filled"], "$what when")?
+    let slot = req_text(w, "slot", "$what when")?
+    valid_name(slot, "$what when slot")?
+    let filled = req_bool(w, "filled", "$what when")?
+    (slot, filled)
+}
+
+fn parse_asks(v: std.json.Value, key: str, what: str) -> Vec<Ask> fails { Bad } {
+    let items = opt_list(v, key, what)?
+    let out: Vec<Ask> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let a_what = "$what $key ${i + 1}"
+        only(item, ["slot", "shape", "weight", "when"], a_what)?
+        let slot = req_text(item, "slot", a_what)?
         valid_name(slot, "$what $key slot")?
-        for j in 0..i { if keys[j] == slot { fail bad("$what \"$key\" names $slot twice") } }
-        let .Some(ks) = x.get_view(slot) else { fail bad("$what \"$key\" has no $slot") }
-        // keys_map reads an object member; wrap it under its own key.
-        if !ks.is_object() { fail bad("$what $key for $slot must be an object") }
-        let .Object { keys: names, .. } = ks else { fail bad("$what $key for $slot must be an object") }
-        let row: Vec<(str, f32)> = []
-        for k in 0..names.len() {
-            let name = names[k].clone()
-            valid_name(name, "$what $key shape")?
-            for j in 0..k { if names[j] == name { fail bad("$what $key for $slot names $name twice") } }
-            let .Some(raw) = ks.get_view(name) else { fail bad("$what $key for $slot has no $name") }
-            let value = as_finite_num(raw.to_owned(), name, "$what $key")?
-            row.push((name, value))
-        }
-        out.push((slot, row))
+        let shape = req_text(item, "shape", a_what)?
+        valid_shape_name(shape, "$what $key shape")?
+        let weight = req_num(item, "weight", a_what)?
+        let (ws, wf) = parse_ask_when(item, a_what)?
+        out.push(Ask { slot: slot, shape: shape, weight: weight, when_slot: ws, when_filled: wf })
     }
     out
 }
@@ -407,7 +438,7 @@ fn parse_part_rules(root: std.json.Value) -> Vec<PartRule> fails { Bad } {
 }
 
 fn parse_part(v: std.json.Value, what: str) -> SlotPart fails { Bad } {
-    only(v, ["id", "label", "file", "bodies", "weight", "keys", "keys_when"], what)?
+    only(v, ["id", "label", "file", "bodies", "weight", "keys", "asks"], what)?
     let id = req_text(v, "id", what)?
     valid_name(id, "$what id")?
     let label = req_text(v, "label", what)?
@@ -419,8 +450,8 @@ fn parse_part(v: std.json.Value, what: str) -> SlotPart fails { Bad } {
     let weight = req_num(v, "weight", what)?
     if weight < 0.0 { fail bad("$what weight must not be below zero") }
     let keys = keys_map(v, "keys", what, false)?
-    let keys_when = keys_when_map(v, "keys_when", what)?
-    SlotPart { id: id, label: label, file: file, bodies: bodies, weight: weight, keys: keys, keys_when: keys_when }
+    let asks = parse_asks(v, "asks", what)?
+    SlotPart { id: id, label: label, file: file, bodies: bodies, weight: weight, keys: keys, asks: asks }
 }
 
 fn parse_slot(v: std.json.Value, what: str) -> Slot fails { Bad } {
@@ -473,15 +504,78 @@ fn parse_control(v: std.json.Value, what: str) -> Control fails { Bad } {
     Control { id: id, label: label, group: group, bodies: bodies, low: low, high: high, roll: roll, key: key, negative: negative, positive: positive, when: when }
 }
 
+fn slot_template_map(v: std.json.Value, key: str, what: str) -> Vec<(str, str)> fails { Bad } {
+    let .Some(x) = opt_value(v, key) else { return Vec.new<(str, str)>() }
+    if !x.is_object() { fail bad("$what \"$key\" must be an object") }
+    let .Object { keys, .. } = x else { fail bad("$what \"$key\" must be an object") }
+    let out: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        valid_name(name, "$what $key slot")?
+        for j in 0..i { if keys[j] == name { fail bad("$what \"$key\" names $name twice") } }
+        let .Some(raw) = x.get_view(name) else { fail bad("$what \"$key\" has no $name") }
+        let part = if raw.is_null() { "" } else { as_text(raw.to_owned(), name, "$what \"$key\"")? }
+        out.push((name, part))
+    }
+    out
+}
+
+fn parse_weight_object(x: std.json.Value, key: str, what: str) -> Vec<(str, f32)> fails { Bad } {
+    if !x.is_object() { fail bad("$what \"$key\" must be an object") }
+    let .Object { keys, .. } = x else { fail bad("$what \"$key\" must be an object") }
+    let out: Vec<(str, f32)> = []
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        valid_name(name, "$what $key body")?
+        for j in 0..i { if keys[j] == name { fail bad("$what \"$key\" names $name twice") } }
+        let .Some(raw) = x.get_view(name) else { fail bad("$what \"$key\" has no $name") }
+        let value = as_finite_num(raw.to_owned(), name, "$what $key")?
+        if value < 0.0 { fail bad("$what $key for $name must not be below zero") }
+        out.push((name, value))
+    }
+    out
+}
+
+fn parse_chance_object(x: std.json.Value, key: str, what: str) -> Vec<(str, f32)> fails { Bad } {
+    if !x.is_object() { fail bad("$what \"$key\" must be an object") }
+    let .Object { keys, .. } = x else { fail bad("$what \"$key\" must be an object") }
+    let out: Vec<(str, f32)> = []
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        valid_name(name, "$what $key body")?
+        for j in 0..i { if keys[j] == name { fail bad("$what \"$key\" names $name twice") } }
+        let .Some(raw) = x.get_view(name) else { fail bad("$what \"$key\" has no $name") }
+        let value = as_num(raw.to_owned(), name, "$what $key")?
+        if value < 0.0 || value > 1.0 { fail bad("$what $key for $name must be from 0 to 1") }
+        out.push((name, value))
+    }
+    out
+}
+
+fn parse_hair_roll(root: std.json.Value) -> Option<HairRoll> fails { Bad } {
+    let .Some(x) = opt_value(root, "hair_roll") else { return .None }
+    let what = "the character file hair_roll"
+    only(x, ["style_chance", "vary_chance"], what)?
+    let style = parse_chance_object(req_value(x, "style_chance", what)?, "style_chance", what)?
+    let vary = parse_chance_object(req_value(x, "vary_chance", what)?, "vary_chance", what)?
+    .Some(HairRoll { style_chance: style, vary_chance: vary })
+}
+
 fn parse_preset(v: std.json.Value, what: str) -> Preset fails { Bad } {
-    only(v, ["id", "label", "group", "controls"], what)?
+    only(v, ["id", "label", "group", "controls", "slots", "weight", "body_weight"], what)?
     let id = req_text(v, "id", what)?
     valid_name(id, "$what id")?
     let label = req_text(v, "label", what)?
     if label.len == 0 { fail bad("$what needs a label") }
     let group = opt_text(v, "group", what, "")?
     let controls = keys_map(v, "controls", what, true)?
-    Preset { id: id, label: label, group: group, controls: controls }
+    let slots = slot_template_map(v, "slots", what)?
+    let weight = opt_num(v, "weight", what, 0.0)?
+    if weight < 0.0 { fail bad("$what weight must not be below zero") }
+    let body_weight: Vec<(str, f32)> = if opt_value(v, "body_weight") is .Some(bw) {
+        parse_weight_object(bw, "body_weight", what)?
+    } else { Vec.new<(str, f32)>() }
+    Preset { id: id, label: label, group: group, controls: controls, slots: slots, weight: weight, body_weight: body_weight }
 }
 
 fn parse_reach(v: std.json.Value, what: str) -> Reach fails { Bad } {
@@ -679,13 +773,31 @@ fn check_template(c: CharacterFile, slot_i: u64, template: str, what: str) fails
     }
 }
 
+fn preset_weight(p: Preset, body: str) -> f32 {
+    for pair in p.body_weight { if pair.0 == body { return pair.1 } }
+    p.weight
+}
+
+fn has_slot_choice(preset: Preset, slot: str) -> bool {
+    for pair in preset.slots { if pair.0 == slot { return true } }
+    false
+}
+
+fn has_pair(xs: Vec<(str, f32)>, name: str) -> bool {
+    for pair in xs { if pair.0 == name { return true } }
+    false
+}
+
 fn validate(c: CharacterFile) fails { Bad } {
     if c.bodies.len() == 0 { fail bad("the character file has no bodies") }
     let body_ids: Vec<str> = []
     for b in c.bodies { body_ids.push(b.id.clone()) }
     check_unique_text(body_ids, "the character file bodies")?
     let any_body_weight = false
-    for b in c.bodies { if b.weight > 0.0 { any_body_weight = true } }
+    for b in c.bodies {
+        if b.weight > 0.0 { any_body_weight = true }
+        for k in b.keys { valid_shape_name(k.0.clone(), "body ${b.id} key")? }
+    }
     if !any_body_weight { fail bad("the character file bodies all have weight 0") }
     if c.slots.len() == 0 { fail bad("the character file has no slots") }
     let slot_ids: Vec<str> = []
@@ -695,15 +807,18 @@ fn validate(c: CharacterFile) fails { Bad } {
         for p in s.parts {
             valid_name(p.id, "part id")?
             part_ids.push(p.id.clone())
+            for k in p.keys { valid_shape_name(k.0.clone(), "slot ${s.id} part ${p.id} key")? }
             for bid in p.bodies {
                 if find_body_index(c.bodies, bid) is .None { fail bad("slot ${s.id} part ${p.id} fits the unknown body $bid") }
             }
             if p.bodies.len() == 0 { fail bad("slot ${s.id} part ${p.id} fits no body") }
-            for pair in p.keys_when {
-                if find_slot_index(c.slots, pair.0) is .None { fail bad("slot ${s.id} part ${p.id}: keys_when names the unknown slot ${pair.0}") }
-                for k in pair.1 {
-                    valid_name(k.0.clone(), "keys_when shape")?
-                    if !k.1.is_finite() { fail bad("slot ${s.id} part ${p.id}: keys_when shape ${k.0} must be finite") }
+            for ask in p.asks {
+                if ask.slot == s.id { fail bad("slot ${s.id} part ${p.id}: asks its own slot") }
+                if find_slot_index(c.slots, ask.slot) is .None { fail bad("slot ${s.id} part ${p.id}: asks the unknown slot ${ask.slot}") }
+                valid_name(ask.shape.clone(), "asks shape")?
+                if !ask.weight.is_finite() { fail bad("slot ${s.id} part ${p.id}: asks shape ${ask.shape} must be finite") }
+                if ask.when_slot != "" && find_slot_index(c.slots, ask.when_slot) is .None {
+                    fail bad("slot ${s.id} part ${p.id}: asks when the unknown slot ${ask.when_slot}")
                 }
             }
         }
@@ -759,9 +874,11 @@ fn validate(c: CharacterFile) fails { Bad } {
     // One shape key is driven by one control only.
     for i in 0..key_names.len() {
         if key_names[i].trim() == "" { fail bad("the character file controls have an empty shape key") }
+        valid_shape_name(key_names[i].clone(), "control shape key")?
         for j in 0..i { if key_names[i] == key_names[j] { fail bad("shape key ${key_names[i]} is driven by two controls") } }
     }
     let preset_ids: Vec<str> = []
+    let any_weighted = false
     for p in c.presets {
         preset_ids.push(p.id.clone())
         for pair in p.controls {
@@ -771,8 +888,48 @@ fn validate(c: CharacterFile) fails { Bad } {
                 fail bad("preset ${p.id} puts control ${pair.0} at ${pair.1}, outside ${ctl.low} to ${ctl.high}")
             }
         }
+        for pair in p.slots {
+            let .Some(si) = find_slot_index(c.slots, pair.0) else { fail bad("preset ${p.id} names the unknown slot ${pair.0}") }
+            if pair.1 == "" {
+                if !c.slots[si].may_be_empty { fail bad("preset ${p.id} makes slot ${pair.0} empty, which it may not be") }
+            } else {
+                check_template(c, si, pair.1, "preset ${p.id} slots")?
+            }
+        }
+        if !p.weight.is_finite() || p.weight < 0.0 { fail bad("preset ${p.id} weight must be finite and not below zero") }
+        let mut_weighted = p.weight > 0.0
+        for pair in p.body_weight {
+            if find_body_index(c.bodies, pair.0) is .None { fail bad("preset ${p.id} body_weight names the unknown body ${pair.0}") }
+            if !pair.1.is_finite() || pair.1 < 0.0 { fail bad("preset ${p.id} body_weight must be finite and not below zero") }
+            if pair.1 > 0.0 { mut_weighted = true }
+        }
+        if mut_weighted {
+            any_weighted = true
+            if p.slots.len() == 0 { fail bad("preset ${p.id} is rolled as a hairstyle and needs slots") }
+            for slot in c.slots {
+                if slot.group == "hair" && !has_slot_choice(p.clone(), slot.id.clone()) {
+                    fail bad("hairstyle preset ${p.id} has no choice for hair slot ${slot.id}")
+                }
+            }
+        }
     }
     check_unique_text(preset_ids, "the character file presets")?
+    if any_weighted && c.hair_roll is .None { fail bad("the character file has weighted hairstyles but no hair_roll") }
+    if c.hair_roll is .Some(hr) {
+        for pair in hr.style_chance {
+            if find_body_index(c.bodies, pair.0) is .None { fail bad("hair_roll style_chance names the unknown body ${pair.0}") }
+        }
+        for pair in hr.vary_chance {
+            if find_body_index(c.bodies, pair.0) is .None { fail bad("hair_roll vary_chance names the unknown body ${pair.0}") }
+        }
+        for b in c.bodies {
+            if !has_pair(hr.style_chance.clone(), b.id.clone()) { fail bad("hair_roll style_chance has no chance for body ${b.id}") }
+            if !has_pair(hr.vary_chance.clone(), b.id.clone()) { fail bad("hair_roll vary_chance has no chance for body ${b.id}") }
+            let any = false
+            for p in c.presets { if preset_weight(p.clone(), b.id.clone()) > 0.0 { any = true } }
+            if !any { fail bad("hair_roll has no weighted hairstyle for body ${b.id}") }
+        }
+    }
     let colour_ids: Vec<str> = []
     let reached: Vec<(str, str, Vec<str>)> = []
     for col in c.colours {
@@ -871,7 +1028,7 @@ fn find_control(controls: [Control], id: str) -> Option<u64> {
 /// Reads a `.character.json` file and checks all of it.
 pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail bad("the character file is not JSON") }
-    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "slot_sets", "part_rules", "soft_stacks"], "the character file")?
+    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "slot_sets", "part_rules", "hair_roll", "soft_stacks"], "the character file")?
     let version = as_whole(req_value(root, "version", "the character file")?, "version", "the character file")?
     if version != 1 { fail bad("the character file version must be 1, not $version") }
     let bodies: Vec<Body> = []
@@ -899,10 +1056,11 @@ pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     if mark_limit < 0 { fail bad("the character file mark_limit must not be negative") }
     let slot_sets = parse_slot_sets(root)?
     let part_rules = parse_part_rules(root)?
+    let hair_roll = parse_hair_roll(root)?
     let soft_stacks = parse_stacks(root, "the character file")?
     let c = CharacterFile {
         version: version, bodies: bodies, slots: slots, controls: controls, presets: presets, colours: colours, colour_links: colour_links, marks: marks,
-        mark_limit: mark_limit, slot_sets: slot_sets, part_rules: part_rules, soft_stacks: soft_stacks
+        mark_limit: mark_limit, slot_sets: slot_sets, part_rules: part_rules, hair_roll: hair_roll, soft_stacks: soft_stacks
     }
     validate(c)?
     c

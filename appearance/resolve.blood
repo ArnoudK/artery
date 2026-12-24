@@ -346,8 +346,11 @@ pub fn Look.pins(look: Look, file: CharacterFile, seed: i64) -> Pins fails { Bad
         }
         if !found { fail bad("the look has no slot \"${slot.id}\"") }
     }
+    let chosen_parts: Vec<(str, str)> = []
+    for ls in look.slots { chosen_parts.push((ls.slot.clone(), ls.part.clone())) }
     for ctl in file.controls {
         if ctl.bodies.len() > 0 && !ctl.bodies.contains(look.body) { continue }
+        if file.control_refusal(look.body.clone(), ctl.clone(), chosen_parts.clone()) != "" { continue }
         let value: f32 = if ctl.key != "" {
             look_weight(look, ctl.key) ?? 0.0
         } else if look_weight(look, ctl.negative) is .Some(w) && w != 0.0 {
@@ -540,6 +543,165 @@ pub fn CharacterFile.prune_pins(c: CharacterFile, body: str, pins: Pins) -> (Pin
     (out, msg)
 }
 
+fn pair_f32(xs: Vec<(str, f32)>, name: str) -> Option<f32> {
+    for pair in xs { if pair.0 == name { return .Some(pair.1) } }
+    .None
+}
+
+fn style_slot(preset: Preset, body: str, slot: str) -> Option<str> {
+    for pair in preset.slots {
+        if pair.0 == slot { return .Some(pair.1.replace("{body}", body)) }
+    }
+    .None
+}
+
+fn style_control(preset: Preset, name: str) -> Option<f32> {
+    for pair in preset.controls { if pair.0 == name { return .Some(pair.1) } }
+    .None
+}
+
+fn choose_style(c: CharacterFile, seed: u64, body: str) -> Option<u64> {
+    let .Some(hr) = c.hair_roll else { return .None }
+    let chance = pair_f32(hr.style_chance.clone(), body) ?? 0.0
+    if chance <= 0.0 { return .None }
+    if !(unit_of(stream(seed, "hair_style", "")) < chance.to_f64()) { return .None }
+    let indices: Vec<u64> = []
+    let weights: Vec<f64> = []
+    for i in 0..c.presets.len() {
+        let w = preset_weight(c.presets[i].clone(), body)
+        if w > 0.0 {
+            indices.push(i)
+            weights.push(w.to_f64())
+        }
+    }
+    let .Some(pick) = pick_weighted(stream(seed, "hair_style_pick", ""), weights.view_of()) else { return .None }
+    .Some(indices[pick])
+}
+
+fn rules_hold(c: CharacterFile, body: str, chosen: Vec<(str, str)>) -> bool {
+    for r in c.part_rules {
+        let got_slot = chosen_part(chosen.clone(), r.slot.clone())
+        if got_slot == "" { continue }
+        if r.parts.len() > 0 && !template_matches(got_slot, body, r.parts.view_of()) { continue }
+        let need = chosen_part(chosen.clone(), r.needs.clone())
+        if need == "" { return false }
+        if r.allowed.len() > 0 && !template_matches(need, body, r.allowed.view_of()) { return false }
+    }
+    true
+}
+
+fn replace_chosen(chosen: Vec<(str, str)>, slot: str, part: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in chosen {
+        if pair.0 == slot { out.push((pair.0.clone(), part.clone())) } else { out.push(pair.clone()) }
+    }
+    out
+}
+
+fn style_combination(c: CharacterFile, p: Pins, preset: Preset, body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for slot in c.slots {
+        if find_pin_part(p.clone(), slot.id.clone()) is .Some(x) {
+            out.push((slot.id.clone(), x))
+        } else if style_slot(preset.clone(), body, slot.id.clone()) is .Some(x) {
+            out.push((slot.id.clone(), x))
+        } else {
+            out.push((slot.id.clone(), ""))
+        }
+    }
+    out
+}
+
+fn slot_fits_choice(c: CharacterFile, slot: Slot, body: str, cand: str, chosen: Vec<(str, str)>, p: Pins) -> bool {
+    if cand == "" {
+        if !slot.may_be_empty { return false }
+        return candidate_refusal(c, body, slot.id.clone(), "".clone(), chosen, p) == ""
+    }
+    let .Some(pi) = part_by_id(slot.clone(), cand.clone()) else { return false }
+    if !fits_body(slot.parts[pi], body) { return false }
+    candidate_refusal(c, body, slot.id.clone(), cand, chosen, p) == ""
+}
+
+fn choose_variation(c: CharacterFile, p: Pins, seed: u64, preset: Preset, body: str) -> (str, str) {
+    let chosen = style_combination(c, p.clone(), preset.clone(), body.clone())
+    let slot_ids: Vec<str> = []
+    let slot_weights: Vec<f64> = []
+    for slot in c.slots {
+        if slot.group != "hair" || slot.id == "hair_base" { continue }
+        if find_pin_part(p.clone(), slot.id.clone()) is .Some(_) { continue }
+        if style_slot(preset.clone(), body.clone(), slot.id.clone()) is .None { continue }
+        let current = chosen_part(chosen.clone(), slot.id.clone())
+        let mut_has = false
+        let mut_total: f64 = 0.0
+        if slot.may_be_empty && slot.none_weight > 0.0 && current != "" {
+            let map = replace_chosen(chosen.clone(), slot.id.clone(), "")
+            if rules_hold(c, body.clone(), map) {
+                mut_has = true
+                mut_total += slot.none_weight.to_f64()
+            }
+        }
+        for part in slot.parts {
+            if part.id == current || !fits_body(part, body) || part.weight <= 0.0 { continue }
+            let map = replace_chosen(chosen.clone(), slot.id.clone(), part.id.clone())
+            if rules_hold(c, body.clone(), map) { mut_has = true; mut_total += part.weight.to_f64() }
+        }
+        if mut_has {
+            slot_ids.push(slot.id.clone())
+            slot_weights.push(mut_total)
+        }
+    }
+    if slot_ids.len() == 0 { return ("", "") }
+    let pick = pick_index(stream(seed, "hair_vary_slot", ""), slot_ids.len())
+    let slot_id = slot_ids[pick].clone()
+    let .Some(slot) = find_slot_def(c, slot_id.clone()) else { return ("", "") }
+    let current = chosen_part(chosen.clone(), slot_id.clone())
+    let parts: Vec<str> = []
+    let weights: Vec<f64> = []
+    if slot.may_be_empty && slot.none_weight > 0.0 && current != "" {
+        let map = replace_chosen(chosen.clone(), slot_id.clone(), "")
+        if rules_hold(c, body.clone(), map) { parts.push("".clone()); weights.push(slot.none_weight.to_f64()) }
+    }
+    for part in slot.parts {
+        if part.id == current || !fits_body(part, body) || part.weight <= 0.0 { continue }
+        let map = replace_chosen(chosen.clone(), slot_id.clone(), part.id.clone())
+        if rules_hold(c, body.clone(), map) { parts.push(part.id.clone()); weights.push(part.weight.to_f64()) }
+    }
+    let .Some(which) = pick_weighted(stream(seed, "hair_vary_part", slot_id.clone()), weights.view_of()) else { return ("", "") }
+    (slot_id, parts[which].clone())
+}
+
+fn find_slot_def(c: CharacterFile, id: str) -> Option<Slot> {
+    for slot in c.slots { if slot.id == id { return .Some(slot.clone()) } }
+    .None
+}
+
+fn add_key_max(xs: Vec<(str, f32)>, name: str, value: f32) -> Vec<(str, f32)> {
+    let out = xs.clone()
+    for i in 0..out.len() {
+        if out[i].0 == name {
+            if value > out[i].1 { out[i].1 = value }
+            return out
+        }
+    }
+    out.push((name.clone(), value))
+    out
+}
+
+fn ask_holds(ask: Ask, chosen_all: Vec<(str, str)>) -> bool {
+    if ask.when_slot == "" { return true }
+    let held = chosen_part(chosen_all, ask.when_slot.clone()) != ""
+    held == ask.when_filled
+}
+
+fn set_slot_key(xs: Vec<(str, f32)>, name: str, value: f32) -> Vec<(str, f32)> {
+    let out = xs.clone()
+    for i in 0..out.len() {
+        if out[i].0 == name { out[i].1 = value; return out }
+    }
+    out.push((name.clone(), value))
+    out
+}
+
 /// Resolves one look. The character file has already been read and checked.
 pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
     check_pins(c, p)?
@@ -560,80 +722,109 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
         let .Some(pick) = pick_weighted(stream(seed, "slot_set", ""), options.view_of()) else { fail bad("slot sets have no weight to roll") }
         .Some(pick)
     } else { .None }
+    let style_idx: Option<u64> = choose_style(c, seed, body.id.clone())
+    let style: Option<Preset> = if style_idx is .Some(i) { .Some(c.presets[i].clone()) } else { .None }
+    let vary_slot = ""
+    let vary_part = ""
+    if style is .Some(st) {
+        if c.hair_roll is .Some(hr) {
+            let vary_chance = pair_f32(hr.vary_chance.clone(), body.id.clone()) ?? 0.0
+            if vary_chance > 0.0 && unit_of(stream(seed, "hair_vary", "")) < vary_chance.to_f64() {
+                let (vs, vp) = choose_variation(c, p.clone(), seed, st.clone(), body.id.clone())
+                vary_slot = vs
+                vary_part = vp
+            }
+        }
+    }
     let weights: Vec<(str, f32)> = []
     for k in body.keys { set_weight(mut weights, k.0.clone(), k.1) }
     let slots_out: Vec<LookSlot> = []
     let pieces: Vec<str> = []
     let chosen_all: Vec<(str, str)> = []
     for slot in c.slots {
-        let chosen: Option<str> = if find_pin_part(p, slot.id) is .Some(x) {
+        let chosen: Option<str> = if find_pin_part(p, slot.id.clone()) is .Some(x) {
             if x == "" {
                 if !slot.may_be_empty { fail bad("slot \"${slot.id}\": part \"\": the slot may not be empty") }
                 let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), "".clone(), chosen_all.clone(), p.clone())
                 if why != "" { fail bad("slot \"${slot.id}\": part \"\": $why") }
                 .None
             } else {
-                let .Some(pi) = part_by_id(slot, x) else { fail bad("slot \"${slot.id}\": part \"$x\": not known") }
+                let .Some(pi) = part_by_id(slot.clone(), x.clone()) else { fail bad("slot \"${slot.id}\": part \"$x\": not known") }
                 let part = slot.parts[pi]
                 if !fits_body(part, body.id) { fail bad("slot \"${slot.id}\": part \"$x\": does not fit body ${body.id}") }
                 let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), x.clone(), chosen_all.clone(), p.clone())
                 if why != "" { fail bad("slot \"${slot.id}\": part \"$x\": $why") }
                 .Some(x)
             }
-        } else if body_has_default(body, slot.id) is .Some(x) {
+        } else if body_has_default(body, slot.id.clone()) is .Some(x) {
             if x == "" {
                 if !slot.may_be_empty { fail bad("body ${body.id}: slot \"${slot.id}\" has an empty default, which it may not be") }
                 let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), "".clone(), chosen_all.clone(), p.clone())
                 if why != "" { fail bad("slot \"${slot.id}\": part \"\": $why") }
                 .None
             } else {
-                let .Some(pi) = part_by_id(slot, x) else { fail bad("body ${body.id}: slot \"${slot.id}\" default part \"$x\" is not in the slot") }
+                let .Some(pi) = part_by_id(slot.clone(), x.clone()) else { fail bad("body ${body.id}: slot \"${slot.id}\" default part \"$x\" is not in the slot") }
                 if !fits_body(slot.parts[pi], body.id) { fail bad("body ${body.id}: slot \"${slot.id}\" default part \"$x\" does not fit it") }
                 let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), x.clone(), chosen_all.clone(), p.clone())
                 if why != "" { fail bad("slot \"${slot.id}\": part \"$x\": $why") }
                 .Some(x)
             }
-        } else if slot_set_part(c, chosen_set, slot.id) is .Some(template) {
-            let part_id = template.replace("{body}", body.id)
-            let .Some(pi) = part_by_id(slot, part_id) else { fail bad("slot \"${slot.id}\": slot set part \"$part_id\" is not in the character file") }
-            if !fits_body(slot.parts[pi], body.id) { fail bad("slot \"${slot.id}\": slot set part \"$part_id\" does not fit body ${body.id}") }
-            let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), part_id.clone(), chosen_all.clone(), p.clone())
-            if why != "" { fail bad("slot \"${slot.id}\": slot set part \"$part_id\": $why") }
-            .Some(part_id)
-        } else if slot_in_sets(c, slot.id) {
-            if slot.may_be_empty {
-                let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), "".clone(), chosen_all.clone(), p.clone())
-                if why != "" { fail bad("slot \"${slot.id}\": part \"\": $why") }
-                .None
-            } else { fail bad("slot \"${slot.id}\": no part in the chosen slot set and the slot may not be empty") }
         } else {
-            let options: Vec<u64> = []
-            let option_weights: Vec<f64> = []
-            for i in 0..slot.parts.len() {
-                if fits_body(slot.parts[i], body.id) && slot.parts[i].weight > 0.0 {
-                    let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), slot.parts[i].id.clone(), chosen_all.clone(), p.clone())
-                    if why == "" {
-                        options.push(i)
-                        option_weights.push(slot.parts[i].weight.to_f64())
+            let style_part = ""
+            let has_style = false
+            if style is .Some(st) {
+                if style_slot(st.clone(), body.id.clone(), slot.id.clone()) is .Some(x) {
+                    let cand = if slot.id == vary_slot { vary_part.clone() } else { x }
+                    if slot_fits_choice(c, slot.clone(), body.id.clone(), cand.clone(), chosen_all.clone(), p.clone()) {
+                        has_style = true
+                        style_part = cand
                     }
                 }
             }
-            let none_index = option_weights.len()
-            if slot.may_be_empty && slot.none_weight > 0.0 {
-                let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), "".clone(), chosen_all.clone(), p.clone())
-                if why == "" {
-                    options.push(none_index)
-                    option_weights.push(slot.none_weight.to_f64())
+            if has_style {
+                if style_part == "" { .None } else { .Some(style_part) }
+            } else if slot_set_part(c, chosen_set, slot.id.clone()) is .Some(template) {
+                let part_id = template.replace("{body}", body.id)
+                let .Some(pi) = part_by_id(slot.clone(), part_id.clone()) else { fail bad("slot \"${slot.id}\": slot set part \"$part_id\" is not in the character file") }
+                if !fits_body(slot.parts[pi], body.id) { fail bad("slot \"${slot.id}\": slot set part \"$part_id\" does not fit body ${body.id}") }
+                let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), part_id.clone(), chosen_all.clone(), p.clone())
+                if why != "" { fail bad("slot \"${slot.id}\": slot set part \"$part_id\": $why") }
+                .Some(part_id)
+            } else if slot_in_sets(c, slot.id.clone()) {
+                if slot.may_be_empty {
+                    let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), "".clone(), chosen_all.clone(), p.clone())
+                    if why != "" { fail bad("slot \"${slot.id}\": part \"\": $why") }
+                    .None
+                } else { fail bad("slot \"${slot.id}\": no part in the chosen slot set and the slot may not be empty") }
+            } else {
+                let options: Vec<u64> = []
+                let option_weights: Vec<f64> = []
+                for i in 0..slot.parts.len() {
+                    if fits_body(slot.parts[i], body.id) && slot.parts[i].weight > 0.0 {
+                        let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), slot.parts[i].id.clone(), chosen_all.clone(), p.clone())
+                        if why == "" {
+                            options.push(i)
+                            option_weights.push(slot.parts[i].weight.to_f64())
+                        }
+                    }
                 }
+                let none_index = option_weights.len()
+                if slot.may_be_empty && slot.none_weight > 0.0 {
+                    let why = candidate_refusal(c, body.id.clone(), slot.id.clone(), "".clone(), chosen_all.clone(), p.clone())
+                    if why == "" {
+                        options.push(none_index)
+                        option_weights.push(slot.none_weight.to_f64())
+                    }
+                }
+                let .Some(pick) = pick_weighted(stream(seed, "slot", slot.id), option_weights.view_of()) else {
+                    fail bad("slot \"${slot.id}\": no part fits body ${body.id} and the slot may not be rolled empty")
+                }
+                let at = options[pick]
+                if at == none_index { .None } else { .Some(slot.parts[at].id.clone()) }
             }
-            let .Some(pick) = pick_weighted(stream(seed, "slot", slot.id), option_weights.view_of()) else {
-                fail bad("slot \"${slot.id}\": no part fits body ${body.id} and the slot may not be rolled empty")
-            }
-            let at = options[pick]
-            if at == none_index { .None } else { .Some(slot.parts[at].id.clone()) }
         }
         if chosen is .Some(id) {
-            let .Some(pi) = part_by_id(slot, id) else { assert false; continue }
+            let .Some(pi) = part_by_id(slot.clone(), id.clone()) else { assert false; continue }
             let part = slot.parts[pi]
             pieces.push(part.file.clone())
             slots_out.push(LookSlot { slot: slot.id.clone(), part: id.clone(), file: part.file.clone(), keys: part.keys.clone() })
@@ -644,21 +835,38 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             chosen_all.push((slot.id.clone(), "".clone()))
         }
     }
-    // Conditional keys: e.g. a main fringe tucks under bangs only while bangs are worn.
+    // Asked shapes: a worn part may ask shapes on another worn part, with optional conditions.
+    // Two active asks that want different weights for one shape on one slot are refused.
+    let active_asks: Vec<(str, str, f32, str)> = []
     for si in 0..slots_out.len() {
         if slots_out[si].part == "" { continue }
-        for slot_def in c.slots {
-            if slot_def.id != slots_out[si].slot { continue }
-            let .Some(pi) = part_by_id(slot_def, slots_out[si].part) else { continue }
-            let part = slot_def.parts[pi]
-            for rule in part.keys_when {
-                if chosen_part(chosen_all.clone(), rule.0.clone()) == "" { continue }
-                for k in rule.1 {
-                    set_weight(mut weights, k.0.clone(), k.1)
-                    set_weight(mut slots_out[si].keys, k.0.clone(), k.1)
+        let .Some(owner) = find_slot_def(c.clone(), slots_out[si].slot.clone()) else { continue }
+        let .Some(pi) = part_by_id(owner.clone(), slots_out[si].part.clone()) else { continue }
+        let part = owner.parts[pi]
+        for ask in part.asks {
+            if !ask_holds(ask.clone(), chosen_all.clone()) { continue }
+            let ti: i64 = -1
+            for j in 0..slots_out.len() { if slots_out[j].slot == ask.slot { ti = j.to_i64(); break } }
+            if ti < 0 || slots_out[ti.to_u64()].part == "" {
+                fail bad("slot \"${owner.id}\": part \"${slots_out[si].part}\" asks shape \"${ask.shape}\" on slot \"${ask.slot}\", which holds no part")
+            }
+            let source = "${owner.id} ${slots_out[si].part}"
+            for prior in active_asks {
+                if prior.0 == ask.slot && prior.1 == ask.shape && prior.2.to_bits() != ask.weight.to_bits() {
+                    fail bad("slot \"${ask.slot}\": shape \"${ask.shape}\" is asked as ${ask.weight} by $source and as ${prior.2} by ${prior.3} at the same time")
                 }
             }
+            active_asks.push((ask.slot.clone(), ask.shape.clone(), ask.weight, source))
         }
+    }
+    for ask in active_asks {
+        let ti: i64 = -1
+        for j in 0..slots_out.len() { if slots_out[j].slot == ask.0 { ti = j.to_i64(); break } }
+        if ti >= 0 {
+            let t = ti.to_u64()
+            slots_out[t].keys = set_slot_key(slots_out[t].keys.clone(), ask.1.clone(), ask.2)
+        }
+        set_weight(mut weights, ask.1.clone(), ask.2)
     }
     let height = if p.height > 0.0 { p.height } else {
         roll_range(stream(seed, "height", ""), body.height[0], body.height[1])
@@ -679,6 +887,8 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             let v = p.controls[i].value
             if v < ctl.low || v > ctl.high { fail bad("control \"${ctl.id}\": $v is outside ${ctl.low} to ${ctl.high}") }
             v
+        } else if style is .Some(st) && style_control(st.clone(), ctl.id.clone()) is .Some(sv) && sv.is_finite() && sv >= ctl.low && sv <= ctl.high {
+            sv
         } else {
             roll_range(stream(seed, "control", ctl.id), ctl.roll[0], ctl.roll[1])
         }
