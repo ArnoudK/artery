@@ -172,9 +172,9 @@ const NO_GPU = "This browser cannot draw it yet.\n\nIt needs WebGPU, which curre
 //
 // `progress` gets the share of the module that has come, or null when that is not known, and `shown`
 // is called after the first picture. `shot` plays that many seconds, 60 steps each, waiting for each
-// frame's files before the next, and stops; nothing is recalled or stored. `replay` is the address
-// of a recording to play instead of what the player does. With `record`, `run.recording()` gives
-// what has been played so far, for a file.
+// frame's files and shader checks before the next, and stops; nothing is recalled or stored. `replay`
+// is the address of a recording to play instead of what the player does. With `record`,
+// `run.recording()` gives what has been played so far, for a file.
 export async function run(url, canvas, { shown = () => {}, progress = () => {}, shot = null, replay = null, record = false, option = "" } = {}) {
     if (!navigator.gpu) throw new Trouble(isSecureContext ? NO_GPU : "Browsers let pages draw only when they come over https, or from this machine as localhost.");
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
@@ -250,18 +250,8 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
             if (!all) break;
             if (i === 0 && option) all = with_option(all, option);
             step(performance.now(), all);
-            while (helper.waiting) await wait();
+            while (helper.waiting || player.checking > 0) await wait();
             if (!played) helper.deliver();
-        }
-        // Take in checks that answered after the last frame, without moving the clock on.
-        for (let tries = 0; !played && tries < 240 && (player.checking > 0 || player.told.length > 0); tries++) {
-            if (player.checking > 0) { await wait(); continue; }
-            hearGpu();
-            const all = await gather(0, wait);
-            if (!all) break;
-            step(performance.now(), all);
-            while (helper.waiting) await wait();
-            helper.deliver();
         }
         shown();
         await device.queue.onSubmittedWorkDone();
