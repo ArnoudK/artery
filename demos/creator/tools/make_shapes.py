@@ -81,3 +81,72 @@ write_shapes(OUT+'/creator_body.shapes', body)
 clothes=shape_entries(OUT+'/creator_clothes.glb', [('Broad', build_delta), ('Slim', lambda p: tuple(-v for v in build_delta(p)) if build_delta(p) else None)])
 write_shapes(OUT+'/creator_clothes.shapes', clothes)
 write_shapes(OUT+'/creator_hat.shapes', [])
+
+# Hair stand-in shapes: each piece carries the shapes it is asked for or sliders move.
+def visible(fn):
+    def out(p):
+        d = fn(p)
+        if d is None: return None
+        if abs(d[0]) + abs(d[1]) + abs(d[2]) < 1e-5: return None
+        return d
+    return out
+
+def base_tuck(p):
+    x, y, z = p
+    w = sstep(0.02, 0.14, z) * (1.0 - sstep(1.43, 1.52, y))
+    return (0.0, 0.012 * w, -0.045 * w)
+def base_comb(p):
+    x, y, z = p
+    w = sstep(0.0, 0.13, z) * sstep(1.42, 1.53, y)
+    return (0.0, 0.05 * w, -0.025 * w)
+def base_len(p):
+    x, y, z = p
+    w = 1.0 - sstep(1.40, 1.50, y)
+    return (0.0, -0.045 * w, 0.0)
+def base_volume(p):
+    x, y, z = p
+    w = sstep(1.29, 1.45, y)
+    return (x * 0.18 * w, 0.0, z * 0.10 * w)
+def fringe_len(p):
+    x, y, z = p
+    w = 1.0 - sstep(1.46, 1.56, y)
+    return (0.0, -0.045 * w, 0.01 * w)
+def top_height(p):
+    x, y, z = p
+    w = 0.2 + 0.8 * sstep(1.52, 1.64, y)
+    return (0.0, 0.045 * w, 0.0)
+def sides_len(p):
+    x, y, z = p
+    w = 1.0 - sstep(1.18, 1.42, y)
+    return (0.0, -0.065 * w, 0.0)
+def back_len(p):
+    x, y, z = p
+    w = 1.0 - sstep(1.15, 1.42, y)
+    return (0.0, -0.07 * w, -0.01 * w)
+def back_gather(p):
+    x, y, z = p
+    w = 1.0 - sstep(1.15, 1.45, y)
+    return (-x * 0.55 * w, 0.035 * w, 0.015 * w)
+def tied_len(p):
+    x, y, z = p
+    w = 1.0 - sstep(1.18, 1.45, y)
+    return (0.0, -0.07 * w, 0.0)
+
+hair_specs = {
+    'creator_hair_base_short': [('CombUp', base_comb), ('TuckBangs', base_tuck), ('HairLength', base_len), ('HairVolume', base_volume)],
+    'creator_hair_base_buzz': [('CombUp', base_comb), ('TuckBangs', base_tuck), ('HairLength', base_len), ('HairVolume', base_volume)],
+    'creator_hair_front_fringe': [('FringeLength', fringe_len)],
+    'creator_hair_front_swept': [],
+    'creator_hair_top_quiff': [('TopHeight', top_height)],
+    'creator_hair_top_bun': [('TopHeight', top_height)],
+    'creator_hair_sides_locks': [('SidesLength', sides_len)],
+    'creator_hair_sides_braids': [('SidesLength', sides_len)],
+    'creator_hair_back_bob': [('BackLength', back_len), ('GatherBack', back_gather)],
+    'creator_hair_back_long': [('BackLength', back_len), ('GatherBack', back_gather)],
+    'creator_hair_tied_ponytail': [('TiedLength', tied_len)],
+    'creator_hair_tied_twintails': [('TiedLength', tied_len)],
+}
+for hname, hspec in hair_specs.items():
+    wrapped = [(name, visible(fn)) for name, fn in hspec]
+    entries = shape_entries(OUT + '/' + hname + '.glb', wrapped)
+    write_shapes(OUT + '/' + hname + '.shapes', entries)

@@ -101,10 +101,6 @@ def cone(name, loc, rad1, rad2, depth, mat, bone, group, rot=(0,0,0)):
 
 # ---------------- BODY ----------------
 sphere('head', (0, 0, 1.38), (0.175, 0.16, 0.17), M['skin'], 'Head', body_objs)
-sphere('hair_cap', (0, 0.018, 1.425), (0.188, 0.172, 0.145), M['hair'], 'Head', body_objs)
-sphere('hair_bangs', (0.012, -0.125, 1.488), (0.145, 0.05, 0.07), M['hair'], 'Head', body_objs, rot=(0, 0.12, 0.08))
-sphere('hair_side_l', (0.158, -0.02, 1.43), (0.036, 0.075, 0.095), M['hair'], 'Head', body_objs, rot=(0, 0.12, 0))
-sphere('hair_side_r', (-0.158, -0.02, 1.43), (0.036, 0.075, 0.095), M['hair'], 'Head', body_objs, rot=(0, -0.12, 0))
 sphere('ear_l', (0.172, 0.01, 1.385), (0.04, 0.026, 0.052), M['skin'], 'Head', body_objs)
 sphere('ear_r', (-0.172, 0.01, 1.385), (0.04, 0.026, 0.052), M['skin'], 'Head', body_objs)
 for sx in (1, -1):
@@ -175,6 +171,40 @@ torus('belt', (0, 0, 0.905), 0.185, 0.022, M['trim'], 'Spine', clothes_objs, sca
 sphere('buckle', (0, -0.143, 0.905), (0.028, 0.012, 0.028), M['trim'], 'Spine', clothes_objs)
 sphere('pendant', (0, -0.148, 1.105), (0.02, 0.01, 0.024), M['trim'], 'Chest', clothes_objs)
 
+# ---------------- HAIR (small stand-ins for the region pieces) ----------------
+hair_groups = {}
+def hair_group(name):
+    hair_groups[name] = []
+    return hair_groups[name]
+
+g = hair_group('creator_hair_base_short')
+sphere('hb_short', (0, 0.018, 1.43), (0.19, 0.176, 0.148), M['hair'], 'Head', g)
+g = hair_group('creator_hair_base_buzz')
+sphere('hb_buzz', (0, 0.015, 1.428), (0.181, 0.166, 0.14), M['hair'], 'Head', g)
+g = hair_group('creator_hair_front_fringe')
+sphere('hf_fringe', (0.015, -0.118, 1.49), (0.158, 0.052, 0.072), M['hair'], 'Head', g, rot=(0, 0.08, 0.06))
+g = hair_group('creator_hair_front_swept')
+sphere('hf_swept', (0.04, -0.115, 1.497), (0.155, 0.05, 0.062), M['hair'], 'Head', g, rot=(0, 0.18, 0.18))
+g = hair_group('creator_hair_top_quiff')
+sphere('ht_quiff', (0, -0.035, 1.572), (0.10, 0.10, 0.055), M['hair'], 'Head', g)
+g = hair_group('creator_hair_top_bun')
+sphere('ht_bun', (0, 0.045, 1.59), (0.06, 0.06, 0.06), M['hair'], 'Head', g)
+g = hair_group('creator_hair_sides_locks')
+sphere('hs_lock_l', (0.166, -0.005, 1.38), (0.038, 0.075, 0.105), M['hair'], 'Head', g, rot=(0, 0.12, 0))
+sphere('hs_lock_r', (-0.166, -0.005, 1.38), (0.038, 0.075, 0.105), M['hair'], 'Head', g, rot=(0, -0.12, 0))
+g = hair_group('creator_hair_sides_braids')
+capsule('hs_braid_l', (0.165, 0.01, 1.36), (0.172, -0.025, 1.17), 0.03, M['hair'], 'Head', g, seg=14)
+capsule('hs_braid_r', (-0.165, 0.01, 1.36), (-0.172, -0.025, 1.17), 0.03, M['hair'], 'Head', g, seg=14)
+g = hair_group('creator_hair_back_bob')
+sphere('hback_bob', (0, 0.075, 1.36), (0.185, 0.11, 0.135), M['hair'], 'Head', g)
+g = hair_group('creator_hair_back_long')
+sphere('hback_long', (0, 0.095, 1.27), (0.16, 0.085, 0.22), M['hair'], 'Head', g)
+g = hair_group('creator_hair_tied_ponytail')
+capsule('htie_pony', (0, 0.115, 1.47), (0.025, 0.195, 1.23), 0.045, M['hair'], 'Head', g, seg=14)
+g = hair_group('creator_hair_tied_twintails')
+capsule('htie_twin_l', (0.15, 0.06, 1.47), (0.215, 0.11, 1.21), 0.038, M['hair'], 'Head', g, seg=14)
+capsule('htie_twin_r', (-0.15, 0.06, 1.47), (-0.215, 0.11, 1.21), 0.038, M['hair'], 'Head', g, seg=14)
+
 # ---------------- HAT ----------------
 sphere('hat_dome', (0, 0.022, 1.50), (0.198, 0.186, 0.135), M['hat'], 'Head', hat_objs)
 torus('hat_brim', (0, 0.022, 1.462), 0.192, 0.030, M['trim'], 'Head', hat_objs, scale=(1, 0.95, 1))
@@ -225,6 +255,9 @@ def join_group(objs, name):
 body = join_group(body_objs, 'Body')
 clothes = join_group(clothes_objs, 'Clothes')
 hat = join_group(hat_objs, 'Hat')
+hair_joined = {}
+for hname, hobjs in hair_groups.items():
+    hair_joined[hname] = join_group(hobjs, hname)
 
 # ---------------- ACTIONS ----------------
 arm.animation_data_create()
@@ -303,4 +336,6 @@ def export(objs, name, anims):
 export([body], 'creator_body.glb', True)
 export([clothes], 'creator_clothes.glb', False)
 export([hat], 'creator_hat.glb', False)
+for hname, hobj in hair_joined.items():
+    export([hobj], hname + '.glb', False)
 print('DONE')
