@@ -268,7 +268,17 @@ Moves the node along its own rest +Y by `along` metres times the key's weight.
 ```
 
 Adds the weighted `translation` (metres in the node's rest axes) and `scale` to the node's rest
-translation and scale. Either member may be left out. `shape_transform` accepts the list or
+translation and scale. Two more members work on what the clip does, so that a clip made for one
+body fits another:
+
+- `turn`, a turn vector in radians in the parent's axes, is laid over the clip's turn. A wide
+  body's arms hang farther out with it. Turns of several keys add softly, as soft stacks do: the
+  largest counts in full, what goes beyond it at half.
+- `reach` enlarges by that share how far a clip moves the joint from its rest place. Hips over
+  legs a tenth longer sink and sway a tenth farther with `0.1`, and the feet stay on the ground.
+  Where no entry of a node has it, the clip's own translation of that node is not used.
+
+Every member but `key` may be left out. `shape_transform` accepts the list or
 `{"entries": [...]}`. Both run on every posed joint before `driven`.
 
 ### `bounce` and `colliders`: swinging parts
