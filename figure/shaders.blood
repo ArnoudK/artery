@@ -20,7 +20,7 @@ fn Kind.code(k: Kind) -> str {
     let index = "@builtin(vertex_index) index: u32,"
     let morph = if k.morphed { MORPH_WGSL } else { NO_MORPH_WGSL }
     let joints = if k.skinned { SKIN_WGSL } else { NO_SKIN_WGSL }
-    let more = if k.extras { "p.uv2 = v.uv2; p.color = vec4f(v.color_rg, v.color_ba);" } else { "" }
+    let more = if k.extras { "p.uv2 = v.uv2; p.color = vec4f(v.color_rg, v.color_ba); p.detail = v.detail;" } else { "" }
     let holes = if k.see is .Holes { "const CUTS = true;" } else { "const CUTS = false;" }
     let look = if k.toon {
         let base = LOOK_WGSL.replace("fn surface(p: Placed, front: bool) -> Surface {", "fn figure_base_surface(p: Placed, front: bool) -> Surface {")
@@ -29,7 +29,7 @@ fn Kind.code(k: Kind) -> str {
     "$holes\nstruct Vertex { @location(0) position: vec3f, @location(1) turned: vec2u, @location(2) uv: vec2f, $extras $index }\n$THINGS_WGSL$morph$joints\nfn more(v: Vertex, q: Placed) -> Placed { var p = q; $more return p; }\n$PLACE_WGSL$look"
 }
 
-const EXTRAS_WGSL: str = "@location(3) uv2: vec2f, @location(4) color_rg: vec2f, @location(5) color_ba: vec2f, @location(6) joints: vec4u, @location(7) weights: vec2f, @location(8) weights2: vec2f,"
+const EXTRAS_WGSL: str = "@location(3) uv2: vec2f, @location(4) color_rg: vec2f, @location(5) color_ba: vec2f, @location(6) joints: vec4u, @location(7) weights: vec2f, @location(8) weights2: vec2f, @location(9) detail: vec4f,"
 
 /// Words of a `Thing`, a `Row` and an `Active` morph.
 const THING_WORDS: u64 = 36
@@ -150,7 +150,7 @@ fn place(v: Vertex, i: u32) -> Placed {
 "
 
 /// Floats of a `Look`.
-const LOOK_FLOATS: u64 = 88
+const LOOK_FLOATS: u64 = 92
 const MAPS: u64 = 6
 
 const LOOK_WGSL: str = r"
@@ -169,6 +169,8 @@ struct Look {
     rest: vec4f,
     skin: vec4f,
     maps: array<MapUse, 6>,
+    // Finishing kind: x kind, y hair strand flag, z skin wrap, w free.
+    finish: vec4f,
 }
 @group(1) @binding(0) var<uniform> look: Look;
 @group(1) @binding(1) var color_map: texture_2d<f32>;
@@ -206,16 +208,38 @@ fn read_map(map: texture_2d<f32>, texels_of: sampler, i: i32, p: Placed) -> vec4
     return textureSampleGrad(map, texels_of, at, dx, dy);
 }
 
+// The way along a lock of hair, root to tip: V rises down the strand. The slope of V in the
+// picture gives it even where the model carries no tangent; the mesh tangent is the fallback.
+fn hair_along(p: Placed, n: vec3f) -> vec3f {
+    let t = normalize(p.tangent.xyz - n * dot(p.tangent.xyz, n));
+    let back = cross(n, t) * p.tangent.w;
+    let dx = dpdx(p.world);
+    let dy = dpdy(p.world);
+    let ux = dpdx(p.uv);
+    let uy = dpdy(p.uv);
+    let det = ux.x * uy.y - ux.y * uy.x;
+    if (abs(det) <= 1e-12) { return back; }
+    let pv = (-dx * uy.x + dy * ux.x) / det;
+    let len2 = dot(pv, pv);
+    if (!(len2 > 1e-12) || !(len2 < 1e12)) { return back; }
+    let along = pv / sqrt(len2);
+    let flat = along - n * dot(along, n);
+    if (dot(flat, flat) < 1e-6) { return back; }
+    return normalize(flat);
+}
+
 fn surface(p: Placed, front: bool) -> Surface {
     let mirrored = p.data.x < 0.0;
     let outside = front != mirrored;
     var s = new_surface(p, outside);
-    let sample = read_map(color_map, color_texels, 0, p) * p.color;
+    let sampled = read_map(color_map, color_texels, 0, p);
     let chosen = select(look.color, vec4f(p.data.yzw, look.color.a), p.data.y >= 0.0);
+    let sample = sampled * p.color;
     let base = sample * chosen;
     let mark = read_map(mark_map, mark_texels, 5, p);
     s.color = mix(base.rgb, mark.rgb, mark.a);
     s.skinned = FIGURE_SKINNED;
+    s.finish = look.finish;
     let wrap = look.skin.x;
     s.soft = vec3f(0.52, 0.19, 0.085) * wrap;
     s.thin = s.color * vec3f(0.14, 0.036, 0.018) * wrap * wrap;
@@ -229,10 +253,32 @@ fn surface(p: Placed, front: bool) -> Surface {
     s.normal = relief(p, s.shape_normal, vec3f(lean, sqrt(max(1.0 - dot(bump, bump), 0.0))));
     let rough_metal = read_map(rough_metal_map, rough_metal_texels, 2, p).xy;
     s.roughness = rough_metal.x * look.rest.x;
-    s.roughness = max(s.roughness, 0.84 * wrap);
     s.metal = rough_metal.y * look.rest.y;
     s.occlusion = 1.0 + (read_map(occlusion_map, occlusion_texels, 3, p).x - 1.0) * look.rest.z;
     s.emission = read_map(emission_map, emission_texels, 4, p).rgb * look.emission.rgb;
+    if (look.finish.x == 1.0) {
+        // Hair keeps its pigment; the baked strand shade darkens it only a little, or black
+        // hair would lose its colour and the hair inside would go to black.
+        let baked = clamp(p.color.r, 0.0, 1.0);
+        let share = saturate(p.detail.x);
+        let lock = saturate(p.detail.y);
+        let depth = saturate(p.detail.z);
+        let root_tip = mix(0.84, 1.07, smoothstep(0.0, 1.0, share));
+        let lock_tone = mix(0.9, 1.08, lock);
+        s.color = sampled.rgb * chosen.rgb * root_tip * lock_tone * mix(1.0, baked, 0.25);
+        s.metal = 0.0;
+        s.gleam = 0.04;
+        s.roughness = clamp(look.rest.x, 0.2, 0.95);
+        s.occlusion *= mix(0.72, 1.0, depth);
+        s.soft = vec3f(0.0);
+        s.thin = vec3f(0.0);
+        s.sheen = vec3f(0.0);
+        var grain = p.tangent.xyz;
+        if (look.finish.y > 0.5) { grain = hair_along(p, s.shape_normal); }
+        s.grain = grain;
+    } else {
+        s.roughness = max(s.roughness, 0.84 * wrap);
+    }
     return s;
 }
 "

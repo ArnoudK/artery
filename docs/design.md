@@ -96,6 +96,8 @@ A `Scene` holds what there is: things, draws, lamps, decals, mirrors, a grid of 
 
 An error in a simpler level of a part is kept under `detail` pixels.
 
+GlTF material `extras` choose a figure's finish: hair, skin, eye parts or named cloth; wrong names are faults. Models may carry `_DETAIL`, four values per vertex kept through splits, dressing, baking and detail levels; hair uses its length, lock number and depth, and skin its thickness. Opaque and masked hair parts without it are faults; blended shadow cards stay ordinary surfaces.
+
 ## Animation
 
 A `Rig` is built once from clips and a `RigSpec`, and shared. Each figure owns a `Motion`, the whole state of its animation, and is moved in two halves:

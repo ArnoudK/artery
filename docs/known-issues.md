@@ -4,7 +4,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Shaders and materials
 
-- Hair turns nearly black where the sun does not reach it, most of all inside tails and under long hair.
 - Skin, eyes and cloth use the ordinary surface: skin looks a little like plastic close up, eyes have no depth.
 - Own `.wgsl` shaders work on `paint` only, not on `model`, `figure` or `appearance`, and cannot move vertices.
 - The inspector shows `shader_properties` as a plain list, not the properties the file declares.

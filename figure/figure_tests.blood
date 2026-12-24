@@ -408,14 +408,91 @@ test "instance offsets keep the preceding picture until settle" (seed: u64) {
 test "skin wrap reaches the material uniform only when requested" (seed: u64) {
     let m = artery.model.Material { name: "cheek" }
     assert look_floats(m).len() == LOOK_FLOATS && look_floats(m)[12] == 0.0
+    assert look_floats(m)[88] == 0.0
     let amount = (seed % 101).to_f32() * 0.01
     m.extras = .Some("{\"skin_wrap\":$amount}")
     assert (look_floats(m)[12] - amount).abs() < 0.00001
+    assert look_floats(m)[88] == 2.0 && (look_floats(m)[90] - amount).abs() < 0.00001
     for bad in ["-1", "1.1", "true", "null"] {
         m.extras = .Some("{\"skin_wrap\":$bad}")
         let why = try { let _ = skin_wrap(m)?; "" } catch { Unfit { what } => what }
         assert why.contains("cheek") && why.contains("skin_wrap")
     }
+}
+
+test "glTF extras choose hair, skin and eye finishes and refuse wrong names" (seed: u64) {
+    let m = artery.model.Material { name: "mat$seed" }
+    m.extras = .Some("{\"hair\":true}")
+    assert finish_of(m)?.kind == 1 && finish_of(m)?.strand == 1.0
+    m.alpha = .Through
+    assert finish_of(m)?.kind == 0
+    m.alpha = .Solid
+    m.extras = .Some("{\"eye\":\"sclera\"}")
+    assert finish_of(m)?.kind == 3
+    m.extras = .Some("{\"eye\":\"cornea\"}")
+    assert finish_of(m)?.kind == 7
+    m.extras = .Some("{\"surface\":\"wool\",\"skin_wrap\":0.4}")
+    assert finish_of(m)?.kind == 2 && (finish_of(m)?.wrap - 0.4).abs() < 0.00001
+    for (text, want) in [
+        ("{\"hair\":\"yes\"}", "hair"), ("{\"eye\":\"iris?\"}", "iris?"),
+        ("{\"surface\":\"plastic\"}", "plastic"), ("{\"hair\":true,\"eye\":\"iris\"}", "cannot be both")
+    ] {
+        m.extras = .Some(text.clone())
+        let why = try { let _ = finish_of(m)?; "" } catch { Unfit { what } => what }
+        assert why.contains("mat$seed") && why.contains(want)
+    }
+}
+
+test "vertex detail is packed in its own word" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let at = [d.between(0.0, 1.0), d.between(0.0, 1.0), d.between(0.0, 1.0), d.between(0.0, 1.0)]
+    let p = artery.model.Part {
+        positions: [v3(0.0, 0.0, 0.0)], normals: [v3(0.0, 0.0, 1.0)], tangents: [], uvs: [], uvs2: [], colors: [],
+        details: [math.Vec4.new(at[0], at[1], at[2], at[3])], joints: [], weights: [], indices: [], material: .None, morphs: []
+    }
+    let out: Vec<u32> = []
+    push_extras(mut out, p, 0)
+    assert out.len() == EXTRA_WORDS
+    let word = out[8]
+    for k in 0..4u64 {
+        let byte = (word >> (k * 8).to_u32()).to_u64() & 255
+        assert (byte.to_f32() / 255.0 - at[k]).abs() <= 0.5 / 255.0
+    }
+    // A model without detail keeps the closed skin default and the shader ignores it elsewhere.
+    let none = artery.model.Part { ..p }
+    none.details = []
+    out.clear()
+    push_extras(mut out, none, 0)
+    assert out[8] == 0x00FF80FFu32
+}
+
+test "a hair part without detail is refused with its reason, while a blended one stays ordinary" (seed: u64) {
+    let gpu = artery.gpu.Stream.new()
+    let f = Figures.new(mut gpu, artery.app.Host { packed_textures: false, sound_rate: 48000.0, touch: false })
+    let part = adder_or_part(0u32)
+    let m = artery.model.Model {
+        nodes: [artery.model.Node { name: "root", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0]
+        meshes: [artery.model.Mesh { name: "locks", parts: [move part], morphs: [] }]
+        materials: [artery.model.Material { name: "hair$seed", extras: .Some("{\"hair\":true}") }], images: [], skins: [], clips: []
+    }
+    let why = try { let _ = f.add(m)?; "" } catch { Unfit { what } => what }
+    assert why.contains("locks") && why.contains("hair$seed") && why.contains("_DETAIL")
+    let mut_part = adder_or_part(0u32)
+    mut_part.details = Vec.filled(mut_part.positions.len(), math.Vec4.new(0.5, 0.5, 1.0, 0.0))
+    let ok = artery.model.Model {
+        nodes: [artery.model.Node { name: "root", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0]
+        meshes: [artery.model.Mesh { name: "locks", parts: [move mut_part], morphs: [] }]
+        materials: [artery.model.Material { name: "hair$seed", extras: .Some("{\"hair\":true}") }], images: [], skins: [], clips: []
+    }
+    let _ = f.add(move ok)?
+    let ordinary = adder_or_part(0u32)
+    let blend = artery.model.Material { name: "hair_shadow$seed", alpha: .Through, extras: .Some("{\"hair\":true}") }
+    let m2 = artery.model.Model {
+        nodes: [artery.model.Node { name: "root", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0]
+        meshes: [artery.model.Mesh { name: "shadow", parts: [move ordinary], morphs: [] }]
+        materials: [move blend], images: [], skins: [], clips: []
+    }
+    let _ = f.add(move m2)?
 }
 
 test "per-material colours are kept per instance, white for the rest" {

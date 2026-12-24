@@ -327,6 +327,26 @@ weight of the body's morph of the same name, unless a clip moves the worn mesh i
 Every picture shows bodies wearing their base layer. A garment that fails to load is a fault
 to report, never a reason to draw the bare body.
 
+## Material finishes and detail
+
+A glTF material's `extras` choose what its surface is finished as. `hair: true` marks hair,
+beards and their strand cards; opaque and masked hair needs vertex detail (below), while a
+`BLEND` shadow card stays an ordinary surface. `skin_wrap` from 0 to 1 marks skin and sets how
+warm light spreads under it. `eye` names one of `sclera`, `limbus`, `iris`, `pupil` or `cornea`.
+`surface` names cloth as `cotton`, `wool`, `knit`, `denim`, `leather`, `silk` or `satin`, or a
+plain `smooth` or `metal` finish. A wrong kind or an unknown name is refused with the material
+and the name.
+
+A model may carry `_DETAIL`, four values from 0 to 1 per vertex. On hair it holds the share of
+its length from root to tip, a number of its own lock, and how deep it lies from scalp to
+outside; a combed sheet without single locks has 0.5 for the first two. On skin it holds the
+thickness of the flesh, 1 for closed thick places such as the forehead, lower at lips,
+eyelids, ears and fingers. The values follow vertices when normals or tangents split a mesh and
+through dressing, baking, hidden-triangle removal and detail levels. A model without `_DETAIL`
+still loads: skin takes closed thickness, ordinary surfaces ignore it, and opaque or masked
+hair is refused with the reason that its part has no detail. Blended hair layers without detail
+go on drawing as ordinary surfaces.
+
 ## `.shapes` files
 
 A `.shapes` file is little-endian:

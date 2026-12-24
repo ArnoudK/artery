@@ -134,7 +134,83 @@ fn r_gloss(nh: f32, nv: f32, nl: f32, alpha2: f32, size: f32) -> f32 {
 }
 
 
+// A lock of hair has a colour of its own from root to tip and light that crosses it.
+// The white highlight sits beside the one in the hair's own colour, shifted along the strand.
+fn r_hair_spec(n: vec3f, t: vec3f, l: vec3f, v: vec3f, shift: f32, rough: f32) -> f32 {
+    let shifted = t + n * shift;
+    let long = dot(shifted, shifted);
+    if (!(long > 1e-8)) { return 0.0; }
+    let h = normalize(l + v);
+    let th = dot(shifted / sqrt(long), h);
+    let across = max(1.0 - th * th, 0.0);
+    let sharp = mix(420.0, 48.0, saturate(rough));
+    return pow(across, sharp) * saturate(dot(n, l) * 0.65 + 0.35);
+}
+
+fn r_hair_light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    let n = s.normal;
+    let l = b.to;
+    let v = normalize(frame.eye.xyz - p.world);
+    let nl = dot(n, l);
+    if (s.finish.y <= 0.5) {
+        // The soft under-layer and shadow cards have no strand direction.
+        let wrap = saturate((nl + 0.55) / 1.55);
+        return b.color * b.open * (s.color * (1.0 / R_PI) * wrap + s.color * 0.045);
+    }
+    let t = normalize(s.grain);
+    let rough = clamp(s.roughness, 0.2, 0.95);
+    let share = saturate(p.detail.x);
+    let lock = saturate(p.detail.y);
+    let depth = saturate(p.detail.z);
+    let tip = smoothstep(0.72, 1.0, share);
+    let outer = mix(0.6, 1.0, depth);
+    let lock_tone = mix(0.9, 1.1, lock);
+    // Light between strands spreads the colour round both sides of the lock.
+    let wrap = saturate((nl + 0.45) / 1.45);
+    let strand = lock_tone * (0.94 + 0.12 * sin(p.uv.x * 31.0 + p.uv.y * 7.0));
+    var out = s.color * b.color * b.open * (wrap * 0.92 / R_PI) * strand * mix(0.85, 1.06, share);
+    // Light from behind passes through thin strands and comes out fuller and warmer.
+    let behind = pow(saturate(0.5 - 0.5 * nl), 2.0);
+    let through = s.color * 1.35 + vec3f(0.012, 0.008, 0.006);
+    out += through * b.color * behind * mix(b.open, 1.0, 0.22) * (0.48 / R_PI) * strand * (1.0 - 0.35 * tip);
+    // Primary white and secondary coloured highlights, shifted along the strand.
+    let h = normalize(l + v);
+    let fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(n, h), 0.0), 5.0);
+    let white = r_hair_spec(n, t, l, v, mix(0.06, 0.22, lock), rough * 0.48);
+    let tinted = r_hair_spec(n, t, l, v, mix(-0.24, -0.44, lock), rough * 1.25 + 0.06);
+    let tone = clamp(s.color * 2.5 + vec3f(0.012), vec3f(0.0), vec3f(1.0));
+    out += b.color * b.open * (vec3f(1.0, 0.97, 0.92) * white * 0.2 + tone * tinted * 0.4) * (0.3 + 0.7 * fresnel) * strand * outer * (1.0 - 0.45 * tip);
+    return out;
+}
+
+fn r_hair_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    if (s.finish.y <= 0.5) {
+        return s.color * (a.diffuse * 0.64 + a.mirror * 0.02);
+    }
+    let n = s.normal;
+    let v = normalize(frame.eye.xyz - p.world);
+    let fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    // Light wandering in the mass keeps the hair's colour where no sun reaches it.
+    let depth = saturate(p.detail.z);
+    let lift = s.color * 1.7 + vec3f(0.008, 0.007, 0.008) * (1.0 - saturate(dot(s.color, vec3f(0.333))));
+    var out = lift * a.diffuse * (0.66 + 0.34 * s.occlusion) * mix(0.88, 1.0, depth) / R_PI;
+    out += a.mirror * s.color * 0.22;
+    out += a.mirror * fresnel * 0.1;
+    out += a.diffuse * fresnel * vec3f(0.009, 0.008, 0.008);
+    return out;
+}
+
 fn standard_light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    if (s.finish.x == 1.0) { return r_hair_light(s, p, b); }
+    return r_plain_light(s, p, b);
+}
+
+fn standard_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    if (s.finish.x == 1.0) { return r_hair_ambient(s, p, a); }
+    return r_plain_ambient(s, p, a);
+}
+
+fn r_plain_light(s: Surface, p: Placed, b: Beam) -> vec3f {
     let f = r_facing_of(s, p);
     let l = b.to;
     let nl = dot(s.normal, l);
@@ -185,7 +261,7 @@ fn standard_light(s: Surface, p: Placed, b: Beam) -> vec3f {
     return out * b.color;
 }
 
-fn standard_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+fn r_plain_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
     let f = r_facing_of(s, p);
     // What the way that is open leaves of a highlight, after Lagarde.
     let shine = saturate(pow(f.nv + s.occlusion, exp2(-16.0 * sqrt(f.alpha2) - 1.0)) - 1.0 + s.occlusion);
