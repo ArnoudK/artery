@@ -548,7 +548,7 @@ test "levels of before a field was added still open, and it holds what it begins
 
 test "the levels of the demos have no faults" {
     provide { std.sys.SystemFs } {
-        for path in ["demos/levels/assets/level.json", "demos/levels/assets/extra.level.json", "demos/studio/assets/level.json", "demos/toon/assets/level.json"] {
+        for path in ["demos/levels/assets/level.json", "demos/levels/assets/extra.level.json", "demos/studio/assets/level.json", "demos/studio/assets/shaders.level.json", "demos/toon/assets/level.json"] {
             let l = artery.level.Level.read(std.sys.Fs.read_text(path)?)?
             assert l.items().len > 0 && l.faults(kinds()).is_empty()
         }
@@ -1774,4 +1774,126 @@ test "shader files may declare mode holes, through or add and double_sided, and 
     assert bad.contains("line 1") && bad.contains("unknown mode glow")
     let dup = try { parse_shader("d.wgsl", "// mode holes\n// mode through\nfn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface { return base; }\n")?; "" } catch { ShaderBad { why } => why }
     assert dup.contains("line 2") && dup.contains("twice")
+}
+
+fn has_zip_entry(zip_bytes: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 || zip_bytes.len() < nb.len() { return false }
+    let i: u64 = 0
+    while i + nb.len() <= zip_bytes.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < nb.len() {
+            if zip_bytes[i + j] != nb[j] { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+test "ready-made studio shaders parse, render with seeded properties and sit in project.zip" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let names = [
+            "shaders/rim_glow.wgsl",
+            "shaders/hologram.wgsl",
+            "shaders/force_field.wgsl",
+            "shaders/dissolve.wgsl",
+            "shaders/lava.wgsl",
+            "shaders/ice.wgsl",
+            "shaders/wind_cloth.wgsl",
+            "shaders/scrolling_screen.wgsl",
+        ]
+        // Every ready-made shader, the banner mesh and the showcase level ship in project.zip.
+        let zip_bytes = std.sys.Fs.read("demos/studio/assets/project.zip")?
+        assert has_zip_entry(zip_bytes, "shaders.level.json")
+        assert has_zip_entry(zip_bytes, "models/banner.glb")
+        for n in names { assert has_zip_entry(zip_bytes, n) }
+
+        let d = artery.world.Dice { state: seed ^ 0x58AD3807 }
+        let pick = names[d.below(names.len().to_u32()).to_u64()]
+        let code = std.sys.Fs.read_text("demos/studio/assets/$pick")?
+        let parsed = try { parse_shader(pick, code)? } catch { ShaderBad { .. } => { assert false; return } }
+        assert parsed.props.len() >= 5
+        // Pick a seeded value inside every declared property's range and verify paint + model draw cleanly.
+        let props: Vec<std.json.Value> = []
+        for prop in parsed.props {
+            match prop.kind {
+                .Number => {
+                    let v = if prop.limited && prop.high > prop.low { d.between(prop.low, prop.high) } else { prop.number }
+                    props.push(artery.store.object([
+                        ("name", artery.store.text(prop.name)),
+                        ("kind", artery.store.text("number")),
+                        ("number", artery.store.number_f(v.to_f64())),
+                        ("color", artery.store.list([artery.store.number_f(1.0), artery.store.number_f(1.0), artery.store.number_f(1.0)])),
+                        ("texture", artery.store.text("")),
+                    ]))
+                }
+                .Color => {
+                    props.push(artery.store.object([
+                        ("name", artery.store.text(prop.name)),
+                        ("kind", artery.store.text("color")),
+                        ("number", artery.store.number_f(0.0)),
+                        ("color", artery.store.list([
+                            artery.store.number_f(d.between(0.05, 0.95).to_f64()),
+                            artery.store.number_f(d.between(0.05, 0.95).to_f64()),
+                            artery.store.number_f(d.between(0.05, 0.95).to_f64()),
+                        ])),
+                        ("texture", artery.store.text("")),
+                    ]))
+                }
+                .Texture => {}
+            }
+        }
+        let out = artery.app.Output.new()
+        let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+        stage.work = 1000000
+        let c = artery.gpu.Checker.new()
+        let k = kinds()
+        let l = artery.level.Level.new()
+        let shape = k.list[k.find("shape") ?? 0].fresh()
+        shape.value = artery.store.put(shape.value, "form", artery.store.text(if seed % 2 == 0 { "ball" } else { "block" }))
+        let paint = k.list[k.find("paint") ?? 0].fresh()
+        paint.value = artery.store.put(paint.value, "shader", artery.store.text(pick))
+        paint.value = artery.store.put(paint.value, "shader_properties", artery.store.list(props))
+        let model = k.list[k.find("model") ?? 0].fresh()
+        model.value = artery.store.put(model.value, "file", artery.store.text("models/banner.glb"))
+        let entry = artery.store.object([
+            ("material", artery.store.text("cloth")),
+            ("shader", artery.store.text(pick)),
+            ("shader_properties", artery.store.list(props)),
+        ])
+        model.value = artery.store.put(model.value, "shaders", artery.store.list([entry]))
+        let set = Set.new()
+        l.put(artery.level.Item { id: 91, name: "shape_item", parent: 0, parts: [shape, paint] }, 0)
+        assert l.faults(k).len() == 0
+        set.want(l, k, [], mut stage, mut out)
+        let sh_req = first_asked_read(out.ask.words)
+        out.ask.words.clear()
+        let shader_bytes = std.sys.Fs.read("demos/studio/assets/$pick")?
+        stage.assets.step([artery.app.Arrival { request: sh_req, bytes: .Some(shader_bytes) }], mut out.ask, 1000000)
+        l.put(artery.level.Item { id: 92, name: "banner_item", parent: 0, parts: [model] }, 0)
+        assert l.faults(k).len() == 0
+        set.want(l, k, [92], mut stage, mut out)
+        let mdl_req = first_asked_read(out.ask.words)
+        out.ask.words.clear()
+        let banner_bytes = std.sys.Fs.read("demos/studio/assets/models/banner.glb")?
+        stage.assets.step([artery.app.Arrival { request: mdl_req, bytes: .Some(banner_bytes) }], mut out.ask, 1000000)
+        set.follow(l, [], mut stage, mut out)
+        for _ in 0..8 { let _ = stage.figures.load(mut stage.renderer, mut out.gpu, 1000000); set.follow(l, [], mut stage, mut out) }
+        let camera = artery.render.Camera { eye: v3(0.0, 0.5, 3.0), target: v3(0.0, 0.5, 0.0) }
+        set.draw(mut stage, camera, 0.016, mut out)
+        for id in set.material_ids {
+            if stage.renderer.material_request(id) is .Some(req) { stage.renderer.shader_report(mut out.gpu, req, "") }
+        }
+        let _ = answer_own_checks(set, mut stage, mut out, "")
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert set.problems().len() == 0
+        stage.figures.settle(mut out.gpu)
+        let draws: Vec<artery.render.Draw> = []
+        stage.figures.draws(mut stage.renderer, mut out.gpu, camera, 180, mut draws)
+        stage.renderer.draw(mut out.gpu, 320, 180, 0.016, camera, stage.scene.light, stage.scene.things, draws)
+        c.read(out.gpu)?
+    }
 }
