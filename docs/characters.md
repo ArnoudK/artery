@@ -94,6 +94,12 @@ id or cross reference that names nothing is refused with the member or name.
   atlas, while pieces without texture coordinates are left as they are. If no surface with
   texture coordinates uses any material a mark reaches, the bake fails with a fault naming the
   mark and the material.
+- `slot_sets` is an optional list of weighted sets (`weight` from 0, `slots` mapping slot ids to
+  part ids; `{body}` in a part id becomes the chosen body's id). One set is rolled per seed and
+  every unpinned slot named by any set takes the chosen set's part, or is empty when the chosen
+  set omits it (a non-empty slot then fails with a reason). Slots not named by any set still roll
+  from their own weights. Pins and body defaults win over the set. Each part named by a set must
+  exist and fit all four bodies when the file is read.
 - `soft_stacks` lists groups of at least two shape names that add softly together.
 
 An `appearance` part names the character file (`character`), a pinned `body` id or empty, a
@@ -110,9 +116,9 @@ is present.
 
 What is not pinned is rolled from the seed, each choice from its own hash stream keyed by the
 choice's kind and name (body, height, each slot by slot id, each control, each colour, each
-mark). Adding a slot therefore never changes any other roll. The same input gives the same
-bits on desktop and in the browser. A body default slot wins over a slot roll; a pinned part
-wins over both. Option keys (body keys and chosen part keys) are applied in order, then control
+mark, and the slot set). Adding a slot therefore never changes any other roll. The same input
+gives the same bits on desktop and in the browser. A body default slot wins over a slot set and
+a slot roll; a pinned part wins over all of them. Option keys (body keys and chosen part keys) are applied in order, then control
 values; zero weights are omitted. Unknown pins and parts that do not fit the chosen body are
 refused with a fault on the `appearance` part that names the slot or part and the reason.
 

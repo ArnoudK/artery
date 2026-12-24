@@ -85,6 +85,11 @@ pub struct Mark {
     pub skin_lighten: f32 = 0.0
 }
 
+/// A weighted choice of parts across several slots; `{body}` in a part id becomes the chosen body's id.
+pub struct SlotSet {
+    pub weight: f32
+    pub slots: Vec<(str, str)>
+}
 
 pub struct CharacterFile {
     pub version: i64
@@ -98,6 +103,8 @@ pub struct CharacterFile {
     pub marks: Vec<Mark>
     /// At most this many chance-rolled marks may be on at once; zero means no limit.
     pub mark_limit: i64 = 0
+    /// Coupled slot choices rolled together instead of slot by slot, when present.
+    pub slot_sets: Vec<SlotSet> = []
     pub soft_stacks: Vec<Vec<str>>
 }
 
@@ -482,6 +489,38 @@ fn parse_mark(v: std.json.Value, what: str) -> Mark fails { Bad } {
     Mark { id: id, label: label, file: file, reaches: reaches, colour: colour, opacity: opacity, chance: chance, body_chance: body_chance, skin_lighten: skin_lighten }
 }
 
+fn parse_slot_sets(root: std.json.Value) -> Vec<SlotSet> fails { Bad } {
+    let .Some(raw_sets) = opt_value(root, "slot_sets") else { return Vec.new<SlotSet>() }
+    let items = as_list(raw_sets, "slot_sets", "the character file")?
+    let out: Vec<SlotSet> = []
+    let mut_total: f64 = 0.0
+    for i in 0..items.len() {
+        let v = items[i]
+        let what = "the character file slot_set ${i + 1}"
+        only(v, ["weight", "slots"], what)?
+        let weight = req_num(v, "weight", what)?
+        if weight < 0.0 { fail bad("$what weight must not be negative") }
+        mut_total += weight.to_f64()
+        let .Some(sv) = opt_value(v, "slots") else { fail bad("$what has no \"slots\"") }
+        if !sv.is_object() { fail bad("$what \"slots\" must be an object") }
+        let .Object { keys, .. } = sv else { fail bad("$what \"slots\" must be an object") }
+        if keys.len() == 0 { fail bad("$what lists no slots") }
+        let slots: Vec<(str, str)> = []
+        for k in 0..keys.len() {
+            let sid = keys[k].clone()
+            valid_name(sid, "$what slot id")?
+            for j in 0..k { if keys[j] == sid { fail bad("$what names slot $sid twice") } }
+            let .Some(raw) = sv.get_view(sid) else { fail bad("$what has no part for slot $sid") }
+            let part = as_text(raw.to_owned(), sid, "$what slot")?
+            valid_name(part.clone(), "$what part")? // allows empty? valid_name rejects empty; empty not allowed now
+            slots.push((sid, part))
+        }
+        out.push(SlotSet { weight: weight, slots: slots })
+    }
+    if out.len() > 0 && mut_total <= 0.0 { fail bad("the character file slot_sets need a positive weight") }
+    out
+}
+
 fn parse_stacks(v: std.json.Value, what: str) -> Vec<Vec<str>> fails { Bad } {
     let items = opt_list(v, "soft_stacks", what)?
     let out: Vec<Vec<str>> = []
@@ -670,7 +709,21 @@ fn validate(c: CharacterFile) fails { Bad } {
         }
     }
     check_unique_text(mark_ids, "the character file marks")?
-
+    for si in 0..c.slot_sets.len() {
+        let set = c.slot_sets[si]
+        for pair in set.slots {
+            let .Some(slot_i) = find_slot_index(c.slots, pair.0) else { fail bad("slot set ${si + 1} names the unknown slot ${pair.0}") }
+            let slot = c.slots[slot_i]
+            for body in c.bodies {
+                let part_id = pair.1.replace("{body}", body.id)
+                let mut_pi: i64 = -1
+                for k in 0..slot.parts.len() { if slot.parts[k].id == part_id { mut_pi = k.to_i64(); break } }
+                if mut_pi < 0 { fail bad("slot set ${si + 1}: slot ${pair.0} has no part $part_id for body ${body.id}") }
+                let part = slot.parts[mut_pi.to_u64()]
+                if !fits_body(part, body.id) { fail bad("slot set ${si + 1}: slot ${pair.0} part $part_id does not fit body ${body.id}") }
+            }
+        }
+    }
 }
 
 fn find_control(controls: [Control], id: str) -> Option<u64> {
@@ -681,7 +734,7 @@ fn find_control(controls: [Control], id: str) -> Option<u64> {
 /// Reads a `.character.json` file and checks all of it.
 pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail bad("the character file is not JSON") }
-    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "soft_stacks"], "the character file")?
+    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "slot_sets", "soft_stacks"], "the character file")?
     let version = as_whole(req_value(root, "version", "the character file")?, "version", "the character file")?
     if version != 1 { fail bad("the character file version must be 1, not $version") }
     let bodies: Vec<Body> = []
@@ -707,10 +760,11 @@ pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
         as_whole(x, "mark_limit", "the character file")?
     } else { 0 }
     if mark_limit < 0 { fail bad("the character file mark_limit must not be negative") }
+    let slot_sets = parse_slot_sets(root)?
     let soft_stacks = parse_stacks(root, "the character file")?
     let c = CharacterFile {
         version: version, bodies: bodies, slots: slots, controls: controls, presets: presets, colours: colours, colour_links: colour_links, marks: marks,
-        mark_limit: mark_limit, soft_stacks: soft_stacks
+        mark_limit: mark_limit, slot_sets: slot_sets, soft_stacks: soft_stacks
     }
     validate(c)?
     c
