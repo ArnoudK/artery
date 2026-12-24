@@ -4,6 +4,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Shaders and materials
 
+- Hair takes the blue of the sky strongly: black hair and beards look navy in shade, white hair light blue.
+- Cotton, knit and denim look nearly the same; silk and satin break into small patches of light on coarse folds.
 - `unlit` colours come out far too dark in daylight, as the exposure of the picture still counts for them.
 - A highlight stretched by `stretch` bends into a hook on balls.
 - Eyes without a `cornea` material have no bending front or catchlight.
