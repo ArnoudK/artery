@@ -49,9 +49,7 @@ A local volume that blends its light, exposure and fog inward from its boundary.
 | `ambient_brightness` | number | | local ambient brightness; 18 is the default volume's neutral |
 | `exposure` | number | × | exposure multiplier inside; 1 unchanged |
 | `fog` | true/false | | whether local fog applies |
-| `fog_color` | 4 numbers | linear | local fog colour; read but not yet applied |
-| `fog_start`, `fog_end` | number | m | local fog range; thickest at `fog_end` |
-| `reverb` | two numbers or `null` | 0 to 1 | return gain and room size; read but not yet applied |
+| `fog_end` | number | m | the distance at which local fog hides nearly everything |
 
 ## camera
 
@@ -430,7 +428,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `core.spot_light` | `lamp` with `kind` = `spot` | angles in degrees become radians `inner`/`outer`; the entity's -Z aim becomes `toward` in the item's space |
 | `core.directional_light` | `sun` | illuminance in lux is `illuminance`; -Z becomes `to_sun` in world space; cascades have no counterpart |
 | `core.environment` | `surroundings` | sky colour/atmosphere, fog, exposure, tonemapping map to `sky`, `hour`/`day`/`latitude`, `haze` and `film`; screen-space AO, temperature, bloom and environment maps have no counterpart; game2 exposure EV becomes a relative linear `exposure` multiplier |
-| `core.environment_volume` | `environment_volume` | shape `box`/`sphere`, `size`/`radius`, `blend_distance`, `priority`, `sun_scale`, `sky_visibility`, `ambient_color`, `ambient_brightness`, `exposure`, `fog`, `fog_color`, `fog_start` and `fog_end` map; colours become linear; fog density is `3 / fog_end`; `fog_color` and `reverb` are read but have no engine effect yet |
+| `core.environment_volume` | `environment_volume` | shape `box`/`sphere`, `size`/`radius`, `blend_distance`, `priority`, `sun_scale`, `sky_visibility`, `ambient_color`, `ambient_brightness`, `exposure`, `fog` and `fog_end` map; colours become linear; fog density is `3 / fog_end`; `fog_color`, `fog_start` and `reverb` have no counterpart yet, leave them out |
 | `core.camera` | `camera` | `fov_degrees` becomes radians `fov`; near is `near`; far has no counterpart (no far clip) |
 | `core.follow_camera` | `follow` | target item, distance limits and pivot map; pitch degrees become radians; orbit input is for the game to drive, not from `mouse_look` |
 | `core.character` | `walker` | radius, height and step height map to `radius`, `standing`, `stair`; slope degrees become `max_slope`; named layers become bit masks |
@@ -608,10 +606,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `ambient_brightness` | number 0.0 to 1000000.0 | `18.0` | Local ambient brightness; 18 is the volume default |
 | `exposure` | number 0.001 to 1000.0 | `1.0` | Exposure multiplier inside; 1 unchanged |
 | `fog` | true/false | `true` | Whether the local fog applies |
-| `fog_color` | 4 numbers | `[0.045,0.065,0.09,1.0]` | Linear colour of the local fog |
-| `fog_start` | number 0.0 to 100000.0 m | `4.0` | Metres where local fog begins |
-| `fog_end` | number 0.01 to 1000000.0 m | `60.0` | Metres where local fog is thickest |
-| `reverb` | null or 2 numbers | `null` | Return gain and room size from 0 to 1, or null for none |
+| `fog_end` | number 0.01 to 1000000.0 m | `60.0` | Metres at which local fog hides nearly everything |
 
 ### camera — A camera that looks along the item's -Z (Play)
 
