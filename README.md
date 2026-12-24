@@ -194,7 +194,7 @@ The browser uses the same `level`, `frame` and comma-separated `camera` (six num
 | `demos/interface` | Embergate: a game's title, settings, HUD, dialog and inventory over a 3D scene, in two art directions |
 | `demos/together` | Walkers pushing crates in one yard, online over WebSockets or inside one process for a shot; `--server`, `--report` |
 | `demos/sound` | Three rooms and moving sources seen from above, with meters and music; `sound_demo --wav FOLDER` writes WAV files to listen to |
-| `demos/water` | A coast, lake, pond and river with foam, reflections, refraction and an underwater view |
+| `demos/water` | A coast, lake, pond and river with foam, reflections, refraction, an underwater view and a moonlit night among ice floes |
 | `demos/fx` | A stone court at dusk with fire, smoke, sparks, lightning, rain and a timed blast |
 | `demos/levels` | One level file with every kind of part on a stage, on both hosts (`levels.main`, `levels_web`) |
 | `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour or a level with a camera and an item to frame, `--edit` lets it change project files |
