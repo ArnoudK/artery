@@ -345,7 +345,12 @@ beards and their strand cards; opaque and masked hair needs vertex detail (below
 warm light spreads under it. `eye` names one of `sclera`, `limbus`, `iris`, `pupil` or `cornea`.
 `surface` names cloth as `cotton`, `wool`, `knit`, `denim`, `leather`, `silk` or `satin`, or a
 plain `smooth` or `metal` finish. A wrong kind or an unknown name is refused with the material
-and the name.
+and the name. Cotton is dry and matte with a little lint, wool thick and fuzzy, knit soft with
+a broad sheen, denim a firm matte twill with light lint, leather smooth waxy gloss, silk a fine
+flowing sheen and satin smoother and brighter. Fuzzy cloth gathers a soft halo of fibres at its
+grazing edges, while leather and silk or satin stay clean there. Cloth reads its weave relief
+from the material's own maps with mips and grows broader where the normal turns quickly, so the
+weave stays calm at a distance.
 
 Eyes use `sclera`, `limbus`, `iris`, `pupil` and a clear `cornea` dome. The sclera shades under
 the upper lid with a soft wet line; the limbus is a dark glossy ring; the iris carries radial
