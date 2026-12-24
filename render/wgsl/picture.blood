@@ -27,13 +27,13 @@ const SMOOTHING_WGSL: str = r"
 @group(0) @binding(7) var<uniform> how: vec4f;
 
 // Colours by brightness and tint, dimmed so that a bright point counts no more than its neighbours.
-fn soften(c: vec3f) -> vec3f {
-    let d = c / (1.0 / seen[0] + r_luma(c));
+fn soften(c: vec3f, exposure: f32) -> vec3f {
+    let d = c / (1.0 / exposure + r_luma(c));
     return vec3f(dot(d, vec3f(0.25, 0.5, 0.25)), dot(d, vec3f(0.5, 0.0, -0.5)), dot(d, vec3f(-0.25, 0.5, -0.25)));
 }
-fn harden(y: vec3f) -> vec3f {
+fn harden(y: vec3f, exposure: f32) -> vec3f {
     let d = max(vec3f(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z), vec3f(0.0));
-    return d / max(1.0 - r_luma(d), 0.0005) / seen[0];
+    return d / max(1.0 - r_luma(d), 0.0005) / exposure;
 }
 
 // The history between texels, sharp, in five taps after Catmull and Rom.
@@ -67,8 +67,11 @@ fn recall(uv: vec2f) -> vec4f {
     let on = uv * inner + frame.jitter.xy * inner * vec2f(0.5, -0.5);
     let middle = vec2i(floor(on));
     let last = vec2i(inner) - 1;
+    let tag = select(1.0, -1.0, textureLoad(colors, clamp(middle, vec2i(0), last), 0).a < 0.0);
+    let exposure = select(seen[0], 1.0, tag < 0.0);
     var sum = vec3f(0.0);
     var all = 0.0;
+    var taps = 0.0;
     var mean = vec3f(0.0);
     var square = vec3f(0.0);
     var nearest = 1e9;
@@ -77,7 +80,11 @@ fn recall(uv: vec2f) -> vec4f {
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let p = clamp(middle + vec2i(x, y), vec2i(0), last);
-            let c = soften(textureLoad(colors, p, 0).rgb);
+            // Mixing scene light with display colour would put bright rims on flat shapes.
+            let value = textureLoad(colors, p, 0);
+            if (value.a * tag < 0.0) { continue; }
+            let c = soften(value.rgb, exposure);
+            taps += 1.0;
             let off = vec2f(p) + 0.5 - on;
             let w = exp(-2.3 * dot(off, off));
             sum += c * w;
@@ -90,23 +97,23 @@ fn recall(uv: vec2f) -> vec4f {
         }
     }
     let now = sum / all;
-    mean /= 9.0;
-    let spread = sqrt(max(square / 9.0 - mean * mean, vec3f(0.0)));
+    mean /= taps;
+    let spread = sqrt(max(square / taps - mean * mean, vec3f(0.0)));
     // An edge moves with what lies in front.
     let moved = motion_at(motions, nearest_at);
     let then = uv - moved;
-    if (how.z == 0.0 || any(then < vec2f(0.0)) || any(then > vec2f(1.0))) { return vec4f(harden(now), 1.0); }
+    if (how.z == 0.0 || any(then < vec2f(0.0)) || any(then > vec2f(1.0))) { return vec4f(harden(now, exposure), tag); }
     let old = recall(then);
-    var kept = soften(old.rgb);
+    var kept = soften(old.rgb, exposure);
     // What the last pictures say must fit in with what is there now, or it has been covered or moved.
     let speed = length(moved * how.xy);
     let wide = spread * mix(1.6, 1.0, saturate(speed * 0.1)) + 0.0005;
     let off = (kept - mean) / wide;
     let far = max(max(abs(off.x), abs(off.y)), abs(off.z));
     if (far > 1.0) { kept = mean + (kept - mean) / far; }
-    let count = min(old.a * mix(1.0, 0.6, saturate(far * 0.25 - 0.5)) + best, 24.0);
+    let count = min(max(0.0, old.a * tag) * mix(1.0, 0.6, saturate(far * 0.25 - 0.5)) + best, 24.0);
     let share = clamp(best / count, 0.03, 1.0);
-    return vec4f(harden(mix(kept, now, share)), count);
+    return vec4f(harden(mix(kept, now, share), exposure), tag * count);
 }
 "
 
@@ -114,16 +121,22 @@ fn recall(uv: vec2f) -> vec4f {
 const COUNT_WGSL: str = r"
 @group(0) @binding(0) var colors: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> bins: array<atomic<u32>, 128>;
+@group(0) @binding(2) var depths: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(colors);
-    let p = id.xy * 4u + 2u;
-    if (any(p >= size)) { return; }
-    let c = textureLoad(colors, p, 0).rgb;
+    if (any(id.xy * 4u >= size)) { return; }
+    let p = min(id.xy * 4u + 2u, size - 1u);
+    let sample = textureLoad(colors, p, 0);
+    if (sample.a < 0.0) { return; }
+    let c = sample.rgb;
     let l = log2(max(dot(c, vec3f(0.2126, 0.7152, 0.0722)), 1e-7));
     // The middle of the picture matters more than its rim.
     let on = (vec2f(p) / vec2f(size) - 0.5) * 2.0;
-    let w = u32(16.0 * exp(-dot(on, on)) + 1.0);
+    // Give a nearby subject priority over distant scenery. Still meter an empty sky.
+    let d = textureLoad(depths, p, 0).r;
+    let weight = select(32.0 + 224.0 / (1.0 + d * d * 0.16), 0.0, d > 500000.0);
+    let w = u32(weight * exp(-3.0 * dot(on, on)) + 1.0);
     atomicAdd(&bins[u32(clamp((l + 20.0) * 4.0, 0.0, 127.0))], w);
 }
 "
@@ -273,7 +286,8 @@ const LENS_JOIN_WGSL: str = r"
 
 @fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let b = textureSampleLevel(blurred, smooth_clamped, at.xy / vec2f(textureDimensions(colors)), 0.0);
-    return vec4f(mix(textureLoad(colors, vec2i(at.xy), 0).rgb, b.rgb, b.a), 1.0);
+    let sharp = textureLoad(colors, vec2i(at.xy), 0);
+    return vec4f(mix(sharp.rgb, b.rgb, b.a), sharp.a);
 }
 "
 
@@ -309,12 +323,13 @@ const SHUTTER_WGSL: str = r"
 @fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let size = vec2f(textureDimensions(colors));
     let uv = at.xy / size;
-    let mid = textureLoad(colors, vec2i(at.xy), 0).rgb;
+    let center = textureLoad(colors, vec2i(at.xy), 0);
+    let mid = center.rgb;
     let shift = r_dither(at.xy) - 0.5;
     let near = (vec2f(shift, r_dither(at.yx + 9.0) - 0.5)) * 0.5;
     var most = textureLoad(fastest, vec2i(clamp(uv * vec2f(textureDimensions(fastest)) + near, vec2f(0.0), vec2f(textureDimensions(fastest)) - 1.0)), 0).xy * how.x;
     let long = length(most * size);
-    if (long < 1.0) { return vec4f(mid, 1.0); }
+    if (long < 1.0) { return center; }
     most *= min(1.0, 0.04 * size.y / long);
     let inner = frame.time.zw;
     let d = textureLoad(r_solid_metres, vec2i(uv * inner), 0).r;
@@ -335,7 +350,7 @@ const SHUTTER_WGSL: str = r"
         sum += textureSampleLevel(colors, smooth_clamped, q, 0.0).rgb * w;
         all += w;
     }
-    return vec4f(sum / all, 1.0);
+    return vec4f(sum / all, center.a);
 }
 "
 
@@ -396,7 +411,9 @@ fn encode(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec
     let at = pixel.xy - vec2f(look.lift.w, look.gamma.w);
     let size = vec2f(textureDimensions(light));
     let uv = at / size;
-    var c = textureLoad(light, vec2i(at), 0).rgb;
+    let sample = textureLoad(light, vec2i(at), 0);
+    if (sample.a < 0.0) { return vec4f(encode(saturate(sample.rgb)), 1.0); }
+    var c = sample.rgb;
     if (look.more.z > 0.0) { c = mix(c, textureSampleLevel(glow, smooth_clamped, uv, 0.0).rgb, look.more.z); }
     c *= seen[0] * look.balance.rgb;
     if (look.more.w > 0.0) {
