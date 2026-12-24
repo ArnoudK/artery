@@ -1,0 +1,282 @@
+/// Avoidance between walkers with optimal reciprocal collision avoidance (ORCA). Each walker
+/// takes the velocity closest to the one it prefers that keeps it from touching any neighbour
+/// within a time horizon. Two walkers that both avoid each take half of every avoidance; a walker
+/// that does not avoid, such as a player or someone standing still, leaves all of it to the other.
+/// Walkers with neighbours keep slightly to the right, so walkers meeting head on pass. Only one
+/// brought to a stop turns hard right, which breaks standstills; turning while merely held back
+/// makes walkers circle in front of a doorway and block it. Velocities come from one snapshot of
+/// every walker, so the same snapshot always gives the same velocities.
+namespace artery.crowd
+
+/// Neighbours each walker considers, nearest first.
+const STEER_MAX_NEIGHBOURS: u64 = 10
+/// How far a walker with neighbours turns its preferred velocity to the right, as a share of its
+/// speed, when moving and when stopped.
+const STEER_KEEP_RIGHT: f32 = 0.1
+const STEER_STOPPED_RIGHT: f32 = 1.0
+/// The share of its preferred speed below which a walker counts as stopped.
+const STEER_STOPPED: f32 = 0.02
+const STEER_EPSILON: f32 = 0.00001
+
+/// One walker in a snapshot, on the ground plane. `position` and `preferred` are (x, z).
+@derive(Copy) pub struct SteerWalker {
+    pub position: math.Vec2
+    pub velocity: math.Vec2
+    pub radius: f32
+    pub preferred: math.Vec2
+    pub max_speed: f32
+    pub avoids: bool
+}
+
+@derive(Copy) struct SteerLine { point: math.Vec2, direction: math.Vec2 }
+@derive(Copy) struct SteerNear { distance: f32, index: u32 }
+@derive(Copy) struct SteerSolved { velocity: math.Vec2, failed: u64 }
+
+@inline fn steer_det(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+/// Keeps the nearest `STEER_MAX_NEIGHBOURS`, sorted by distance and then index.
+fn steer_keep_near(mut near: Vec<SteerNear>, distance: f32, index: u32) {
+    let n = near.len()
+    if n == STEER_MAX_NEIGHBOURS {
+        let last = near[n - 1]
+        if distance > last.distance || (distance == last.distance && index > last.index) { return }
+    } else {
+        near.push(SteerNear { distance: distance, index: index })
+    }
+    let at = near.len() - 1
+    while at > 0 && (near[at - 1].distance > distance
+        || (near[at - 1].distance == distance && near[at - 1].index > index)) {
+        near[at] = near[at - 1]
+        at -= 1
+    }
+    near[at] = SteerNear { distance: distance, index: index }
+}
+
+@derive(Copy) struct SteerSlot { x: i64, z: i64, position: math.Vec2, index: u32 }
+
+/// Walkers sorted into cells sized to walkers rather than to the avoidance reach, so each one finds
+/// its nearest neighbours in a few rings of cells. The buffers are reused from tick to tick.
+pub struct Steer {
+    starts: Vec<u32>
+    slots: Vec<SteerSlot>
+    cell: f32
+    reach: f32
+}
+
+pub fn Steer.new() -> Steer { Steer { starts: [], slots: [], cell: 1.0, reach: 0.0 } }
+
+@overflow(wrap)
+fn steer_bucket(x: i64, z: i64, mask: u64) -> u64 {
+    let h: u64 = x.to_u64() * 0x9E3779B97F4A7C15 ^ z.to_u64() * 0xC2B2AE3D27D4EB4F
+    (h ^ (h >> 32)) & mask
+}
+
+fn steer_coordinate(v: f32, cell: f32) -> i64 { (v / cell).floor().to_i64() }
+
+/// Sorts walkers into hashed cells with a counting sort.
+fn Steer.index(mut s: Steer, walkers: [SteerWalker], horizon: f32) {
+    let radius: f32 = 0.0
+    let reach: f32 = 0.0
+    for w in walkers {
+        radius = radius.max(w.radius)
+        reach = reach.max(w.max_speed * horizon + w.radius)
+    }
+    s.reach = reach
+    s.cell = (radius * 4.0).max(STEER_EPSILON)
+    let buckets: u64 = 1
+    while buckets < walkers.len() * 2 { buckets *= 2 }
+    s.starts.clear()
+    for _ in 0..buckets + 1 { s.starts.push(0) }
+    s.slots.clear()
+    let mask = buckets - 1
+    for i in 0..walkers.len() {
+        let p = walkers[i].position
+        s.starts[steer_bucket(steer_coordinate(p.x, s.cell), steer_coordinate(p.y, s.cell), mask)] += 1
+        s.slots.push(SteerSlot { x: 0, z: 0, position: p, index: 0 })
+    }
+    let total: u32 = 0
+    for i in 0..buckets + 1 {
+        total += s.starts[i]
+        s.starts[i] = total
+    }
+    let i = walkers.len()
+    while i > 0 {
+        i -= 1
+        let p = walkers[i].position
+        let x = steer_coordinate(p.x, s.cell)
+        let z = steer_coordinate(p.y, s.cell)
+        let b = steer_bucket(x, z, mask)
+        s.starts[b] -= 1
+        s.slots[s.starts[b].to_u64()] = SteerSlot { x: x, z: z, position: p, index: i.to_u32() }
+    }
+}
+
+fn Steer.visit(s: Steer, x: i64, z: i64, me: u64, at: math.Vec2, limit: f32, mut near: Vec<SteerNear>) {
+    let b = steer_bucket(x, z, s.starts.len() - 2)
+    for k in s.starts[b].to_u64()..s.starts[b + 1].to_u64() {
+        let slot = s.slots[k]
+        if slot.x != x || slot.z != z || slot.index.to_u64() == me { continue }
+        let distance = slot.position.sub(at).length_sq()
+        if distance < limit { steer_keep_near(mut near, distance, slot.index) }
+    }
+}
+
+/// Fills `near` with the nearest neighbours within `range`, one square ring of cells at a time.
+fn Steer.nearest(s: Steer, me: u64, at: math.Vec2, range: f32, mut near: Vec<SteerNear>) {
+    let x = steer_coordinate(at.x, s.cell)
+    let z = steer_coordinate(at.y, s.cell)
+    let ring: i64 = 0
+    near.clear()
+    loop {
+        let gap: f32 = (ring - 1).to_f32().max(0.0) * s.cell
+        if gap > range { return }
+        if near.len() == STEER_MAX_NEIGHBOURS && gap * gap > near[STEER_MAX_NEIGHBOURS - 1].distance { return }
+        let dx = -ring
+        while dx <= ring {
+            let dz = -ring
+            while dz <= ring {
+                s.visit(x + dx, z + dz, me, at, range * range, mut near)
+                dz += if dx == -ring || dx == ring || ring == 0 { 1 } else { ring * 2 }
+            }
+            dx += 1
+        }
+        ring += 1
+    }
+}
+
+fn Steer.choose(s: Steer, walkers: [SteerWalker], horizon: f32, step: f32, mut out: [math.Vec2]) {
+    let near: Vec<SteerNear> = Vec.with_capacity(STEER_MAX_NEIGHBOURS)
+    let lines: Vec<SteerLine> = Vec.with_capacity(STEER_MAX_NEIGHBOURS)
+    let projected: Vec<SteerLine> = Vec.with_capacity(STEER_MAX_NEIGHBOURS)
+    for i in 0..walkers.len() {
+        let walker = walkers[i]
+        out[i] = walker.preferred
+        if !walker.avoids { continue }
+        s.nearest(i, walker.position, s.reach + walker.max_speed * horizon + walker.radius, mut near)
+        lines.clear()
+        for n in near { lines.push(steer_avoidance_line(walker, walkers[n.index.to_u64()], horizon, step)) }
+        let preferred = walker.preferred
+        if lines.len() > 0 {
+            let stopped = walker.velocity.length() < preferred.length() * STEER_STOPPED
+            let turn = if stopped { STEER_STOPPED_RIGHT } else { STEER_KEEP_RIGHT }
+            preferred = preferred.add(math.Vec2.new(-preferred.y, preferred.x).scale(turn))
+        }
+        let solved = steer_solve_lines(lines, walker.max_speed, preferred, false)
+        out[i] = if solved.failed < lines.len() {
+            steer_closest_violation(lines, mut projected, solved.failed, walker.max_speed, solved.velocity)
+        } else { solved.velocity }
+    }
+}
+
+/// Writes into `out` the velocity each walker takes this tick, in `walkers` order. Walkers that do
+/// not avoid keep their preferred velocity. `step` is the tick length, used to separate walkers
+/// that already overlap.
+pub fn Steer.solve(mut s: Steer, walkers: [SteerWalker], horizon: f32, step: f32, mut out: [math.Vec2]) {
+    if walkers.len() == 0 { return }
+    s.index(walkers, horizon)
+    s.choose(walkers, horizon, step, mut out)
+}
+
+fn steer_avoidance_line(walker: SteerWalker, other: SteerWalker, horizon: f32, step: f32) -> SteerLine {
+    let offset = other.position.sub(walker.position)
+    let relative = walker.velocity.sub(other.velocity)
+    let distance_squared = offset.length_sq()
+    let combined = walker.radius + other.radius
+    let combined_squared = combined * combined
+    let share: f32 = if other.avoids { 0.5 } else { 1.0 }
+    if distance_squared > combined_squared {
+        let w = relative.sub(offset.scale(1.0 / horizon))
+        let w_squared = w.length_sq()
+        let along = w.dot(offset)
+        if along < 0.0 && along * along > combined_squared * w_squared {
+            let length = w_squared.sqrt()
+            let unit = w.scale(1.0 / length)
+            return steer_line(walker, unit.scale(combined / horizon - length), math.Vec2.new(unit.y, -unit.x), share)
+        }
+        let leg = (distance_squared - combined_squared).sqrt()
+        let direction = if steer_det(offset, w) > 0.0 {
+            math.Vec2.new(offset.x * leg - offset.y * combined, offset.x * combined + offset.y * leg).scale(1.0 / distance_squared)
+        } else {
+            math.Vec2.new(-(offset.x * leg + offset.y * combined), -(-offset.x * combined + offset.y * leg)).scale(1.0 / distance_squared)
+        }
+        return steer_line(walker, direction.scale(relative.dot(direction)).sub(relative), direction, share)
+    }
+    let w = relative.sub(offset.scale(1.0 / step))
+    let length = w.length()
+    let unit = if length > STEER_EPSILON { w.scale(1.0 / length) } else { math.Vec2.new(1.0, 0.0) }
+    steer_line(walker, unit.scale(combined / step - length), math.Vec2.new(unit.y, -unit.x), share)
+}
+
+fn steer_line(walker: SteerWalker, change: math.Vec2, direction: math.Vec2, share: f32) -> SteerLine {
+    SteerLine { point: walker.velocity.add(change.scale(share)), direction: direction }
+}
+
+fn steer_solve_on_line(lines: [SteerLine], index: u64, speed: f32, preferred: math.Vec2, toward: bool) -> Option<math.Vec2> {
+    let l = lines[index]
+    let along = l.point.dot(l.direction)
+    let discriminant = along * along + speed * speed - l.point.length_sq()
+    if discriminant < 0.0 { return .None }
+    let root = discriminant.sqrt()
+    let left = -along - root
+    let right = -along + root
+    for i in 0..index {
+        let other = lines[i]
+        let denominator = steer_det(l.direction, other.direction)
+        let numerator = steer_det(other.direction, l.point.sub(other.point))
+        if denominator.abs() <= STEER_EPSILON {
+            if numerator < 0.0 { return .None }
+            continue
+        }
+        let t = numerator / denominator
+        if denominator >= 0.0 { right = right.min(t) } else { left = left.max(t) }
+        if left > right { return .None }
+    }
+    let t = if toward {
+        if preferred.dot(l.direction) > 0.0 { right } else { left }
+    } else {
+        l.direction.dot(preferred.sub(l.point)).max(left).min(right)
+    }
+    .Some(l.point.add(l.direction.scale(t)))
+}
+
+fn steer_solve_lines(lines: [SteerLine], speed: f32, preferred: math.Vec2, toward: bool) -> SteerSolved {
+    let result = if toward { preferred.scale(speed) }
+        else if preferred.length_sq() > speed * speed { preferred.scale(1.0 / preferred.length()).scale(speed) }
+        else { preferred }
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if steer_det(l.direction, l.point.sub(result)) > 0.0 {
+            let .Some(next) = steer_solve_on_line(lines, i, speed, preferred, toward) else {
+                return SteerSolved { velocity: result, failed: i }
+            }
+            result = next
+        }
+    }
+    SteerSolved { velocity: result, failed: lines.len() }
+}
+
+fn steer_closest_violation(lines: [SteerLine], mut projected: Vec<SteerLine>, start: u64, speed: f32, from_velocity: math.Vec2) -> math.Vec2 {
+    let result = from_velocity
+    let distance: f32 = 0.0
+    for i in start..lines.len() {
+        let l = lines[i]
+        if steer_det(l.direction, l.point.sub(result)) <= distance { continue }
+        projected.clear()
+        for j in 0..i {
+            let other = lines[j]
+            let determinant = steer_det(l.direction, other.direction)
+            let point = l.point
+            if determinant.abs() <= STEER_EPSILON {
+                if l.direction.dot(other.direction) > 0.0 { continue }
+                point = l.point.add(other.point).scale(0.5)
+            } else {
+                point = l.point.add(l.direction.scale(steer_det(other.direction, l.point.sub(other.point)) / determinant))
+            }
+            projected.push(SteerLine { point: point, direction: other.direction.sub(l.direction).normalize_or_zero() })
+        }
+        let solved = steer_solve_lines(projected, speed, math.Vec2.new(-l.direction.y, l.direction.x), true)
+        if solved.failed >= projected.len() { result = solved.velocity }
+        distance = steer_det(l.direction, l.point.sub(result))
+    }
+    result
+}

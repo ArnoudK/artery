@@ -245,7 +245,7 @@ Moves the item from its authored place during play: spins about its axes, bobs u
 
 ## nav_agent
 
-A walker that finds paths over the ground with `artery.navigate`: terrain height tiles and static box colliders make the floors, stone and walls, and `nav_link` parts join floors the mesh does not. It needs a `walker` part on the same item. The profile name is used only to filter links; the walker's radius, height, stair and slope shape the mesh. A game calls `Set.navigate(stage, item, goal)` and reads `Set.navigation(item)` (`idle`, `moving`, `arrived` or `unreachable`); `Set.step` moves it along the path and crosses its links.
+A walker that finds paths over the ground with `artery.navigate`: terrain height tiles and static box colliders make the floors, stone and walls, and `nav_link` parts join floors the mesh does not. It needs a `walker` part on the same item. The profile name is used only to filter links; the walker's radius, height, stair and slope shape the mesh. A game calls `Set.navigate(stage, item, goal)` and reads `Set.navigation(item)` (`idle`, `moving`, `arrived` or `unreachable`); `Set.step` moves it along the path and crosses its links. Moving agents and path walkers steer around each other and other walkers with reciprocal avoidance.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
@@ -268,7 +268,7 @@ A way across a gap, a ladder or a door that the navigation mesh does not join, i
 
 ## path_walker
 
-A walker that walks to world points in order. It needs a `walker` part on the same item. A game calls `Set.step(stage, seconds)` in each fixed step before its own logic.
+A walker that walks to world points in order. It needs a `walker` part on the same item. A game calls `Set.step(stage, seconds)` in each fixed step before its own logic. While walking, path walkers and moving `nav_agent`s avoid each other and other walkers.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
@@ -466,7 +466,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `core.motion` | `motion` | `spin` degrees a second becomes radians a second about item X/Y/Z; bob and orbit speeds are cycles a second (`bob_speed`, `orbit_speed` in Hz); `bob_height`, `orbit_radius` metres and `phase` seconds map; phase begins the cycle and edits restart from the authored place |
 | `core.soft_body` | none | no soft bodies; `core.appearance` softness and creator shapes belong to `figure`/`character` |
 | `core.prefab_instance` | none | no prefab instances; use nested `level` files |
-| `core.nav_agent` / `core.nav_link` | `nav_agent`, `nav_link` | `profile`, `speed` and `stopping_distance` map; link `end`, `traversal` (`walk`/`jump`/`climb`), `duration`, `both_ways`, `enabled` and `profiles` map; `artery.navigate` builds the mesh from terrain height tiles and static box colliders on demand; `Set.navigate`/`Set.navigation`/`Set.step` find and follow paths and cross links; profiles only filter links and agent body shape comes from `walker`; streaming/crowd avoidance is not here |
+| `core.nav_agent` / `core.nav_link` | `nav_agent`, `nav_link` | `profile`, `speed` and `stopping_distance` map; link `end`, `traversal` (`walk`/`jump`/`climb`), `duration`, `both_ways`, `enabled` and `profiles` map; `artery.navigate` builds the mesh from terrain height tiles and static box colliders on demand; `Set.navigate`/`Set.navigation`/`Set.step` find and follow paths and cross links; profiles only filter links and agent body shape comes from `walker`; walkers on paths avoid each other and other walkers; streaming is not here yet |
 | `core.world_streaming` | none | no streaming world cells |
 
 ## A full example
