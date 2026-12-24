@@ -47,6 +47,9 @@ pub struct SurfaceSpec {
     /// The line of `code` that starts the user's own source, for error line numbers; 0 uses the
     /// start of the whole surface code.
     pub user_line: u32 = 0
+    /// Whether the code defines `fn shader_apply_bend(p: Placed) -> Placed`, used for shadows and
+    /// every other pass too.
+    pub bends: bool = false
 }
 
 /// Something to draw with a surface of one's own. The caller keeps its buffers; the renderer
@@ -145,6 +148,10 @@ priv fn switches(holes: bool, through: bool, flat: bool, toon: bool) -> str { "c
 /// can turn a line in a shader error back into its line in the surface's code.
 const USER_LINE: u32 = 1024
 
+/// The line of a surface's compiled code where user source begins, given the code before it and
+/// the line of that source inside the tail.
+pub fn code_line_before(before: str, user_line: u32) -> u32 { USER_LINE + before.split("\n").len().to_u32() + user_line - 2 }
+
 /// Puts enough blank lines after `prefix` that the next line is `line`.
 fn pad_to(prefix: str, line: u32) -> str {
     let breaks = prefix.split("\n").len() - 1
@@ -167,20 +174,21 @@ fn SurfaceSpec.shader(s: SurfaceSpec, way: Way, taps: u32) -> str {
         .Shadow | .Depth => if s.sinks { SUNK_DEPTH_WGSL.clone() } else if holes { DEPTH_WGSL.clone() } else { "" }
         .Pick => PICK_WGSL.clone(), .Mark => MARK_WGSL.clone(), .Ink => INK_WGSL.clone()
     }
+    let between = if s.bends { BETWEEN_BEND_WGSL.clone() } else { BETWEEN_WGSL.clone() }
     if way is .Ink {
         let before = pad_to("$FOLD_WGSL$FRAME_WGSL$SHARED_WGSL${switches(holes, through, flat, toon)}", USER_LINE)
-        return "$before${s.code}$BETWEEN_WGSL$INK_WGSL"
+        return "$before${s.code}$between$INK_WGSL"
     }
     let lights = way is .Light || way is .Look
     // Code that lights itself may name anything of the scene, so it gets all of it everywhere.
     if !lights && !own {
         let before = pad_to("$FOLD_WGSL$FRAME_WGSL$SHARED_WGSL${switches(holes, through, flat, toon)}", USER_LINE)
-        return "$before${s.code}$BETWEEN_WGSL$ending"
+        return "$before${s.code}$between$ending"
     }
     let before = before_surface(holes, through, flat, toon, taps, taps * 3 / 4).replace("const R_OWN = false", "const R_OWN = $own")
     let plain = if own { "" } else if toon { TOON_LIGHT_WGSL } else { PLAIN_LIGHT_WGSL }
     let before = pad_to("$before$STANDARD_LIGHT_WGSL", USER_LINE)
-    "$before${s.code}$plain$LAMP_WALK_WGSL$BETWEEN_WGSL$SHADE_WGSL$ending"
+    "$before${s.code}$plain$LAMP_WALK_WGSL$between$SHADE_WGSL$ending"
 }
 
 fn vertex_buffers(vs: [artery.gpu.VertexBuffer]) -> Vec<artery.gpu.VertexBuffer> {
@@ -193,7 +201,7 @@ fn surface_of(spec: SurfaceSpec) -> SurfaceSpec {
     SurfaceSpec {
         code: spec.code.clone(), layouts: layouts_of(spec.layouts), vertices: vertex_buffers(spec.vertices), see: spec.see, cull: spec.cull
         lit: spec.lit, blend: spec.blend, tests_depth: spec.tests_depth, sinks: spec.sinks, shadow_bias: spec.shadow_bias, shadow_slope: spec.shadow_slope
-        user_line: if spec.user_line == 0 { USER_LINE } else { spec.user_line }
+        user_line: if spec.user_line == 0 { USER_LINE } else { spec.user_line }, bends: spec.bends
     }
 }
 
@@ -282,6 +290,7 @@ pub fn Renderer.replace_shader(mut r: Renderer, mut gpu: artery.gpu.Stream, id: 
         see: r.surfaces[i].spec.see, cull: r.surfaces[i].spec.cull, lit: r.surfaces[i].spec.lit, blend: r.surfaces[i].spec.blend
         tests_depth: r.surfaces[i].spec.tests_depth, sinks: r.surfaces[i].spec.sinks
         shadow_bias: r.surfaces[i].spec.shadow_bias, shadow_slope: r.surfaces[i].spec.shadow_slope, user_line: r.surfaces[i].spec.user_line
+        bends: r.surfaces[i].spec.bends
     }
     let request = r.next_check
     r.next_check += 1
@@ -333,6 +342,18 @@ pub fn Renderer.shader_report(mut r: Renderer, mut gpu: artery.gpu.Stream, reque
 
 /// Why the latest replacement of a surface was refused, or empty when there is none.
 pub fn Renderer.surface_error(r: Renderer, id: SurfaceId) -> str { r.surfaces[id.at].why.clone() }
+
+/// Whether a checked surface has been accepted and may draw.
+pub fn Renderer.surface_ready(r: Renderer, id: SurfaceId) -> bool { r.surfaces[id.at].made[1].is_some() }
+
+/// Whether the host is still checking a new surface.
+pub fn Renderer.surface_pending(r: Renderer, id: SurfaceId) -> bool { r.surfaces[id.at].trying is .Some(_) }
+
+/// Whether a checked surface has never been accepted and the host refused it.
+pub fn Renderer.surface_refused(r: Renderer, id: SurfaceId) -> bool {
+    let s = r.surfaces[id.at]
+    s.made[1].is_none() && s.trying is .None && s.why != ""
+}
 
 /// Whether a material's surface is built and may draw.
 pub fn Renderer.material_ready(r: Renderer, id: MaterialId) -> bool {
