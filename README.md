@@ -197,6 +197,7 @@ The browser uses the same `level`, `frame` and comma-separated `camera` (six num
 | `demos/water` | A coast, lake, pond and river with foam, reflections, refraction, an underwater view and a moonlit night among ice floes |
 | `demos/fx` | A stone court at dusk with fire, smoke, sparks, lightning, rain and a timed blast |
 | `demos/levels` | One level file with every kind of part on a stage, on both hosts (`levels.main`, `levels_web`) |
+| `demos/creator` | A player-facing character creator screen: one small toy adventurer on a lit stage, the reusable creator panel, clip and expression buttons, drag to turn, zoom, dice, undo, name and saved looks (`creator_demo`, `creator_web`) |
 | `demos/studio` | The editor demo over a small valley game: view, tree, parts, history, files and Play; `--shot` runs a scripted tour or a level with a camera and an item to frame, `--edit` lets it change project files |
 | `demos/toon` | A toon look with ink: shapes, a walking fox, a lamp, day and dusk (`toon.main`, `toon_web`) |
 

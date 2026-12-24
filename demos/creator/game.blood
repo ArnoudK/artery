@@ -1,0 +1,385 @@
+/// The creator demo's game: one small toy character on a lit stage, shaped by the reusable
+/// `artery.creator` panel, with dice, undo, name, saved looks, camera drag/zoom and clip buttons.
+namespace artery.demo.creator
+
+@derive(std.Json) struct FigMorphJson { name: str, weight: f32 }
+@derive(std.Json) struct FigPartJson {
+    file: str
+    height: f32
+    rig: Option<str>
+    clip: str
+    speed: f32
+    start: f32
+    morphs: Vec<FigMorphJson>
+    pieces: Vec<str>
+    soft_stacks: Vec<Vec<str>> = []
+}
+
+const FOV: f32 = 0.62
+
+pub struct CreatorGame {
+    actor: u64 = 0
+    actor_y: f32 = 0.0
+    level: artery.level.Level = artery.level.Level.new()
+    pins: artery.appearance.Pins = artery.appearance.Pins {}
+    history: Vec<artery.appearance.Pins> = []
+    last_join: u64 = 0
+    clip: str = "Idle"
+    name: str = "Pip"
+    look_path: str = "look.json"
+    status: str = ""
+    status_bad: bool = false
+    view: artery.creator.Region = .Body
+    yaw: f32 = 0.38
+    pitch: f32 = 0.10
+    zoom: f32 = 1.0
+    dragging: bool = false
+    creator: artery.creator.State = artery.creator.State {}
+    ui: artery.ui.Ui
+    font_req0: u32 = 0
+    font_req1: u32 = 0
+    got0: bool = false
+    got1: bool = false
+    font_a: artery.text.FontId = artery.text.FontId { at: 0 }
+    font_b: artery.text.FontId = artery.text.FontId { at: 0 }
+    font_a_ok: bool = false
+    font_b_ok: bool = false
+    fonts_ready: bool = false
+    write_path: str = ""
+    read_req: u32 = 0
+    read_path: str = ""
+    view_rect: artery.paint.Rect = artery.paint.Rect.empty()
+    panel_rect: artery.paint.Rect = artery.paint.Rect.empty()
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len)
+    for i in 0..s.len { out.push(s.byte(i)) }
+    out
+}
+
+pub fn CreatorGame.look_height(g: CreatorGame, set: artery.play.Set) -> f32 {
+    if g.pins.height > 0.0 { return g.pins.height }
+    if set.appearance_look(g.actor) is .Some(look) { return look.height }
+    1.55
+}
+
+impl artery.play.LevelGame for CreatorGame {
+    fn level_file() -> str { "level.json" }
+
+    fn start(mut s: artery.engine.Stage, mut set: artery.play.Set, level: artery.level.Level, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } {
+        let _ = set
+        let actor: u64 = 0
+        let actor_y: f32 = 0.22
+        let item_found = false
+        for it in level.items() {
+            if it.find("appearance") is .Some(_) {
+                actor = it.id
+                actor_y = it.pose.at.y
+                item_found = true
+                break
+            }
+        }
+        if !item_found { fail artery.engine.Broken { why: "level.json has no item with an appearance part" } }
+        let .Some(row) = level.row(actor) else { fail artery.engine.Broken { why: "the character item is missing" } }
+        let item = level.items()[row].clone()
+        let .Some(ak) = item.find("appearance") else { fail artery.engine.Broken { why: "the character has no appearance part" } }
+        let ap: artery.play.AppearancePart = try { item.parts[ak].read<artery.play.AppearancePart>()? } catch {
+            artery.level.Bad { why } => fail artery.engine.Broken { why: why }
+        }
+        let pins = ap.pins()
+        let clip = "Idle"
+        if item.find("figure") is .Some(fk) {
+            let fig: Option<FigPartJson> = try { .Some(item.parts[fk].read<FigPartJson>()?) } catch { artery.level.Bad { .. } => .None }
+            if fig is .Some(f) { if f.clip.len() > 0 { clip = f.clip.clone() } }
+        }
+        let ui = artery.ui.Ui.new(mut out.gpu)
+        let f0 = out.ask.read("fonts/AlegreyaSans-Regular.ttf")
+        let f1 = out.ask.read("fonts/AlegreyaSans-Bold.ttf")
+        CreatorGame {
+            actor: actor, actor_y: actor_y, level: level.clone(), pins: pins, clip: clip, name: item.name.clone(), ui: ui,
+            font_req0: f0, font_req1: f1
+        }
+    }
+
+    fn step(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output) {
+        let _ = g.name.len
+    }
+
+    fn draw(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, input: artery.app.Input, mut out: artery.app.Output) {
+        let _ = out.ask.words.len()
+        g.place_camera(mut s, mut set, input)
+    }
+
+    fn over(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, input: artery.app.Input, mut out: artery.app.Output) {
+        g.draw_overlay(mut s, mut set, input, mut out)
+    }
+}
+
+pub fn CreatorGame.place_camera(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, input: artery.app.Input) {
+    let h = g.look_height(set)
+    let base = g.actor_y
+    let cy: f32 = 0.0
+    let base_dist: f32 = 1.0
+    match g.view {
+        .Face => { cy = base + h * 0.875; base_dist = h * 0.62 }
+        .Hands => { cy = base + h * 0.465; base_dist = h * 0.95 }
+        .Feet => { cy = base + h * 0.085; base_dist = h * 0.78 }
+        _ => { cy = base + h * 0.52; base_dist = h * 2.08 }
+    }
+    let fit_y = if g.ui.height > 1.0 { (g.view_rect.h / g.ui.height).max(0.2).min(1.0) } else { 1.0 }
+    let fit = if fit_y > 0.7 { 1.0 } else { 1.0 / fit_y }
+    let dist = base_dist * g.zoom * fit
+    let cp = g.pitch.cos()
+    let dir = v3(g.yaw.sin() * cp, g.pitch.sin(), g.yaw.cos() * cp)
+    let center = v3(0.0, cy, 0.0)
+    let w = g.ui.width.max(1.0)
+    let hh = g.ui.height.max(1.0)
+    let vr = g.view_rect
+    let vx = if vr.w > 1.0 { (vr.x + vr.w * 0.5) / w } else { 0.5 }
+    let vy = if vr.h > 1.0 { (vr.y + vr.h * 0.5) / hh } else { 0.5 }
+    let ndc_x = vx * 2.0 - 1.0
+    let ndc_y = 1.0 - vy * 2.0
+    let right = v3(g.yaw.cos(), 0.0, -g.yaw.sin())
+    let up = v3(-g.yaw.sin() * g.pitch.sin(), g.pitch.cos(), -g.yaw.cos() * g.pitch.sin())
+    let half_h = (FOV * 0.5).tan()
+    let aspect = input.width.to_f32() / input.height.to_f32().max(1.0)
+    let shift_x = -ndc_x * dist * half_h * aspect
+    let shift_y = -ndc_y * dist * half_h
+    let target = center.add(right.scale(shift_x)).add(up.scale(shift_y))
+    let eye = target.add(dir.scale(dist))
+    s.look_from(artery.render.Camera { eye: eye, target: target, fov: FOV, near: 0.03 })
+}
+
+fn note(mut g: CreatorGame, text: str, bad: bool) {
+    g.status = text.clone()
+    g.status_bad = bad
+}
+
+pub fn CreatorGame.set_actor_name(mut g: CreatorGame, name: str) {
+    let nm = name.trim()
+    g.name = if nm.len > 0 { nm.clone() } else { "Pip" }
+    let .Some(row) = g.level.row(g.actor) else { return }
+    let item = g.level.items()[row].clone()
+    item.name = g.name.clone()
+    g.level.put(item, row)
+}
+
+pub fn CreatorGame.apply_pins(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output, new_pins: artery.appearance.Pins, record: bool, join: u64) -> bool {
+    let .Some(file) = set.appearance_file(g.actor) else {
+        note(mut g, "The character file is still loading", true)
+        return false
+    }
+    let refused: Option<str> = try {
+        let _ = file.resolve(new_pins.clone())?
+        .None
+    } catch { artery.appearance.Bad { why } => .Some(why) }
+    if refused is .Some(why) {
+        note(mut g, "Look refused: $why", true)
+        return false
+    }
+    if record {
+        if !(join != 0 && join == g.last_join && g.history.len() > 0) {
+            g.history.push(g.pins.clone())
+        }
+        g.last_join = join
+    } else {
+        g.last_join = 0
+    }
+    let .Some(row) = g.level.row(g.actor) else { return false }
+    let item = g.level.items()[row].clone()
+    let .Some(ak) = item.find("appearance") else { return false }
+    let ap: artery.play.AppearancePart = try { item.parts[ak].read<artery.play.AppearancePart>()? } catch { artery.level.Bad { .. } => return false }
+    let new_ap = ap.with_pins(new_pins.clone())
+    let made: Option<artery.level.Part> = try { .Some(artery.level.Part.of("appearance", new_ap)?) } catch { artery.level.Bad { .. } => .None }
+    let .Some(part) = made else { note(mut g, "The look could not be written", true); return false }
+    item.parts[ak] = part
+    g.level.put(item, row)
+    g.pins = new_pins.clone()
+    set.follow(g.level.clone(), [g.actor], mut s, mut out)
+    true
+}
+
+pub fn CreatorGame.undo(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output) {
+    if g.history.len() == 0 {
+        note(mut g, "Nothing to undo", false)
+        return
+    }
+    let prev = try { g.history.pop()? } catch { std.NotFound { .. } => { note(mut g, "Nothing to undo", false); return } }
+    g.last_join = 0
+    if g.apply_pins(mut s, mut set, mut out, prev, false, 0) { note(mut g, "Undid the last change", false) }
+}
+
+pub fn CreatorGame.dice(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output, group: str) {
+    let .Some(file) = set.appearance_file(g.actor) else { note(mut g, "The character file is still loading", true); return }
+    let look = set.appearance_look(g.actor)
+    let a = s.dice.roll().to_u64()
+    let b = s.dice.roll().to_u64()
+    let mask: u64 = 0x001FFFFFFFFFFFFF
+    let seed = (((a << 32) | b) & mask).to_i64()
+    let new_pins = artery.creator.diced(file, g.pins.clone(), look, group.clone(), seed)
+    if g.apply_pins(mut s, mut set, mut out, new_pins, true, 0) {
+        if group == "" { note(mut g, "Rolled a fresh look", false) } else { note(mut g, "Diced ${group}", false) }
+    }
+}
+
+pub fn CreatorGame.take_creator_action(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output, action: artery.creator.Action) {
+    if action.kind is .None { return }
+    if action.kind is .Frame {
+        g.view = action.view
+        g.zoom = 1.0
+        return
+    }
+    if action.kind is .DiceAll { g.dice(mut s, mut set, mut out, ""); return }
+    if action.kind is .DiceGroup { g.dice(mut s, mut set, mut out, action.group.clone()); return }
+    let .Some(file) = set.appearance_file(g.actor) else { note(mut g, "The character file is still loading", true); return }
+    let look = set.appearance_look(g.actor)
+    let body = if look is .Some(l) { l.body.clone() } else if g.pins.body != "" { g.pins.body.clone() } else { "" }
+    let dropped = ""
+    let new_pins: Option<artery.appearance.Pins> = if action.kind is .Reset {
+        .Some(artery.appearance.Pins {})
+    } else {
+        let (pins, message) = artery.creator.applied_explained(.Some(file), body, g.pins.clone(), action.clone())
+        dropped = message
+        pins
+    }
+    let .Some(pins) = new_pins else {
+        note(mut g, "That change was not understood", true)
+        return
+    }
+    if g.apply_pins(mut s, mut set, mut out, pins, true, action.join) {
+        if dropped.len > 0 { note(mut g, dropped.clone(), false) } else { note(mut g, "", false) }
+    }
+}
+
+pub fn CreatorGame.set_clip(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output, name: str) {
+    if g.clip == name { return }
+    let .Some(row) = g.level.row(g.actor) else { return }
+    let item = g.level.items()[row].clone()
+    let .Some(fk) = item.find("figure") else {
+        note(mut g, "The character has no figure part", true)
+        return
+    }
+    let fig_opt: Option<FigPartJson> = try { .Some(item.parts[fk].read<FigPartJson>()?) } catch { artery.level.Bad { .. } => .None }
+    let .Some(fig0) = fig_opt else { note(mut g, "The figure part could not be read", true); return }
+    let fig = fig0
+    fig.clip = name.clone()
+    fig.start = 0.0
+    let part_opt: Option<artery.level.Part> = try { .Some(artery.level.Part.of("figure", fig)?) } catch { artery.level.Bad { .. } => .None }
+    let .Some(part) = part_opt else { note(mut g, "The clip could not be set", true); return }
+    item.parts[fk] = part
+    g.level.put(item, row)
+    g.clip = name.clone()
+    set.follow(g.level.clone(), [g.actor], mut s, mut out)
+    note(mut g, "Playing ${name}", false)
+}
+
+pub fn CreatorGame.toggle_smile(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output) {
+    let .Some(file) = set.appearance_file(g.actor) else { return }
+    let look = set.appearance_look(g.actor)
+    let cur = smile_value(.Some(file.clone()), g.pins.clone(), look)
+    let target = if cur > 0.5 { 0.0 } else { 1.0 }
+    let new_pins = artery.creator.applied(.Some(file), g.pins.clone(), artery.creator.Action {
+        kind: .SetControl, name: "smile", value: target
+    })
+    let .Some(pins) = new_pins else { return }
+    let _ = g.apply_pins(mut s, mut set, mut out, pins, true, 0)
+}
+
+pub fn smile_value(file: Option<artery.appearance.CharacterFile>, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> f32 {
+    let .Some(f) = file else { return 0.0 }
+    for c in f.controls { if c.id == "smile" { return artery.creator.control_shown(c, pins, look) } }
+    0.0
+}
+
+pub fn CreatorGame.save_look(mut g: CreatorGame, mut set: artery.play.Set, mut out: artery.app.Output) {
+    let name = g.look_path.trim()
+    if !artery.app.is_name(name) || !name.ends_with(".json") {
+        note(mut g, "A look name uses letters, digits, - _ . and ends in .json", true)
+        return
+    }
+    let .Some(look) = set.appearance_look(g.actor) else {
+        note(mut g, "The look is not ready to save", true)
+        return
+    }
+    let text = look.text()
+    g.write_path = name.clone()
+    out.ask.store(name, bytes_of(text))
+    note(mut g, "Saved look as ${name}", false)
+}
+
+pub fn CreatorGame.load_look(mut g: CreatorGame, mut out: artery.app.Output) {
+    let name = g.look_path.trim()
+    if !artery.app.is_name(name) || !name.ends_with(".json") {
+        note(mut g, "A look name uses letters, digits, - _ . and ends in .json", true)
+        return
+    }
+    g.read_path = name.clone()
+    g.read_req = out.ask.recall(name)
+    note(mut g, "Loading look ${name}…", false)
+}
+
+pub fn CreatorGame.take_arrivals(mut g: CreatorGame, input: artery.app.Input, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output) {
+    for arr in input.files {
+        if !g.got0 && arr.request == g.font_req0 && g.font_req0 != 0 {
+            g.got0 = true
+            if arr.bytes is .Some(b) {
+                let added: Option<artery.text.FontId> = try { .Some(g.ui.fonts.add(b.clone())?) } catch { artery.text.BadFont { .. } => .None }
+                if added is .Some(id) { g.font_a = id; g.font_a_ok = true } else { note(mut g, "The regular interface font could not be read", true) }
+            } else { note(mut g, "The regular interface font is missing", true) }
+        }
+        if !g.got1 && arr.request == g.font_req1 && g.font_req1 != 0 {
+            g.got1 = true
+            if arr.bytes is .Some(b) {
+                let added: Option<artery.text.FontId> = try { .Some(g.ui.fonts.add(b.clone())?) } catch { artery.text.BadFont { .. } => .None }
+                if added is .Some(id) { g.font_b = id; g.font_b_ok = true } else { note(mut g, "The bold interface font could not be read", true) }
+            } else { note(mut g, "The bold interface font is missing", true) }
+        }
+        if g.read_req != 0 && arr.request == g.read_req {
+            let path = g.read_path.clone()
+            g.read_req = 0
+            if arr.bytes is .None {
+                note(mut g, "There is no look file ${path}", true)
+                continue
+            }
+            let .Some(b) = arr.bytes else { continue }
+            let text = std.text.from_utf8_lossy(b)
+            let parsed: Option<artery.appearance.Look> = try { .Some(artery.appearance.Look.read(text)?) } catch {
+                artery.appearance.Bad { why } => { note(mut g, "Could not load ${path}: $why", true); .None }
+            }
+            let .Some(look) = parsed else { continue }
+            let .Some(file) = set.appearance_file(g.actor) else { note(mut g, "The character file is not ready for that look", true); continue }
+            let pins_opt: Option<artery.appearance.Pins> = try { .Some(look.pins(file, g.pins.seed)?) } catch {
+                artery.appearance.Bad { why } => { note(mut g, "Could not load ${path}: $why", true); .None }
+            }
+            let .Some(pins) = pins_opt else { continue }
+            if g.apply_pins(mut s, mut set, mut out, pins, true, 0) {
+                note(mut g, "Loaded look from ${path}", false)
+                g.last_join = 0
+            }
+        }
+    }
+    for name in input.unsaved {
+        if name == g.write_path { note(mut g, "Could not save look ${name}: the host could not keep it", true) }
+    }
+    if g.got0 && g.got1 && !g.fonts_ready {
+        // Both requests answered; a theme needs two real fonts even if one failed.
+        if g.font_a_ok && g.font_b_ok {
+            g.fonts_ready = true
+            let t = artery.ui.Theme.dark(g.font_a, g.font_b, g.font_b)
+            t.accent = artery.paint.Ink.hex(0xF0B45E)
+            t.accent_text = artery.paint.Ink.hex(0x1B1308)
+            t.panel = artery.paint.Ink.rgba(0.055, 0.072, 0.095, 0.90)
+            t.panel_high = artery.paint.Ink.rgba(0.09, 0.115, 0.145, 0.96)
+            t.selected = artery.paint.Ink.rgba(0.94, 0.71, 0.37, 0.18)
+            t.focus = artery.paint.Ink.hex(0xF3C784)
+            t.ornament = artery.paint.Ink.rgba(0.94, 0.71, 0.37, 0.5)
+            t.radius = 9.0
+            t.button_radius = 9.0
+            t.panel_radius = 16.0
+            g.ui.set_theme(t)
+        }
+    }
+}
