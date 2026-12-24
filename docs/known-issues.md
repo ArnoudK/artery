@@ -13,7 +13,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Light
 
-- Views over open water come out about a third of a stop darker than they should.
 - Rooms without a `light_grid` stay flat: only the sky lights their shade.
 - Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
 
