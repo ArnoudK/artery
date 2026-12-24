@@ -41,7 +41,7 @@ The ready-made moods are settings of this part, not a switch: choosing one in th
 
 ## light_grid
 
-One `light_grid` can gather light from nearby walls, floors and objects as the sun and lamps change. Put its centre in the room or street. The probes follow the item's position and run along the world axes regardless of its rotation or scale. Leave the outer probes inside the walls, with the bottom row half a spacing above the floor.
+One `light_grid` can gather light from nearby walls, floors and objects as the sun and lamps change. Put its centre in the room or street. The probes follow the item's position and run along the world axes regardless of its rotation or scale. The outer probes are the centres of the outer cells: leave them half a spacing inside the walls and the bottom row half a spacing above the floor, so walls and the floor still receive the grid's full light and it fades to the sky only beyond them. The editor's Tools › Add Light Grid fits one around the selected items or solid things near the view; a room without one stays lit by the sky alone.
 
 For a room five metres across, three high and five deep, put `"light_grid":{"spacing":1,"across":5,"high":3,"deep":5}` at its centre. Outside the box the light fades back to the sky. A few probes update each picture, so a large box takes longer to follow a change. The editor shows this light with Level light on.
 
