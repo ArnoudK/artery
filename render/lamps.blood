@@ -50,12 +50,16 @@ struct Lamps {
     list_space: u64
     buffer: artery.gpu.Buffer
     lists_buffer: artery.gpu.Buffer
+    /// Largest cells a map may have, and quiet pictures since room was last tight.
+    limit: u32
+    quiet: u32
 }
 
 fn Lamps.new(mut gpu: artery.gpu.Stream) -> Lamps {
     Lamps {
         maps: [], taken: [], layers: 0, floats: [], lists: [], drawing: [], space: 1024, list_space: 4096
         buffer: gpu.buffer(artery.gpu.STORAGE, 4096), lists_buffer: gpu.buffer(artery.gpu.STORAGE, 16384)
+        limit: CELLS / 2, quiet: 0
     }
 }
 
@@ -111,11 +115,26 @@ fn Lamp.share(l: Lamp, v: View) -> f32 {
     b.radius / ((away - b.radius).max(b.radius * 0.35) * v.tall)
 }
 
+/// Maps to the cells a lamp asks for by how much of the picture it lights.
+fn cells_for(share: f32) -> u32 {
+    let (cells, fills): (u32, f32) = (CELLS / 2, share)
+    while cells > 1 && fills < 1.0 {
+        cells = cells / 2
+        fills = fills * 2.0
+    }
+    cells
+}
+
+/// Pictures a smaller limit stays before maps may grow again.
+const LIMIT_HOLD: u32 = 30
+
 /// Keeps `layers` shadow maps for lamps. Another number makes all of them be drawn anew.
 fn Lamps.set_layers(mut s: Lamps, layers: u32) {
     s.layers = layers
     s.maps.clear()
     s.taken = Vec.filled((layers * CELLS * CELLS).to_u64(), false)
+    s.limit = CELLS / 2
+    s.quiet = 0
 }
 
 fn Lamps.mark(mut s: Lamps, f: Face, cells: u32, taken: bool) {
@@ -179,6 +198,32 @@ fn Lamps.could_take(s: Lamps, count: u32, cells: u32, most: f32, now: u64) -> bo
     false
 }
 
+/// Whether `count` faces of `cells` find room if the map of `freed` and those out of sight gave
+/// theirs up. Checks before a map grows, since taking room before freeing the old map can fail
+/// with a full atlas.
+fn Lamps.room_for(s: Lamps, count: u32, cells: u32, freed: u32, now: u64) -> bool {
+    let taken = s.taken.clone()
+    for m in s.maps {
+        if m.key != freed && m.used == now { continue }
+        for n in 0..m.count {
+            let f = m.faces[n.to_u64()]
+            for y in f.y..f.y + m.cells { for x in f.x..f.x + m.cells { taken[((f.layer * CELLS + y) * CELLS + x).to_u64()] = false } }
+        }
+    }
+    let found = 0u32
+    for layer in 0..s.layers {
+        for gy in 0..CELLS / cells {
+            for gx in 0..CELLS / cells {
+                let free = true
+                for y in gy * cells..(gy + 1) * cells { for x in gx * cells..(gx + 1) * cells { if taken[((layer * CELLS + y) * CELLS + x).to_u64()] { free = false } } }
+                if free { found += 1 }
+                if found == count { return true }
+            }
+        }
+    }
+    false
+}
+
 /// What a lamp's map is known by from picture to picture.
 fn Lamp.key(l: Lamp, at: u32) -> u32 { if l.id > 0 { l.id | 0x80000000 } else { at } }
 
@@ -196,6 +241,37 @@ fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32,
         }
     }
     wanted.sort_by_key { w => -(w.1 * 65536.0).min(1000000000.0).to_i64() }
+    // How many cells each visible lamp asks for, and the largest any map may have so
+    // that all of them fit. Smaller limits wait a while before they rise again, so
+    // a lamp at the edge of sight does not make every map change size back and forth.
+    let limit = CELLS / 2
+    while limit > 1 {
+        let area = 0u64
+        for w in wanted {
+            let cells = std.num.min(cells_for(w.1), limit)
+            area += lamps[w.0.to_u64()].faces().to_u64() * (cells * cells).to_u64()
+        }
+        if area <= s.taken.len() { break }
+        limit = limit / 2
+    }
+    if limit < s.limit {
+        s.limit = limit
+        s.quiet = 0
+    } else if limit > s.limit {
+        s.quiet += 1
+        if s.quiet >= LIMIT_HOLD {
+            s.limit = s.limit * 2
+            s.quiet = 0
+        }
+    } else {
+        s.quiet = 0
+    }
+    // Release maps that are larger than the space allows before any new request.
+    let old = s.maps.len()
+    while old > 0 {
+        old -= 1
+        if s.maps[old].cells > s.limit { s.free_map(old) }
+    }
     // Which maps are in use is known before any lamp looks for room.
     for w in wanted {
         let key = lamps[w.0.to_u64()].key(w.0)
@@ -210,12 +286,7 @@ fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32,
         let lamp = lamps[w.0.to_u64()]
         let key = lamp.key(w.0)
         // Half a map for a lamp that fills the picture, and less for others.
-        let cells = CELLS / 2
-        let fills: f32 = w.1
-        while cells > 1 && fills < 1.0 {
-            cells = cells / 2
-            fills = fills * 2.0
-        }
+        let cells = std.num.min(cells_for(w.1), s.limit)
         let at: Option<u64> = .None
         for i in 0..s.maps.len() { if s.maps[i].key == key { at = .Some(i) } }
         if at is .Some(i) {
@@ -227,13 +298,33 @@ fn Lamps.plan(mut s: Lamps, lamps: [Lamp], views: [View], now: u64, budget: u32,
                 continue
             }
             if m.count == lamp.faces() && cells > m.cells {
+                if !s.room_for(lamp.faces(), cells, key, now) {
+                    if !m.lamp.same_shape(lamp) || stirs(lamp.ball().center, lamp.ball().radius) { s.maps[i].due = true }
+                    s.maps[i].lamp = lamp
+                    continue
+                }
+                // Release out-of-sight maps that the room check counted on, then the old map.
+                let gone = s.maps.len()
+                while gone > 0 {
+                    gone -= 1
+                    if s.maps[gone].used != now { s.free_map(gone) }
+                }
+                let here = 0u64
+                for k in 0..s.maps.len() { if s.maps[k].key == key { here = k } }
+                let last_i = s.maps.len() - 1
+                let moved = s.maps[last_i]
+                s.free_map(here)
                 if s.take(lamp.faces(), cells) is .Some(faces) {
-                    s.free_map(i)
                     s.maps.push(LampMap { key: key, lamp: lamp, cells: cells, count: lamp.faces(), faces: faces, used: now, drawn: false, drawn_at: 0, due: true, share: w.1 })
                     continue
                 }
-                if !m.lamp.same_shape(lamp) || stirs(lamp.ball().center, lamp.ball().radius) { s.maps[i].due = true }
-                s.maps[i].lamp = lamp
+                for n in 0..m.count { s.mark(m.faces[n.to_u64()], m.cells, true) }
+                let changed = !m.lamp.same_shape(lamp) || stirs(lamp.ball().center, lamp.ball().radius)
+                let kept = LampMap { key: key, lamp: lamp, cells: m.cells, count: m.count, faces: m.faces, used: now, drawn: m.drawn, drawn_at: m.drawn_at, due: m.due || changed, share: w.1 }
+                if here == last_i { s.maps.push(kept) } else {
+                    s.maps[here] = kept
+                    s.maps.push(moved)
+                }
                 continue
             }
             s.free_map(i)
