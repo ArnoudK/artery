@@ -1,0 +1,111 @@
+/// Trunks of trees and boulders of rocks become static collider bodies around walkers, in chunks
+/// that are made within a budget and dropped as walkers leave.
+namespace artery.play
+
+fn collider_gap(feet: math.Vec3, x0: f32, z0: f32, size: f32) -> f32 {
+    (x0 - feet.x).max(feet.x - x0 - size).max((z0 - feet.z).max(feet.z - z0 - size)).max(0.0)
+}
+
+fn add_trunk(mut stage: artery.engine.Stage, p: artery.scatter.Plant) -> PlantCollider {
+    let radius = (p.size * 0.035).max(0.10)
+    let height = (p.size * 0.55).max(1.2)
+    let half = (height * 0.5 - radius).max(0.01)
+    let body = stage.space.add_body(artery.physics.BodySpec { motion: .Static, at: p.at })
+    stage.space.add_shape(body, artery.physics.ShapeSpec {
+        form: .Capsule { half: half, radius: radius }, place: artery.physics.Frame.at(v3(0.0, height * 0.5, 0.0)), friction: 0.7, bounce: 0.0, layers: 1
+    })
+    PlantCollider { body: body, at: p.at.add(v3(0.0, height * 0.5, 0.0)), radius: radius, height: height }
+}
+
+fn add_boulder(mut stage: artery.engine.Stage, p: artery.scatter.Plant) -> PlantCollider {
+    if p.variant == 11 {
+        let radius = (p.size * 0.10).max(0.14)
+        let height = (p.size * 0.70).max(1.0)
+        let half = (height * 0.5 - radius).max(0.01)
+        let body = stage.space.add_body(artery.physics.BodySpec { motion: .Static, at: p.at })
+        stage.space.add_shape(body, artery.physics.ShapeSpec {
+            form: .Capsule { half: half, radius: radius }, place: artery.physics.Frame.at(v3(0.0, height * 0.5, 0.0)), friction: 0.7, bounce: 0.0, layers: 1
+        })
+        return PlantCollider { body: body, at: p.at.add(v3(0.0, height * 0.5, 0.0)), radius: radius, height: height }
+    }
+    let radius = (p.size * 0.34).max(0.16)
+    let center = p.at.add(v3(0.0, radius * 0.62, 0.0))
+    let body = stage.space.add_body(artery.physics.BodySpec { motion: .Static, at: p.at })
+    stage.space.add_shape(body, artery.physics.ShapeSpec {
+        form: .Ball { radius: radius }, place: artery.physics.Frame.at(v3(0.0, radius * 0.62, 0.0)), friction: 0.7, bounce: 0.0, layers: 1
+    })
+    PlantCollider { body: body, at: center, radius: radius, height: radius * 1.55 }
+}
+
+fn drop_collider_chunk(mut stage: artery.engine.Stage, c: ColliderChunk) {
+    for p in c.bodies { if stage.space.has(p.body) { stage.space.remove_body(p.body) } }
+}
+
+fn update_plant_colliders(mut stage: artery.engine.Stage, mut ps: PlantsState, g: artery.terrain.Ground) {
+    let reach = ps.collider_reach
+    let chunk = ps.collider_chunk
+    if reach <= 0.0 {
+        for c in ps.collider_chunks { drop_collider_chunk(mut stage, c) }
+        ps.collider_chunks.clear()
+        return
+    }
+    // Walker feet decide which chunks stay.
+    let feet: Vec<math.Vec3> = []
+    for i in 0..stage.walkers.rows.len() {
+        if feet.len() >= 16 { break }
+        feet.push(stage.walkers.rows[i].it.feet)
+    }
+    let kept: Vec<ColliderChunk> = []
+    let old = std.mem.take(mut ps.collider_chunks)
+    for c in old {
+        let x0 = c.cx.to_f32() * chunk
+        let z0 = c.cz.to_f32() * chunk
+        let near = false
+        for f in feet {
+            if collider_gap(f, x0, z0, chunk) <= reach + chunk * 0.5 { near = true }
+        }
+        if near { kept.push(ColliderChunk { cx: c.cx, cz: c.cz, bodies: c.bodies.clone() }) }
+        else { drop_collider_chunk(mut stage, c) }
+    }
+    ps.collider_chunks = move kept
+    if feet.len() == 0 { return }
+    // Missing chunks near a walker, nearest first, within the budget.
+    let span = (reach / chunk).ceil().to_i64() + 1
+    let wanted: Vec<(i64, i64, i64)> = []
+    for f in feet {
+        let (wx, wz) = ((f.x / chunk).floor().to_i64(), (f.z / chunk).floor().to_i64())
+        for dz in -span..span + 1 {
+            for dx in -span..span + 1 {
+                let cx = wx + dx
+                let cz = wz + dz
+                let x0 = cx.to_f32() * chunk
+                let z0 = cz.to_f32() * chunk
+                if collider_gap(f, x0, z0, chunk) >= reach { continue }
+                if (ps.collider_chunks.any { c => c.cx == cx && c.cz == cz }) { continue }
+                if (wanted.any { w => w.1 == cx && w.2 == cz }) { continue }
+                let mx = (cx.to_f32() + 0.5) * chunk - f.x
+                let mz = (cz.to_f32() + 0.5) * chunk - f.z
+                wanted.push(((mx * mx + mz * mz).to_i64(), cx, cz))
+            }
+        }
+    }
+    wanted.sort_by_key { t => t.0 }
+    let made = 0u64
+    for t in wanted {
+        if made >= ps.collider_budget { break }
+        let (cx, cz) = (t.1, t.2)
+        let (x0, z0) = (cx.to_f32() * chunk, cz.to_f32() * chunk)
+        let plants: Vec<artery.scatter.Plant> = []
+        artery.scatter.gather(g, ps.rules, ps.maps, ps.seed, x0, z0, x0 + chunk, z0 + chunk, mut plants)
+        let bodies: Vec<PlantCollider> = []
+        for p in plants {
+            if p.kind == artery.scatter.TREE {
+                bodies.push(add_trunk(mut stage, p))
+            } else if p.kind == artery.scatter.ROCK {
+                bodies.push(add_boulder(mut stage, p))
+            }
+        }
+        ps.collider_chunks.push(ColliderChunk { cx: cx, cz: cz, bodies: move bodies })
+        made += 1
+    }
+}
