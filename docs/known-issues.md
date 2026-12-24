@@ -13,6 +13,9 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Light
 
+- Moods: `lamp_night` looks like day because the exposure lifts the night, `blue_hour` is too purple, and `fog` shows a clear horizon.
+- Rooms without a `light_grid` stay flat: only the sky lights their shade. The editor's Tools › Add Light Grid fits one, but does not see probes inside solid things.
+- Contact shadows fade when what casts them leaves the screen.
 - Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
 
 ## Drawing
