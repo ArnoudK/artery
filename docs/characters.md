@@ -365,7 +365,8 @@ go on drawing as ordinary surfaces.
 
 Skin shades with a soft broad sheen and a smaller oily one in the thinner places, warm light
 round the edge of shadow, red light through thin ears, nose and fingers, fine relief that
-fades with distance, and slight colour variation. Without `_DETAIL` it keeps closed thickness
+fades with distance, and slight colour variation. In open shade the sky's colour is calmed
+and warmed through the skin so pale faces stay alive instead of turning blue. Without `_DETAIL` it keeps closed thickness
 and the old warm scatter. Where the sun is behind, thin skin lets light through by its
 thickness from `_DETAIL`, and hair by its depth and lock ends, both checking how thick the
 shadow blocker is so a thick head or inner hair blocks it.
