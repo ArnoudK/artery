@@ -75,7 +75,7 @@ Its web exports are the four calls in `demos/studio/web/exports.blood`. The edit
 
 ### Moving around the editor
 
-The top bar has the menus (`File`, `Edit`, `View`, `Tools`, `Play`, `Help`), the open file name with an `Unsaved` mark when it differs from the disk, on/off buttons for snapping, local axes and the grid, the four tools, and Play, Pause, Step and Stop. The left side holds the item tree over the project files. The right side holds `Parts` and `History`; drag the dividers between the panels to resize them, or fold a panel with its arrow. Folders and positions are remembered between runs. The status bar at the bottom shows the selection count, camera, the last message, and the reason for any fault. A fault of the level or of a part shows a count in the bar; click it to open the list and jump to the item. While files or a game are still being made the bar says how many are still loading, and `Ready` means the view is complete.
+The top bar has the menus (`File`, `Edit`, `View`, `Tools`, `Play`, `Help`), the open file name with an `Unsaved` mark when it differs from the disk, on/off buttons for snapping, local axes and the grid, `Level light`, the four tools, and Play, Pause, Step and Stop. `Level light` is off by default, giving a calm neutral light for authoring; turn it on to see the edited level under its own `surroundings` sky, exposure and film, its `sun` and its `camera` or `follow` view, as Play draws it, and turn it off to return to the same working camera. The left side holds the item tree over the project files. The right side holds `Parts` and `History`; drag the dividers between the panels to resize them, or fold a panel with its arrow. Folders and positions are remembered between runs. The status bar at the bottom shows the selection count, camera, the last message, and the reason for any fault. A fault of the level or of a part shows a count in the bar; click it to open the list and jump to the item. While files or a game are still being made the bar says how many are still loading, and `Ready` means the view is complete.
 
 The view is the large middle panel. The mouse selects and edits the world through the editor's camera:
 
@@ -123,7 +123,7 @@ While you edit, the editor keeps a recovery copy of unsaved changes in the host'
 
 The editor watches the open level and the model files it uses. To change a level from an agent, script or another editor while the editor is open, simply write the level file atomically; the editor reloads it as soon as the host says it changed if you have no unsaved edits. If you do have unsaved edits, it asks whether to `Keep mine` or `Take theirs` in `The level changed on disk`. If a write from the editor finds that the file changed since it was read, it refuses and offers to overwrite. Editing a level file directly needs no editor call at all: it is plain JSON text with one item per entry and its parts; keep item ids 16 hex digits and never use `0` as an id. Model and rig files are watched the same way; a changed model reloads in place while the figure preview keeps its clip, time, morphs, bones and camera.
 
-To inspect a level without opening a window, give the editor a level, a camera and an item to frame with `--shot`. Without those options the demo `--shot` still runs its scripted tour. With `--level PATH` (below the assets folder), `--camera EYE_X EYE_Y EYE_Z TARGET_X TARGET_Y TARGET_Z [FOV]`, and `--frame ITEM` (the item's name or 16-digit id), it opens that level, selects and frames the item, and saves the editor picture at the requested seconds and size:
+To inspect a level without opening a window, give the editor a level, a camera and an item to frame with `--shot`. Without those options the demo `--shot` still runs its scripted tour. With `--level PATH` (below the assets folder), `--camera EYE_X EYE_Y EYE_Z TARGET_X TARGET_Y TARGET_Z [FOV]` (the field of view is in radians between 0 and pi), and `--frame ITEM` (the item's name or 16-digit id), it opens that level, selects and frames the item, and saves the editor picture at the requested seconds and size:
 
 ```sh
 build/studio --assets demos/studio/assets --edit \
@@ -137,7 +137,7 @@ build/studio --assets demos/studio/assets --edit \
 index.html?shot=3&width=1280&height=720&level=level.json&frame=Pillar&camera=6,4.4,8,0,0.5,0,0.75
 ```
 
-The browser uses the same `level`, `frame` and comma-separated `camera` (seven numbers, or six with the default 0.75 fov) and stops after `shot` seconds. Both hosts draw the same picture for the same options and assets.
+The browser uses the same `level`, `frame` and comma-separated `camera` (six numbers, or seven with the field of view in radians after them, 0.75 by default) and stops after `shot` seconds. A missing level, an item that is not in it, or camera values that are missing, not finite or out of range end the shot with a reason and a nonzero code on the desktop, and with that reason shown in the page in the browser. Both hosts draw the same picture for the same options and assets.
 
 ## How it fits together
 
