@@ -16,7 +16,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - The first pictures are too dark until the exposure settles.
 - Contact shadows leave a stipple on cloth and hair.
 - Screen mirrors only work together with temporal smoothing; there are no sharp shafts of light.
-- The player creator's light is dim and flat.
 
 ## Drawing
 
@@ -29,17 +28,16 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - Faces look too much alike and stern at rest; smiles hardly show at two metres.
 - The full woman's short and full beards reach too far down the throat.
-- A beard always has the colour of the hair; it needs one of its own. The length and wave sliders of short beards do nothing and are hidden.
+- The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
 - Motions were only looked at on the four base bodies, not on changed ones.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
-- A changed hairstyle or piece takes 1.2 s to show, more than 2 s the first time.
+- A changed hairstyle or piece takes 1.2 s to show (about 1.0 s re-dressing the worn pieces and 0.1 s baking), more than 2 s the first time.
 - The heaviest hair with a full beard has about 27,000 triangles; hair base shape files are 9–13 MB each.
 
 ## Creator
 
-- The Face view is too close and sits too low.
-- Only Idle, Walk and Wave can be played.
+- Hair style buttons have no preview thumbnails; dressing and baking 21 styles on one head costs 31 s.
 
 ## World and walkers
 
