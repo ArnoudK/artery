@@ -302,6 +302,29 @@ stand on the ground. A walker's clip plays by it.
 Every member but `key` may be left out. `shape_transform` accepts the list or
 `{"entries": [...]}`. Both run on every posed joint before `driven`.
 
+### `hold`: joints that stay where a clip put them
+
+```json
+{"hold": {"while": "Sit", "bones": ["UpperLeg.L", "LowerLeg.L"], "bend": [0, 0, 1]}}
+{"hold": {"while": "Sit", "bones": ["UpperArm.L", "LowerArm.L"], "bend": [0, 0, -1], "on": "UpperLeg.L",
+  "by": [{"key": "Heavy", "move": [0, 0.01, 0.03]}]}}
+```
+
+A clip that sits on a chair is made for one body. While the live morph `while` has weight (the clip
+carries a track for it, so it blends with the clip), the joint is where the clip has it on the body at
+rest, whatever `shape_transform` did to the joints above it, and is turned the same way.
+
+- `bones` are the two joints that turn to bring it there, and `bend` the way their middle goes, in the
+  model's axes. Without them the joint moves itself, as hips do.
+- `on` names a joint on which it lies: it keeps its place and turn on that one, not in the model.
+- `slide` is a way, in the same axes as `by`, along which the joint gives when the limb is too short for its
+  place, only as far as it must: hands of short arms lie farther back on the thigh.
+- `by` moves its place for a shape key, in metres, in the axes of the model or of the joint `on`. Moves
+  of several keys add softly, as soft stacks do.
+
+Joints that move themselves are held first, then limbs, then what lies on another joint. The editor does not
+offer the morph `while` as a slider: only clips move it.
+
 ### `bounce` and `colliders`: swinging parts
 
 ```json

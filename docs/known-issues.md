@@ -31,7 +31,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Fear and disgust have no shape of their own.
 - The length and wave sliders of short beards do nothing because `BeardLong`, `BeardShort` and `BeardWave` in `beard_base_short.shapes` are zero-delta shapes; they are hidden.
 - Long locks beside a bun are thin. Spikes are only acceptable. The buzz cut does not go with tied hair, sides or backs.
-- Sitting: hands sink 26–54 mm into fuller thighs, long legs sit some 40 mm too high, soles are off the floor by 5–13 mm.
+- Sitting: very short arms do not reach over a big belly; the hands then lie up to 30 mm in or above the thighs, and the forearms of the heaviest go some 70 mm into the belly.
 - Under a walker, a foot of a changed body still slides up to 9 mm while it stands, as long legs over an unchanged foot do not go back evenly. Figures with a rig set their own rates and do not count leg length. Soles sink up to 6 mm with short legs and 11 mm with very large feet.
 - Very muscular women show a hard edge between shoulder and chest and small holes at the back of the top. Very heavy running men show a small tear in the shorts.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.

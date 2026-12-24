@@ -1,0 +1,122 @@
+/// Joints that keep their place where a clip put them on the body at rest, whatever shapes did to the limbs above them.
+namespace artery.character
+
+@derive(Copy) struct HoldBy { slot: u64, step: math.Vec3 }
+struct Hold {
+    node: u32
+    /// The live morph whose weight says how much the joint is held.
+    weight: u64
+    /// What turns to bring it there; without it the joint moves itself.
+    limb: Option<artery.animate.Limb>
+    /// It lies on this joint and goes with it.
+    on: Option<u32>
+    /// The way along which it gives where the limb is too short for its place.
+    slide: math.Vec3
+    by: Vec<HoldBy>
+}
+
+/// The share of its length to which a limb stretches before what it holds slides nearer.
+const HOLD_STRETCH: f32 = 0.98
+
+/// Reads `hold` from every node, in the order in which they are to be held: what lies on another joint after the rest.
+fn holds_of(m: artery.model.Model, s: artery.animate.Skeleton, mut keys: Vec<ShapeKey>) -> Vec<Hold> fails { Broken } {
+    let (free, limbs, laid): (Vec<Hold>, Vec<Hold>, Vec<Hold>) = ([], [], [])
+    for j in s.order {
+        let n = m.nodes[j.to_u64()]
+        let .Some(text) = n.extras else { continue }
+        let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail bad("${n.name}: extras are not JSON") }
+        let root = doc.root()
+        if !root.is_object() { continue }
+        let .Some(spec) = root.get("hold") else { continue }
+        let what = "${n.name}: hold"
+        if !spec.is_object() { fail bad("$what must be an object") }
+        let name = text_at(spec, "while", what)?
+        let weight: i64 = -1
+        for i in 0..s.morph_names.len() { if weight < 0 && s.morph_names[i] == name { weight = i.to_i64() } }
+        if weight < 0 { fail bad("$what: the model has no morph named \"$name\"") }
+        let limb: Option<artery.animate.Limb> = .None
+        if spec.get("bones") is .Some(list) {
+            let two: Vec<str> = []
+            if list.is_array() { for i in 0..list.len() { if list.at(i) is .Some(item) && item.as_str() is .Some(bone) { two.push(bone.clone()) } } }
+            if two.len() != 2 || list.len() != 2 { fail bad("$what: bones must be two names") }
+            let bend = vec3_at(spec, "bend", what)?
+            limb = .Some(try { s.limb(two[0], two[1], n.name, bend)? } catch { artery.animate.Broken { reason } => fail bad("$what: $reason") })
+        }
+        let on: Option<u32> = .None
+        if spec.get("on") is .Some(item) {
+            let .Some(bone) = item.as_str() else { fail bad("$what: on must be a name") }
+            let found = try { s.joint(bone)? } catch { artery.animate.Broken { reason } => fail bad("$what: $reason") }
+            if s.within(found, j) { fail bad("$what: it cannot lie on what hangs from it") }
+            on = .Some(found)
+        }
+        let slide = math.Vec3.ZERO
+        if spec.get("slide") is .Some(_) {
+            if limb is .None { fail bad("$what: only what has bones can slide") }
+            slide = vec3_at(spec, "slide", what)?
+        }
+        let by: Vec<HoldBy> = []
+        if spec.get("by") is .Some(list) {
+            if !list.is_array() { fail bad("$what: by must be a list") }
+            let it = list.elems()
+            while it.next(list) is .Some(item) {
+                if !item.is_object() { fail bad("$what: an entry of by must be an object") }
+                let key = text_at(item, "key", "$what entry")?.clone()
+                if key == "" { fail bad("$what: an entry needs a key") }
+                by.push(HoldBy { slot: key_slot(mut keys, key), step: vec3_at(item, "move", "$what: $key")? })
+            }
+        }
+        let hold = Hold { node: j, weight: weight.to_u64(), limb: limb, on: on, slide: slide, by: move by }
+        if on is .Some(_) { laid.push(move hold) } else if limb is .Some(_) { limbs.push(move hold) } else { free.push(move hold) }
+    }
+    for h in limbs { free.push(h.clone()) }
+    for h in laid { free.push(h.clone()) }
+    free
+}
+
+/// Moves what is held to its place. `plain` are the poses as the clip gave them, before any shape moved a joint.
+fn hold_all(holds: [Hold], s: artery.animate.Skeleton, keys: [ShapeKey], plain: [artery.world.Pose], weights: [f32], mut poses: [artery.world.Pose]) {
+    for h in holds {
+        let w = weights[h.weight].min(1.0)
+        if w <= 0.0 { continue }
+        let (sum, largest): (math.Vec3, f32) = (math.Vec3.ZERO, 0.0)
+        for b in h.by {
+            let step = b.step.scale(keys[b.slot].value)
+            sum = sum.add(step)
+            largest = largest.max(step.length())
+        }
+        let goal = s.model_pose(plain, h.node)
+        let step = soft_sum(sum, largest)
+        let slide = h.slide
+        if h.on is .Some(o) {
+            // As it lay on the other joint, by turns and metres alone.
+            let (was, new) = (s.model_pose(plain, o), s.model_pose(poses, o))
+            let carry = new.turn.mul(was.turn.conjugate())
+            goal.at = new.at.add(carry.mul_vec3(goal.at.sub(was.at))).add(new.turn.mul_vec3(step))
+            goal.turn = carry.mul(goal.turn)
+            slide = new.turn.mul_vec3(slide)
+        } else {
+            goal.at = goal.at.add(step)
+        }
+        if h.limb is .Some(limb) {
+            let (a, b, c) = (s.model_pose(poses, limb.upper).at, s.model_pose(poses, limb.lower).at, s.model_pose(poses, limb.end).at)
+            goal.at = goal.at.add(slide.scale(slid(goal.at.sub(a), slide, (a.distance(b) + b.distance(c)) * HOLD_STRETCH)))
+            s.reach(mut poses, limb, artery.animate.Reach { at: goal.at, turn: .Some(goal.turn), weight: w })
+            continue
+        }
+        let up = s.parent_pose(poses, h.node)
+        let own = poses[h.node.to_u64()]
+        let at = up.turn.conjugate().mul_vec3(goal.at.sub(up.at)).div(up.scale)
+        poses[h.node.to_u64()].at = own.at.lerp(at, w)
+        poses[h.node.to_u64()].turn = own.turn.slerp(up.turn.conjugate().mul(goal.turn), w).normalize_or_identity()
+    }
+}
+
+/// The least share of `slide` that brings `way` within `most`, or the one that brings it nearest.
+fn slid(way: math.Vec3, slide: math.Vec3, most: f32) -> f32 {
+    let over = way.dot(way) - most * most
+    let square = slide.dot(slide)
+    if over <= 0.0 || square <= 0.0 { return 0.0 }
+    let half = way.dot(slide) / square
+    let root = half * half - over / square
+    (if root > 0.0 { -half - root.sqrt() } else { -half }).max(0.0).min(1.0)
+}
