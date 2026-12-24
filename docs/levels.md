@@ -433,7 +433,7 @@ A light at the item. `ball` shines to all sides; `spot` shines along `toward` in
 
 ## sun
 
-The sun that lights the scene. One sun part in a level is enough; the last one applied wins.
+The sun that lights the scene. One sun part in a level is enough; the last one applied wins. With `by_time` off, `to_sun`, `illuminance` and `color` drive it; with `by_time` on, the sun follows `hour`, `day` and `latitude` like the real sun, and the editor turns `by_time` on when you edit a time or place and off when you edit the sun itself.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
@@ -442,6 +442,8 @@ The sun that lights the scene. One sun part in a level is enough; the last one a
 | `color` | colour | linear | colour of the sunlight |
 | `shadows` | true/false | | whether shadows cover `shadow_distance`; false keeps only a tiny reach |
 | `shadow_distance` | number | m | distance that shadows cover |
+| `by_time` | true/false | | take direction, colour and strength from `hour`, `day` and `latitude`; editing them turns it on, editing the sun turns it off |
+| `hour`, `day`, `latitude` | number | h, d, deg | time and place of the sun when `by_time` is on |
 
 ## level
 
@@ -960,5 +962,9 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `color` | linear colour | `[1.0,1.0,1.0]` | Linear colour of the sunlight |
 | `shadows` | true/false | `true` | Whether the sun casts shadows |
 | `shadow_distance` | number 1.0 to 1000000.0 m | `40.0` | Distance that shadows cover |
+| `by_time` | true/false | `false` | Take direction, colour and strength from hour, day and latitude; editing those turns this on, editing the sun itself turns it off; may be left out |
+| `hour` | number 0.0 to 24.0 h | `12.0` | Hour of day for the sun when by_time is on; may be left out |
+| `day` | number 0.0 to 365.25 d | `172.0` | Day of year for the sun when by_time is on; may be left out |
+| `latitude` | number -90.0 to 90.0 deg | `50.0` | Latitude on earth for the sun when by_time is on; may be left out |
 
 <!-- kinds:end -->
