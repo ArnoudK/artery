@@ -27,6 +27,9 @@ struct ShaderFile {
     surface_line: u32
     bend_line: u32
     bends: bool
+    see: Option<artery.render.See>
+    blend: Option<artery.gpu.Blend>
+    double_sided: bool
 }
 
 struct ShaderBad { why: str }
@@ -80,9 +83,27 @@ fn parse_shader(path: str, source: str) -> ShaderFile fails { ShaderBad } {
     let line = 0u64
     let surface_line = 0u64
     let bend_line = 0u64
+    let see: Option<artery.render.See> = .None
+    let blend: Option<artery.gpu.Blend> = .None
+    let mode_set = false
+    let double_sided = false
     for raw in source.split("\n") {
         line += 1
         let row = raw.trim()
+        if row == "// double_sided" {
+            double_sided = true
+            continue
+        }
+        if row.starts_with("// mode ") {
+            if mode_set { fail shader_bad("line $line: mode is set twice") }
+            let word = row[8..row.len].trim()
+            if word == "holes" { see = .Some(.Holes) }
+            else if word == "through" { see = .Some(.Through); blend = .Some(.Over) }
+            else if word == "add" { see = .Some(.Through); blend = .Some(.Add) }
+            else { fail shader_bad("line $line: unknown mode $word; use holes, through or add") }
+            mode_set = true
+            continue
+        }
         if !row.starts_with("//") {
             if row.contains("fn surface(") {
                 if surface_line != 0 { fail shader_bad("line $line: fn surface is defined twice") }
@@ -151,7 +172,10 @@ fn parse_shader(path: str, source: str) -> ShaderFile fails { ShaderBad } {
         fail shader_bad("line 1: a shader needs fn surface(p: Placed, front: bool, base: Surface, props: ShaderProps) -> Surface")
     }
     let code = source.replace("fn surface(", "fn shader_surface(").replace("fn bend(", "fn shader_bend(")
-    ShaderFile { path: path.clone(), props: props, code: code, surface_line: surface_line.to_u32(), bend_line: bend_line.to_u32(), bends: bend_line != 0 }
+    ShaderFile {
+        path: path.clone(), props: props, code: code, surface_line: surface_line.to_u32(), bend_line: bend_line.to_u32(), bends: bend_line != 0
+        see: see, blend: blend, double_sided: double_sided
+    }
 }
 
 fn shader_find(f: ShaderFile, name: str) -> Option<u64> {
@@ -162,6 +186,9 @@ fn shader_find(f: ShaderFile, name: str) -> Option<u64> {
 struct ShaderResolved {
     code: str
     user_line: u32
+    see: Option<artery.render.See>
+    blend: Option<artery.gpu.Blend>
+    double_sided: bool
     colors: Vec<math.Vec4>
     numbers: Vec<f32>
     textures: Vec<str>
@@ -174,7 +201,10 @@ fn shader_lookup_kind(k: str) -> Option<ShaderKind> {
 fn resolve_shader(f: ShaderFile, entries: [ShaderPropertyPart]) -> ShaderResolved fails { ShaderBad } {
     let rs = resolve_shader_values(f, entries)?
     let (code, user_line) = shader_code(f)
-    ShaderResolved { code: code, user_line: user_line, colors: rs.colors, numbers: rs.numbers, textures: rs.textures }
+    ShaderResolved {
+        code: code, user_line: user_line, see: f.see, blend: f.blend, double_sided: f.double_sided
+        colors: rs.colors, numbers: rs.numbers, textures: rs.textures
+    }
 }
 
 fn resolve_shader_values(f: ShaderFile, entries: [ShaderPropertyPart]) -> ShaderResolved fails { ShaderBad } {
@@ -212,7 +242,7 @@ fn resolve_shader_values(f: ShaderFile, entries: [ShaderPropertyPart]) -> Shader
             .Texture => textures[s] = e.texture.clone()
         }
     }
-    ShaderResolved { code: "", user_line: 0, colors: colors, numbers: numbers, textures: textures }
+    ShaderResolved { code: "", user_line: 0, see: f.see, blend: f.blend, double_sided: f.double_sided, colors: colors, numbers: numbers, textures: textures }
 }
 
 fn shader_head(f: ShaderFile) -> str {
@@ -305,12 +335,17 @@ pub fn Set.shader_declarations(s: Set, path: str) -> Vec<ShaderProp> {
 struct MaterialLook {
     code: str
     user_line: u32
+    see: Option<artery.render.See>
+    blend: Option<artery.gpu.Blend>
+    double_sided: bool
     colors: Vec<math.Vec4>
     numbers: Vec<f32>
     textures: Vec<artery.render.MaterialTexture>
 }
 
-fn empty_look() -> MaterialLook { MaterialLook { code: "", user_line: 0, colors: [], numbers: [], textures: [] } }
+fn empty_look() -> MaterialLook {
+    MaterialLook { code: "", user_line: 0, see: .None, blend: .None, double_sided: false, colors: [], numbers: [], textures: [] }
+}
 
 @overflow(wrap)
 fn look_hash(s: str) -> u64 {
@@ -319,9 +354,17 @@ fn look_hash(s: str) -> u64 {
     h ^ s.len()
 }
 
+fn see_tag(s: Option<artery.render.See>) -> u32 {
+    match s { .None => 0, .Some(.Solid) => 1, .Some(.Holes) => 2, .Some(.Through) => 3 }
+}
+
+fn blend_tag(b: Option<artery.gpu.Blend>) -> u32 {
+    match b { .None => 0, .Some(.Replace) => 1, .Some(.Over) => 2, .Some(.Add) => 3, .Some(.Multiply) => 4 }
+}
+
 fn look_key(look: MaterialLook) -> str {
     if look.code == "" { return "" }
-    let out = "shader:${look_hash(look.code)}:line=${look.user_line}"
+    let out = "shader:${look_hash(look.code)}:line=${look.user_line}:m=${see_tag(look.see)},${blend_tag(look.blend)},${look.double_sided}"
     for c in look.colors { out = "$out:${c.x.to_bits()},${c.y.to_bits()},${c.z.to_bits()},${c.w.to_bits()}" }
     for n in look.numbers { out = "$out:${n.to_bits()}" }
     for t in look.textures {
@@ -337,6 +380,9 @@ fn apply_look(mut m: artery.render.Material, look: MaterialLook) {
         m.shader_colors = look.colors.clone()
         m.shader_numbers = look.numbers.clone()
         m.shader_textures = look.textures.clone()
+        if look.see is .Some(s) { m.see = s }
+        if look.blend is .Some(.Add) { m.additive = true; m.see = .Through }
+        if look.double_sided { m.both_sides = true }
     }
 }
 
