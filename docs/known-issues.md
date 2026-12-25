@@ -6,7 +6,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - Cloth weave uses the model’s UV scale. Coarse silhouettes still show through silk highlights.
 - See-through `unlit` surfaces mix with the light behind them before exposure. Only solid and cut-out surfaces keep their exact display colour.
-- Eyes without a `cornea` material have no bending front or catchlight.
+- On models without a cornea, the wet shell follows the iris and pupil normals. Flat eye cards have no curvature of their own.
 - Skin wet and dry places follow the model's thickness, not a painted roughness map.
 - Own `.wgsl` shaders on models and figures leave out the material's occlusion map (occlusion stays 1) so four shader textures fit WebGPU's limit.
 - The words of a shader fault differ between desktop and browser, as their compilers do.
