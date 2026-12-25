@@ -93,9 +93,11 @@ id or cross reference that names nothing is refused with the member or name.
   body's roll range must lie inside its hard bounds), optional `drives` (a list of
   `{"control": id, "factor": number}` entries driven by this control's effective value),
   optional `uneven` (`true` on at most one whole-face even-to-uneven control, whose effective
-  value scales one coherent seeded asymmetry pattern across sided controls), optional `sides`
-  (`true` with required `offset` above 0 and `offset_roll` from 0 to `offset`; left takes
-  `effective + offset` and right takes `effective - offset`, held to hard bounds, applied
+  value scales coherent per-group seeded asymmetry across sided controls), optional `sides`
+  (`true` with required `offset` above 0 and `offset_roll` from 0 to `offset`, plus optional
+  `uneven_group` naming which unevenness group this control shares a seeded side and strength
+  with, and optional `uneven_sign` of `1` or `-1` so aligned features move the same way; left
+  takes `effective + offset` and right takes `effective - offset`, held to hard bounds, applied
   through one shape blended smoothly over the middle 9 mm), either `key` (one shape key, `low`
   at least 0) or `negative` and `positive` (opposing keys with a range that spans 0), or
   neither when the control has `drives` or `uneven`, and optional `when` (a list of
@@ -117,9 +119,10 @@ id or cross reference that names nothing is refused with the member or name.
   each budget in file order, if the Euclidean norm of its active unpinned controls' departures
   from neutral (the nearest point to 0 inside each control's roll range) exceeds the budget's
   limit, those unpinned controls are scaled together toward neutral so the norm matches the
-  limit. When an `uneven` control is active, its value scales one coherent per-seed asymmetry
-  pattern (one dominant side with coupled feature and control weights) rather than independent
-  noise per slider. Individual features can
+  limit. When an `uneven` control is active, its value scales coherent per-group seeded
+  asymmetry (each `uneven_group` chooses its own seeded dominant side and strength, and each
+  sided control in it follows with its `uneven_sign`, rather than independent noise per slider
+  or one rigid direction for the whole face). Individual features can
   still be prominent while a group of jaw, cheek or facial sliders cannot all hit extreme values
   at once. Pinned controls and preset values are untouched. Because controls now use bell-shaped
   rolls, per-body ranges and budgets, existing seeds roll different faces than before; the same
