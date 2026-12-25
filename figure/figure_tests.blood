@@ -1037,3 +1037,127 @@ test "model material coat, sheen, stretch, thin, soft, glass and unlit reach the
     c.read(gpu)?
     gpu.begin()
 }
+
+fn push_box_part(mut part: artery.model.Part, half: math.Vec3, inward: bool) {
+    let base = part.positions.len().to_u32()
+    let corners: [math.Vec3; 8] = [
+        v3(-half.x, -half.y, -half.z), v3(half.x, -half.y, -half.z), v3(half.x, half.y, -half.z), v3(-half.x, half.y, -half.z),
+        v3(-half.x, -half.y, half.z), v3(half.x, -half.y, half.z), v3(half.x, half.y, half.z), v3(-half.x, half.y, half.z),
+    ]
+    for c in corners {
+        part.positions.push(c)
+        part.normals.push(c.normalize_or_zero())
+    }
+    // Outward CCW faces of the cube.
+    let tris: [u32; 36] = [
+        4, 5, 6, 4, 6, 7,  1, 0, 3, 1, 3, 2,
+        0, 4, 7, 0, 7, 3,  5, 1, 2, 5, 2, 6,
+        3, 7, 6, 3, 6, 2,  0, 1, 5, 0, 5, 4,
+    ]
+    let i = 0u64
+    while i < 36 {
+        if inward {
+            part.indices.push(base + tris[i])
+            part.indices.push(base + tris[i + 2])
+            part.indices.push(base + tris[i + 1])
+        } else {
+            part.indices.push(base + tris[i])
+            part.indices.push(base + tris[i + 1])
+            part.indices.push(base + tris[i + 2])
+        }
+        i += 3
+    }
+}
+
+test "figures know points inside solid, hollow, mirrored, glass and skinned models"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let gpu = artery.gpu.Stream.new()
+    let r = artery.render.Renderer.new(mut gpu)
+    let f = Figures.new(mut gpu, artery.app.Host.read(0, 48000))
+    // 1. Solid box with random rotation, scale (possibly mirrored) and translation.
+    let half = v3(t.between(0.4, 2.0), t.between(0.4, 2.0), t.between(0.4, 2.0))
+    let p_solid = artery.model.Part {
+        positions: [], normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: [], material: .Some(0), morphs: []
+    }
+    push_box_part(mut p_solid, half, false)
+    let glass = pick(mut t, 4) == 0
+    let m_solid = artery.model.Model {
+        nodes: [artery.model.Node { name: "box", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0],
+        meshes: [artery.model.Mesh { name: "box", parts: [move p_solid], morphs: [] }],
+        materials: [artery.model.Material { name: "m", alpha: if glass { .Through } else { .Solid } }],
+        images: [], skins: [], clips: []
+    }
+    let fig_solid = f.add(move m_solid)?
+    let pose = some_pose(mut t)
+    let place = pose.transform()
+    let inst_solid = f.spawn(fig_solid, place)
+    while !f.is_ready(fig_solid) { f.load(mut r, mut gpu, 100000); gpu.begin() }
+    f.settle(mut gpu)
+    let .Some(inv) = place.try_inverse() else { assert false; return }
+    for _ in 0..24 {
+        let local = v3(t.between(-half.x * 1.6, half.x * 1.6), t.between(-half.y * 1.6, half.y * 1.6), t.between(-half.z * 1.6, half.z * 1.6))
+        // Stay away from the exact boundary plane.
+        if (local.x.abs() - half.x).abs() < 0.03 || (local.y.abs() - half.y).abs() < 0.03 || (local.z.abs() - half.z).abs() < 0.03 { continue }
+        let world = place.transform_point3(local)
+        let expect = !glass && local.x.abs() < half.x && local.y.abs() < half.y && local.z.abs() < half.z
+        assert f.contains(world) == expect
+    }
+    f.despawn(inst_solid)
+    // 2. Hollow house (outer shell outward + inner room shell inward): room stays open, wall is solid.
+    let outer = v3(2.0, 2.0, 2.0)
+    let inner = v3(1.5, 1.5, 1.5)
+    let p_outer = artery.model.Part {
+        positions: [], normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: [], material: .Some(0), morphs: []
+    }
+    let p_inner = artery.model.Part {
+        positions: [], normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: [], material: .Some(0), morphs: []
+    }
+    push_box_part(mut p_outer, outer, false)
+    push_box_part(mut p_inner, inner, true)
+    let m_house = artery.model.Model {
+        nodes: [artery.model.Node { name: "house", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0],
+        meshes: [artery.model.Mesh { name: "house", parts: [move p_outer, move p_inner], morphs: [] }],
+        materials: [artery.model.Material { name: "wall" }], images: [], skins: [], clips: []
+    }
+    let fig_house = f.add(move m_house)?
+    let inst_house = f.spawn(fig_house, math.Transform.IDENTITY)
+    while !f.is_ready(fig_house) { f.load(mut r, mut gpu, 100000); gpu.begin() }
+    f.settle(mut gpu)
+    assert !f.contains(v3(0.0, 0.0, 0.0))
+    assert !f.contains(v3(t.between(-1.2, 1.2), t.between(-1.2, 1.2), t.between(-1.2, 1.2)))
+    assert f.contains(v3(1.75, 0.0, 0.0))
+    assert f.contains(v3(-1.75, 0.5, -0.5))
+    assert !f.contains(v3(2.5, 0.0, 0.0))
+    f.despawn(inst_house)
+    // 3. Skinned figure: moving its joint moves its solid volume too.
+    let p_skin = artery.model.Part {
+        positions: [], normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: [], material: .Some(0), morphs: []
+    }
+    push_box_part(mut p_skin, v3(0.5, 0.5, 0.5), false)
+    for _ in 0..p_skin.positions.len() {
+        p_skin.joints.push([0, 0, 0, 0])
+        p_skin.weights.push([1.0, 0.0, 0.0, 0.0])
+    }
+    let m_skin = artery.model.Model {
+        nodes: [
+            artery.model.Node { name: "root", children: [1], rest: artery.world.Pose {}, mesh: .Some(0), skin: .Some(0) },
+            artery.model.Node { name: "bone", parent: .Some(0), children: [], rest: artery.world.Pose {} }
+        ],
+        roots: [0],
+        meshes: [artery.model.Mesh { name: "body", parts: [move p_skin], morphs: [] }],
+        materials: [artery.model.Material { name: "skin" }],
+        images: [],
+        skins: [artery.model.Skin { name: "s", joints: [1], inverse_rest: [math.Transform.IDENTITY], root: .Some(0) }],
+        clips: []
+    }
+    let fig_skin = f.add(move m_skin)?
+    let inst_skin = f.spawn(fig_skin, math.Transform.IDENTITY)
+    while !f.is_ready(fig_skin) { f.load(mut r, mut gpu, 100000); gpu.begin() }
+    let shift = v3(t.between(2.0, 5.0), t.between(-2.0, 2.0), t.between(-2.0, 2.0))
+    f.pose(inst_skin, [artery.world.Pose {}, artery.world.Pose { at: shift }])
+    f.settle(mut gpu)
+    assert !f.contains(v3(0.0, 0.0, 0.0))
+    assert f.contains(shift)
+    assert f.contains(shift.add(v3(0.2, -0.2, 0.1)))
+    assert !f.contains(shift.add(v3(0.8, 0.0, 0.0)))
+}
