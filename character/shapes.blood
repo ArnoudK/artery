@@ -2,14 +2,25 @@
 namespace artery.character
 
 /// `factors` are the shapes named in a combination such as `Long*Tied`, and empty for any other.
-struct NamedShape { name: str, factors: Vec<str>, vertices: Vec<u32>, positions: Vec<math.Vec3>, normals: Vec<math.Vec3> }
-struct ShapeMesh { mesh: u32, primitive: u32, vertex_count: u32, shapes: Vec<NamedShape> }
+/// The moves stay packed in the mesh's `data`; `ShapeMesh.unpack` gives them.
+struct NamedShape { name: str, factors: Vec<str>, moves: Packed }
+struct ShapeMesh { mesh: u32, primitive: u32, vertex_count: u32, shapes: Vec<NamedShape>, data: Vec<u8> }
+
+/// Where the moves of a shape lie in the data: `count` of them, their vertices as runs from `runs`,
+/// and what every `BLOCK` moves begin at from `blocks`, with the bits of all blocks after that.
+@derive(Copy) struct Packed { count: u64, runs: u64, blocks: u64, step: f32, turn: f32 }
+
+struct Moves { vertices: Vec<u32>, positions: Vec<math.Vec3>, normals: Vec<math.Vec3> }
 
 /// The creator shapes of one model, kept beside its model file.
 pub struct Shapes {
     priv meshes: Vec<ShapeMesh>
     priv hash: u64
 }
+
+/// Moves that share a smallest value and a bit width on each axis, and the bytes that tell these.
+const BLOCK: u64 = 32
+const BLOCK_HEAD: u64 = 15
 
 @derive(Copy) struct Reading { at: u64 }
 
@@ -29,33 +40,30 @@ fn read_float(bytes: [u8], mut c: Reading, what: str) -> f32 fails { Broken } {
 /// Every shape name in the file, once per name if meshes share one.
 pub fn Shapes.names(s: Shapes) -> Vec<str> {
     let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
     for mesh in s.meshes {
-        for shape in mesh.shapes {
-            if shape.name.contains("*") { continue }
-            let found = false
-            for old in out { if old == shape.name { found = true; break } }
-            if !found { out.push(shape.name.clone()) }
-        }
+        for shape in mesh.shapes { if shape.factors.len() == 0 && seen.insert(shape.name.clone()) { out.push(shape.name.clone()) } }
     }
     out
 }
 
-/// How many vertices all shapes move together, which is what the memory they take goes by.
-pub fn Shapes.moves(s: Shapes) -> u64 {
+/// How many bytes the moves take in memory.
+pub fn Shapes.size(s: Shapes) -> u64 {
     let n: u64 = 0
-    for mesh in s.meshes { for shape in mesh.shapes { n += shape.vertices.len() } }
+    for mesh in s.meshes { n += mesh.data.len() }
     n
 }
 
 /// Reads a `.shapes` file, checking its counts, names, vertex numbers and numbers.
 pub fn Shapes.read(bytes: [u8]) -> Shapes fails { Broken } {
-    let magic: [u8; 8] = [0x53, 0x48, 0x41, 0x50, 0x45, 0x53, 0x30, 0x31]
+    let magic: [u8; 8] = [0x53, 0x48, 0x41, 0x50, 0x45, 0x53, 0x30, 0x32]
     if bytes.len < 8 { fail bad("a shapes file is shorter than its header") }
     for i in 0..8u64 { if bytes[i] != magic[i] { fail bad("not a shapes file") } }
     let c = Reading { at: 8 }
     let mesh_count = read_u32(bytes, mut c, "the shape file's mesh count")?.to_u64()
     if mesh_count > bytes.len { fail bad("the shape file claims $mesh_count meshes") }
     let out = Shapes { meshes: [], hash: hash_bytes(bytes) }
+    let known: Set<str> = Set.new()
     for _ in 0..mesh_count {
         let mesh = read_u32(bytes, mut c, "a shapes mesh")?
         let primitive = read_u32(bytes, mut c, "a shapes primitive")?
@@ -65,13 +73,15 @@ pub fn Shapes.read(bytes: [u8]) -> Shapes fails { Broken } {
         for old in out.meshes {
             if old.mesh == mesh && old.primitive == primitive { fail bad("mesh $mesh primitive $primitive appears twice in the shapes file") }
         }
-        let ms = ShapeMesh { mesh: mesh, primitive: primitive, vertex_count: vertex_count, shapes: [] }
+        let ms = ShapeMesh { mesh: mesh, primitive: primitive, vertex_count: vertex_count, shapes: [], data: [] }
+        let here: Set<str> = Set.new()
         for _ in 0..shape_count {
             let length = read_u32(bytes, mut c, "a shape name length")?.to_u64()
             if length > bytes.len - c.at { fail bad("a shape name ends early") }
             let name = try { std.text.from_utf8_slice(bytes[c.at..c.at + length])? } catch { _ => fail bad("a shape name is not UTF-8") }
             c.at += length
-            for old in ms.shapes { if old.name == name { fail bad("mesh $mesh primitive $primitive has two shapes named $name") } }
+            if !here.insert(name.clone()) { fail bad("mesh $mesh primitive $primitive has two shapes named $name") }
+            let _ = known.insert(name.clone())
             let factors: Vec<str> = []
             if name.contains("*") {
                 for f in name.split("*") {
@@ -79,45 +89,129 @@ pub fn Shapes.read(bytes: [u8]) -> Shapes fails { Broken } {
                     factors.push(f.clone())
                 }
             }
-            let count = read_u32(bytes, mut c, "shape $name's vertex count")?.to_u64()
-            if count > vertex_count.to_u64() { fail bad("shape $name moves $count vertices of ${vertex_count}") }
-            let vertices: Vec<u32> = Vec.with_capacity(count)
-            for k in 0..count {
-                let v = read_u32(bytes, mut c, "shape $name's vertices")?
-                if v >= vertex_count { fail bad("shape $name moves vertex $v of $vertex_count") }
-                if k > 0 && v <= vertices[vertices.len() - 1] { fail bad("shape $name lists its vertices out of order") }
-                vertices.push(v)
-            }
-            let positions: Vec<math.Vec3> = Vec.with_capacity(count)
-            let normals: Vec<math.Vec3> = Vec.with_capacity(count)
-            for _ in 0..count {
-                let x = read_float(bytes, mut c, "shape $name's positions")?
-                let y = read_float(bytes, mut c, "shape $name's positions")?
-                let z = read_float(bytes, mut c, "shape $name's positions")?
-                positions.push(math.Vec3.new(x, y, z))
-            }
-            for _ in 0..count {
-                let x = read_float(bytes, mut c, "shape $name's normals")?
-                let y = read_float(bytes, mut c, "shape $name's normals")?
-                let z = read_float(bytes, mut c, "shape $name's normals")?
-                normals.push(math.Vec3.new(x, y, z))
-            }
-            ms.shapes.push(NamedShape { name: name.clone(), factors: move factors, vertices: move vertices, positions: move positions, normals: move normals })
+            let like = read_u32(bytes, mut c, "shape $name's source")?.to_u64()
+            if like > ms.shapes.len() { fail bad("shape $name takes the moves of shape $like, which does not come before it") }
+            let moves = if like > 0 { ms.shapes[like - 1].moves } else { read_moves(bytes, mut c, name, vertex_count, mut ms.data)? }
+            ms.shapes.push(NamedShape { name: name.clone(), factors: move factors, moves: moves })
         }
         out.meshes.push(move ms)
     }
     if c.at != bytes.len { fail bad("the shapes file has bytes after its last mesh") }
     for ms in out.meshes {
         for sh in ms.shapes {
-            for f in sh.factors { if !out.has(f) { fail bad("the combination shape ${sh.name} names $f, which is no shape of this file") } }
+            for f in sh.factors { if !known.contains(f) { fail bad("the combination shape ${sh.name} names $f, which is no shape of this file") } }
         }
     }
     out
 }
 
-fn Shapes.has(s: Shapes, name: str) -> bool {
-    for ms in s.meshes { for sh in ms.shapes { if sh.name == name { return true } } }
-    false
+/// Checks the packed moves of one shape and takes their bytes into `data`.
+fn read_moves(bytes: [u8], mut c: Reading, name: str, vertex_count: u32, mut data: Vec<u8>) -> Packed fails { Broken } {
+    let count = read_u32(bytes, mut c, "shape $name's vertex count")?.to_u64()
+    if count > vertex_count.to_u64() { fail bad("shape $name moves $count vertices of ${vertex_count}") }
+    if count == 0 { return Packed { count: 0, runs: 0, blocks: 0, step: 0.0, turn: 0.0 } }
+    let step = read_float(bytes, mut c, "shape $name's step")?
+    let turn = read_float(bytes, mut c, "shape $name's normal step")?
+    if step <= 0.0 || turn <= 0.0 { fail bad("shape $name has a step that is not above zero") }
+    let start = c.at
+    let (told, next): (u64, u64) = (0, 0)
+    while told < count {
+        next += read_small(bytes, mut c, name)?
+        let run = read_small(bytes, mut c, name)? + 1
+        told += run
+        next += run
+        if told > count { fail bad("shape $name lists more vertices than the $count it moves") }
+        if next > vertex_count.to_u64() { fail bad("shape $name moves vertex ${next - 1} of $vertex_count") }
+    }
+    let blocks = c.at
+    let heads = (count + BLOCK - 1) / BLOCK
+    if heads * BLOCK_HEAD > bytes.len - c.at { fail bad("shape $name ends early in its moves") }
+    c.at += heads * BLOCK_HEAD
+    for b in 0..heads {
+        let n = std.num.min(BLOCK, count - b * BLOCK)
+        let size = (block_bits(bytes, blocks + b * BLOCK_HEAD) * n + 7) / 8
+        if size > bytes.len - c.at { fail bad("shape $name ends early in its moves") }
+        c.at += size
+    }
+    let base = data.len()
+    for b in bytes[start..c.at] { data.push(b) }
+    Packed { count: count, runs: base, blocks: base + blocks - start, step: step, turn: turn }
+}
+
+/// A number of seven bits a byte, the lowest first; the top bit says that more follow.
+fn read_small(bytes: [u8], mut c: Reading, name: str) -> u64 fails { Broken } {
+    let v: u64 = 0
+    for k in 0..5u64 {
+        if c.at >= bytes.len { fail bad("shape $name ends early in its vertices") }
+        let b = bytes[c.at].to_u64()
+        c.at += 1
+        v |= (b & 0x7F) << (7 * k)
+        if b < 0x80 { return v }
+    }
+    fail bad("shape $name has a vertex number too long to be one")
+}
+
+/// How many bits one move of a block takes on its six axes together.
+fn block_bits(data: [u8], at: u64) -> u64 {
+    let sum: u64 = 0
+    for k in 12..15u64 { let b = data[at + k].to_u64(); sum += (b & 15) + (b >> 4) }
+    sum
+}
+
+/// The moves of a shape of this mesh, without the normals' if they are not asked for.
+fn ShapeMesh.unpack(m: ShapeMesh, sh: NamedShape, normals: bool) -> Moves {
+    let (p, data) = (sh.moves, m.data.view_of())
+    let out = Moves { vertices: Vec.with_capacity(p.count), positions: Vec.with_capacity(p.count), normals: Vec.with_capacity(if normals { p.count } else { 0 }) }
+    let (at, next): (u64, u64) = (p.runs, 0)
+    while out.vertices.len() < p.count {
+        next += small(data, mut at)
+        let run = small(data, mut at) + 1
+        for v in next..next + run { out.vertices.push(v.to_u32()) }
+        next += run
+    }
+    let bits = p.blocks + (p.count + BLOCK - 1) / BLOCK * BLOCK_HEAD
+    let values: [f32; 192] = [0.0; 192]
+    for b in 0..(p.count + BLOCK - 1) / BLOCK {
+        let head = p.blocks + b * BLOCK_HEAD
+        let n = std.num.min(BLOCK, p.count - b * BLOCK)
+        let bit: u64 = 0
+        for axis in 0..(if normals { 6u64 } else { 3 }) {
+            let wide = data[head + 12 + axis / 2].to_u64() >> (axis % 2 * 4) & 15
+            let low = std.bytes.load_i16_le(data, head + axis * 2).to_i32()
+            let scale = if axis < 3 { p.step } else { p.turn }
+            for k in 0..n {
+                values[axis * BLOCK + k] = (low + bits_at(data, bits, bit, wide).to_i32()).to_f32() * scale
+                bit += wide
+            }
+        }
+        for k in 0..n {
+            out.positions.push(math.Vec3.new(values[k], values[BLOCK + k], values[2 * BLOCK + k]))
+            if normals { out.normals.push(math.Vec3.new(values[3 * BLOCK + k], values[4 * BLOCK + k], values[5 * BLOCK + k])) }
+        }
+        bits += (block_bits(data, head) * n + 7) / 8
+    }
+    out
+}
+
+fn small(data: [u8], mut at: u64) -> u64 {
+    let (v, k): (u64, u64) = (0, 0)
+    while true {
+        let b = data[at].to_u64()
+        at += 1
+        v |= (b & 0x7F) << k
+        k += 7
+        if b < 0x80 { break }
+    }
+    v
+}
+
+/// `wide` bits, at most 15, from bit `bit` after the byte `from`.
+fn bits_at(data: [u8], from: u64, bit: u64, wide: u64) -> u32 {
+    if wide == 0 { return 0 }
+    let first = from + bit / 8
+    let word: u32 = 0
+    for k in 0..(bit % 8 + wide + 7) / 8 { word |= data[first + k].to_u32() << (8 * k).to_u32() }
+    word >> (bit % 8).to_u32() & ((1u32 << wide.to_u32()) - 1)
 }
 
 /// The weight of a shape by the keys as they are: a combination weighs as much as its factors

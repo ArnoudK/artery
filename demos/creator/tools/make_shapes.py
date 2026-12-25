@@ -59,20 +59,39 @@ def shape_entries(glb, spec):
                 mesh_entries.append((mi,pi,len(P),shapes))
     return mesh_entries
 
+def small(v):
+    """Seven bits a byte, the lowest first; the top bit says that more follow."""
+    out=bytearray()
+    while v > 127: out.append(v & 127 | 128); v >>= 7
+    out.append(v); return out
+
+def packed(verts, deltas):
+    """The moves of one shape as docs/characters.md tells them; these shapes leave normals alone."""
+    if not verts: return struct.pack('<I', 0)
+    step=max(2e-5, 2*max(abs(x) for d in deltas for x in d)/32766); out=bytearray(struct.pack('<Iff', len(verts), step, .004))
+    at=nxt=0
+    while at < len(verts):
+        run=1
+        while at+run < len(verts) and verts[at+run] == verts[at]+run: run+=1
+        out+=small(verts[at]-nxt)+small(run-1); nxt=verts[at]+run; at+=run
+    bits=bytearray()
+    for at in range(0, len(verts), 32):
+        rows=np.round(np.array(deltas[at:at+32])/step).astype(int).T; low=rows.min(1); wide=[int(x).bit_length() for x in rows.max(1)-low]
+        out+=struct.pack('<6h', *low, 0, 0, 0)+bytes((wide[0] | wide[1] << 4, wide[2], 0))
+        word=n=0
+        for row, base, w in zip(rows, low, wide):
+            for x in row: word|=int(x-base) << n; n+=w
+        bits+=word.to_bytes((n+7)//8, 'little')
+    return bytes(out+bits)
+
 def write_shapes(path, entries):
-    out=bytearray(b'SHAPES01')
+    out=bytearray(b'SHAPES02')
     def u32(v): out.extend(struct.pack('<I',v))
-    def f32(v): out.extend(struct.pack('<f',float(v)))
     u32(len(entries))
     for mesh,prim,vc,shapes in entries:
         u32(mesh); u32(prim); u32(vc); u32(len(shapes))
         for name,verts,deltas in shapes:
-            nb=name.encode(); u32(len(nb)); out.extend(nb); u32(len(verts))
-            for v in verts: u32(v)
-            for d in deltas:
-                f32(d[0]); f32(d[1]); f32(d[2])
-            for _ in deltas:
-                f32(0); f32(0); f32(0)
+            nb=name.encode(); u32(len(nb)); out.extend(nb); u32(0); out.extend(packed(verts, deltas))
     open(path,'wb').write(out)
     print(path, len(entries), [(e[1], [(s[0],len(s[1])) for s in e[3]]) for e in entries])
 

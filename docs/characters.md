@@ -464,19 +464,35 @@ both checking how thick the shadow blocker is so a thick head or inner hair bloc
 
 A `.shapes` file is little-endian:
 
-- 8 bytes `SHAPES01`;
+- 8 bytes `SHAPES02`;
 - u32 mesh count;
 - for each mesh: u32 mesh index, u32 primitive index, u32 original vertex count, u32 shape
   count;
-- for each shape: u32 UTF-8 name length, that many name bytes, u32 moved vertex count;
-  strictly increasing u32 original vertex indices; then that many position deltas
-  (`[f32; 3]`); then that many normal deltas (`[f32; 3]`).
+- for each shape: u32 UTF-8 name length, that many name bytes, and a u32 that is 0, or n for the
+  same moves as the n-th shape of this primitive, which must come before; then, only after a 0,
+  its moves.
+
+The moves of a shape are packed. Each move is six whole numbers: x, y and z of the position delta in
+steps of the one length, and x, y and z of the normal delta in steps of the other.
+
+- u32 count of moved vertices; nothing follows a 0;
+- f32 step of the positions in metres and f32 step of the normals, both above zero;
+- the vertices as runs until the count is reached: how many vertices lie between the end of the last
+  run (at first vertex 0) and this one, and the run's length less one. Both have seven bits a byte,
+  the lowest first, and the top bit says that more follow;
+- for every 32 moves, the last block having the rest: six i16, the smallest number on each axis, and
+  three bytes with six bit widths of 0 to 15, x in the low half of the first;
+- for every block its bits, each block beginning on a new byte: all x, then all y and so on, each
+  number less the smallest in as many bits as its width says, the lowest bit first.
+
+Shapes stay packed in memory and only those a character uses are unpacked. The V5 models use steps
+of 0.02 mm and 0.004, which takes about 4 bytes a move.
 
 Position deltas are metres being added to the vertex at that weight. Normal deltas are added
 to the vertex normal at that weight, and the normal is normalized again; tangents stay square
 to the changed normal. A vertex split for normals or tangents in glTF moves all its copies.
-A file with a wrong magic, early end, trailing bytes, unknown order, out-of-range vertex or
-non-finite number is refused.
+A file with a wrong magic, early end, trailing bytes, out-of-range vertex, or a step that is not a
+number above zero is refused.
 
 A name such as `HairLong*HairTied` is a combination: its weight is that of the shapes it names,
 multiplied. Moves of single shapes only add up, so where two of them reach the same vertices the

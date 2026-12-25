@@ -37,7 +37,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Under a walker, a foot of a changed body still slides up to 9 mm while it stands, as long legs over an unchanged foot do not go back evenly. Figures with a rig set their own rates and do not count leg length. Soles sink up to 6 mm with short legs and 11 mm with very large feet.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
 - A changed hairstyle or piece takes 1.2 s to show (about 1.0 s re-dressing the worn pieces and 0.1 s baking), more than 2 s the first time.
-- Long hair in four pieces with a short beard has about 27,000 triangles, and a head with a part in every hair and beard slot almost 50,000; shape files of hair bases and long hair are 9–14 MB each.
+- Long hair in four pieces with a short beard has about 27,000 triangles, and a head with a part in every hair and beard slot almost 50,000.
 
 ## Creator
 
@@ -58,7 +58,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Browser and network
 
-- A browser's memory ends at 4 GB. Six different people take 2.1 GB and sixteen 2.7 GB, so a level of some dozens of different people may still stop the page. Every model and shapes file that was read stays in memory.
+- A browser's memory ends at 4 GB. Six different people took 2.1 GB and sixteen 2.7 GB, measured when shapes files were eight times larger, so a level of some dozens of different people may still stop the page. Every model and shapes file that was read stays in memory.
 - Opening things while playing stops the browser for 0.2–1.1 s.
 - A game in the browser always joins `127.0.0.1:8765`; no address can be typed.
 - The view in the browser and on the desktop may differ by a few steps of 255 with water and effects.
