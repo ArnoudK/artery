@@ -572,15 +572,18 @@ lock ends, both checking how thick the shadow blocker is so a thick head or inne
 ### Skin materials
 
 Set `"extras": {"skin_wrap": 0.58}` on the glTF material for skin shading (value in `0` to `1`;
-roughness must be in `(0, 1]`). What a skin model supplies:
+roughness must be in `(0, 1]`). The shader never guesses facial regions from vertex positions:
+without painted maps or `_DETAIL.yzw`, gloss and colour stay even across the skin. What a skin
+model supplies:
 
-- **`baseColorTexture`**: relative albedo variation (redness at nose, cheeks, ears, lids; yellow
-  and blue undertones; lip tint) painted relative to white `(1, 1, 1)` so multiplying by the
-  chosen skin tone works on pale and dark skins alike.
-- **`normalTexture`**: macro and medium sculpt relief (lid creases, lip creases, nose wings,
-  folds). Fine pores and dermal micro-lines are tiled by the shader and fade with distance.
+- **`baseColorTexture`**: relative albedo variation (redness at nose, cheeks, ears and lids;
+  yellow undertones around the mouth, forehead and temples; blue-grey under the eyes; lip tint)
+  painted relative to white `(1, 1, 1)` so multiplying by the chosen skin tone works on pale and
+  dark skins alike.
+- **`normalTexture`**: macro and medium sculpt relief (lid folds, vertical lip lines, nose wings,
+  creases). Fine pores and dermal micro-lines are tiled by the shader and fade with distance.
 - **`metallicRoughnessTexture`**: green channel is regional skin roughness (`~0.28–0.38` shiny on
-  nose tip, bridge, forehead T-zone and lips; `~0.55–0.72` dull on cheeks, temples, jaw and
+  nose tip, bridge, forehead T-zone and lips; `~0.58–0.72` dull on cheeks, temples, jaw and
   neck). Set `"skin_gloss": "map"` in `extras` to require this map at load time (missing or
   all-zero green channel is refused with a reason).
 - **`occlusionTexture`**: red channel is cavity occlusion (nostrils, ear folds, eye and mouth
@@ -588,7 +591,8 @@ roughness must be in `(0, 1]`). What a skin model supplies:
 - **`_DETAIL` (`VEC4`, normalized unsigned bytes)**: `x` thickness (`0` thin ears, nostrils,
   lips, lids, fingers; `1` thick skull, forehead, cheeks); optional `y` regional gloss (`0` dull
   to `1` shiny, required non-zero when `"skin_gloss": "detail"`); optional `z` regional redness
-  and `w` pore/freckle weight (required non-zero when `"skin_mask": "detail"`).
+  and `w` pore/freckle weight (`0` smooth lips and lids to `1` open pores and freckle zones,
+  required non-zero when `"skin_mask": "detail"`).
 - **Optional material tuning in `extras`**: `"skin_redness"`, `"skin_shine"`, `"skin_pores"`,
   `"skin_freckles"` (each `0` to `2`, defaults `1, 1, 1, 0`), and `"skin_pore_scale"` (`0.2` to
   `5`, default `1`). Wrong names, missing required maps or `_DETAIL`, or out-of-range values are
