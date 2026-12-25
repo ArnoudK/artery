@@ -62,7 +62,7 @@ A `.character.json` file lists what may be chosen and is checked strictly when r
 unknown or missing member, wrong kind (numbers, text, whole, flag, list or object), duplicate
 id or cross reference that names nothing is refused with the member or name.
 
-- `version` is `1`.
+- `version` is `1`. Optional `id` names the character file for shareable choice codes.
 - `bodies` lists `id`, `label`, `file`, `height` (`[low, high]` metres), `weight`, optional
   `keys` (shape key weights that fit parts to this body, such as `BodyMale`) and optional
   `defaults` (slot id to part id, or `null` for an empty slot).
@@ -274,13 +274,15 @@ and `marks`, each mark with its colour, opacity, place pair, size, turn and mirr
 negative zero, subnormals and quiet NaNs survive too. The same look always gives the same text.
 
 `Look.read(text)` reads that text back and checks every member, kind, hex string, array length
-and colour triple; old version 1 looks, a missing field, unknown or repeated member, wrong
-kind, bad hex or trailing trouble fail with a reason and no default is put in its place.
+and colour triple; any unknown version, missing field, unknown or repeated member, wrong
+kind, bad hex or trailing trouble fails with a reason and no default is put in its place.
 Reading and writing again gives the same look bit for bit and the same text.
 
-`Look.code(look)` encodes the same resolved look into a compact `artery2:` base64url code with
-a 32-bit checksum; `Look.from_code(text)` checks the version prefix, encoding, checksum, float
-values and bounds, refusing old `artery1:` or damaged codes with a reason.
+`Pins.code(pins, file)` encodes a character choice (the character file `id`, body, seed, height
+and pinned parts, controls, side offsets, colours and marks, with no file paths) into a short
+`artery:` base64url code with a version byte and 32-bit checksum. `Pins.from_code(text, file)`
+checks the prefix, version, encoding, checksum, character file `id`, float values and every id
+and bound against `file`, refusing unknown versions or unknown ids with a reason.
 
 ## Choice previews in the creator
 
