@@ -562,10 +562,37 @@ otherwise keeps closed thickness, ordinary surfaces ignore it, and opaque or mas
 refused with the reason that its part has no detail. Blended hair layers need no detail
 and shade as short fibres.
 
-Hair shades along its strand with a white highlight beside one in the hair's colour, light
-that crosses it between strands, and soft light through its depth and tips from behind. Where
-the strand direction turns quickly across a highlight or between neighbouring locks, as on
-curls and beards, the highlights widen into a soft sheen instead of breaking into dashes.
+Hair shades along its strand with two shifted cylindrical highlights — a crisp neutral-white
+cuticle reflection shifted toward the root and a saturated hair-coloured internal reflection
+shifted toward the tip — with azimuthal falloff, per-strand value/hue/roughness/shift variation
+that fades cleanly before aliasing, and single-pass backlit light through thin ends and outer
+locks calibrated for every colour from jet black to white and unnatural dyes. Where the strand
+direction turns quickly across a highlight or between neighbouring locks, as on curls and beards,
+the highlights widen into a soft sheen instead of breaking into dashes. Masked hair cards feather
+their cut edges by their alpha gradient so solid interiors stay whole while hairlines and tips
+soften without a hard step or shimmer, and skin gathers short-range geometric contact shade from
+overhanging hairlines, bangs and locks without guessing positions.
+
+### Hair, brow and lash materials
+
+- **Stranded hair (`"extras": {"hair": true}`, `OPAQUE` or `MASK`)**: roughness must be in
+  `(0, 1]` and `MASK` `alphaCutoff` in `(0, 1)` (otherwise refused with a reason). Must carry
+  `_DETAIL` (`VEC4`, normalized unsigned bytes: `x` root-to-tip `0..1`, `y` per-lock id `0..1`,
+  `z` depth from scalp `0` to outer lock `1`; missing `_DETAIL` is refused with a reason) and
+  tangents whenever a normal map is bound. `TEXCOORD_0` runs across strands in `U` and root to
+  tip in `V`; `baseColorTexture` carries white-relative strand value in RGB and a feathered
+  strand alpha in A (multiplied by vertex `COLOR_0` alpha where present); `normalTexture` carries
+  strand ridge relief.
+- **Hairline shadow card (`"extras": {"hair": true}`, `BLEND`)**: optional wispy baby-hair and
+  root shadow fringe along the hairline and temples. Needs no `_DETAIL`, takes energy-conserving
+  root-darkened hair shading, and softens the transition into the forehead skin.
+- **Brows and lashes (`"extras": {"surface": "fibre"}`, `OPAQUE`, `MASK` or `BLEND`)**: roughness
+  must be in `(0, 1]` and cannot combine with `hair: true`, `skin_wrap` or `eye`. Needs no
+  `_DETAIL`. Textured strand cards (`baseColorTexture` with white-relative RGB and individual
+  tapered hairs in A) automatically preserve thin-strand coverage across mip levels at portrait
+  distance while keeping crisp fine hairs up close, with subtle dielectric hair sheen and
+  translucent warmth. Upper-lid and overhanging lash shade falls across the upper sclera, limbus,
+  iris and cornea.
 
 Skin shades with two dielectric gloss lobes (a soft broad epidermal sheen and a tighter oily
 sebum lobe, both neutral white so dark skin stays luminous), regional roughness from a painted

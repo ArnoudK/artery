@@ -141,69 +141,116 @@ fn r_gloss(nh: f32, nv: f32, nl: f32, alpha2: f32, size: f32) -> f32 {
 }
 
 
-// A lock of hair has a colour of its own from root to tip and light that crosses it.
-// The white highlight sits beside the one in the hair's own colour, shifted along the strand.
-fn r_hair_spec(n: vec3f, t: vec3f, turn: f32, l: vec3f, v: vec3f, shift: f32, rough: f32) -> f32 {
-    let shifted = t + n * shift;
-    let long = dot(shifted, shifted);
-    if (!(long > 1e-8)) { return 0.0; }
-    let h = normalize(l + v);
-    let th = dot(shifted / sqrt(long), h);
-    let across = max(1.0 - th * th, 0.0);
-    let sharp = mix(200.0, 20.0, saturate(rough));
-    // A strand whose direction turns quickly across the width of a highlight, or between
-    // neighbouring locks, spreads its highlight into a wider, dimmer sheen instead of
-    // breaking into isolated grey dashes.
-    let keep = 1.0 / (1.0 + sharp * turn * turn);
-    return pow(across, sharp * keep) * sqrt(keep) * saturate(dot(n, l) * 0.65 + 0.35);
+// Longitudinal Gaussian lobe along a cylindrical hair strand (Marschner R, TT, TRT).
+// Turning strands widen and soften their lobe instead of breaking into grey dashes.
+fn r_hair_lobe(sin_h: f32, shift: f32, beta: f32, turn: f32) -> f32 {
+    let spread = sqrt(beta * beta + 0.16 * turn * turn);
+    let x = sin_h - shift;
+    let peak = beta / max(spread, 0.02);
+    return exp(-0.5 * (x * x) / max(spread * spread, 1e-4)) * peak;
 }
 
 fn r_hair_light(s: Surface, p: Placed, b: Beam) -> vec3f {
     let n = s.normal;
+    let ns = s.shape_normal;
     let l = b.to;
+    let g = b.glint;
     let v = normalize(frame.eye.xyz - p.world);
     let nl = dot(n, l);
+    let lum = r_luma(s.color);
     if (s.finish.y <= 0.5) {
-        // The soft under-layer and shadow cards have no strand direction.
-        let wrap = saturate((nl + 0.55) / 1.55);
-        return b.color * b.open * (s.color * (1.0 / R_PI) * wrap + s.color * 0.045);
+        if (s.finish.w > 0.5) {
+            // Blended hairline shadow/fringe card: calm wrapped diffuse, no hard gloss.
+            let wrap = saturate((nl + 0.52) / 1.52);
+            return b.color * b.open * s.color * (0.82 / R_PI) * wrap;
+        }
+        // Fine short hair (brows and lashes): wrapped diffuse + delicate strand sheen + subtle translucency.
+        let wrap = saturate((nl + 0.45) / 1.45);
+        var out = s.color * b.color * b.open * (0.94 / R_PI) * wrap;
+        let back = saturate(-dot(ns, l));
+        let t_single = sqrt(max(s.color, vec3f(0.002)));
+        out += s.color * t_single * b.color * b.open * back * (0.25 / R_PI);
+        if (nl > -b.size && s.gleam > 0.001) {
+            let h = normalize(g + v);
+            let nh = saturate(dot(n, h));
+            let nv = clamp(dot(n, v), 0.001, 1.0);
+            let ng = max(dot(n, g), 0.001);
+            let f0 = s.gleam;
+            let fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0);
+            let r_f = clamp(s.roughness, 0.34, 0.68);
+            let sheen = r_gloss(nh, nv, ng, pow(r_f, 4.0), b.size);
+            out += b.color * b.open * fresnel * sheen * mix(0.22, 0.42, saturate(nl + 0.25));
+        }
+        return out;
     }
     let t = normalize(s.grain);
-    let rough = clamp(s.roughness, 0.2, 0.95);
+    let rough = clamp(s.roughness, 0.22, 0.92);
     let share = saturate(p.detail.x);
-    let lock = saturate(p.detail.y);
     let depth = saturate(p.detail.z);
     let turn = r_hair_turn;
-    let tip = smoothstep(0.72, 1.0, share);
-    let end = smoothstep(0.55, 1.0, share);
-    let outer = mix(0.6, 1.0, depth);
-    let depth_open = smoothstep(0.08, 0.82, depth);
-    let lock_tone = mix(0.9, 1.1, lock);
-    // Light between strands spreads the colour round both sides of the lock.
-    let wrap = saturate((nl + 0.45) / 1.45);
-    let strand = lock_tone * (0.94 + 0.12 * sin(p.uv.x * 31.0 + p.uv.y * 7.0));
-    var out = s.color * b.color * b.open * (wrap * 0.92 / R_PI) * strand * mix(0.85, 1.06, share);
-    // Light from behind passes through thin strands and comes out fuller and warmer.
-    let behind = pow(saturate(0.5 - 0.5 * nl), 2.0);
-    let back = saturate(-dot(s.shape_normal, l));
-    let through = s.color * 1.5 + vec3f(0.015, 0.010, 0.006);
-    let lit_through = b.open * mix(0.45, 1.0, depth_open);
-    out += through * b.color * behind * lit_through * (0.62 / R_PI) * strand * (0.85 + 0.45 * tip);
-    // A bright rim along the outer locks and glowing ends where sun is behind the head.
-    let edge = pow(1.0 - saturate(abs(dot(n, v))), 2.2);
-    let glow = clamp(s.color * 1.7 + vec3f(0.055, 0.038, 0.022), vec3f(0.0), vec3f(1.5));
-    let back_open = b.open * back * mix(0.5, 1.0, depth_open);
-    out += glow * b.color * back_open * edge * (0.4 + 0.35 * end) * (0.55 / R_PI) * strand;
-    out += glow * b.color * back_open * end * end * (0.42 / R_PI) * strand * (0.35 + 0.65 * edge);
-    // Primary white and secondary coloured highlights, shifted along the strand.
-    let h = normalize(l + v);
-    let fresnel = 0.04 + 0.96 * pow(1.0 - saturate(dot(v, h)), 5.0);
-    let white = r_hair_spec(n, t, turn, l, v, mix(0.10, 0.17, lock), rough * 0.48);
-    let tinted = r_hair_spec(n, t, turn, l, v, mix(-0.30, -0.38, lock), rough * 1.25 + 0.06);
-    let tone = clamp(s.color * 2.5 + vec3f(0.012), vec3f(0.0), vec3f(1.0));
-    // Cropped hair stands on end and has no length for a white band to lie along.
-    let lying = 1.0 - 0.9 * smoothstep(0.6, 0.85, rough);
-    out += b.color * b.open * (vec3f(1.0, 0.97, 0.92) * white * 0.09 * lying + tone * tinted * 0.4) * (0.3 + 0.7 * fresnel) * strand * outer * (1.0 - 0.45 * tip);
+    let tip = smoothstep(0.45, 1.0, share);
+    let depth_open = smoothstep(0.08, 0.85, depth);
+    let outer = mix(0.55, 1.0, depth);
+    let shift_jitter = s.finish.z;
+    let strand_spec = select(1.0, s.finish.w, s.finish.w > 0.01);
+
+    // Cylindrical Marschner angles relative to strand tangent `t` (root -> tip).
+    let sin_ti = dot(g, t);
+    let sin_to = dot(v, t);
+    let sin_h = (sin_ti + sin_to) * 0.5;
+    let l_perp = g - t * sin_ti;
+    let v_perp = v - t * sin_to;
+    let lp_len = length(l_perp);
+    let vp_len = length(v_perp);
+    let cos_phi = dot(l_perp, v_perp) / max(lp_len * vp_len, 1e-4);
+    let cos_half_phi = sqrt(saturate(0.5 + 0.5 * cos_phi));
+    let cos_theta_d = sqrt(saturate(0.5 + 0.5 * dot(v, g)));
+
+    // Multiple-scattering diffuse across the hair mass (Dual-Scattering approximation).
+    // Pale/blond/white hair scatters more energy between strands; black hair absorbs deeply.
+    let scatter = 1.0 + 0.95 * smoothstep(0.18, 0.82, lum);
+    let wrap = saturate((nl + 0.46) / 1.46);
+    var out = s.color * b.color * b.open * (wrap * 0.90 * scatter / R_PI) * mix(0.86, 1.06, share);
+
+    // Beer-Lambert fiber transmittance from true pigment: heavily melanated black hair absorbs
+    // strongly along internal paths (staying deep black even at backlit tips), while brown, red,
+    // blond, white and unnatural colours transmit rich saturated light with zero hardcoded bias.
+    let safe_c = max(s.color, vec3f(0.002));
+    let trans_keep = smoothstep(0.02, 0.14, lum);
+    let t_single = mix(s.color * 1.35, pow(safe_c, vec3f(0.66)), trans_keep);
+    let t_double = mix(s.color * 1.35, pow(safe_c, vec3f(0.70)), trans_keep);
+
+    // TT: Backlit transmission through thin ends and outer locks when light stands behind.
+    let back_az = pow(saturate(0.5 - 0.5 * cos_phi), 3.0);
+    let behind = pow(saturate(0.32 - 0.68 * dot(ns, l)), 1.6);
+    let edge = pow(1.0 - saturate(abs(dot(ns, v))), 1.7);
+    let beta_tt = clamp(rough * 0.30 + b.size * 0.10, 0.10, 0.34);
+    let tt_lobe = r_hair_lobe(sin_h, -0.05 + shift_jitter * 0.5, beta_tt, turn);
+    let thin_ends = mix(0.14, 1.0, max(tip * 0.95, depth_open * edge));
+    let tt_open = b.open * mix(0.24, 1.0, depth_open);
+    let tt_color = mix(t_single, s.color, smoothstep(0.35, 0.85, lum)) * mix(1.15, 0.80, smoothstep(0.30, 0.85, lum));
+    out += tt_color * b.color * tt_open * (0.58 * back_az * tt_lobe + 0.48 * behind * (0.25 + 0.75 * edge)) * thin_ends * (1.0 / R_PI);
+
+    // Dual shifted highlights along the strand (Marschner R + TRT):
+    //   R   = crisp neutral dielectric cuticle reflection (IOR 1.55, F0 = 0.046) shifted toward root (+shift)
+    //   TRT = rich hair-coloured internal reflection shifted toward tip (-shift)
+    // Per-strand shift jitter + azimuthal attenuation + tight energy-calibrated R keep dark
+    // hair deeply pigmented with silky shifted strands and no hard white band across the crown.
+    let facing = smoothstep(-0.14 - b.size * 0.25, 0.32, dot(ns, l));
+    let lying = 1.0 - 0.85 * smoothstep(0.62, 0.86, rough);
+    let f0 = 0.046;
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - cos_theta_d, 5.0);
+    let beta_r = clamp(rough * 0.10 + b.size * 0.055, 0.045, 0.14);
+    let beta_trt = clamp(rough * 0.24 + b.size * 0.09, 0.09, 0.26);
+    let shift_r = 0.11 + shift_jitter;
+    let shift_trt = -0.16 + shift_jitter * 1.15;
+    let lobe_r = r_hair_lobe(sin_h, shift_r, beta_r, turn) * pow(cos_half_phi, 2.0);
+    let lobe_trt = r_hair_lobe(sin_h, shift_trt, beta_trt, turn) * (0.28 + 0.72 * cos_half_phi * cos_half_phi);
+    let r_scale = mix(1.30, 0.58, smoothstep(0.25, 0.82, lum)) * lying;
+    let trt_scale = mix(0.46, 0.18, smoothstep(0.32, 0.88, lum)) * (1.0 - 0.28 * tip);
+    let spec_r = vec3f(1.0) * lobe_r * fresnel * r_scale;
+    let spec_trt = t_double * lobe_trt * (1.0 - fresnel) * trt_scale;
+    out += b.color * b.open * facing * ((spec_r + spec_trt) / R_PI) * strand_spec * outer;
     return out;
 }
 
@@ -212,28 +259,36 @@ fn r_hair_light(s: Surface, p: Placed, b: Beam) -> vec3f {
 fn r_hair_sky(c: vec3f) -> vec3f {
     let grey = r_luma(c);
     let blue = (c.b - c.r) / max(grey, 1e-5);
-    return mix(c, vec3f(grey), 0.88 * smoothstep(0.0, 0.38, blue));
+    return mix(c, vec3f(grey), 0.82 * smoothstep(0.0, 0.38, blue));
 }
 
 fn r_hair_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
     let diffuse = r_hair_sky(a.diffuse);
     let mirror = r_hair_sky(a.mirror);
+    let lum = r_luma(s.color);
     // Pale fibres absorb less at each bounce, so more light escapes the bundle.
-    let scatter = 1.0 + mix(0.85, 1.75, s.finish.y) * smoothstep(0.24, 0.76, r_luma(s.color));
+    let scatter = 1.0 + mix(0.45, 0.95, s.finish.y) * smoothstep(0.22, 0.82, lum);
     if (s.finish.y <= 0.5) {
-        return s.color * (diffuse * 0.64 * scatter + mirror * 0.02);
+        // Energy-conserving (/ R_PI) ambient so brows, lashes and hairline shadow stay rich and
+        // never wash out into pale grey over skin.
+        if (s.finish.w > 0.5) {
+            return s.color * diffuse * (0.68 * scatter / R_PI);
+        }
+        let n = s.normal;
+        let v = normalize(frame.eye.xyz - p.world);
+        let fresnel = s.gleam + 0.30 * pow(1.0 - saturate(abs(dot(n, v))), 4.0);
+        return s.color * diffuse * (0.84 * scatter / R_PI) + mirror * fresnel * 0.08;
     }
     let n = s.normal;
     let v = normalize(frame.eye.xyz - p.world);
-    // The far side of a sheet is seen from behind, which is no grazing view.
-    let fresnel = 0.04 + 0.96 * pow(1.0 - saturate(abs(dot(n, v))), 5.0);
-    // Light wandering in the mass keeps the hair's colour where no sun reaches it.
+    // Cylindrical strands do not hit full grazing Fresnel uniformly across a card.
+    let fresnel = 0.046 + 0.28 * pow(1.0 - saturate(abs(dot(n, v))), 4.0);
+    // Light wandering in the mass keeps rich colour in shade without adding brown or grey fog.
     let depth = saturate(p.detail.z);
-    let lift = s.color * 1.7 + vec3f(0.004, 0.003, 0.002) * (1.0 - saturate(dot(s.color, vec3f(0.333))));
-    var out = lift * diffuse * scatter * (0.66 + 0.34 * s.occlusion) * mix(0.88, 1.0, depth) / R_PI;
-    out += mirror * s.color * 0.22;
-    out += mirror * fresnel * 0.055;
-    out += diffuse * fresnel * vec3f(0.009, 0.008, 0.008);
+    let multi = mix(s.color, pow(max(s.color, vec3f(0.002)), vec3f(0.84)), 0.35);
+    var out = multi * diffuse * scatter * (0.58 + 0.42 * s.occlusion) * mix(0.84, 1.0, depth) / R_PI;
+    out += mirror * multi * (0.06 + 0.04 * depth) * (0.55 + 0.45 * s.occlusion);
+    out += mirror * fresnel * mix(0.028, 0.015, smoothstep(0.25, 0.85, lum)) * (0.5 + 0.5 * depth);
     return out;
 }
 
@@ -535,6 +590,36 @@ fn ambient(s: Surface, p: Placed, a: Around) -> vec3f { return standard_ambient(
 
 /// Gathers all light on a surface. `shown` gives the colour that is drawn.
 const SHADE_WGSL: str = r"
+// Short-range geometric overhang occlusion on skin (hairline, bangs, side locks, brow/nose
+// crevices) computed purely from rendered depths in front of the skin tangent plane: zero
+// position guessing, exponential decay so thin strands cast a tight smooth shadow with zero
+// detached echo lines, and zero shimmer as the camera moves.
+fn r_skin_overhang(p: Placed, n: vec3f) -> f32 {
+    let d0 = dot(p.world - frame.eye.xyz, frame.forward.xyz);
+    if (d0 <= 0.02 || d0 > 5.0) { return 1.0; }
+    let px_per_m = frame.time.w * 0.5 / max(d0 * length(frame.up.xyz), 1e-4);
+    if (px_per_m < 60.0) { return 1.0; }
+    let rad = clamp(0.014 * px_per_m, 1.5, 16.0);
+    let turn = select(0.0, r_dither(p.at + 43.0) * 6.2831853, r_has_noise());
+    var block = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let a = f32(i) * 2.39996323 + turn;
+        let r = sqrt((f32(i) + 0.5) / 12.0) * rad;
+        let q_at = p.at + vec2f(cos(a), sin(a)) * r;
+        let dq = scene_depth(q_at);
+        if (dq > 5000.0) { continue; }
+        let diff = place_at(across_at(q_at), dq) - p.world;
+        let dist = length(diff);
+        let above = dot(diff, n);
+        if (above > 0.0008 && dist < 0.032) {
+            let elev = smoothstep(0.10, 0.55, above / max(dist, 1e-4));
+            let fall = exp(-dist * 115.0);
+            block += elev * fall;
+        }
+    }
+    return clamp(1.0 - block * 0.24, 0.44, 1.0);
+}
+
 fn r_shade(given: Surface, p: Placed) -> vec3f {
     var s = given;
     r_turning = dot(dpdx(s.normal), dpdx(s.normal)) + dot(dpdy(s.normal), dpdy(s.normal));
@@ -572,6 +657,11 @@ fn r_shade(given: Surface, p: Placed) -> vec3f {
         s.occlusion = min(s.occlusion, open.a);
         way = normalize(mix(s.normal, open.xyz, saturate(2.0 * (1.0 - open.a))));
     }
+    var overhang = 1.0;
+    if (!R_SEE_THROUGH && !R_TOON && s.finish.x == 2.0) {
+        overhang = r_skin_overhang(p, s.shape_normal);
+        s.occlusion *= overhang;
+    }
 
     r_skin = s.finish.x == 2.0;
     r_seep = max(s.soft.r, max(s.soft.g, s.soft.b)) * 0.1;
@@ -586,12 +676,13 @@ fn r_shade(given: Surface, p: Placed) -> vec3f {
     let sun = frame.to_sun.xyz;
     // Skin steps off its outside even where it faces away, or its thickness would jump at the edge of light.
     let toward = select(-1.0, 1.0, r_seep > 0.0 || dot(s.shape_normal, sun) > 0.0);
+    let open_mul = mix(1.0, overhang, 0.58);
     if (any(frame.sun.rgb > vec3f(0.0)) && (toward > 0.0 || any(s.thin > vec3f(0.0)) || any(s.soft > vec3f(0.0)))) {
-        let open = r_sunlight(p.world, s.shape_normal * toward, p.at, s.skinned);
+        let open = r_sunlight(p.world, s.shape_normal * toward, p.at, s.skinned) * open_mul;
         r_incident += r_luma(frame.sun.rgb) * open * saturate(dot(s.shape_normal, sun)) / R_PI;
         out += light(s, p, Beam(sun, frame.sun.rgb, open, r_nearest_of(sun, r, frame.soft.x), frame.soft.x));
     }
-    out += r_lit_by_lamps(s, p, r, s.shape_normal);
+    out += r_lit_by_lamps(s, p, r, s.shape_normal) * open_mul;
 
     // A rough surface mirrors from nearer its normal than a smooth one.
     var toward_mirror = r;
@@ -610,7 +701,7 @@ fn r_shade(given: Surface, p: Placed) -> vec3f {
         let seen = textureLoad(r_screen_light, pixel, 1, 0);
         if (s.coat > 0.5) { coat = coat * (1.0 - seen.a) + seen.rgb; } else { mirror = mirror * (1.0 - seen.a) + seen.rgb; }
     }
-    out += ambient(s, p, Around(indirect, mirror, coat));
+    out += ambient(s, p, Around(indirect, mirror, coat)) * mix(vec3f(1.0), vec3f(0.76, 0.70, 0.67), 1.0 - overhang);
     if (any(s.thin > vec3f(0.0))) {
         out += s.thin * (1.0 - s.metal) * r_around_diffuse(p.world, -s.shape_normal, -way, v) * s.occlusion;
     }

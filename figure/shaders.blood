@@ -292,7 +292,9 @@ fn read_map(map: texture_2d<f32>, texels_of: sampler, i: i32, p: Placed) -> vec4
 
 // The way along a lock of hair, root to tip: V rises down the strand, so it lies across the tangent.
 fn hair_along(p: Placed, n: vec3f) -> vec3f {
-    let t = normalize(p.tangent.xyz - n * dot(p.tangent.xyz, n));
+    let proj = p.tangent.xyz - n * dot(p.tangent.xyz, n);
+    let len2 = dot(proj, proj);
+    let t = select(normalize(cross(n, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n.x) > 0.9))), proj * inverseSqrt(len2), len2 > 1e-8);
     return cross(n, t) * p.tangent.w;
 }
 
@@ -414,7 +416,9 @@ fn skin_freckle_layer(p: vec2f, chance: f32) -> f32 {
 }
 
 fn surface(p: Placed, front: bool) -> Surface {
-    let uv_step = max(length(dpdx(p.uv)), length(dpdy(p.uv)));
+    let uv_dx = dpdx(p.uv);
+    let uv_dy = dpdy(p.uv);
+    let uv_step = max(length(uv_dx), length(uv_dy));
     let mirrored = p.data.x < 0.0;
     let outside = front != mirrored;
     var s = new_surface(p, outside);
@@ -547,29 +551,81 @@ fn surface(p: Placed, front: bool) -> Surface {
     s.occlusion = (1.0 + (read_map(occlusion_map, occlusion_texels, 3, p).x - 1.0) * look.rest.z) * pore_ao;
     s.emission = read_map(emission_map, emission_texels, 4, p).rgb * look.emission.rgb;
     if (look.finish.x == 1.0 && look.finish.y == 0.0) {
-        // Short fibres carry pigment without a root, a tip or a strand direction.
         s.metal = 0.0;
-        s.gleam = 0.0;
+        s.soft = vec3f(0.0);
+        s.thin = vec3f(0.0);
+        s.sheen = vec3f(0.0);
+        if (look.finish.w > 0.5) {
+            // Blended hairline shadow/baby-hair fringe card: darkens softly toward the scalp root
+            // so hair meets forehead skin without a pasted cap edge.
+            s.color *= 0.62;
+            s.gleam = 0.012;
+            s.roughness = clamp(max(look.rest.x, 0.72), 0.72, 0.96);
+        } else {
+            // Fine short hair (brows and lashes): preserve thin strand coverage across mip levels
+            // on textured cards so individual lashes and brow hairs stay crisp at portrait distance,
+            // and give them fine dielectric hair sheen instead of flat matte paint.
+            let tsize = vec2f(textureDimensions(color_map));
+            if (tsize.x > 1.5 && base.a > 0.002 && base.a < 0.995) {
+                let d_uv = max(length(uv_dx * tsize), length(uv_dy * tsize));
+                let mip = max(log2(max(d_uv, 1.0)), 0.0);
+                // Preserve very thin strands (lashes) more than denser brows without thickening up close.
+                let boost = 1.0 + 0.28 * min(mip, 2.8);
+                s.alpha = saturate(pow(base.a, 1.0 / boost) * (1.0 + 0.08 * min(mip, 2.4)));
+            }
+            // Fine anti-aliased per-hair value variation so brows and lashes read as real hair.
+            let keep_f = 1.0 - smoothstep(0.14, 0.42, uv_step * 90.0);
+            let f_var = (skin_noise(p.uv * vec2f(85.0, 28.0)) - 0.5) * 0.24 * keep_f;
+            s.color = s.color * (1.0 + f_var);
+            s.gleam = 0.04;
+            s.roughness = clamp(look.rest.x * 0.52, 0.36, 0.60);
+        }
     } else if (look.finish.x == 1.0) {
-        // Hair keeps its pigment; the baked strand shade darkens it only a little, or black
-        // hair would lose its colour and the hair inside would go to black.
+        // Stranded hair: keep true pigment across all hair colours (black to white and unnatural),
+        // add anti-aliased per-strand value/hue/roughness/shift variation across U + lock ID,
+        // and darken gently toward the scalp roots and inner layers.
         let baked = clamp(p.color.r, 0.0, 1.0);
         let share = saturate(p.detail.x);
         let lock = saturate(p.detail.y);
         let depth = saturate(p.detail.z);
-        let root_tip = mix(0.84, 1.07, smoothstep(0.0, 1.0, share));
-        let lock_tone = mix(0.9, 1.08, lock);
-        s.color = sampled.rgb * pigment * root_tip * lock_tone * mix(1.0, baked, 0.25);
+        let lock_rnd = hair_hash(lock, 0.29);
+        let lock_rnd2 = hair_hash(lock, 0.71);
+        let u_step = max(abs(uv_dx.x), abs(uv_dy.x));
+        let keep_clump = 1.0 - smoothstep(0.16, 0.44, u_step * 42.0);
+        let keep_strand = 1.0 - smoothstep(0.14, 0.42, u_step * 145.0);
+        // Gentle weave along V so individual strands separate naturally without rigid stripes.
+        let n_clump = skin_noise(vec2f(p.uv.x * 42.0 + lock_rnd * 37.0, p.uv.y * 2.2 + lock_rnd2 * 11.0)) - 0.5;
+        let n_strand = skin_noise(vec2f(p.uv.x * 145.0 + lock_rnd2 * 53.0, p.uv.y * 4.5 + lock_rnd * 17.0)) - 0.5;
+        let strand_val = 1.0 + (lock_rnd - 0.5) * 0.14 + n_clump * 0.16 * keep_clump + n_strand * 0.24 * keep_strand;
+        // Subtle warm/cool per-strand pigment drift (strongest on natural mid-tones, calm on white/black).
+        let lum = dot(pigment, vec3f(0.2126, 0.7152, 0.0722));
+        let mid_sat = smoothstep(0.015, 0.10, lum) * (1.0 - smoothstep(0.65, 0.90, lum));
+        let hue_shift = ((lock_rnd2 - 0.5) * 0.65 + n_clump * 0.75 * keep_clump) * mid_sat;
+        let strand_hue = vec3f(1.0 + hue_shift * 0.12, 1.0 + hue_shift * 0.02, 1.0 - hue_shift * 0.14);
+        let root_tip = mix(0.76, 1.08, smoothstep(0.0, 0.85, share));
+        s.color = sampled.rgb * pigment * strand_hue * root_tip * clamp(strand_val, 0.72, 1.28) * mix(1.0, baked, 0.28);
         s.metal = 0.0;
-        s.gleam = 0.04;
-        s.roughness = clamp(look.rest.x, 0.2, 0.95);
-        s.occlusion *= mix(0.72, 1.0, depth);
+        s.gleam = 0.046;
+        let rough_var = (lock_rnd2 - 0.5) * 0.07 + n_strand * 0.09 * keep_strand;
+        s.roughness = clamp(look.rest.x + rough_var, 0.22, 0.92);
+        s.occlusion *= mix(0.58, 1.0, depth) * mix(0.82, 1.0, smoothstep(0.0, 0.22, share));
         s.soft = vec3f(0.0);
         s.thin = vec3f(0.0);
         s.sheen = vec3f(0.0);
         var grain = p.tangent.xyz;
         if (look.finish.y > 0.5) { grain = hair_along(p, s.shape_normal); }
         s.grain = grain;
+        // Fine cylindrical strand normal ripple across U (fades before aliasing -> zero shimmer).
+        if (keep_strand > 0.001) {
+            let ridge = sin((p.uv.x * 145.0 + lock_rnd * 19.0) * 6.2831853) * 0.14 * keep_strand;
+            let across = normalize(p.tangent.xyz - s.shape_normal * dot(p.tangent.xyz, s.shape_normal));
+            s.normal = normalize(s.normal + across * ridge);
+        }
+        // Per-strand highlight shift jitter in finish.z breaks any rigid crown band into staggered
+        // silk-like strands without shimmering as the camera moves.
+        s.finish.z = (lock_rnd - 0.5) * 0.075 + n_clump * 0.065 * keep_clump + n_strand * 0.055 * keep_strand;
+        // Store per-strand specular modulation in finish.w.
+        s.finish.w = clamp(1.0 + n_clump * 0.28 * keep_clump + n_strand * 0.36 * keep_strand, 0.65, 1.35);
     } else if (look.finish.x == 2.0) {
         var r_use = clamp(s.roughness, 0.18, 0.88);
         var oily_use = saturate((0.66 - r_use) / 0.36);
@@ -665,7 +721,7 @@ fn surface(p: Placed, front: bool) -> Surface {
         if (kind == 7.0) {
             // Clear wet cornea dome: bends the sunk iris behind it (IOR 1.376) and carries
             // one crisp reflection of the actual lights and window, veiled under the upper lid.
-            let lid_top = smoothstep(0.08, 0.50, s.shape_normal.y);
+            let lid_top = smoothstep(0.04, 0.46, s.shape_normal.y);
             s.color = vec3f(1.0);
             s.alpha = 1.0;
             s.clear = 1.0;
@@ -674,7 +730,7 @@ fn surface(p: Placed, front: bool) -> Surface {
             s.murk = vec3f(0.0);
             s.roughness = 0.025;
             s.gleam = 0.032;
-            s.occlusion = mix(0.84, 0.10, lid_top);
+            s.occlusion = mix(0.86, 0.06, lid_top);
             s.soft = vec3f(0.0);
         } else {
             let off = (p.uv - vec2f(0.5, 0.5)) * 2.0;
@@ -685,8 +741,10 @@ fn surface(p: Placed, front: bool) -> Surface {
             let eye_up = select(s.shape_normal.y * 1.8, -off.y, has_uv);
             if (kind == 3.0) {
                 // Sclera: calm warm off-white near the limbus, darker and pinker into the corners
-                // with delicate capillaries, shaded softly under the upper lid and lashes.
-                let lid_top = smoothstep(-0.02, 0.36, s.shape_normal.y);
+                // with delicate capillaries, shaded softly under the upper lid and overhanging lashes.
+                let lid_top = smoothstep(-0.06, 0.34, s.shape_normal.y);
+                let lash_band = smoothstep(0.04, 0.28, s.shape_normal.y);
+                let lash_soft = 0.92 + 0.08 * sin(s.shape_normal.x * 58.0);
                 let lid_bot = smoothstep(0.26, 0.56, -s.shape_normal.y);
                 let corner = smoothstep(0.34, 0.80, abs(s.shape_normal.x));
                 let socket = max(corner, smoothstep(0.38, 0.78, abs(s.shape_normal.y)) * 0.62);
@@ -699,10 +757,10 @@ fn surface(p: Placed, front: bool) -> Surface {
                 let vein = smoothstep(0.66, 0.83, v1 * 0.6 + v2 * 0.4) * corner * 0.32;
                 var col = mix(base_w, corner_pink, socket * 0.66);
                 col = mix(col, white * vec3f(0.48, 0.20, 0.17), vein);
-                // Warm flesh-tinted upper-lid & lash overhang shadow plus lower-lid crease.
-                let lid_tint = mix(vec3f(1.0), vec3f(0.52, 0.44, 0.42), lid_top);
+                // Upper-lid and overhanging lash shade cast across the top of the eyeball.
+                let lid_tint = mix(vec3f(1.0), vec3f(0.42, 0.36, 0.35), lid_top) * mix(1.0, 0.78 * lash_soft, lash_band);
                 s.color = col * lid_tint * mix(1.0, 0.86, lid_bot);
-                s.occlusion = mix(1.0, 0.42, lid_top) * mix(1.0, 0.76, corner) * mix(1.0, 0.86, lid_bot);
+                s.occlusion = mix(1.0, 0.30, lid_top) * mix(1.0, 0.74, corner) * mix(1.0, 0.86, lid_bot);
                 // Wet tear meniscus along the lower lid margin catches a thin glossy sheen.
                 let wet_line = smoothstep(0.28, 0.44, -s.shape_normal.y) * (1.0 - smoothstep(0.48, 0.64, -s.shape_normal.y));
                 s.roughness = mix(0.16, 0.04, wet_line);
@@ -710,17 +768,18 @@ fn surface(p: Placed, front: bool) -> Surface {
                 s.soft = vec3f(0.26, 0.11, 0.07);
             } else if (kind == 4.0) {
                 // Dark smoky outer limbal ring submerged behind the cornea (no inner mirror glare).
-                let lid_top = smoothstep(-0.02, 0.68, eye_up);
-                s.color = base.rgb * 0.52 * mix(vec3f(1.0), vec3f(0.24, 0.20, 0.19), lid_top);
-                s.occlusion = mix(0.86, 0.20, lid_top);
+                let lid_top = smoothstep(-0.08, 0.62, eye_up);
+                s.color = base.rgb * 0.52 * mix(vec3f(1.0), vec3f(0.20, 0.17, 0.16), lid_top);
+                s.occlusion = mix(0.86, 0.16, lid_top);
                 s.roughness = 0.85;
                 s.gleam = 0.0;
                 s.soft = vec3f(0.08, 0.04, 0.02);
             } else if (kind == 5.0) {
                 // Submerged fibrous iris stroma: normalized radius 0 (pupil) to 1 (limbus),
                 // warped organic radial bundles with micro-relief, warm collarette, dark smoky
-                // outer ring, and deep upper-lid shadow; zero mirror specular.
-                let lid_top = smoothstep(-0.02, 0.68, eye_up);
+                // outer ring, and deep upper-lid & lash overhang shadow; zero mirror specular.
+                let lid_top = smoothstep(-0.08, 0.62, eye_up);
+                let lash_band = smoothstep(0.10, 0.54, eye_up);
                 let ir = saturate((radial - 0.46) / 0.40);
                 let dir2 = vec2f(cos(turn), sin(turn));
                 let warp = (skin_noise(dir2 * 4.5 + vec2f(ir * 2.2, 3.1)) - 0.5) * 0.34;
@@ -750,9 +809,9 @@ fn surface(p: Placed, front: bool) -> Surface {
                 tone *= 1.0 + 0.26 * col_ring * strand;
                 tone *= mix(1.0, 0.20, limbal_ring);
                 // Upper-lid & lash overhang shadow across the top of the iris.
-                let lid_tint = mix(vec3f(1.0), vec3f(0.42, 0.37, 0.35), lid_top);
+                let lid_tint = mix(vec3f(1.0), vec3f(0.36, 0.31, 0.30), lid_top) * mix(1.0, 0.76, lash_band);
                 s.color = tone * lid_tint;
-                s.occlusion = mix(0.95, 0.40, lid_top);
+                s.occlusion = mix(0.95, 0.28, lid_top);
                 s.roughness = 0.85;
                 s.gleam = 0.0;
                 s.soft = vec3f(0.26, 0.16, 0.08);
