@@ -4,7 +4,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Shaders and materials
 
-- Cotton, knit and denim look nearly the same; silk and satin break into small patches of light on coarse folds.
+- Cloth weave uses the model’s UV scale. Coarse silhouettes still show through silk highlights.
 - See-through `unlit` surfaces mix with the light behind them before exposure. Only solid and cut-out surfaces keep their exact display colour.
 - Eyes without a `cornea` material have no bending front or catchlight.
 - Skin wet and dry places follow the model's thickness, not a painted roughness map.
