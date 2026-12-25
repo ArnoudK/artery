@@ -1,0 +1,408 @@
+/// Feature-structured face sculpting controls: compact feature picker, main sliders first,
+/// expandable Details with automatic subgrouping (at most ~10 sliders in view), driven-value
+/// marks, double-click to zero, held-key one-sided drag, L/R unlink, swap, even and per-feature dice.
+namespace artery.creator
+
+const MAX_DETAIL_PAGE: u64 = 7
+
+fn is_unlinked(s: State, ctl_id: str) -> bool {
+    for x in s.unlinked { if x == ctl_id { return true } }
+    false
+}
+
+fn toggle_unlink(mut s: State, ctl_id: str, unlink: bool) {
+    let kept: Vec<str> = []
+    for x in s.unlinked { if x != ctl_id { kept.push(x.clone()) } }
+    if unlink { kept.push(ctl_id.clone()) }
+    s.unlinked = kept
+}
+
+fn active_feature_id(file: artery.appearance.CharacterFile, s: State) -> str {
+    if s.feature != "" && feature_by_id(file, s.feature) is .Some(_) { return s.feature.clone() }
+    if file.features.len() > 0 { return file.features[0].id.clone() }
+    ""
+}
+
+/// Strips a redundant leading `"Feature: "` prefix when the control is already inside that feature.
+fn clean_feature_label(label: str, feat_label: str) -> str {
+    let sep = ": "
+    if label.len <= feat_label.len + sep.len { return label.clone() }
+    if !same_fold(label[0..feat_label.len], feat_label) { return label.clone() }
+    if label[feat_label.len..feat_label.len + sep.len] != sep { return label.clone() }
+    let rest = label[feat_label.len + sep.len..label.len]
+    if rest.len == 0 { return label.clone() }
+    let c = rest.byte(0)
+    if c >= 'a' && c <= 'z' {
+        let first: Vec<u8> = [c - 32u8].to_vec()
+        let out = std.text.Builder.new()
+        out.push_str(std.text.from_utf8_lossy(first))
+        if rest.len > 1 { out.push_str(rest[1..rest.len]) }
+        return out.finish()
+    }
+    rest.clone()
+}
+
+fn feature_controls_split(file: artery.appearance.CharacterFile, feat_id: str, body: str, chosen: [(str, str)]) -> (Vec<u64>, Vec<u64>) {
+    let mains: Vec<u64> = []
+    let details: Vec<u64> = []
+    for i in 0..file.controls.len() {
+        let c = file.controls[i]
+        if c.feature != feat_id { continue }
+        if !control_applies(c, body) { continue }
+        if file.control_refusal(body, c, chosen) != "" { continue }
+        if c.level == "main" { mains.push(i) } else { details.push(i) }
+    }
+    (mains, details)
+}
+
+fn detail_tabs(file: artery.appearance.CharacterFile, details: [u64]) -> Vec<str> {
+    let named: Vec<str> = []
+    for ci in details {
+        let sg = file.controls[ci].subgroup
+        if sg != "" && !named.contains(sg) { named.push(sg.clone()) }
+    }
+    if named.len() > 1 { return named }
+    if details.len <= MAX_DETAIL_PAGE { return [] }
+    let pages = (details.len + MAX_DETAIL_PAGE - 1) / MAX_DETAIL_PAGE
+    let out: Vec<str> = []
+    for p in 0..pages {
+        let a = p * MAX_DETAIL_PAGE + 1
+        let b = std.num.min((p + 1) * MAX_DETAIL_PAGE, details.len)
+        out.push("$a–$b")
+    }
+    out
+}
+
+fn active_detail_slice(file: artery.appearance.CharacterFile, details: [u64], tabs: [str], cur_sub: str) -> (str, Vec<u64>) {
+    if tabs.len == 0 {
+        let all: Vec<u64> = []
+        for ci in details { all.push(ci) }
+        return ("", all)
+    }
+    let chosen_tab = tabs[0].clone()
+    let tab_idx = 0u64
+    for i in 0..tabs.len {
+        if tabs[i] == cur_sub { chosen_tab = tabs[i].clone(); tab_idx = i; break }
+    }
+    let uses_sub = false
+    for ci in details { if file.controls[ci].subgroup != "" { uses_sub = true; break } }
+    let out: Vec<u64> = []
+    if uses_sub {
+        for ci in details {
+            let sg = file.controls[ci].subgroup
+            if sg == chosen_tab || (sg == "" && tab_idx == 0) { out.push(ci) }
+        }
+    } else {
+        let start = tab_idx * MAX_DETAIL_PAGE
+        let end = std.num.min(start + MAX_DETAIL_PAGE, details.len)
+        for i in start..end { out.push(details[i]) }
+    }
+    (chosen_tab, out)
+}
+
+fn control_row_height(c: artery.appearance.Control, s: State, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> f32 {
+    if c.sides {
+        let (own_off, drv_off) = control_offset_shown(c, pins, look)
+        let eff_off = (own_off + drv_off).max(-c.offset).min(c.offset)
+        if is_unlinked(s, c.id) || eff_off.abs() > 0.001 { return 74.0 }
+    }
+    44.0
+}
+
+fn feature_chips_cols(w: f32) -> u64 {
+    if w >= 320.0 { 3 } else if w >= 200.0 { 2 } else { 1 }
+}
+
+fn feature_panel_height(file: artery.appearance.CharacterFile, s: State, body: str, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>, chosen: [(str, str)], w: f32) -> f32 {
+    let h: f32 = if s.show_details {
+        34.0
+    } else {
+        let fcols = feature_chips_cols(w)
+        let frows = (file.features.len() + fcols - 1) / fcols
+        frows.to_f32() * 28.0 + 6.0
+    }
+    let fid = active_feature_id(file, s)
+    let (mains, details) = feature_controls_split(file, fid, body, chosen)
+    // Feature header + Roll/Swap/Even bar.
+    h += 32.0
+    for ci in mains { h += control_row_height(file.controls[ci], s, pins, look) }
+    if details.len() > 0 {
+        h += 32.0
+        if s.show_details {
+            let tabs = detail_tabs(file, details.view_of())
+            if tabs.len() > 0 { h += 30.0 }
+            let (_, shown) = active_detail_slice(file, details.view_of(), tabs.view_of(), s.detail_sub)
+            for ci in shown { h += control_row_height(file.controls[ci], s, pins, look) }
+            h += 22.0
+        }
+    }
+    h + 8.0
+}
+
+/// Draws one control row with a driven-value mark, double-click to zero, held-key one-sided drag,
+/// and L/R chain unlink for sided controls.
+fn draw_control_row(
+    mut s: State, mut ui: artery.ui.Ui, base: u64, x: f32, y: f32, w: f32,
+    c: artery.appearance.Control, display_label: str, body: str,
+    pins: artery.appearance.Pins, look: Option<artery.appearance.Look>,
+    t: artery.ui.Theme, mut act: Action, mut tips: Vec<(u64, artery.paint.Rect, str)>
+) -> f32 {
+    let bounds = c.bounds_for(body)
+    let zero_val = 0.0f32.max(bounds[0]).min(bounds[1])
+    let pinned_val = find_control_pin(pins, c.id) is .Some(_)
+    let pinned_off = find_control_offset_pin(pins, c.id) is .Some(_)
+    let pinned = pinned_val || pinned_off
+    let own = control_shown(c, pins, look).max(bounds[0]).min(bounds[1])
+    let driven = control_driven_shown(c, look)
+    let mark: Option<f32> = if driven.abs() > 0.002 { .Some(driven.max(bounds[0]).min(bounds[1])) } else { .None }
+    let (own_off, drv_off) = control_offset_shown(c, pins, look)
+    let eff_off = if c.sides { (own_off + drv_off).max(-c.offset).min(c.offset) } else { 0.0 }
+    let unlinked = c.sides && (is_unlinked(s, c.id) || eff_off.abs() > 0.001)
+    let link_w: f32 = if c.sides { 52.0 } else { 0.0 }
+    let rel_w: f32 = if pinned { 24.0 } else { 0.0 }
+    let right_pad = link_w + rel_w + (if c.sides { 4.0 } else { 0.0 }) + (if pinned { 2.0 } else { 0.0 })
+
+    if !unlinked {
+        let sid = wid(base, "ctl", c.id)
+        let sr = artery.paint.Rect.new(x, y, (w - right_pad).max(60.0), 40.0)
+        let v = own
+        let label = display_label
+        let resp = ui.slider_marked(sid, sr, label, mut v, bounds[0], bounds[1], mark)
+        if resp.double_clicked {
+            if act.kind == .None { act = Action { kind: .SetControl, name: c.id.clone(), value: zero_val, join: 0 } }
+        } else if resp.changed {
+            let join = if resp.held || resp.focused { sid | 1 } else { 0 }
+            let one_left = c.sides && ((ui.key_alt && !ui.key_shift) || (ui.key_l && !ui.key_r))
+            let one_right = c.sides && ((ui.key_alt && ui.key_shift) || (ui.key_r && !ui.key_l))
+            if one_left || one_right {
+                let eff = (own + driven).max(bounds[0]).min(bounds[1])
+                let cur_l = (eff + eff_off).max(bounds[0]).min(bounds[1])
+                let cur_r = (eff - eff_off).max(bounds[0]).min(bounds[1])
+                let new_l = if one_left { v } else { cur_l }
+                let new_r = if one_right { v } else { cur_r }
+                let new_eff = (new_l + new_r) * 0.5
+                let new_eff_off = ((new_l - new_r) * 0.5).max(-c.offset).min(c.offset)
+                let new_own = (new_eff - driven).max(bounds[0]).min(bounds[1])
+                let new_own_off = (new_eff_off - drv_off).max(-c.offset).min(c.offset)
+                toggle_unlink(mut s, c.id, true)
+                if act.kind == .None { act = Action { kind: .SetControlSides, name: c.id.clone(), value: new_own, size: new_own_off, join: join } }
+            } else {
+                if act.kind == .None { act = Action { kind: .SetControl, name: c.id.clone(), value: v.max(bounds[0]).min(bounds[1]), join: join } }
+            }
+        }
+        if c.sides {
+            let lx = x + w - rel_w - link_w - (if pinned { 2.0 } else { 0.0 })
+            let lr = artery.paint.Rect.new(lx, y + 14.0, link_w, 22.0)
+            let lid = wid(base, "ctllink", c.id)
+            if ui.button_at(lid, lr, "L=R", .Ghost).changed {
+                toggle_unlink(mut s, c.id, true)
+            }
+            if ui.hover == lid { tips.push((lid, lr, "Unlink left and right (or hold Alt while dragging)")) }
+        }
+        if pinned {
+            if ui.icon_button_at(wid(base, "ctlrel", c.id), artery.paint.Rect.new(x + w - 24.0, y + 13.0, 24.0, 24.0), .Cross, .Ghost, t.dim).changed {
+                if act.kind == .None { act = Action { kind: .ReleaseControl, name: c.id.clone() } }
+            }
+        }
+        return 44.0
+    }
+
+    // Unlinked left / right sliders.
+    let eff = (own + driven).max(bounds[0]).min(bounds[1])
+    let cur_l = (eff + eff_off).max(bounds[0]).min(bounds[1])
+    let cur_r = (eff - eff_off).max(bounds[0]).min(bounds[1])
+    let header_w = (w - right_pad).max(60.0)
+    let title = display_label
+    let _ = ui.label(wid(base, "ctluhead", c.id), artery.paint.Rect.new(x, y, header_w, 20.0), title, artery.ui.Theme.body(t, t.text), .Start, 1, false, 1)
+    let lx = x + w - rel_w - link_w - (if pinned { 2.0 } else { 0.0 })
+    let lr = artery.paint.Rect.new(lx, y - 1.0, link_w, 22.0)
+    let lid = wid(base, "ctllink", c.id)
+    if ui.button_at(lid, lr, "L / R", .Primary).changed {
+        toggle_unlink(mut s, c.id, false)
+        let even_off = (-drv_off).max(-c.offset).min(c.offset)
+        if act.kind == .None {
+            if even_off == 0.0 && drv_off == 0.0 { act = Action { kind: .ReleaseControlOffset, name: c.id.clone() } }
+            else { act = Action { kind: .SetControlOffset, name: c.id.clone(), value: even_off } }
+        }
+    }
+    if ui.hover == lid { tips.push((lid, lr, "Link left and right sides evenly")) }
+    if pinned {
+        if ui.icon_button_at(wid(base, "ctlrel", c.id), artery.paint.Rect.new(x + w - 24.0, y - 1.0, 24.0, 22.0), .Cross, .Ghost, t.dim).changed {
+            toggle_unlink(mut s, c.id, false)
+            if act.kind == .None { act = Action { kind: .ReleaseControl, name: c.id.clone() } }
+        }
+    }
+    let mark_l: Option<f32> = if (driven + drv_off).abs() > 0.002 { .Some((driven + drv_off).max(bounds[0]).min(bounds[1])) } else { .None }
+    let mark_r: Option<f32> = if (driven - drv_off).abs() > 0.002 { .Some((driven - drv_off).max(bounds[0]).min(bounds[1])) } else { .None }
+    let tag_w = 18.0f32
+    let val_w = 40.0f32
+    let bar_w = (w - tag_w - val_w - 6.0).max(40.0)
+    // Left side row.
+    let y_l = y + 22.0
+    let _ = ui.label(wid(base, "ctlltag", c.id), artery.paint.Rect.new(x, y_l, tag_w, 22.0), "L", artery.ui.Theme.strong(t, t.accent), .Start, 1, false, 1)
+    let vl = cur_l
+    let sid_l = wid(base, "ctll", c.id)
+    let rl = ui.slider_marked(sid_l, artery.paint.Rect.new(x + tag_w, y_l, bar_w, 22.0), "", mut vl, bounds[0], bounds[1], mark_l)
+    let _ = ui.label(wid(base, "ctllval", c.id), artery.paint.Rect.new(x + w - val_w, y_l, val_w, 22.0), fmt3(vl), artery.ui.Theme.small(t, t.dim), .End, 1, false, 1)
+    if rl.double_clicked || rl.changed {
+        let target_l = if rl.double_clicked { zero_val } else { vl.max(bounds[0]).min(bounds[1]) }
+        let join = if rl.double_clicked { 0 } else if rl.held || rl.focused { sid_l | 1 } else { 0 }
+        let new_eff = (target_l + cur_r) * 0.5
+        let new_eff_off = ((target_l - cur_r) * 0.5).max(-c.offset).min(c.offset)
+        let new_own = (new_eff - driven).max(bounds[0]).min(bounds[1])
+        let new_own_off = (new_eff_off - drv_off).max(-c.offset).min(c.offset)
+        if act.kind == .None { act = Action { kind: .SetControlSides, name: c.id.clone(), value: new_own, size: new_own_off, join: join } }
+    }
+    // Right side row.
+    let y_r = y + 46.0
+    let _ = ui.label(wid(base, "ctlrtag", c.id), artery.paint.Rect.new(x, y_r, tag_w, 22.0), "R", artery.ui.Theme.strong(t, t.accent), .Start, 1, false, 1)
+    let vr = cur_r
+    let sid_r = wid(base, "ctlr", c.id)
+    let rr = ui.slider_marked(sid_r, artery.paint.Rect.new(x + tag_w, y_r, bar_w, 22.0), "", mut vr, bounds[0], bounds[1], mark_r)
+    let _ = ui.label(wid(base, "ctlrval", c.id), artery.paint.Rect.new(x + w - val_w, y_r, val_w, 22.0), fmt3(vr), artery.ui.Theme.small(t, t.dim), .End, 1, false, 1)
+    if rr.double_clicked || rr.changed {
+        let target_r = if rr.double_clicked { zero_val } else { vr.max(bounds[0]).min(bounds[1]) }
+        let join = if rr.double_clicked { 0 } else if rr.held || rr.focused { sid_r | 1 } else { 0 }
+        let new_eff = (cur_l + target_r) * 0.5
+        let new_eff_off = ((cur_l - target_r) * 0.5).max(-c.offset).min(c.offset)
+        let new_own = (new_eff - driven).max(bounds[0]).min(bounds[1])
+        let new_own_off = (new_eff_off - drv_off).max(-c.offset).min(c.offset)
+        if act.kind == .None { act = Action { kind: .SetControlSides, name: c.id.clone(), value: new_own, size: new_own_off, join: join } }
+    }
+    74.0
+}
+
+/// Draws the structured Face feature sculptor: feature chip selector, active feature bar
+/// (Roll / Swap / Even), main sliders first, and a collapsible Details section capped to ~10 sliders.
+fn draw_feature_panel(
+    mut s: State, mut ui: artery.ui.Ui, base: u64, scroll_id: u64, x: f32, mut y: f32, w: f32,
+    file: artery.appearance.CharacterFile, body: str, pins: artery.appearance.Pins,
+    look: Option<artery.appearance.Look>, chosen: [(str, str)],
+    t: artery.ui.Theme, mut act: Action, mut tips: Vec<(u64, artery.paint.Rect, str)>
+) {
+    let active_id = active_feature_id(file, s)
+    if s.feature != active_id { s.feature = active_id.clone() }
+    if s.show_details {
+        // Compact 1-row feature dropdown when Details is open so all sliders stay on screen.
+        let flabels: Vec<str> = []
+        let fids: Vec<str> = []
+        let fsel = 0u32
+        for i in 0..file.features.len() {
+            flabels.push(file.features[i].label.clone())
+            fids.push(file.features[i].id.clone())
+            if file.features[i].id == active_id { fsel = i.to_u32() }
+        }
+        let all_w = 88.0f32
+        let dd_w = (w - all_w - 6.0).max(80.0)
+        let fresp = ui.dropdown(wid(base, "featdd", ""), artery.paint.Rect.new(x, y, dd_w, 26.0), flabels, mut fsel)
+        if fresp.changed && fsel.to_u64() < fids.len() {
+            let nid = fids[fsel.to_u64()].clone()
+            s.feature = nid.clone()
+            s.detail_sub = ""
+            ui.scroll_to(scroll_id, 0.0)
+            if feature_by_id(file, nid) is .Some(nf) && act.kind == .None {
+                act = Action { kind: .FrameFeature, name: nf.id.clone(), view: region_for_feature_view(nf.view) }
+            }
+        }
+        if ui.button_at(wid(base, "featall", ""), artery.paint.Rect.new(x + w - all_w, y, all_w, 26.0), "All parts", .Ghost).changed {
+            s.show_details = false
+        }
+        y += 34.0
+    } else {
+        let cols = feature_chips_cols(w)
+        let gap = 4.0f32
+        let chip_w = (w - gap * (cols.to_f32() - 1.0)) / cols.to_f32()
+        for i in 0..file.features.len() {
+            let f = file.features[i]
+            let col = i % cols
+            let row = i / cols
+            let cr = artery.paint.Rect.new(x + col.to_f32() * (chip_w + gap), y + row.to_f32() * 28.0, chip_w, 24.0)
+            let kind: artery.ui.ButtonKind = if f.id == active_id { .Primary } else { .Normal }
+            let label = ui.fit(f.label, artery.ui.Theme.small(t, t.text), (chip_w - 8.0).max(16.0))
+            if ui.button_at(wid(base, "feat", f.id), cr, label, kind).changed {
+                if s.feature != f.id {
+                    s.feature = f.id.clone()
+                    s.show_details = false
+                    s.detail_sub = ""
+                    ui.scroll_to(scroll_id, 0.0)
+                }
+                if act.kind == .None {
+                    act = Action { kind: .FrameFeature, name: f.id.clone(), view: region_for_feature_view(f.view) }
+                }
+            }
+        }
+        let rows = (file.features.len() + cols - 1) / cols
+        y += rows.to_f32() * 28.0 + 6.0
+    }
+
+    let feat_label = if feature_by_id(file, active_id) is .Some(f) { f.label } else { active_id.clone() }
+    let (mains, details) = feature_controls_split(file, active_id, body, chosen)
+    let has_sided = false
+    for ci in mains { if file.controls[ci].sides { has_sided = true; break } }
+    if !has_sided { for ci in details { if file.controls[ci].sides { has_sided = true; break } } }
+
+    // Feature header + Roll / Swap / Even buttons (wide enough that labels never clip).
+    let btn_roll_w = 56.0f32
+    let btn_swap_w = if has_sided { 64.0f32 } else { 0.0f32 }
+    let btn_even_w = if has_sided { 60.0f32 } else { 0.0f32 }
+    let buttons_w = btn_roll_w + btn_swap_w + btn_even_w + (if has_sided { 8.0 } else { 0.0 })
+    let _ = ui.label(wid(base, "feathead", active_id), artery.paint.Rect.new(x, y, (w - buttons_w - 4.0).max(40.0), 26.0), feat_label.clone(), artery.ui.Theme.strong(t, t.text), .Start, 1, false, 1)
+    let bx = x + w - buttons_w
+    let roll_r = artery.paint.Rect.new(bx, y + 1.0, btn_roll_w, 24.0)
+    let roll_id = wid(base, "featroll", active_id)
+    if ui.button_at(roll_id, roll_r, "Roll", .Normal).changed {
+        if act.kind == .None { act = Action { kind: .DiceFeature, name: active_id.clone() } }
+    }
+    if ui.hover == roll_id { tips.push((roll_id, roll_r, "Roll only $feat_label")) }
+    if has_sided {
+        let swap_r = artery.paint.Rect.new(bx + btn_roll_w + 4.0, y + 1.0, btn_swap_w, 24.0)
+        let swap_id = wid(base, "featswap", active_id)
+        if ui.button_at(swap_id, swap_r, "Swap", .Ghost).changed {
+            if act.kind == .None { act = Action { kind: .SwapFeatureSides, name: active_id.clone() } }
+        }
+        if ui.hover == swap_id { tips.push((swap_id, swap_r, "Swap left and right on $feat_label")) }
+        let even_r = artery.paint.Rect.new(bx + btn_roll_w + btn_swap_w + 8.0, y + 1.0, btn_even_w, 24.0)
+        let even_id = wid(base, "feateven", active_id)
+        if ui.button_at(even_id, even_r, "Even", .Ghost).changed {
+            if act.kind == .None { act = Action { kind: .EvenFeatureSides, name: active_id.clone() } }
+        }
+        if ui.hover == even_id { tips.push((even_id, even_r, "Make left and right even on $feat_label")) }
+    }
+    y += 32.0
+
+    // Main sliders first.
+    for ci in mains {
+        let c = file.controls[ci]
+        let lbl = clean_feature_label(c.label, feat_label)
+        y += draw_control_row(mut s, mut ui, base, x, y, w, c, lbl, body, pins, look, t, mut act, mut tips)
+    }
+
+    // Collapsible Details section.
+    if details.len() > 0 {
+        let dlabel = if s.show_details { "Hide details (${details.len()})" } else { "Details (${details.len()})" }
+        if ui.button_at(wid(base, "featdet", active_id), artery.paint.Rect.new(x, y + 2.0, w, 26.0), dlabel, if s.show_details { .Normal } else { .Ghost }).changed {
+            s.show_details = !s.show_details
+            s.detail_sub = ""
+        }
+        y += 32.0
+        if s.show_details {
+            let tabs = detail_tabs(file, details.view_of())
+            let (cur_tab, shown) = active_detail_slice(file, details.view_of(), tabs.view_of(), s.detail_sub)
+            if tabs.len() > 0 {
+                let sel = 0u32
+                for i in 0..tabs.len() { if tabs[i] == cur_tab { sel = i.to_u32(); break } }
+                let tresp = ui.choice(wid(base, "featsub", active_id), artery.paint.Rect.new(x, y, w, 24.0), tabs.view_of(), mut sel)
+                if tresp.changed && sel.to_u64() < tabs.len() { s.detail_sub = tabs[sel.to_u64()].clone() }
+                y += 30.0
+            }
+            for ci in shown {
+                let c = file.controls[ci]
+                let lbl = clean_feature_label(c.label, feat_label)
+                y += draw_control_row(mut s, mut ui, base, x, y, w, c, lbl, body, pins, look, t, mut act, mut tips)
+            }
+            let hint = ui.fit("Double-click slider to zero · Alt+drag: one side", artery.ui.Theme.small(t, t.faint), w)
+            let _ = ui.label(wid(base, "feathint", active_id), artery.paint.Rect.new(x, y, w, 18.0), hint, artery.ui.Theme.small(t, t.faint), .Start, 1, false, 1)
+            y += 22.0
+        }
+    }
+}

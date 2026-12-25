@@ -9,10 +9,11 @@ namespace artery.creator
 /// custom rows; every look change comes back as one of these for the host to apply.
 @derive(Copy, Eq) pub enum Kind {
     None, SetBody, ReleaseBody, SetHeight, ReleaseHeight, SetPart, ReleaseSlot,
-    SetControl, ReleaseControl, SetColour, ReleaseColour, SetColourValue,
+    SetControl, ReleaseControl, SetControlSides, SetControlOffset, ReleaseControlOffset,
+    SwapFeatureSides, EvenFeatureSides, SetColour, ReleaseColour, SetColourValue,
     SetMark, ReleaseMark, SetMarkColour, SetMarkOpacity,
     SetMarkPlace, SetMarkSize, SetMarkTurn, SetMarkMirror, ApplyPreset,
-    DiceGroup, DiceAll, Reset, Frame
+    DiceGroup, DiceFeature, DiceAll, Reset, Frame, FrameFeature
 }
 
 pub struct Action {
@@ -36,6 +37,11 @@ pub struct Action {
 pub struct State {
     pub query: str = ""
     pub group: str = ""
+    pub feature: str = ""
+    pub show_details: bool = false
+    pub detail_sub: str = ""
+    pub unlinked: Vec<str> = []
+    pub show_face_picker: bool = true
     pub view: Region = .Body
     pub custom_colour: str = ""
     pub custom_mark: str = ""
@@ -48,6 +54,10 @@ pub struct State {
 pub fn State.switch_item(mut s: State) {
     s.query = ""
     s.group = ""
+    s.feature = ""
+    s.show_details = false
+    s.detail_sub = ""
+    s.unlinked.clear()
     s.view = .Body
     s.custom_colour = ""
     s.custom_mark = ""
@@ -70,16 +80,32 @@ pub fn region_index(r: Region) -> u64 {
 /// The view a group naturally asks for.
 pub fn region_for_group(group: str) -> Region {
     let g = group.trim()
-    if g == "face" || g.contains("head") || g.contains("face") || g.contains("brow") || g.contains("lash") || g.contains("ear") { return .Face }
+    if g == "face" || g == "face_parts" || g.contains("head") || g.contains("face") || g.contains("brow") || g.contains("lash") || g.contains("ear") { return .Face }
     if g.contains("hand") || g.contains("arm") || g.contains("wrist") { return .Hands }
     if g.contains("feet") || g.contains("foot") || g.contains("leg") || g.contains("shoe") || g.contains("ankle") { return .Feet }
     .Body
 }
 
+pub fn region_for_feature_view(view: str) -> Region {
+    match view.trim() {
+        "head" | "eyes" | "lower_face" | "face" => .Face
+        "arms" => .Hands
+        "legs" | "feet" => .Feet
+        _ => .Body
+    }
+}
+
 fn group_or_other(g: str) -> str { if g.len() == 0 { "other" } else { g.clone() } }
 
 pub fn slot_group(s: artery.appearance.Slot) -> str { group_or_other(s.group.clone()) }
+pub fn slot_group_in(file: artery.appearance.CharacterFile, s: artery.appearance.Slot) -> str {
+    let g = slot_group(s)
+    if file.features.len() > 0 && g == "face" { "face_parts" } else { g }
+}
 pub fn control_group(c: artery.appearance.Control) -> str { group_or_other(c.group.clone()) }
+pub fn control_group_in(file: artery.appearance.CharacterFile, c: artery.appearance.Control) -> str {
+    if file.features.len() > 0 && c.feature != "" { "face" } else { control_group(c) }
+}
 pub fn preset_group(p: artery.appearance.Preset) -> str { group_or_other(p.group.clone()) }
 
 fn add_group(mut out: Vec<(str, str)>, id: str, label: str) {
@@ -91,6 +117,7 @@ fn readable_group(id: str) -> str {
     if id == "other" { return "Other" }
     if id == "colours" { return "Colours" }
     if id == "marks" { return "Marks" }
+    if id == "face_parts" { return "Face parts" }
     if id.len > 0 {
         let c = id.byte(0)
         if c >= 'a' && c <= 'z' {
@@ -105,17 +132,18 @@ fn readable_group(id: str) -> str {
     id.clone()
 }
 
-/// The groups the panel offers, in a steady order: body first, then groups named by the file,
-/// then colours and marks when the file has them.
+/// The groups the panel offers, in a steady order: body first, then Face features (when the file
+/// declares features), then groups named by the file, then colours and marks when the file has them.
 pub fn groups(file: artery.appearance.CharacterFile) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     add_group(mut out, "body", "Body")
+    if file.features.len() > 0 { add_group(mut out, "face", "Face") }
     for s in file.slots {
-        let id = slot_group(s)
+        let id = slot_group_in(file, s)
         add_group(mut out, id.clone(), readable_group(id))
     }
     for c in file.controls {
-        let id = control_group(c)
+        let id = control_group_in(file, c)
         add_group(mut out, id.clone(), readable_group(id))
     }
     for p in file.presets {
@@ -124,6 +152,38 @@ pub fn groups(file: artery.appearance.CharacterFile) -> Vec<(str, str)> {
     }
     if file.colours.len() > 0 { add_group(mut out, "colours", "Colours") }
     if file.marks.len() > 0 { add_group(mut out, "marks", "Marks") }
+    out
+}
+
+/// Resolves a feature id or label ignoring case, or answers empty when the file has neither.
+pub fn resolve_feature(file: artery.appearance.CharacterFile, name: str) -> str {
+    let want = name.trim()
+    if want.len == 0 { return "" }
+    for f in file.features {
+        if f.id == want || f.label == want || same_fold(f.id, want) || same_fold(f.label, want) { return f.id.clone() }
+    }
+    ""
+}
+
+pub fn feature_by_id(file: artery.appearance.CharacterFile, id: str) -> Option<artery.appearance.Feature> {
+    for f in file.features { if f.id == id { return .Some(f.clone()) } }
+    .None
+}
+
+/// World-space 3D picking landmarks for every feature that declares `pick`, scaled by `head_scale`
+/// around `head_anchor`. Paired landmarks (`|x| > 5 mm`) emit both left (`+X`) and right (`-X`).
+pub fn feature_pick_points(file: artery.appearance.CharacterFile, head_anchor: math.Vec3, head_scale: f32) -> Vec<(str, str, math.Vec3, f32)> {
+    let out: Vec<(str, str, math.Vec3, f32)> = []
+    let sc = head_scale.max(0.1)
+    for f in file.features {
+        if !f.has_pick { continue }
+        let p = f.pick
+        let r = f.pick_radius * sc
+        out.push((f.id.clone(), f.label.clone(), head_anchor.add(math.Vec3.new(p[0] * sc, p[1] * sc, p[2] * sc)), r))
+        if p[0].abs() > 0.005 {
+            out.push((f.id.clone(), f.label.clone(), head_anchor.add(math.Vec3.new(-p[0] * sc, p[1] * sc, p[2] * sc)), r))
+        }
+    }
     out
 }
 
@@ -174,6 +234,11 @@ fn find_control_pin(p: artery.appearance.Pins, name: str) -> Option<u64> {
     .None
 }
 
+fn find_control_offset_pin(p: artery.appearance.Pins, name: str) -> Option<u64> {
+    for i in 0..p.control_offsets.len() { if p.control_offsets[i].name == name { return .Some(i) } }
+    .None
+}
+
 fn find_colour_pin(p: artery.appearance.Pins, name: str) -> Option<u64> {
     for i in 0..p.colours.len() { if p.colours[i].name == name { return .Some(i) } }
     .None
@@ -215,10 +280,27 @@ fn set_part(mut p: artery.appearance.Pins, slot: str, part: str) {
     p.parts.push(artery.appearance.PartPin { slot: slot.clone(), part: part.clone() })
 }
 
+fn remove_control_offset(mut p: artery.appearance.Pins, name: str) {
+    let kept: Vec<artery.appearance.ControlOffsetPin> = []
+    for x in p.control_offsets { if x.name != name { kept.push(x.clone()) } }
+    p.control_offsets = kept
+}
+
+fn set_control_offset(mut p: artery.appearance.Pins, name: str, offset: f32) {
+    let kept: Vec<artery.appearance.ControlOffsetPin> = []
+    for x in p.control_offsets {
+        if x.name == name { kept.push(artery.appearance.ControlOffsetPin { name: name.clone(), offset: offset }) }
+        else { kept.push(x.clone()) }
+    }
+    if find_control_offset_pin(p, name) is .None { kept.push(artery.appearance.ControlOffsetPin { name: name.clone(), offset: offset }) }
+    p.control_offsets = kept
+}
+
 fn remove_control(mut p: artery.appearance.Pins, name: str) {
     let kept: Vec<artery.appearance.ControlPin> = []
     for x in p.controls { if x.name != name { kept.push(x.clone()) } }
     p.controls = kept
+    remove_control_offset(mut p, name)
 }
 
 fn set_control(mut p: artery.appearance.Pins, name: str, value: f32) {
@@ -341,6 +423,29 @@ pub fn control_shown(c: artery.appearance.Control, pins: artery.appearance.Pins,
     pins.controls[i].value
 }
 
+/// The driven contribution reaching `c` from its leaders in `look`, or 0 when none.
+pub fn control_driven_shown(c: artery.appearance.Control, look: Option<artery.appearance.Look>) -> f32 {
+    if look is .Some(l) {
+        for lc in l.controls { if lc.name == c.id { return lc.driven } }
+    }
+    0.0
+}
+
+/// The own and driven side offsets `(own, driven)` of a sided control.
+pub fn control_offset_shown(c: artery.appearance.Control, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> (f32, f32) {
+    if !c.sides { return (0.0, 0.0) }
+    let drv = if look is .Some(l) {
+        let d = 0.0f32
+        for lc in l.controls { if lc.name == c.id { d = lc.driven_offset; break } }
+        d
+    } else { 0.0 }
+    if find_control_offset_pin(pins, c.id) is .Some(i) { return (pins.control_offsets[i].offset, drv) }
+    if look is .Some(l) {
+        for lc in l.controls { if lc.name == c.id { return (lc.offset, drv) } }
+    }
+    (0.0, drv)
+}
+
 pub fn body_shown(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>) -> str {
     if pins.body != "" { return pins.body.clone() }
     if look is .Some(l) { return l.body.clone() }
@@ -450,6 +555,12 @@ fn applied_for(file: Option<artery.appearance.CharacterFile>, body: str, pins: a
         .ReleaseSlot => { remove_part(mut out, action.name.clone()) }
         .SetControl => { set_control(mut out, action.name.clone(), action.value) }
         .ReleaseControl => { remove_control(mut out, action.name.clone()) }
+        .SetControlSides => {
+            set_control(mut out, action.name.clone(), action.value)
+            set_control_offset(mut out, action.name.clone(), action.size)
+        }
+        .SetControlOffset => { set_control_offset(mut out, action.name.clone(), action.value) }
+        .ReleaseControlOffset => { remove_control_offset(mut out, action.name.clone()) }
         .SetColour => { set_colour(mut out, action.name.clone(), action.index) }
         .ReleaseColour => { remove_colour(mut out, action.name.clone()) }
         .SetColourValue => { set_colour_value(mut out, action.name.clone(), action.colour) }
@@ -541,7 +652,7 @@ pub fn diced(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins
         if out.height <= 0.0 { out.height = l.height }
     }
     for slot in file.slots {
-        let in_group = slot_group(slot) == group
+        let in_group = slot_group_in(file, slot) == group
         if group == "body" {
             let current = slot_part_shown(file, slot, l.body.clone(), pins, .Some(l.clone()))
             if in_group || !slot_part_covers_all(file, slot, current) {
@@ -557,13 +668,19 @@ pub fn diced(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins
         }
     }
     for ctl in file.controls {
-        let in_group = control_group(ctl) == group
+        let in_group = control_group_in(file, ctl) == group
         let body_dep = group == "body" && ctl.bodies.len() > 0
         if in_group || body_dep {
             remove_control(mut out, ctl.id.clone())
-        } else if find_control_pin(out, ctl.id) is .None && control_applies(ctl, l.body.clone()) {
-            let v = control_shown(ctl, pins, .Some(l.clone()))
-            out.controls.push(artery.appearance.ControlPin { name: ctl.id.clone(), value: v })
+        } else if control_applies(ctl, l.body.clone()) {
+            if find_control_pin(out, ctl.id) is .None {
+                let v = control_shown(ctl, pins, .Some(l.clone()))
+                out.controls.push(artery.appearance.ControlPin { name: ctl.id.clone(), value: v })
+            }
+            if ctl.sides && find_control_offset_pin(out, ctl.id) is .None {
+                let (own_off, _) = control_offset_shown(ctl, pins, .Some(l.clone()))
+                if own_off != 0.0 { out.control_offsets.push(artery.appearance.ControlOffsetPin { name: ctl.id.clone(), offset: own_off }) }
+            }
         }
     }
     if group == "colours" {
@@ -599,5 +716,85 @@ pub fn diced(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins
     out.seed = seed
     let body_id = if out.body != "" { out.body.clone() } else if look is .Some(l) { l.body.clone() } else if file.bodies.len() > 0 { file.bodies[0].id.clone() } else { "" }
     if body_id != "" { out = file.prune_pins(body_id, out.clone()).0 }
+    out
+}
+
+/// Rolls only the controls belonging to `feature`, pinning body, height, slots, colours, marks
+/// and all controls outside `feature` to what the current look shows.
+pub fn diced_feature(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>, feature: str, seed: i64) -> artery.appearance.Pins {
+    let out = pins.clone()
+    if feature == "" || feature_by_id(file, feature) is .None { return out }
+    let .Some(l) = look else { out.seed = seed; return out }
+    if out.body == "" { out.body = l.body.clone() }
+    if out.height <= 0.0 { out.height = l.height }
+    for slot in file.slots {
+        if find_part_pin(out, slot.id) is .None {
+            let part = slot_part_shown(file, slot, l.body, pins, look)
+            out.parts.push(artery.appearance.PartPin { slot: slot.id.clone(), part: part })
+        }
+    }
+    for ctl in file.controls {
+        if ctl.feature == feature {
+            remove_control(mut out, ctl.id)
+        } else if control_applies(ctl, l.body) {
+            if find_control_pin(out, ctl.id) is .None {
+                let v = control_shown(ctl, pins, look)
+                out.controls.push(artery.appearance.ControlPin { name: ctl.id.clone(), value: v })
+            }
+            if ctl.sides && find_control_offset_pin(out, ctl.id) is .None {
+                let (own_off, drv_off) = control_offset_shown(ctl, pins, look)
+                let eff_off = (own_off + drv_off).max(-ctl.offset).min(ctl.offset)
+                if eff_off != 0.0 { out.control_offsets.push(artery.appearance.ControlOffsetPin { name: ctl.id.clone(), offset: own_off }) }
+            }
+        }
+    }
+    for col in file.colours {
+        if find_colour_pin(out, col.id) is .Some(_) || find_colour_value(out, col.id) is .Some(_) { continue }
+        let rgb = colour_shown(col, pins, look)
+        let idx = colour_palette_index(col, rgb)
+        if idx >= 0 { out.colours.push(artery.appearance.ColourPin { name: col.id.clone(), choice: idx }) }
+        else { out.colour_values.push(artery.appearance.ColourValuePin { name: col.id.clone(), colour: rgb }) }
+    }
+    for m in file.marks {
+        if find_mark_pin(out, m.id) is .None {
+            out.marks.push(artery.appearance.MarkPin { mark: m.id.clone(), on: mark_on(m, pins, look) })
+        }
+        let on_now = mark_on(m, out, look)
+        if on_now && m.adjust is .Some(_) && find_mark_adjust_pin(out, m.id) is .None {
+            let (place, size, turn, mirror) = mark_adjust_shown(m, out, look)
+            out.mark_adjusts.push(artery.appearance.MarkAdjustPin { mark: m.id.clone(), place: place, size: size, turn: turn, mirror: mirror })
+        }
+    }
+    out.seed = seed
+    let body_id = if out.body != "" { out.body.clone() } else { l.body.clone() }
+    if body_id != "" { out = file.prune_pins(body_id, out).0 }
+    out
+}
+
+/// Swaps left and right effective side offsets for every sided control of `feature`.
+pub fn swap_feature_sides(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>, feature: str) -> artery.appearance.Pins {
+    let out = pins.clone()
+    for ctl in file.controls {
+        if ctl.feature != feature || !ctl.sides { continue }
+        let (own_off, drv_off) = control_offset_shown(ctl, pins, look)
+        let eff_off = (own_off + drv_off).max(-ctl.offset).min(ctl.offset)
+        if eff_off == 0.0 && find_control_offset_pin(out, ctl.id) is .None { continue }
+        let target_own = (-eff_off - drv_off).max(-ctl.offset).min(ctl.offset)
+        if target_own == 0.0 && drv_off == 0.0 { remove_control_offset(mut out, ctl.id) }
+        else { set_control_offset(mut out, ctl.id, target_own) }
+    }
+    out
+}
+
+/// Equalizes left and right sides (`effective offset = 0`) for every sided control of `feature`.
+pub fn even_feature_sides(file: artery.appearance.CharacterFile, pins: artery.appearance.Pins, look: Option<artery.appearance.Look>, feature: str) -> artery.appearance.Pins {
+    let out = pins.clone()
+    for ctl in file.controls {
+        if ctl.feature != feature || !ctl.sides { continue }
+        let (own_off, drv_off) = control_offset_shown(ctl, pins, look)
+        if own_off == 0.0 && drv_off == 0.0 && find_control_offset_pin(out, ctl.id) is .None { continue }
+        if drv_off == 0.0 { remove_control_offset(mut out, ctl.id) }
+        else { set_control_offset(mut out, ctl.id, (-drv_off).max(-ctl.offset).min(ctl.offset)) }
+    }
     out
 }

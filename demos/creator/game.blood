@@ -36,6 +36,8 @@ pub struct CreatorGame {
     hair_group_chosen: bool = false
     group_resolved: bool = false
     start_group: str = ""
+    start_feature: str = ""
+    start_details: bool = false
     view_chosen: bool = false
     name: str = "Pip"
     look_path: str = "look.json"
@@ -45,6 +47,10 @@ pub struct CreatorGame {
     yaw: f32 = 0.38
     pitch: f32 = 0.10
     zoom: f32 = 1.0
+    target_shift: math.Vec3 = math.Vec3.ZERO
+    last_camera: artery.render.Camera = artery.render.Camera { eye: math.Vec3.new(0.0, 1.5, 2.0), target: math.Vec3.new(0.0, 1.5, 0.0), fov: FOV, near: 0.03 }
+    press_at: math.Vec2 = math.Vec2.ZERO
+    press_moved: f32 = 0.0
     dragging: bool = false
     creator: artery.creator.State = artery.creator.State {}
     ui: artery.ui.Ui
@@ -156,8 +162,10 @@ impl artery.play.LevelGame for CreatorGame {
             let .Some(ap0) = ap else { return "the character appearance could not be read" }
             let new_ap = artery.play.AppearancePart {
                 character: char_path.clone(), body: ap0.body.clone(), seed: ap0.seed,
-                parts: ap0.parts.clone(), controls: ap0.controls.clone(), colours: ap0.colours.clone(), marks: ap0.marks.clone(),
-                colour_values: ap0.colour_values.clone(), mark_colours: ap0.mark_colours.clone(), mark_opacities: ap0.mark_opacities.clone(),
+                parts: ap0.parts.clone(), controls: ap0.controls.clone(), control_offsets: ap0.control_offsets.clone(),
+                colours: ap0.colours.clone(), marks: ap0.marks.clone(),
+                colour_values: ap0.colour_values.clone(), mark_colours: ap0.mark_colours.clone(),
+                mark_opacities: ap0.mark_opacities.clone(), mark_adjusts: ap0.mark_adjusts.clone(),
                 height: ap0.height
             }
             let part: Option<artery.level.Part> = try { .Some(artery.level.Part.of("appearance", new_ap)?) } catch { artery.level.Bad { .. } => .None }
@@ -198,6 +206,8 @@ impl artery.play.LevelGame for CreatorGame {
         let view = artery.creator.Region.Body
         let view_chosen = false
         let start_group = ""
+        let start_feature = ""
+        let start_details = false
         let option_text = s.option.trim()
         if option_text.len > 0 {
             let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(option_text.clone())?) } catch { std.json.Bad { .. } => .None }
@@ -218,6 +228,15 @@ impl artery.play.LevelGame for CreatorGame {
                 start_group = gname.trim().clone()
                 if start_group.len == 0 { fail artery.engine.Broken { why: "the group option needs a group name" } }
             }
+            if root.get_view("feature") is .Some(v) {
+                let .Some(fname) = v.as_str() else { fail artery.engine.Broken { why: "the feature option must be a string" } }
+                start_feature = fname.trim().clone()
+                if start_feature.len == 0 { fail artery.engine.Broken { why: "the feature option needs a feature name" } }
+            }
+            if root.get_view("details") is .Some(v) {
+                let .Some(on) = v.as_bool() else { fail artery.engine.Broken { why: "the details option must be true or false" } }
+                start_details = on
+            }
         }
         set.calm = true
         let floor_mesh = s.renderer.add_mesh(mut out.gpu, artery.render.Mesh.plane(50.0))
@@ -230,9 +249,10 @@ impl artery.play.LevelGame for CreatorGame {
         let f1 = out.ask.read("fonts/AlegreyaSans-Bold.ttf")
         CreatorGame {
             actor: actor, actor_at: actor_at, level: level.clone(), pins: pins, clip: clip, view: view,
-            hair_group_chosen: start_group.len > 0, group_resolved: false, start_group: start_group.clone(),
+            hair_group_chosen: start_group.len > 0 || start_feature.len > 0, group_resolved: false,
+            start_group: start_group.clone(), start_feature: start_feature.clone(), start_details: start_details,
             view_chosen: view_chosen,
-            creator: artery.creator.State { view: view, group: start_group }, name: item.name.clone(), ui: ui,
+            creator: artery.creator.State { view: view, group: start_group, feature: start_feature, show_details: start_details }, name: item.name.clone(), ui: ui,
             font_req0: f0, font_req1: f1,
             floor_mesh: .Some(floor_mesh), floor_material: .Some(floor_mat),
             wall_mesh: .Some(wall_mesh), wall_material: .Some(wall_mat)
@@ -352,7 +372,7 @@ pub fn CreatorGame.place_camera(mut g: CreatorGame, mut s: artery.engine.Stage, 
     let dist = base_dist * g.zoom * fit
     let cp = g.pitch.cos()
     let dir = v3(g.yaw.sin() * cp, g.pitch.sin(), g.yaw.cos() * cp)
-    let center = g.actor_at.add(v3(0.0, cy, 0.0))
+    let center = g.actor_at.add(v3(0.0, cy, 0.0)).add(g.target_shift)
     let w = g.ui.width.max(1.0)
     let hh_screen = g.ui.height.max(1.0)
     let vx = if vr.w > 1.0 { (vr.x + vr.w * 0.5) / w } else { 0.5 }
@@ -367,7 +387,35 @@ pub fn CreatorGame.place_camera(mut g: CreatorGame, mut s: artery.engine.Stage, 
     let shift_y = -ndc_y * dist * half_h
     let target = center.add(right.scale(shift_x)).add(up.scale(shift_y))
     let eye = target.add(dir.scale(dist))
-    s.look_from(artery.render.Camera { eye: eye, target: target, fov: FOV, near: 0.03 })
+    let cam = artery.render.Camera { eye: eye, target: target, fov: FOV, near: 0.03 }
+    g.last_camera = cam
+    s.look_from(cam)
+}
+
+/// World-space eye/head midpoint and scale factor used to project face-feature picking landmarks.
+pub fn CreatorGame.head_anchor(g: CreatorGame, set: artery.play.Set) -> (math.Vec3, f32) {
+    let h = g.look_height(set)
+    let hh = if h > 0.01 { h } else { 1.68 }
+    let sc = hh / 1.68
+    if joint_named(g.joints.clone(), "Eye.L") is .Some(el) && joint_named(g.joints.clone(), "Eye.R") is .Some(er) {
+        return (g.actor_at.add(el.add(er).scale(0.5)).add(v3(0.0, -0.015 * sc, 0.0)), sc)
+    }
+    if joint_named(g.joints.clone(), "Head") is .Some(hd) {
+        return (g.actor_at.add(hd.add(v3(0.0, 0.080 * sc, 0.07 * sc))), sc)
+    }
+    (g.actor_at.add(v3(0.0, hh * 0.905, 0.07 * sc)), sc)
+}
+
+pub fn CreatorGame.frame_feature(mut g: CreatorGame, file: artery.appearance.CharacterFile, set: artery.play.Set, feat_id: str) {
+    let .Some(f) = artery.creator.feature_by_id(file, feat_id) else { return }
+    let h = g.look_height(set)
+    let sc = if h > 0.01 { h / 1.68 } else { 1.0 }
+    g.view = artery.creator.region_for_feature_view(f.view)
+    g.creator.view = g.view
+    g.yaw = f.yaw
+    g.pitch = f.pitch
+    g.zoom = f.zoom
+    g.target_shift = if f.has_pick { v3(0.0, (f.pick[1] + 0.055) * sc, 0.0) } else { math.Vec3.ZERO }
 }
 
 fn note(mut g: CreatorGame, text: str, bad: bool) {
@@ -442,17 +490,48 @@ pub fn CreatorGame.dice(mut g: CreatorGame, mut s: artery.engine.Stage, mut set:
     }
 }
 
+pub fn CreatorGame.dice_feature(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output, feature: str) {
+    let .Some(file) = set.appearance_file(g.actor) else { note(mut g, "The character file is still loading", true); return }
+    let look = set.appearance_look(g.actor)
+    let a = s.dice.roll().to_u64()
+    let b = s.dice.roll().to_u64()
+    let mask: u64 = 0x001FFFFFFFFFFFFF
+    let seed = (((a << 32) | b) & mask).to_i64()
+    let new_pins = artery.creator.diced_feature(file, g.pins.clone(), look, feature, seed)
+    if g.apply_pins(mut s, mut set, mut out, new_pins, true, 0) {
+        let lbl = if artery.creator.feature_by_id(file, feature) is .Some(f) { f.label } else { feature.clone() }
+        note(mut g, "Rolled $lbl", false)
+    }
+}
+
 pub fn CreatorGame.take_creator_action(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery.play.Set, mut out: artery.app.Output, action: artery.creator.Action) {
     if action.kind is .None { return }
     if action.kind is .Frame {
         g.view = action.view
         g.zoom = 1.0
+        g.target_shift = math.Vec3.ZERO
+        return
+    }
+    if action.kind is .FrameFeature {
+        if set.appearance_file(g.actor) is .Some(file) { g.frame_feature(file, set, action.name) }
+        else { g.view = action.view; g.zoom = 1.0; g.target_shift = math.Vec3.ZERO }
         return
     }
     if action.kind is .DiceAll { g.dice(mut s, mut set, mut out, ""); return }
     if action.kind is .DiceGroup { g.dice(mut s, mut set, mut out, action.group.clone()); return }
+    if action.kind is .DiceFeature { g.dice_feature(mut s, mut set, mut out, action.name); return }
     let .Some(file) = set.appearance_file(g.actor) else { note(mut g, "The character file is still loading", true); return }
     let look = set.appearance_look(g.actor)
+    if action.kind is .SwapFeatureSides {
+        let new_pins = artery.creator.swap_feature_sides(file, g.pins.clone(), look, action.name)
+        if g.apply_pins(mut s, mut set, mut out, new_pins, true, 0) { note(mut g, "Swapped left and right", false) }
+        return
+    }
+    if action.kind is .EvenFeatureSides {
+        let new_pins = artery.creator.even_feature_sides(file, g.pins.clone(), look, action.name)
+        if g.apply_pins(mut s, mut set, mut out, new_pins, true, 0) { note(mut g, "Made feature even", false) }
+        return
+    }
     let body = if look is .Some(l) { l.body.clone() } else if g.pins.body != "" { g.pins.body.clone() } else { "" }
     let dropped = ""
     let new_pins: Option<artery.appearance.Pins> = if action.kind is .Reset {
@@ -551,7 +630,17 @@ pub fn CreatorGame.take_arrivals(mut g: CreatorGame, input: artery.app.Input, mu
     if !g.group_resolved {
         if set.appearance_file(g.actor) is .Some(file) {
             g.group_resolved = true
-            if g.start_group.len > 0 {
+            if g.start_feature.len > 0 {
+                let fid = artery.creator.resolve_feature(file, g.start_feature)
+                if fid == "" {
+                    s.fail("the feature option must name a feature of the character file, not ${g.start_feature}")
+                } else {
+                    g.creator.group = "face"
+                    g.creator.feature = fid.clone()
+                    g.creator.show_details = g.start_details
+                    g.frame_feature(file, set, fid)
+                }
+            } else if g.start_group.len > 0 {
                 let gid = artery.creator.resolve_group(file.clone(), g.start_group.clone())
                 if gid == "" {
                     s.fail("the group option must name a group of the character file, not ${g.start_group}")
@@ -561,7 +650,16 @@ pub fn CreatorGame.take_arrivals(mut g: CreatorGame, input: artery.app.Input, mu
                         g.view = artery.creator.region_for_group(gid.clone())
                         g.creator.view = g.view
                     }
+                    if gid == "face" && file.features.len() > 0 {
+                        g.creator.feature = file.features[0].id.clone()
+                        g.creator.show_details = g.start_details
+                        if !g.view_chosen { g.frame_feature(file, set, g.creator.feature) }
+                    }
                 }
+            } else if file.features.len() > 0 {
+                g.creator.group = "face"
+                g.creator.feature = file.features[0].id.clone()
+                if !g.view_chosen { g.frame_feature(file, set, g.creator.feature) }
             } else if artery.creator.group_known(file, "hair") {
                 g.creator.group = "hair"
             }

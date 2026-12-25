@@ -21,6 +21,8 @@ const ID_PLAY_SMILE: u64 = 0xD0A0000050
 const ID_CLIP_MENU_BUTTON: u64 = 0xD0A0000060
 const ID_CLIP_MENU_OPTION: u64 = 0xD0A0000100
 const ID_HINT: u64 = 0xD0A0000040
+const ID_PICK_TOGGLE: u64 = 0xD0A0000041
+const ID_PICK_LABEL: u64 = 0xD0A0000200
 
 fn screen_layout(mut g: CreatorGame) {
     let w = g.ui.width.max(1.0)
@@ -38,20 +40,135 @@ fn screen_layout(mut g: CreatorGame) {
     }
 }
 
-fn handle_view_input(mut g: CreatorGame, input: artery.app.Input) {
+fn handle_view_input(mut g: CreatorGame, input: artery.app.Input, set: artery.play.Set) {
     let over_view = g.view_rect.contains(g.ui.pointer) && g.ui.hover == 0 && !g.ui.typing()
     let down = input.button(.Left)
+    let clicked_view = false
     if !down {
+        if g.dragging && g.press_moved < 5.0 && g.view_rect.contains(g.ui.pointer) && g.ui.hover == 0 {
+            clicked_view = true
+        }
         g.dragging = false
     } else {
-        if input.button_down(.Left) && over_view { g.dragging = true }
+        if input.button_down(.Left) && over_view {
+            g.dragging = true
+            g.press_at = g.ui.pointer
+            g.press_moved = 0.0
+        }
         if g.dragging && input.moved.length_sq() > 0.0 {
+            g.press_moved += input.moved.length() / g.ui.scale
             g.yaw -= input.moved.x / g.ui.scale * 0.0065
-            g.pitch = (g.pitch + input.moved.y / g.ui.scale * 0.0055).max(-0.28).min(0.72)
+            g.pitch = (g.pitch + input.moved.y / g.ui.scale * 0.0055).max(-0.42).min(0.72)
         }
     }
     if over_view && input.wheel.y != 0.0 {
-        g.zoom = (g.zoom * (-input.wheel.y * 0.12).exp()).max(0.32).min(3.0)
+        g.zoom = (g.zoom * (-input.wheel.y * 0.12).exp()).max(0.28).min(3.0)
+    }
+    // Tap or click on the face picks the nearest visible feature landmark.
+    let tap_at: Option<math.Vec2> = if clicked_view { .Some(g.ui.pointer) } else {
+        let found: Option<math.Vec2> = .None
+        for f in input.fingers {
+            if f.fresh {
+                let pt = math.Vec2.new(f.at.x / g.ui.scale, f.at.y / g.ui.scale)
+                if g.view_rect.contains(pt) && g.ui.hover == 0 { found = .Some(pt); break }
+            }
+        }
+        found
+    }
+    if tap_at is .Some(pt) && g.view == .Face {
+        if set.appearance_file(g.actor) is .Some(file) && file.features.len() > 0 {
+            if pick_face_feature(g, file, set, input, pt) is .Some(fid) {
+                g.creator.group = "face"
+                g.creator.feature = fid.clone()
+                g.creator.show_details = false
+                g.creator.detail_sub = ""
+                g.frame_feature(file, set, fid)
+            }
+        }
+    }
+}
+
+/// Projects all pickable face features facing the camera into UI coordinates inside `view_rect`.
+fn projected_face_picks(g: CreatorGame, file: artery.appearance.CharacterFile, set: artery.play.Set, input: artery.app.Input) -> Vec<(str, str, math.Vec2, f32)> {
+    let out: Vec<(str, str, math.Vec2, f32)> = []
+    if g.view != .Face || file.features.len() == 0 { return out }
+    let (anchor, sc) = g.head_anchor(set)
+    let head_center = anchor.add(v3(0.0, -0.015 * sc, -0.065 * sc))
+    let to_eye = g.last_camera.eye.sub(head_center).normalize_or_zero()
+    let pw = input.width.to_f32().max(1.0)
+    let ph = input.height.to_f32().max(1.0)
+    let inv_s = 1.0 / g.ui.scale.max(0.1)
+    let pts = artery.creator.feature_pick_points(file, anchor, sc)
+    for pt in pts {
+        let outward = pt.2.sub(head_center).normalize_or_zero()
+        if outward.dot(to_eye) < 0.22 { continue }
+        let .Some(proj) = artery.render.Camera.on_picture(g.last_camera, pw, ph, pt.2) else { continue }
+        let at = math.Vec2.new(proj.x * inv_s, proj.y * inv_s)
+        if !g.view_rect.contains(at) { continue }
+        let px_r = (pt.3 / proj.z.max(0.1) * ph / (2.0 * (FOV * 0.5).tan()) * inv_s).max(16.0).min(48.0)
+        out.push((pt.0, pt.1, at, px_r))
+    }
+    out
+}
+
+fn pick_face_feature(g: CreatorGame, file: artery.appearance.CharacterFile, set: artery.play.Set, input: artery.app.Input, at: math.Vec2) -> Option<str> {
+    let best: Option<str> = .None
+    let best_d = 1e9f32
+    for p in projected_face_picks(g, file, set, input) {
+        let d = p.2.distance(at)
+        if d <= p.3 && d < best_d {
+            best_d = d
+            best = .Some(p.0)
+        }
+    }
+    best
+}
+
+/// Draws calm interactive picking markers over the face when in Face view, with hover & active labels.
+fn draw_face_picker(mut g: CreatorGame, set: artery.play.Set, input: artery.app.Input) {
+    let .Some(file) = set.appearance_file(g.actor) else { return }
+    if g.view != .Face || file.features.len() == 0 { return }
+    let vr = g.view_rect
+    let t = g.ui.theme.clone()
+    let toggle_r = artery.paint.Rect.new(vr.x + vr.w - 114.0, vr.y + 10.0, 104.0, 28.0)
+    let tlabel = if g.creator.show_face_picker { "Face pins: On" } else { "Face pins: Off" }
+    if g.ui.button_at(ID_PICK_TOGGLE, toggle_r, tlabel, if g.creator.show_face_picker { .Normal } else { .Ghost }).changed {
+        g.creator.show_face_picker = !g.creator.show_face_picker
+    }
+    if !g.creator.show_face_picker { return }
+    let picks = projected_face_picks(g, file, set, input)
+    let hovered_id: Option<str> = if g.view_rect.contains(g.ui.pointer) && g.ui.hover == 0 {
+        pick_face_feature(g, file, set, input, g.ui.pointer)
+    } else { .None }
+    let label_pos: Option<(str, math.Vec2, bool)> = .None
+    let active_pos: Option<(str, math.Vec2)> = .None
+    for p in picks {
+        let is_active = g.creator.group == "face" && g.creator.feature == p.0
+        let is_hover = hovered_id is .Some(h) && h == p.0
+        let r = if is_hover { 6.5 } else if is_active { 5.8 } else { 4.2 }
+        let halo = artery.paint.Ink.rgba(0.03, 0.04, 0.06, 0.72)
+        let dot = if is_hover { t.focus } else if is_active { t.accent } else { artery.paint.Ink.rgba(0.95, 0.94, 0.90, 0.72) }
+        g.ui.painter.disc(p.2, r + 2.0, halo)
+        g.ui.painter.disc(p.2, r, dot)
+        if is_hover || is_active {
+            g.ui.painter.ring(p.2, r + 3.0, r + 5.0, 0.0, 1.0, 0.0, false, if is_hover { t.focus } else { t.accent })
+        }
+        if is_hover && label_pos is .None { label_pos = .Some((p.1.clone(), p.2, true)) }
+        if is_active && active_pos is .None { active_pos = .Some((p.1.clone(), p.2)) }
+    }
+    let show_tag: Option<(str, math.Vec2, bool)> = if label_pos is .Some(x) { .Some(x) }
+        else if active_pos is .Some(a) { .Some((a.0, a.1, false)) } else { .None }
+    if show_tag is .Some(tag) {
+        let style = artery.ui.Theme.small(t, if tag.2 { t.focus } else { t.text })
+        let sz = g.ui.measure(tag.0, style, 180.0, false)
+        let pw = (sz.x + 16.0).max(48.0).min(180.0)
+        let ph = 22.0f32
+        let px = (tag.1.x + 12.0).min(vr.x + vr.w - pw - 8.0).max(vr.x + 8.0)
+        let py = (tag.1.y - ph * 0.5).max(vr.y + 8.0).min(vr.y + vr.h - ph - 8.0)
+        let pill = artery.paint.Rect.new(px, py, pw, ph)
+        g.ui.painter.round(pill, 8.0, artery.paint.Ink.rgba(0.035, 0.045, 0.065, 0.84))
+        g.ui.painter.border(pill, [8.0, 8.0, 8.0, 8.0], artery.paint.CLEAR, if tag.2 { t.focus } else { t.accent }, 1.0)
+        let _ = g.ui.label(ID_PICK_LABEL, artery.paint.Rect.new(pill.x + 8.0, pill.y + 3.0, pill.w - 16.0, 16.0), tag.0, style, .Start, 1, false, 1)
     }
 }
 
@@ -192,7 +309,7 @@ fn draw_clip_bar(mut g: CreatorGame, mut s: artery.engine.Stage, mut set: artery
     if vr.w > 420.0 && vr.h > 210.0 {
         let style = artery.ui.Theme.small(t, t.dim)
         let room = (vr.w - 28.0).max(80.0)
-        let hint = g.ui.fit("Drag to turn  ·  Scroll to zoom", style, room - 20.0)
+        let hint = g.ui.fit("Click face to pick feature  ·  Drag to turn  ·  Scroll to zoom", style, room - 20.0)
         let measured = g.ui.measure(hint.clone(), style, room - 20.0, false)
         let plate_w = (measured.x + 20.0).max(80.0).min(room)
         let plate = artery.paint.Rect.new(bar.x, bar.y - 28.0, plate_w, 24.0)
@@ -268,7 +385,8 @@ pub fn CreatorGame.draw_overlay(mut g: CreatorGame, mut s: artery.engine.Stage, 
     if !g.fonts_ready { return }
     g.ui.begin(input)
     screen_layout(mut g)
-    handle_view_input(mut g, input)
+    handle_view_input(mut g, input, set)
+    draw_face_picker(mut g, set, input)
     draw_badge(mut g, set)
     draw_clip_bar(mut g, mut s, mut set, mut out)
     draw_clip_menu(mut g, mut s, mut set, mut out)
