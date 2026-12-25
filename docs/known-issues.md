@@ -19,6 +19,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - A probe inside a person or another skinned figure is not cleared. It looks out through skin, which has one side, but two-sided clothes can darken it for a moment.
 - Contact shadows see a margin 75% wider than the picture; a caster further past the edge still fades.
 - Fog shafts are carried on the fog volume, so very narrow openings still blur through its cells, and low quality draws no fog volume.
+- Very bright emission behind semi-opaque smoke still desaturates where smoke covers the flame before film, and extreme exposed cores (> 500×) still roll to warm white.
+- Wide soft lamp shadows on rigid surfaces (such as a studio backdrop) still rotate their disc with spatial dither and can show faint grain in still views.
 
 ## Drawing
 
