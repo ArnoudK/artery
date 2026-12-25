@@ -30,6 +30,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## People
 
+- Faces close up: the corners of a closed mouth run on as a thin line with a small hook, those of a wide open one look jagged, and the line of the lower lid is hard. In shade faint dots show at the root of the nose.
 - On very stooped people the ends of long hair fan out over the shoulders and stand a little off the back.
 - The buzz cut goes with high ties only, not with low ones, sides or backs. The crossing locks of the crew cut look woven up close.
 - Sitting: very short arms do not reach over a big belly; the hands then lie up to 50 mm in or 40 mm above the thighs. Seats of the most changed people are up to 25 mm too low or too high. The forearms of the very heaviest men still sink partly into the side of the belly, nearly half of their skin, the hands of the very heaviest women lie a little off the thighs, and on the cart these people hold their hands wide apart.

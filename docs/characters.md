@@ -450,7 +450,7 @@ to report, never a reason to draw the bare body.
 
 A glTF material's `extras` choose what its surface is finished as. `hair: true` marks hair,
 beards and their strand cards; opaque and masked hair needs vertex detail (below), while a
-`BLEND` shadow card stays an ordinary surface. `skin_wrap` from 0 to 1 marks skin and sets how
+`BLEND` shadow card takes the light as short fibres do. `skin_wrap` from 0 to 1 marks skin and sets how
 warm light spreads under it. `eye` names one of `sclera`, `limbus`, `iris`, `pupil` or `cornea`.
 `surface` names cloth as `cotton`, `wool`, `knit`, `denim`, `leather`, `silk` or `satin`, or a
 plain `smooth` or `metal` finish. Use `surface: "fibre"` with zero metal for short hair such as
@@ -476,8 +476,8 @@ thickness of the flesh, 1 for closed thick places such as the forehead, lower at
 eyelids, ears and fingers. The values follow vertices when normals or tangents split a mesh and
 through dressing, baking, hidden-triangle removal and detail levels. A model without `_DETAIL`
 still loads: skin takes closed thickness, ordinary surfaces ignore it, and opaque or masked
-hair is refused with the reason that its part has no detail. Blended hair layers without detail
-go on drawing as ordinary surfaces.
+hair is refused with the reason that its part has no detail. Blended hair layers need no detail
+and shade as short fibres.
 
 Hair shades along its strand with a white highlight beside one in the hair's colour, light
 that crosses it between strands, and soft light through its depth and tips from behind. Where
@@ -486,8 +486,9 @@ curls and beards, the highlights widen into a soft sheen instead of breaking int
 
 Skin shades with a soft broad sheen and a smaller oily one in the thinner places, warm light
 round the edge of shadow, red light through thin ears, nose and fingers, fine relief that
-fades with distance, and slight colour variation. In open shade the sky's colour is calmed
-and warmed through the skin so pale faces stay alive instead of turning blue. Without
+fades with distance, and slight colour variation. In open shade the flesh mixes the light of
+all sides, so that sky and ground do not lie side by side in patches, and the sky's colour is
+calmed and warmed so pale faces stay alive instead of turning blue. Without
 `_DETAIL` it keeps closed thickness and the old warm scatter. Where the sun is behind, thin
 skin lets light through by its thickness from `_DETAIL`, and hair by its depth and lock ends,
 both checking how thick the shadow blocker is so a thick head or inner hair blocks it.
@@ -531,6 +532,13 @@ multiplied. Moves of single shapes only add up, so where two of them reach the s
 file gives the difference as a combination, and at full weight of both the vertices stand exactly
 where the file wants them. Each name must be a shape of the same file and may occur once in the
 combination. No look or level sets a combination; it follows from the others.
+
+A name such as `EyesNarrow>Blink` holds what a shape changes about a live morph of its mesh: at
+that weight of `EyesNarrow` the moves are added to those of `Blink` when the character is baked, so
+that lids which a look has narrowed still meet and do not run past each other. Before the `>` may
+stand a combination; after it stands the name of one morph, which may itself be a live combination
+(`EyesNarrow>Blink*Joy`). A morph that the mesh does not have is refused. `Character.preview` leaves
+these out until the next bake.
 
 `Character.set_stacks` names soft stacks such as `["Heavy", "BellyFull", "ChestDeep"]`: shapes
 that add at one vertex instead of taking turns. The largest single move counts in full, and
