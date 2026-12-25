@@ -568,9 +568,8 @@ shifted toward the tip — with azimuthal falloff, per-strand value/hue/roughnes
 that fades cleanly before aliasing, and single-pass backlit light through thin ends and outer
 locks calibrated for every colour from jet black to white and unnatural dyes. Where the strand
 direction turns quickly across a highlight or between neighbouring locks, as on curls and beards,
-the highlights widen into a soft sheen instead of breaking into dashes. Masked hair cards feather
-their cut edges by their alpha gradient so solid interiors stay whole while hairlines and tips
-soften without a hard step or shimmer, and skin gathers short-range geometric contact shade from
+the highlights widen into a soft sheen instead of breaking into dashes.
+Skin gathers short-range contact shade from
 overhanging hairlines, bangs and locks without guessing positions.
 
 ### Hair, brow and lash materials
