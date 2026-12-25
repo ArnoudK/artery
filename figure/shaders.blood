@@ -61,7 +61,7 @@ fn own_look_wgsl() -> str {
 }
 
 /// Words of a `Thing`, a `Row` and an `Active` morph.
-const THING_WORDS: u64 = 40
+const THING_WORDS: u64 = 56
 const ROW_WORDS: u64 = 12
 const ACTIVE_WORDS: u64 = 8
 
@@ -77,8 +77,13 @@ struct Thing {
     marks: vec4u,
     // A chosen colour for the part's material in rgb when w is 1, or w 0 for the model's own.
     tone: vec4f,
-    // A second hair layer colour in rgb, with 1 tips, 2 roots, 3 streaks and 0 for none.
+    // Secondary hair layer colours in rgb when w is 1: tips, roots and streaks.
     tone2: vec4f,
+    tone3: vec4f,
+    tone4: vec4f,
+    // The scalp ellipsoid centre xyz with w 1 when known, and its radii in metres.
+    scalp: vec4f,
+    scalp_radii: vec4f,
 }
 struct Active {
     // The vertices it moves, the first and how many, and its first word.
@@ -155,6 +160,22 @@ fn stood(v: Vertex, t: Thing) -> Rows { return t.before; }
 "
 
 const PLACE_WGSL: str = r"
+fn scalp_distance(center: vec3f, radii: vec3f, at: vec3f) -> f32 {
+    let d = at - center;
+    let q = d / max(radii, vec3f(1e-5));
+    let l = length(q);
+    if (l < 1e-5) { return 0.0; }
+    let far = length(d);
+    return max(far - far / l, 0.0);
+}
+fn scalp_hang_distance(center: vec3f, radii: vec3f, at: vec3f, share: f32) -> f32 {
+    let dist = scalp_distance(center, radii, at);
+    if (dist <= 0.0) { return 0.0; }
+    let qy = (at.y - center.y) / max(radii.y, 1e-5);
+    let down = 1.0 - smoothstep(-0.65, 0.05, qy);
+    let away = smoothstep(0.0, 0.25, share);
+    return dist * down * away;
+}
 fn place(v: Vertex, i: u32) -> Placed {
     let t = things[i];
     let mirrored = select(1.0, -1.0, (t.marks.w >> 31u) == 1u);
@@ -183,7 +204,9 @@ fn place(v: Vertex, i: u32) -> Placed {
     p.uv = v.uv;
     p.color *= t.tint;
     p.data = vec4f(mirrored, select(vec3f(-1.0), t.tone.rgb, t.tone.w > 0.5));
-    p.data2 = t.tone2;
+    p.data2 = vec4f(t.tone2.rgb, select(0.0, scalp_hang_distance(t.scalp.xyz, t.scalp_radii.xyz, s.at, saturate(p.detail.x)) + 1.0, t.tone2.w > 0.5 && t.scalp.w > 0.5));
+    p.data3 = vec4f(t.tone3.rgb, select(0.0, scalp_distance(t.scalp.xyz, t.scalp_radii.xyz, s.at) + 1.0, t.tone3.w > 0.5 && t.scalp.w > 0.5));
+    p.data4 = t.tone4;
     return p;
 }
 "
@@ -263,14 +286,42 @@ fn hair_along(p: Placed, n: vec3f) -> vec3f {
     return cross(n, t) * p.tangent.w;
 }
 
+fn hair_hash(lock: f32, salt: f32) -> f32 {
+    let k = floor(saturate(lock) * 255.0 + 0.5);
+    let x = fract((k + salt * 37.0) * 0.61803398875 + salt);
+    let y = fract(x * x * 37.7 + x * 13.1 + salt * 5.3);
+    return fract(y * y * 21.3 + y * 7.91 + salt);
+}
+fn hair_pigment(base: vec3f, p: Placed) -> vec3f {
+    let lock = saturate(p.detail.y);
+    var c = base;
+    if (p.data4.w > 0.5) {
+        let s = hair_hash(lock, 0.83);
+        c = mix(c, p.data4.rgb, smoothstep(0.72, 0.86, s));
+    }
+    if (p.data3.w >= 0.5) {
+        let rd = max(p.data3.w - 1.0, 0.0);
+        let j = (hair_hash(lock, 0.47) - 0.5) * 0.010;
+        c = mix(c, p.data3.rgb, 1.0 - smoothstep(0.010, 0.050, rd + j));
+    }
+    if (p.data2.w >= 0.5) {
+        let td = max(p.data2.w - 1.0, 0.0);
+        let j = (hair_hash(lock, 0.11) - 0.5) * 0.012;
+        c = mix(c, p.data2.rgb, smoothstep(0.022, 0.10, td + j));
+    }
+    return c;
+}
+
 fn surface(p: Placed, front: bool) -> Surface {
     let mirrored = p.data.x < 0.0;
     let outside = front != mirrored;
     var s = new_surface(p, outside);
     let sampled = read_map(color_map, color_texels, 0, p);
     let chosen = select(look.color, vec4f(p.data.yzw, look.color.a), p.data.y >= 0.0);
+    var pigment = chosen.rgb;
+    if (look.finish.x == 1.0) { pigment = hair_pigment(chosen.rgb, p); }
     let sample = sampled * p.color;
-    let base = sample * chosen;
+    let base = sample * vec4f(pigment, chosen.a);
     let mark = read_map(mark_map, mark_texels, 5, p);
     s.color = mix(base.rgb, mark.rgb, mark.a);
     s.skinned = FIGURE_SKINNED;
@@ -323,21 +374,6 @@ fn surface(p: Placed, front: bool) -> Surface {
         let depth = saturate(p.detail.z);
         let root_tip = mix(0.84, 1.07, smoothstep(0.0, 1.0, share));
         let lock_tone = mix(0.9, 1.08, lock);
-        var pigment = chosen.rgb;
-        if (p.data2.w > 0.5) {
-            var layer = 0.0;
-            if (p.data2.w < 1.5) {
-                // Tips take the second colour toward the end of each strand.
-                layer = smoothstep(0.42, 0.92, share);
-            } else if (p.data2.w < 2.5) {
-                // Roots take it near the scalp.
-                layer = 1.0 - smoothstep(0.04, 0.5, share);
-            } else {
-                // Streaks pick some locks whole.
-                layer = smoothstep(0.68, 0.88, lock);
-            }
-            pigment = mix(chosen.rgb, p.data2.rgb, layer);
-        }
         s.color = sampled.rgb * pigment * root_tip * lock_tone * mix(1.0, baked, 0.25);
         s.metal = 0.0;
         s.gleam = 0.04;
