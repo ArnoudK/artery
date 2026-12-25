@@ -4,7 +4,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Shaders and materials
 
-- The lower lid rim and inner eye corner of the V5 heads have one fixed pink. On dark skin they glow like a painted line until the models take the skin colour there.
+- The lower lid rim and inner eye corner of the V5 heads other than the lean woman have one fixed pink. On dark skin they glow like a painted line until the models take the skin colour there.
 - Cloth weave uses the model’s UV scale. Coarse silhouettes still show through silk highlights.
 - Unlit veils use display colour for alpha-over blending. Additive effects and canvases that store raw light stay in scene units.
 - On models without a cornea, the wet shell follows the iris and pupil normals. Flat eye cards have no curvature of their own.
@@ -30,7 +30,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## People
 
-- Faces close up: the corners of a closed mouth run on as a thin line with a small hook, those of a wide open one look jagged, and the line of the lower lid is hard. In shade faint dots show at the root of the nose.
+- Faces close up, on all but the lean woman: the corners of a closed mouth run on as a thin line with a small hook, those of a wide open one look jagged, and the line of the lower lid is hard. In shade faint dots show at the root of the nose.
+- The lean woman close up: seen from the side the iris is a thin sliver, lashes lie on the lid, nostrils are large and dark, redness lies in patches, and the hairline is a hard edge. Her files are larger, and people with them take longer to appear in a level.
 - Long locks can still part at the shoulder blades with stoop, rounded back and forward shoulders all at their limits.
 - The buzz cut goes with high ties only, not with low ones, sides or backs. The crossing locks of the crew cut look woven up close.
 - When seated with very short arms and a large belly, fingers can reach the lap while palms still hover or sink into the thighs. Seats of the most changed people are up to 25 mm too low or too high. The forearms of the very heaviest men still sink partly into the side of the belly, nearly half of their skin, the hands of the very heaviest women lie a little off the thighs, and on the cart these people hold their hands wide apart.
