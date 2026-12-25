@@ -112,7 +112,7 @@ fn same_look(a: Look, b: Look) -> bool {
         if a.marks[i].size.to_bits() != b.marks[i].size.to_bits() || a.marks[i].turn.to_bits() != b.marks[i].turn.to_bits() { return false }
         if a.marks[i].mirror != b.marks[i].mirror { return false }
     }
-    true
+    LookSkin.same(a.skin, b.skin)
 }
 
 test "a character file reads and checks every part" {
@@ -376,8 +376,8 @@ test "look text keeps awkward float bits exactly and refuses damaged text" {
     let good = plain.text()
     let bads: Vec<(str, str)> = [
         ("{", "not JSON"),
-        (good.replace("\"version\":2", "\"version\":1"), "version"),
-        (good.replace("\"version\":2", "\"version\":9"), "version"),
+        (good.replace("\"version\":3", "\"version\":1"), "version"),
+        (good.replace("\"version\":3", "\"version\":9"), "version"),
         (good.replace("\"controls\":[],", ""), "controls"),
         (good.replace("\"side_weights\":[],", ""), "side_weights"),
         (good.replace("\"body\":\"Ada\"", "\"body\":7"), "must be text"),
@@ -391,12 +391,18 @@ test "look text keeps awkward float bits exactly and refuses damaged text" {
         (good.replace("\"colours\":[]", "\"colours\":[{\"name\":\"c\"}]"), "colour"),
         (good.replace("\"paints\":[]", "\"paints\":[{\"slot\":\"\",\"material\":\"skin\",\"side\":\"\",\"where\":\"\"}]"), "colour"),
         (good.replace("\"paints\":[]", "\"paints\":[{\"slot\":\"\",\"material\":\"skin\",\"colour\":[\"3f800000\",\"3f800000\",\"3f800000\"],\"side\":\"L\"}]"), "where"),
-        (good.replace("\"marks\":[\n]", "\"marks\":[{\"id\":\"m\"}]"), "file")
+        (good.replace("\"marks\":[\n]", "\"marks\":[{\"id\":\"m\"}]"), "file"),
+        (good.replace(",\n\"skin\":{\"redness\":\"3f800000\",\"shine\":\"3f800000\",\"pores\":\"3f800000\",\"freckles\":\"00000000\"}", ""), "skin"),
+        (good.replace("\"redness\":\"3f800000\",", ""), "redness")
     ].to_vec()
     for case in bads {
         let why = try { let _ = Look.read(case.0)?; "" } catch { Bad { why } => why }
         assert why.len > 0 && why.contains(case.1)
     }
+    // Version 2 saved looks (without skin) still load cleanly with neutral skin defaults.
+    let v2 = good.replace("\"version\":3", "\"version\":2").replace(",\n\"skin\":{\"redness\":\"3f800000\",\"shine\":\"3f800000\",\"pores\":\"3f800000\",\"freckles\":\"00000000\"}", "")
+    let v2_back = Look.read(v2)?
+    assert LookSkin.same(v2_back.skin, LookSkin {})
     let good_back = Look.read(good)?
     assert good_back.text() == good
 }
@@ -2071,4 +2077,76 @@ test "bad drives, cycles, side bounds, levels, features and codes are refused wi
     let no_jaw = read_model(FACE_HIERARCHY_MODEL.replace("{\"id\": \"jaw_width\"", "{\"id\": \"jaw_w2\"").replace("\"control\": \"jaw_width\"", "\"control\": \"jaw_w2\""))?
     let w11 = try { let _ = Pins.from_code(good, no_jaw)?; "" } catch { Bad { why } => why }
     assert w11.contains("jaw_width")
+}
+
+test "skin amounts roll within declared bounds, round-trip through text and codes, and refuse bad values"(seed: u64) {
+    // Character files without a skin section keep neutral defaults and accept pins in 0..=2.
+    let plain = read_model(MODEL)?
+    let def_look = plain.resolve(Pins { seed: (seed % 10000).to_i64() })?
+    assert LookSkin.same(def_look.skin, LookSkin { redness: 1.0, shine: 1.0, pores: 1.0, freckles: 0.0 })
+
+    // Character file with declared skin bounds, roll ranges and freckle chance.
+    let skin_block = " \"skin\": [\n  {\"id\": \"redness\", \"label\": \"Redness\", \"low\": 0.2, \"high\": 1.8, \"default\": 1.0, \"roll\": [0.6, 1.4]},\n  {\"id\": \"shine\", \"label\": \"Shine\", \"low\": 0.1, \"high\": 1.9, \"default\": 1.0, \"roll\": [0.7, 1.3]},\n  {\"id\": \"pores\", \"label\": \"Pores\", \"low\": 0.0, \"high\": 2.0, \"default\": 1.0, \"roll\": [0.5, 1.5]},\n  {\"id\": \"freckles\", \"label\": \"Freckles\", \"low\": 0.0, \"high\": 2.0, \"default\": 0.0, \"roll\": [0.4, 1.6], \"chance\": 0.5}\n ],\n \"soft_stacks\":"
+    let with_skin_text = MODEL.replace(" \"soft_stacks\":", skin_block)
+    let c = read_model(with_skin_text.clone())?
+    let rolled = c.resolve(Pins { seed: (seed % 900000).to_i64() })?
+    assert rolled.skin.redness >= 0.6 && rolled.skin.redness <= 1.4
+    assert rolled.skin.shine >= 0.7 && rolled.skin.shine <= 1.3
+    assert rolled.skin.pores >= 0.5 && rolled.skin.pores <= 1.5
+    assert rolled.skin.freckles == 0.0 || (rolled.skin.freckles >= 0.4 && rolled.skin.freckles <= 1.6)
+
+    // Pinned skin values round-trip bit-for-bit through Look.text/read, Look.pins, and Pins.code/from_code.
+    let rr = roll_range(stream(seed, "t_red", ""), 0.2, 1.8)
+    let rs = roll_range(stream(seed, "t_shine", ""), 0.1, 1.9)
+    let rp = roll_range(stream(seed, "t_pores", ""), 0.0, 2.0)
+    let rf = roll_range(stream(seed, "t_freck", ""), 0.0, 2.0)
+    let pins = Pins {
+        body: "a", seed: (seed % 5000).to_i64(),
+        skin: [
+            SkinPin { name: "redness", value: rr },
+            SkinPin { name: "shine", value: rs },
+            SkinPin { name: "pores", value: rp },
+            SkinPin { name: "freckles", value: rf }
+        ].to_vec()
+    }
+    let look = c.resolve(pins.clone())?
+    assert look.skin.redness.to_bits() == rr.to_bits() && look.skin.shine.to_bits() == rs.to_bits()
+    assert look.skin.pores.to_bits() == rp.to_bits() && look.skin.freckles.to_bits() == rf.to_bits()
+    // Changing only skin amounts keeps geometry identical (no re-bake needed).
+    let look2 = c.resolve(Pins { body: "a", seed: (seed % 5000).to_i64(), skin: [SkinPin { name: "freckles", value: 1.5 }].to_vec() })?
+    assert Look.same_geometry(look, look2)
+    // Look.text -> Look.read -> Look.pins -> resolve reproduces exact skin bits.
+    let copy = Look.read(look.text())?
+    assert same_look(look, copy)
+    let back_pins = copy.pins(c, 999)?
+    let rebuilt = c.resolve(back_pins)?
+    assert LookSkin.same(look.skin, rebuilt.skin)
+    // Shareable code round-trip.
+    let code = pins.code(c)?
+    let decoded = Pins.from_code(code, c)?
+    assert decoded.skin.len() == 4
+    assert LookSkin.same(c.resolve(decoded)?.skin, look.skin)
+
+    // Strict refusals on bad character definitions and bad pins.
+    let bad_chars = [
+        MODEL.replace(" \"soft_stacks\":", " \"skin\": [{\"id\": \"glow\", \"low\": 0.0, \"high\": 2.0, \"roll\": [0.0, 1.0]}],\n \"soft_stacks\":"),
+        MODEL.replace(" \"soft_stacks\":", " \"skin\": [{\"id\": \"redness\", \"low\": -0.1, \"high\": 2.0, \"roll\": [0.0, 1.0]}],\n \"soft_stacks\":"),
+        MODEL.replace(" \"soft_stacks\":", " \"skin\": [{\"id\": \"redness\", \"low\": 0.0, \"high\": 2.5, \"roll\": [0.0, 1.0]}],\n \"soft_stacks\":"),
+        MODEL.replace(" \"soft_stacks\":", " \"skin\": [{\"id\": \"redness\", \"low\": 0.5, \"high\": 1.5, \"roll\": [0.2, 1.0]}],\n \"soft_stacks\":"),
+        MODEL.replace(" \"soft_stacks\":", " \"skin\": [{\"id\": \"redness\", \"low\": 0.0, \"high\": 2.0, \"roll\": [1.0, 1.0]}, {\"id\": \"redness\", \"low\": 0.0, \"high\": 2.0, \"roll\": [1.0, 1.0]}],\n \"soft_stacks\":")
+    ]
+    for txt in bad_chars {
+        let why = try { let _ = CharacterFile.read(txt)?; "" } catch { Bad { why } => why }
+        assert why.len > 0
+    }
+    let bad_pins: [Pins; 4] = [
+        Pins { skin: [SkinPin { name: "tan", value: 1.0 }].to_vec() },
+        Pins { skin: [SkinPin { name: "redness", value: 0.1 }].to_vec() },
+        Pins { skin: [SkinPin { name: "shine", value: 2.1 }].to_vec() },
+        Pins { skin: [SkinPin { name: "pores", value: 1.0 }, SkinPin { name: "pores", value: 1.2 }].to_vec() }
+    ]
+    for bp in bad_pins {
+        let why = try { let _ = c.resolve(bp)?; "" } catch { Bad { why } => why }
+        assert why.len > 0
+    }
 }

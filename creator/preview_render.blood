@@ -249,7 +249,14 @@ fn sample_tex(tex: PreviewTex, u: f32, v: f32, scale: [f32; 2], offset: [f32; 2]
     (sr * sr, sg * sg, sb * sb, a)
 }
 
-fn studio_shade(n: math.Vec3, albedo: [f32; 3]) -> [f32; 3] {
+fn preview_hash2(x: f32, y: f32) -> f32 {
+    let qx = preview_fract(x * 0.1031)
+    let qy = preview_fract(y * 0.1030)
+    let d = qx * (qy + 33.33) + qy * (qx + 33.33)
+    preview_fract((qx + d) * (qy + d))
+}
+
+fn studio_shade(n: math.Vec3, albedo: [f32; 3], spec_scale: f32) -> [f32; 3] {
     let key_l = math.Vec3.new(-0.54, 0.52, 0.66)
     let fill_l = math.Vec3.new(0.70, 0.18, 0.69)
     let rim_l = math.Vec3.new(0.36, 0.48, -0.80)
@@ -269,7 +276,7 @@ fn studio_shade(n: math.Vec3, albedo: [f32; 3]) -> [f32; 3] {
     let sp2 = ndh * ndh
     let sp4 = sp2 * sp2
     let sp16 = sp4 * sp4 * sp4 * sp4
-    let spec = sp16 * 0.11
+    let spec = sp16 * 0.11 * spec_scale
 
     let lr = amb_r + ndl_k * 1.22 + ndl_f * 0.30 + rim * 0.96
     let lg = amb_g + ndl_k * 1.15 + ndl_f * 0.33 + rim * 0.93
@@ -279,6 +286,48 @@ fn studio_shade(n: math.Vec3, albedo: [f32; 3]) -> [f32; 3] {
     let sg = albedo[1] * lg + (0.4 + 0.6 * albedo[1]) * spec + rim * 0.07
     let sb = albedo[2] * lb + (0.4 + 0.6 * albedo[2]) * spec + rim * 0.08
     [sr, sg, sb]
+}
+
+fn studio_shade_skin(n: math.Vec3, albedo: [f32; 3], has_uv: bool, u: f32, v: f32, skin: artery.appearance.LookSkin) -> [f32; 3] {
+    let c = albedo
+    // Redness shifts skin rosiness relative to neutral 1.0.
+    let dr = (skin.redness - 1.0) * 0.14
+    if dr != 0.0 {
+        c[0] = (c[0] * (1.0 + dr * 0.75)).max(0.0).min(1.0)
+        c[1] = (c[1] * (1.0 - dr * 0.55)).max(0.0).min(1.0)
+        c[2] = (c[2] * (1.0 - dr * 0.70)).max(0.0).min(1.0)
+    }
+    if has_uv {
+        // Subtle micro-grain for pores relative to neutral 1.0.
+        if (skin.pores - 1.0).abs() > 0.001 {
+            let g = preview_hash2((u * 140.0).floor(), (v * 140.0).floor()) - 0.5
+            let dp = g * 0.055 * (skin.pores - 1.0)
+            c[0] = (c[0] * (1.0 + dp)).max(0.0).min(1.0)
+            c[1] = (c[1] * (1.0 + dp)).max(0.0).min(1.0)
+            c[2] = (c[2] * (1.0 + dp)).max(0.0).min(1.0)
+        }
+        // Deterministic UV freckle dots when freckles > 0.
+        if skin.freckles > 0.001 {
+            let gx = u * 72.0
+            let gy = v * 72.0
+            let ix = gx.floor()
+            let iy = gy.floor()
+            let h = preview_hash2(ix, iy)
+            if h > 0.76 {
+                let fx = gx - ix - (0.25 + 0.5 * preview_hash2(ix + 17.0, iy + 3.0))
+                let fy = gy - iy - (0.25 + 0.5 * preview_hash2(ix + 5.0, iy + 29.0))
+                let rad = 0.18 + 0.12 * preview_hash2(ix + 41.0, iy + 11.0)
+                let dist = (fx * fx + fy * fy).sqrt()
+                let dot = 1.0 - smooth_span(rad * 0.45, rad, dist)
+                let k = (dot * skin.freckles * 0.28).max(0.0).min(0.65)
+                c[0] = c[0] * (1.0 - k * 0.35)
+                c[1] = c[1] * (1.0 - k * 0.68)
+                c[2] = c[2] * (1.0 - k * 0.85)
+            }
+        }
+    }
+    let spec_scale = skin.shine.max(0.0).min(2.0)
+    studio_shade(n, c, spec_scale)
 }
 
 fn proj_point(p: math.Vec3, cam: PreviewCam, cy: f32, sy: f32, cx: f32, sx: f32) -> math.Vec3 {
@@ -323,6 +372,7 @@ fn raster_step(
     mesh: PreviewMesh,
     slot_id: str,
     paints: [(str, str, [f32; 3], str, str)],
+    skin: artery.appearance.LookSkin,
     cam: PreviewCam,
     pass_blend: bool,
     it: RasterIter,
@@ -564,7 +614,13 @@ fn raster_step(
                             albedo[2] = albedo[2] * (1.0 - a) + rm.colour[2] * sm.2 * a
                         }
                     }
-                    let col_c = studio_shade(vn, albedo)
+                    let col_c = if pt.material == "skin" {
+                        let su = if has_uv { wc0 * pt.uvs[i0].x + wc1 * pt.uvs[i1].x + wc2 * pt.uvs[i2].x } else { 0.0f32 }
+                        let sv = if has_uv { wc0 * pt.uvs[i0].y + wc1 * pt.uvs[i1].y + wc2 * pt.uvs[i2].y } else { 0.0f32 }
+                        studio_shade_skin(vn, albedo, has_uv, su, sv, skin)
+                    } else {
+                        studio_shade(vn, albedo, 1.0)
+                    }
                     for s in 0..SAMPLES {
                         if (mask & (1u64 << s.to_u8())) == 0 { continue }
                         let si = base + s

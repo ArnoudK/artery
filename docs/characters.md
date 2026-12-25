@@ -213,6 +213,10 @@ id or cross reference that names nothing is refused with the member or name.
   from their own weights. Pins and body defaults win over the set. Each part named by a set must
   exist and fit all four bodies when the file is read.
 - `soft_stacks` lists groups of at least two shape names that add softly together.
+- `skin` is an optional list of skin detail controls whose `id` is one of `redness`, `shine`,
+  `pores` or `freckles`, each with `label`, `low` and `high` within `0..=2`, `default`, optional
+  `roll` pair `[low, high]`, and optional `chance` (`0..=1`). When omitted, defaults stay `1`, `1`,
+  `1`, `0` and any skin pin in `0..=2` is accepted.
 
 An `appearance` part names the character file (`character`), a pinned `body` id or empty, a
 `seed` from 0 to 9007199254740991, pinned `parts` (`slot`, `part`; an empty part pins the slot
@@ -221,9 +225,11 @@ controls, left adds `offset` and right subtracts it), `colours` (`name`, `choice
 `marks` (`mark`, `on`),
 and `height` in metres or 0 to roll within the body's range. Optional later pins may give a free
 value: `colour_values` (`name`, `colour` linear triple) outside the palette, `mark_colours`
-(`mark`, `colour`), `mark_opacities` (`mark`, `opacity`) and `mark_adjusts` (`mark`, `place`
-pair, `size`, `turn`, `mirror`). A free colour or opacity outside 0 to 1, an adjustment outside
-the mark's `adjust` bounds, an offset on a non-sided control or outside its `offset` bound, an
+(`mark`, `colour`), `mark_opacities` (`mark`, `opacity`), `mark_adjusts` (`mark`, `place`
+pair, `size`, `turn`, `mirror`) and `skin` (`name`, `value` in `0..=2` for `redness`, `shine`,
+`pores` or `freckles`). A free colour or opacity outside 0 to 1, an adjustment outside
+the mark's `adjust` bounds, a skin amount outside its declared `0..=2` range, an offset on a
+non-sided control or outside its `offset` bound, an
 unknown name, a pin given twice or a colour pinned both by choice
 and by value is refused with a fault. Unpinned adjustable marks roll place across and up within
 the mark's metre bounds, size, turn and mirror from streams of their own keyed by the mark id,

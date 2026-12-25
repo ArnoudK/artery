@@ -10,6 +10,36 @@ pub struct ColourValuePin { pub name: str, pub colour: [f32; 3] }
 pub struct MarkColourPin { pub mark: str, pub colour: [f32; 3] }
 pub struct MarkOpacityPin { pub mark: str, pub opacity: f32 }
 pub struct MarkAdjustPin { pub mark: str, pub place: [f32; 2], pub size: f32, pub turn: f32, pub mirror: bool }
+pub struct SkinPin { pub name: str, pub value: f32 }
+
+/// Resolved per-character skin detail amounts, each in 0 to 2.
+@derive(Copy) pub struct LookSkin {
+    pub redness: f32 = 1.0
+    pub shine: f32 = 1.0
+    pub pores: f32 = 1.0
+    pub freckles: f32 = 0.0
+}
+
+pub fn LookSkin.get(s: LookSkin, name: str) -> Option<f32> {
+    if name == "redness" { return .Some(s.redness) }
+    if name == "shine" { return .Some(s.shine) }
+    if name == "pores" { return .Some(s.pores) }
+    if name == "freckles" { return .Some(s.freckles) }
+    .None
+}
+
+pub fn LookSkin.set(mut s: LookSkin, name: str, value: f32) -> bool {
+    if name == "redness" { s.redness = value; return true }
+    if name == "shine" { s.shine = value; return true }
+    if name == "pores" { s.pores = value; return true }
+    if name == "freckles" { s.freckles = value; return true }
+    false
+}
+
+pub fn LookSkin.same(a: LookSkin, b: LookSkin) -> bool {
+    a.redness.to_bits() == b.redness.to_bits() && a.shine.to_bits() == b.shine.to_bits() &&
+        a.pores.to_bits() == b.pores.to_bits() && a.freckles.to_bits() == b.freckles.to_bits()
+}
 
 /// What a level's `appearance` part pins. An empty body, a zero height and absent entries are
 /// rolled from `seed`. Choices can be pinned by palette index or, for colours and marks, to a
@@ -26,6 +56,7 @@ pub struct Pins {
     pub mark_colours: Vec<MarkColourPin> = []
     pub mark_opacities: Vec<MarkOpacityPin> = []
     pub mark_adjusts: Vec<MarkAdjustPin> = []
+    pub skin: Vec<SkinPin> = []
     pub height: f32 = 0.0
 }
 
@@ -73,6 +104,7 @@ pub struct Look {
     /// Material colours with the slot they apply to; an empty slot reaches all slots.
     pub paints: Vec<LookPaint>
     pub marks: Vec<LookMark>
+    pub skin: LookSkin = LookSkin {}
 }
 
 pub const MAX_SEED: i64 = 9007199254740991;
@@ -239,6 +271,11 @@ fn find_mark_adjust(pins: Pins, id: str) -> Option<u64> {
     .None
 }
 
+fn find_skin_pin(pins: Pins, name: str) -> Option<u64> {
+    for i in 0..pins.skin.len() { if pins.skin[i].name == name { return .Some(i) } }
+    .None
+}
+
 fn check_colour3(c: [f32; 3], what: str) fails { Bad } {
     for i in 0..3u64 {
         let v = c[i]
@@ -355,6 +392,17 @@ fn check_pins(c: CharacterFile, p: Pins) fails { Bad } {
             fail bad("mark \"${pin.mark}\" turn is outside ${aj.turn[0]} to ${aj.turn[1]}")
         }
         if pin.mirror && !aj.mirror { fail bad("mark \"${pin.mark}\" cannot mirror") }
+    }
+    for i in 0..p.skin.len() {
+        let pin = p.skin[i]
+        for j in 0..i { if p.skin[j].name == pin.name { fail bad("skin \"${pin.name}\": pinned twice") } }
+        if !is_skin_amount(pin.name) {
+            fail bad("skin \"${pin.name}\": not a known skin amount (redness, shine, pores, freckles)")
+        }
+        let spec = c.skin_spec(pin.name)
+        if !pin.value.is_finite() || pin.value < spec.low || pin.value > spec.high {
+            fail bad("skin \"${pin.name}\": ${pin.value} is outside ${spec.low} to ${spec.high}")
+        }
     }
 }
 
@@ -602,6 +650,14 @@ pub fn Look.pins(look: Look, file: CharacterFile, seed: i64) -> Pins fails { Bad
         let known = false
         for m in file.marks { if m.id == mark.id { known = true } }
         if !known { fail bad("the look names mark \"${mark.id}\", which the character file does not have") }
+    }
+    for id in SKIN_AMOUNTS {
+        let spec = file.skin_spec(id)
+        let val = look.skin.get(id) ?? spec.default_value
+        if !val.is_finite() || val < spec.low || val > spec.high {
+            fail bad("the look puts skin \"$id\" at $val, outside ${spec.low} to ${spec.high}")
+        }
+        out.skin.push(SkinPin { name: id.clone(), value: val })
     }
     move out
 }
@@ -1371,10 +1427,29 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
     let active_sides: Vec<LookSideWeight> = []
     let sorted_sides = sorted_side_weights(side_weights)
     for sw in sorted_sides { if sw.left != 0.0 || sw.right != 0.0 { active_sides.push(sw.clone()) } }
+    let skin = LookSkin {}
+    for id in SKIN_AMOUNTS {
+        let val: f32 = if find_skin_pin(p, id) is .Some(si) {
+            p.skin[si].value
+        } else {
+            let spec = c.skin_spec(id)
+            if spec.chance < 1.0 && unit_of(stream(seed, "skin_on", id)) >= spec.chance.to_f64() {
+                spec.default_value
+            } else if spec.roll[0] == spec.roll[1] {
+                spec.roll[0]
+            } else {
+                let t = (unit_of(stream(seed, "skin", id)) + unit_of(stream(seed, "skin_b", id))) * 0.5
+                let lo = spec.roll[0].to_f64()
+                let hi = spec.roll[1].to_f64()
+                (lo + (hi - lo) * t).to_f32().max(spec.low).min(spec.high)
+            }
+        }
+        let _ = skin.set(id, val)
+    }
     Look {
         body: body.id.clone(), body_file: body.file.clone(), height: height, pieces: pieces, slots: slots_out,
         weights: move active, side_weights: move active_sides, controls: move controls_out,
-        soft_stacks: c.soft_stacks.clone(), colours: move colours, materials: move materials, paints: move paints, marks: move marks
+        soft_stacks: c.soft_stacks.clone(), colours: move colours, materials: move materials, paints: move paints, marks: move marks, skin: skin
     }
 }
 
