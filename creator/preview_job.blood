@@ -564,6 +564,53 @@ fn Previews.ensure_mark_tex(mut p: Previews, mut assets: artery.assets.Assets, m
     (mi, 1, "")
 }
 
+fn mark_alpha_at(tex: PreviewTex, u: f32, v: f32) -> f32 {
+    if tex.w == 0 || tex.h == 0 { return 0.0 }
+    let fu = u - u.floor()
+    let fv = v - v.floor()
+    let x = std.num.min((fu * tex.w.to_f32()).floor().max(0.0).to_u64(), tex.w.to_u64() - 1)
+    let y = std.num.min((fv * tex.h.to_f32()).floor().max(0.0).to_u64(), tex.h.to_u64() - 1)
+    tex.rgba[(y * tex.w.to_u64() + x) * 4 + 3].to_f32() / 255.0
+}
+
+/// Bounds of the body geometry whose UVs fall where the mark picture has paint. Only points
+/// inside `clip_lo..clip_hi` count, so a mark with paint on other body regions frames the region
+/// its view names.
+fn mark_painted_box(mesh: PreviewMesh, tex: PreviewTex, names: [str], clip_lo: math.Vec3, clip_hi: math.Vec3) -> (math.Vec3, math.Vec3, bool) {
+    let lo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let hi = math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    let has = false
+    for pt in mesh.parts {
+        if pt.uvs.len() != pt.positions.len() { continue }
+        let reaches_mat = false
+        for r in names { if r == pt.material { reaches_mat = true; break } }
+        if !reaches_mat { continue }
+        let tris = pt.indices.len() / 3
+        for t in 0..tris {
+            let i0 = pt.indices[t * 3].to_u64()
+            let i1 = pt.indices[t * 3 + 1].to_u64()
+            let i2 = pt.indices[t * 3 + 2].to_u64()
+            let vc = pt.positions.len()
+            if i0 >= vc || i1 >= vc || i2 >= vc { continue }
+            let a0 = pt.uvs[i0]
+            let a1 = pt.uvs[i1]
+            let a2 = pt.uvs[i2]
+            let uc = (a0.x + a1.x + a2.x) / 3.0
+            let vv = (a0.y + a1.y + a2.y) / 3.0
+            let a = mark_alpha_at(tex, uc, vv).max(mark_alpha_at(tex, a0.x, a0.y)).max(mark_alpha_at(tex, a1.x, a1.y)).max(mark_alpha_at(tex, a2.x, a2.y))
+            if a < 0.02 { continue }
+            for i in [i0, i1, i2] {
+                let p = pt.positions[i]
+                if p.x < clip_lo.x - 0.02 || p.x > clip_hi.x + 0.02 || p.y < clip_lo.y - 0.02 || p.y > clip_hi.y + 0.02 || p.z < clip_lo.z - 0.02 || p.z > clip_hi.z + 0.02 { continue }
+                lo = math.Vec3.new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+                hi = math.Vec3.new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+                has = true
+            }
+        }
+    }
+    (lo, hi, has)
+}
+
 /// One bounded slice of work for one choice. Answers 2 when it is ready or failed, 1 after doing
 /// a slice of work, and 0 when it is waiting for a file or another choice.
 fn Previews.advance_spec(
@@ -714,6 +761,49 @@ fn Previews.advance_spec(
     let base_lo = p.frames[fi].box_lo
     let base_hi = p.frames[fi].box_hi
     let cam = frame_cam
+    // A mark card frames the geometry where its own picture has paint, inside its named view.
+    if spec.mark_id.len > 0 && spec.mark_file.len > 0 {
+        let mti: i64 = -1
+        for i in 0..p.marks.len() {
+            if p.marks[i].path == spec.mark_file && p.marks[i].state == 2 { mti = i.to_i64(); break }
+        }
+        if mti >= 0 {
+            let mi = mti.to_u64()
+            let sig = mix_mesh_sig(0x4D41524B, p.models[body_idx])
+            let sig = pmix(sig, p.marks[mi].version)
+            let sig = phash_str(sig, p.frames[fi].view_hint.clone())
+            for r in spec.mark_reaches { sig = phash_str(sig, r) }
+            let sig = hash_f32(hash_f32(hash_f32(hash_f32(hash_f32(hash_f32(sig, base_lo.x), base_lo.y), base_lo.z), base_hi.x), base_hi.y), base_hi.z)
+            let found: i64 = -1
+            for i in 0..p.mark_boxes.len() { if p.mark_boxes[i].sig == sig { found = i.to_i64(); break } }
+            let mark_has = false
+            let mark_lo = math.Vec3.ZERO
+            let mark_hi = math.Vec3.ZERO
+            if found >= 0 {
+                let bi = found.to_u64()
+                p.mark_boxes[bi].last_use = p.frame
+                mark_has = p.mark_boxes[bi].has
+                mark_lo = p.mark_boxes[bi].lo
+                mark_hi = p.mark_boxes[bi].hi
+            } else {
+                let (lo, hi, has) = mark_painted_box(p.models[body_idx], p.marks[mi].tex, spec.mark_reaches.view_of(), base_lo, base_hi)
+                mark_has = has
+                mark_lo = lo
+                mark_hi = hi
+                let entry = MarkBoxEntry { sig: sig, lo: lo, hi: hi, has: has, last_use: p.frame }
+                if p.mark_boxes.len() < MAX_MARK_BOX_CACHE {
+                    p.mark_boxes.push(entry)
+                } else {
+                    let victim = 0u64
+                    for i in 1..p.mark_boxes.len() { if p.mark_boxes[i].last_use < p.mark_boxes[victim].last_use { victim = i } }
+                    p.mark_boxes[victim] = entry
+                }
+            }
+            if mark_has {
+                cam = mark_camera(mark_lo, mark_hi, frame_cam.yaw, frame_cam.pitch, 1.35)
+            }
+        }
+    }
     let choice_has = false
     let clo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
     let chi = math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)

@@ -247,8 +247,11 @@ of showing bare skin.
   meshes are cached by shape signature. The raw sidecar files stay in the asset store under a
   64 MB least-recently-used bound (raw model files are released after extraction), and the
   V5 hair, beard and face cards together read about 21 MB of sidecars.
-- Marks become picture cards on the face or body part where they sit (face, arms, back or legs),
-  shown on the person with that mark applied. Active marks' colour and opacity controls sit below
+- Marks become picture cards on the person with that mark applied. A mark that is a candidate
+  card is framed by the body geometry whose UVs fall where that mark's own picture has paint,
+  within its `view` region, instead of by the wide fixed view box; the card camera is centred on
+  those painted bounds and keeps any neck or base layer geometry inside the square picture whole.
+  Active marks' colour and opacity controls sit below
   the mark cards; colours stay swatches, with the colour's label and hex code on hover. Mark
   pictures are loaded through the asset store and reduced to 512-texel preview textures a batch of
   pixels at a time; active marks paint the person's materials wherever their `reaches` names meet
