@@ -1,24 +1,22 @@
-/// Point-in-solid testing for loaded models and posed figures, using signed solid angles
-/// (generalized winding number) so closed solids count as solid while hollow rooms stay open.
+/// Whether a point lies inside a standing model, by signed solid angles (the generalized winding
+/// number), so that closed solids count while hollow rooms stay open.
+///
+/// Skinned parts are left out. Their skin is drawn from outside only, so a probe of a light grid
+/// inside a person looks out through it, and clearing it would flicker as people walk by.
 namespace artery.figure
 
 const FOUR_PI: f32 = std.f32.TAU * 2.0
+/// How many answers an instance keeps before it starts afresh.
+const MOST_ANSWERS: u64 = 8192
 
 struct SolidMesh {
     positions: Vec<math.Vec3> = []
     indices: Vec<u32> = []
-    joints: Vec<[u16; 4]> = []
-    weights: Vec<[f32; 4]> = []
 }
 
 fn solid_of(part: artery.model.Part) -> SolidMesh {
-    let joints: Vec<[u16; 4]> = []
-    let weights: Vec<[f32; 4]> = []
-    if part.joints.len() == part.positions.len() && part.weights.len() == part.positions.len() {
-        for j in part.joints { joints.push(j) }
-        for w in part.weights { weights.push(w) }
-    }
-    SolidMesh { positions: part.positions.clone(), indices: part.indices.clone(), joints: move joints, weights: move weights }
+    if part.weights.len() > 0 { return SolidMesh {} }
+    SolidMesh { positions: part.positions.clone(), indices: part.indices.clone() }
 }
 
 /// Signed solid angle of triangle `(a, b, c)` seen from `p`, positive when anticlockwise from outside
@@ -36,10 +34,9 @@ fn mesh_winding(p: math.Vec3, verts: [math.Vec3], indices: [u32], mirrored: bool
     let sum = 0.0f32
     let i = 0u64
     while i + 2 < indices.len {
-        let (ia, ib, ic) = (indices[i].to_u64(), indices[i + 1].to_u64(), indices[i + 2].to_u64())
+        let (a, b, c) = (verts[indices[i].to_u64()], verts[indices[i + 1].to_u64()], verts[indices[i + 2].to_u64()])
         i += 3
-        if ia >= verts.len || ib >= verts.len || ic >= verts.len { continue }
-        sum += solid_angle(p, verts[ia], verts[ib], verts[ic])
+        sum += solid_angle(p, a, b, c)
     }
     let w = sum / FOUR_PI
     if mirrored { -w } else { w }
@@ -63,63 +60,61 @@ fn shape_offsets_row(i: Instance, shape: u64) -> Option<u64> {
     .None
 }
 
-fn skinned_point(p: math.Vec3, j: [u16; 4], w: [f32; 4], mats: [math.Transform]) -> math.Vec3 {
-    let total = w[0] + w[1] + w[2] + w[3]
-    if total < 1e-6 { return mats[0].transform_point3(p) }
-    let inv = 1.0 / total
-    let out = math.Vec3.ZERO
-    for k in 0..4u64 {
-        if w[k] <= 0.0 { continue }
-        let ji = j[k].to_u64()
-        if ji < mats.len { out = out.add(mats[ji].transform_point3(p).scale(w[k] * inv)) }
-    }
-    out
+/// Whether `at` could be inside this instance at all, before any triangle is looked at.
+fn Figures.may_contain(f: Figures, i: u64, at: math.Vec3) -> bool {
+    let inst = f.instances[i]
+    if !inst.live || !inst.shown { return false }
+    let fig = f.figures[inst.figure.at.to_u64()]
+    if !fig.live || fig.age != inst.figure.age { return false }
+    inst.changed || inst.box.contains(at)
 }
 
-/// Whether `at` lies inside the solid volume of any shown model or figure instance.
-/// Transparent parts are skipped; hollow models such as a room stay open inside.
-pub fn Figures.contains(f: Figures, at: math.Vec3) -> bool {
-    for i in 0..f.instances.len() {
-        let inst = f.instances[i]
-        if !inst.live || !inst.shown { continue }
-        let fig_at = inst.figure.at.to_u64()
-        if fig_at >= f.figures.len() || !f.figures[fig_at].live || f.figures[fig_at].age != inst.figure.age { continue }
-        let fig = f.figures[fig_at]
-        if !inst.changed && !inst.box.is_empty() && !inst.box.contains(at) { continue }
-        let world = instance_world(inst, fig)
-        let winding = 0.0f32
-        for p in fig.pieces {
-            if p.kind.see is .Through || p.kind.dome { continue }
-            let si = p.shape.to_u64()
-            let solid = fig.shapes[si].solid
-            if solid.indices.len() == 0 || solid.positions.len() == 0 { continue }
-            let u = fig.uses[p.of_use.to_u64()]
-            let off_row = shape_offsets_row(inst, si)
-            let verts: Vec<math.Vec3> = Vec.with_capacity(solid.positions.len())
-            let mirrored = false
-            if p.kind.skinned && u.skin is .Some(sk) && solid.joints.len() == solid.positions.len() {
-                let skin = fig.skins[sk.to_u64()]
-                let mats: Vec<math.Transform> = Vec.with_capacity(skin.joints.len())
-                for k in 0..skin.joints.len() {
-                    mats.push(world[skin.joints[k].to_u64()].mul(skin.inverse_rest[k]))
-                }
-                if mats.len() == 0 { continue }
-                mirrored = is_mirrored(mats[0])
-                for v in 0..solid.positions.len() {
-                    let rest = if off_row is .Some(k) && v < inst.offsets[k].now.len() { solid.positions[v].add(inst.offsets[k].now[v]) } else { solid.positions[v] }
-                    verts.push(skinned_point(rest, solid.joints[v], solid.weights[v], mats))
-                }
-            } else {
-                let place = world[u.node.to_u64()]
-                mirrored = is_mirrored(place)
-                for v in 0..solid.positions.len() {
-                    let rest = if off_row is .Some(k) && v < inst.offsets[k].now.len() { solid.positions[v].add(inst.offsets[k].now[v]) } else { solid.positions[v] }
-                    verts.push(place.transform_point3(rest))
-                }
-            }
-            winding += mesh_winding(at, verts, solid.indices, mirrored)
+fn Figures.instance_contains(f: Figures, i: u64, at: math.Vec3) -> bool {
+    let inst = f.instances[i]
+    let fig = f.figures[inst.figure.at.to_u64()]
+    let world = instance_world(inst, fig)
+    let winding = 0.0f32
+    for p in fig.pieces {
+        if p.kind.see is .Through || p.kind.dome { continue }
+        let si = p.shape.to_u64()
+        let solid = fig.shapes[si].solid
+        if solid.indices.len() == 0 { continue }
+        let place = world[fig.uses[p.of_use.to_u64()].node.to_u64()]
+        let off_row = shape_offsets_row(inst, si)
+        let verts: Vec<math.Vec3> = Vec.with_capacity(solid.positions.len())
+        for v in 0..solid.positions.len() {
+            let rest = if off_row is .Some(k) && v < inst.offsets[k].now.len() { solid.positions[v].add(inst.offsets[k].now[v]) } else { solid.positions[v] }
+            verts.push(place.transform_point3(rest))
         }
-        if winding > 0.5 { return true }
+        winding += mesh_winding(at, verts, solid.indices, is_mirrored(place))
+    }
+    winding > 0.5
+}
+
+/// Whether `at` lies inside the solid volume of any shown standing model. Transparent and skinned
+/// parts are skipped; hollow models such as a room stay open inside.
+pub fn Figures.contains(f: Figures, at: math.Vec3) -> bool {
+    for i in 0..f.instances.len() { if f.may_contain(i, at) && f.instance_contains(i, at) { return true } }
+    false
+}
+
+/// The same for places that are asked about again and again, such as the probes of a light grid.
+/// An instance remembers its answers until it moves.
+pub fn Figures.contains_kept(mut f: Figures, at: math.Vec3) -> bool {
+    for i in 0..f.instances.len() {
+        if !f.may_contain(i, at) { continue }
+        if f.instances[i].changed {
+            if f.instance_contains(i, at) { return true }
+            continue
+        }
+        let known: Option<bool> = for a in f.instances[i].answers { if a.0 == at { break .Some(a.1) } } else { .None }
+        let inside = if known is .Some(k) { k } else {
+            let found = f.instance_contains(i, at)
+            if f.instances[i].answers.len() >= MOST_ANSWERS { f.instances[i].answers.clear() }
+            f.instances[i].answers.push((at, found))
+            found
+        }
+        if inside { return true }
     }
     false
 }
