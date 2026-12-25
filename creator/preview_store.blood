@@ -26,21 +26,22 @@ fn hash_cam(h: u64, cam: PreviewCam) -> u64 {
     out = hash_f32(out, cam.half)
     out = hash_f32(out, cam.yaw)
     out = hash_f32(out, cam.pitch)
-    out = hash_f32(out, cam.min_y_cull)
-    out
+    hash_f32(out, cam.min_y_cull)
 }
 
 fn backdrop_key(
-    body_path: str, body_ver: u64, base_path: str, base_ver: u64, base_slot: str,
-    cam: PreviewCam, size: u32, mats: Vec<(str, str)>,
-    paints: [(str, str, [f32; 3])]
+    p: Previews, layers: [(str, u64)], cam: PreviewCam, size: u32, shape_key: u64,
+    mats: [(str, str)], paints: [(str, str, [f32; 3])]
 ) -> u64 {
-    let h = phash_str(0x9E3779B97F4A7C15, body_path)
-    h = pmix(h, body_ver)
-    h = phash_str(h, base_path)
-    h = pmix(h, base_ver)
-    h = phash_str(h, base_slot)
-    h = pmix(pmix(h, size.to_u64()), 0x517CC1B727220A95)
+    let h = phash_str(0x9E3779B97F4A7C15, "backdrop")
+    h = pmix(h, shape_key)
+    for layer in layers {
+        let mi = layer.1
+        h = phash_str(h, layer.0)
+        h = phash_str(h, p.models[mi].path)
+        h = pmix(h, p.models[mi].version)
+    }
+    h = pmix(h, size.to_u64())
     h = hash_cam(h, cam)
     for m in mats {
         h = phash_str(phash_str(h, m.0), m.1)
@@ -73,15 +74,15 @@ fn Previews.add_backdrop(mut p: Previews, key: u64, size: u32, keep: Option<u64>
         p.backdrops.push(move entry)
         return p.backdrops.len() - 1
     }
-    let mut_victim = 0u64
-    let mut_best = std.u64.MAX
+    let victim = 0u64
+    let best = std.u64.MAX
     for i in 0..p.backdrops.len() {
         if keep is .Some(k) && k == i { continue }
         let score = if p.backdrops[i].ready { p.backdrops[i].last_use } else { 0 }
-        if score < mut_best { mut_best = score; mut_victim = i }
+        if score < best { best = score; victim = i }
     }
-    p.backdrops[mut_victim] = move entry
-    mut_victim
+    p.backdrops[victim] = move entry
+    victim
 }
 
 fn Previews.find_slot_key(p: Previews, key: str) -> Option<u64> {
@@ -104,6 +105,9 @@ fn Previews.store_picture(
     col_sig: u64,
     mesh_sig: u64,
     pixel_sig: u64,
+    shape_sig: u64,
+    context_sig: u64,
+    cam_half: f32,
     move used_mats: Vec<(str, str)>,
     pixels: [u8]
 ) -> bool {
@@ -120,6 +124,9 @@ fn Previews.store_picture(
         p.slots[si].col_sig = col_sig
         p.slots[si].mesh_sig = mesh_sig
         p.slots[si].pixel_sig = pixel_sig
+        p.slots[si].shape_sig = shape_sig
+        p.slots[si].context_sig = context_sig
+        p.slots[si].cam_half = cam_half
         p.slots[si].used_mats = move used_mats
         p.slots[si].last_seen = p.frame
         p.rendered_count += 1
@@ -128,13 +135,13 @@ fn Previews.store_picture(
     }
     // Repack into an existing picture id when the cache is at its limit, so the interface atlas
     // does not grow without bound while scrolling through many choices.
-    let mut_evict = p.slots.len() >= limit || total_slot_pixels(p) + px > MAX_PREVIEW_PIXELS
-    if mut_evict && p.slots.len() == 0 { mut_evict = false }
-    if mut_evict {
+    let evict = p.slots.len() >= limit || total_slot_pixels(p) + px > MAX_PREVIEW_PIXELS
+    if evict && p.slots.len() == 0 { evict = false }
+    if evict {
         let victim = 0u64
-        let mut_best = std.u64.MAX
+        let best = std.u64.MAX
         for i in 0..p.slots.len() {
-            if p.slots[i].last_seen < mut_best { mut_best = p.slots[i].last_seen; victim = i }
+            if p.slots[i].last_seen < best { best = p.slots[i].last_seen; victim = i }
         }
         let pic = p.slots[victim].pic
         let ok = try { painter.replace_picture(pic, size, size, pixels)?; true } catch {
@@ -143,7 +150,8 @@ fn Previews.store_picture(
         if !ok { return false }
         p.slots[victim] = PreviewEntry {
             key: key.clone(), pic: pic, body_id: body_id.clone(), size: size, col_sig: col_sig,
-            mesh_sig: mesh_sig, pixel_sig: pixel_sig, used_mats: move used_mats, last_seen: p.frame
+            mesh_sig: mesh_sig, pixel_sig: pixel_sig, shape_sig: shape_sig, context_sig: context_sig,
+            cam_half: cam_half, used_mats: move used_mats, last_seen: p.frame
         }
         p.rendered_count += 1
         p.reused_count += 1
@@ -155,16 +163,17 @@ fn Previews.store_picture(
     if added is .Some(pic) {
         p.slots.push(PreviewEntry {
             key: key.clone(), pic: pic, body_id: body_id.clone(), size: size, col_sig: col_sig,
-            mesh_sig: mesh_sig, pixel_sig: pixel_sig, used_mats: move used_mats, last_seen: p.frame
+            mesh_sig: mesh_sig, pixel_sig: pixel_sig, shape_sig: shape_sig, context_sig: context_sig,
+            cam_half: cam_half, used_mats: move used_mats, last_seen: p.frame
         })
         p.rendered_count += 1
         return true
     }
     if p.slots.len() == 0 { return false }
     let victim = 0u64
-    let mut_best = std.u64.MAX
+    let best = std.u64.MAX
     for i in 0..p.slots.len() {
-        if p.slots[i].last_seen < mut_best { mut_best = p.slots[i].last_seen; victim = i }
+        if p.slots[i].last_seen < best { best = p.slots[i].last_seen; victim = i }
     }
     let pic = p.slots[victim].pic
     let ok = try { painter.replace_picture(pic, size, size, pixels)?; true } catch {
@@ -173,10 +182,10 @@ fn Previews.store_picture(
     if !ok { return false }
     p.slots[victim] = PreviewEntry {
         key: key.clone(), pic: pic, body_id: body_id.clone(), size: size, col_sig: col_sig,
-        mesh_sig: mesh_sig, pixel_sig: pixel_sig, used_mats: move used_mats, last_seen: p.frame
+        mesh_sig: mesh_sig, pixel_sig: pixel_sig, shape_sig: shape_sig, context_sig: context_sig,
+        cam_half: cam_half, used_mats: move used_mats, last_seen: p.frame
     }
     p.rendered_count += 1
     p.reused_count += 1
     true
 }
-

@@ -41,6 +41,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## Creator
 
 - Dressing and baking 21 styles on one head costs 31 s.
+- Creator previews leave out worn pieces' `.shapes` sidecars (422 files, 2.1 GB in the V5 folder; a hair base is 13 MB), so hair and beard length/wave/volume sliders and cloth tuck shapes do not change preview cards; glTF feeling morphs and the body's shape-driven skeleton still do. The body's `.shapes` sidecar is loaded through the asset store and streamed (55.7 MB for the lean woman; the seed-123 look activates 319 shapes and 1.04 M moves), cached per shape signature rather than paid per card. Changing a shape or feeling invalidates the person mesh cache and re-extracts the visible person's meshes until they settle; body choice cards stay neutral and skip shape weights, and showing all four V5 body cards reads four 30 MB body models.
+- Creator previews do not simplify dense geometry; a full-person backdrop with several clothing pieces costs more triangles than a head-only one.
 
 ## World and walkers
 

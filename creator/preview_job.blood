@@ -13,21 +13,26 @@ struct CardJob {
     frame_sig: u64
     mesh_sig: u64
     paint_sig: u64
+    shape_sig: u64
+    context_sig: u64
     cam: PreviewCam
     paints: Vec<(str, str, [f32; 3])>
     spec: PreviewSpec
     body_idx: u64
     base_idx: Option<u64>
     base_slot: str
+    back_layers: Vec<(str, u64)>
     layers: Vec<(str, u64)>
+    render_marks: Vec<RenderMark>
     backdrop_idx: u64
     img: SampleImage
-    /// 0 = fill backdrop rows, 1 = raster body/base, 2 = store backdrop,
+    /// 0 = fill backdrop rows, 1 = raster backdrop layers, 2 = store backdrop,
     /// 3 = copy cached backdrop, 4 = raster parts, 5 = finish rows, 6 = finish emblem and store.
     phase: u8
     fill_y: u64
     copy_y: u64
-    back_phase: u8
+    back_pass: u8
+    back_layer_at: u64
     back_cursor: RasterIter
     used: Vec<(str, str)>
     layer_at: u64
@@ -55,46 +60,54 @@ fn Previews.start_job(
     frame_sig: u64,
     body_idx: u64,
     base_idx: Option<u64>,
+    context_layers: Vec<(str, u64)>,
     layers: Vec<(str, u64)>,
     mesh_sig: u64,
     paint_sig: u64,
-    paints: [(str, str, [f32; 3])]
+    paints: [(str, str, [f32; 3])],
+    shape_key: u64,
+    shape_sig: u64,
+    context_sig: u64,
+    move render_marks: Vec<RenderMark>
 ) -> u8 {
-    let body_path = p.models[body_idx].path.clone()
-    let body_ver = p.models[body_idx].version
+    let back_layers: Vec<(str, u64)> = [("", body_idx)].to_vec()
+    if base_idx is .Some(bi) { back_layers.push((spec.base_layer_slot.clone(), bi)) }
+    for pair in context_layers { back_layers.push((pair.0.clone(), pair.1)) }
     let mats: Vec<(str, str)> = []
-    collect_mesh_mats(p.models[body_idx], "", cam, mut mats)
-    let base_path = if base_idx is .Some(bi) { p.models[bi].path.clone() } else { "" }
-    let base_ver = if base_idx is .Some(bi) { p.models[bi].version } else { 0 }
-    if base_idx is .Some(bi) { collect_mesh_mats(p.models[bi], spec.base_layer_slot.clone(), cam, mut mats) }
-    let bidx = backdrop_key(body_path, body_ver, base_path, base_ver, spec.base_layer_slot.clone(), cam, spec.size, mats, paints)
-    let hit = p.find_ready_backdrop(bidx, spec.size)
-    let mut_bidx = 0u64
-    let mut_img = SampleImage.new(spec.size, spec.size)
-    let mut_phase: u8 = 0
-    let mut_used: Vec<(str, str)> = []
+    for layer in back_layers {
+        let mi = layer.1
+        collect_mesh_mats(p.models[mi], layer.0.clone(), cam, mut mats)
+    }
+    let bidx_key = backdrop_key(p, back_layers.view_of(), cam, spec.size, shape_key, mats.view_of(), paints)
+    let hit = p.find_ready_backdrop(bidx_key, spec.size)
+    let bidx = 0u64
+    let img = SampleImage.new(spec.size, spec.size)
+    let phase: u8 = 0
+    let used: Vec<(str, str)> = []
     if hit is .Some(bi) {
         p.backdrops[bi].last_use = p.frame
         p.backdrop_hits += 1
-        mut_bidx = bi
-        mut_phase = 3
+        bidx = bi
+        phase = 3
         let cached = p.backdrops[bi].used_mats.clone()
-        for m in cached { mut_used.push(m.clone()) }
+        for m in cached { used.push(m.clone()) }
     } else {
-        mut_bidx = p.add_backdrop(bidx, spec.size, .None)
-        mut_phase = 0
+        bidx = p.add_backdrop(bidx_key, spec.size, .None)
+        phase = 0
     }
     let stored_paints: Vec<(str, str, [f32; 3])> = []
     for pt in paints { stored_paints.push((pt.0.clone(), pt.1.clone(), pt.2)) }
-    let mut_layers: Vec<(str, u64)> = []
-    for pair in layers { mut_layers.push((pair.0.clone(), pair.1)) }
+    let stored_layers: Vec<(str, u64)> = []
+    for pair in layers { stored_layers.push((pair.0.clone(), pair.1)) }
     p.card_job = .Some(CardJob {
         key: spec.key.clone(), body_id: spec.body_id.clone(), size: spec.size,
-        frame_sig: frame_sig, mesh_sig: mesh_sig, paint_sig: paint_sig, cam: cam,
+        frame_sig: frame_sig, mesh_sig: mesh_sig, paint_sig: paint_sig,
+        shape_sig: shape_sig, context_sig: context_sig, cam: cam,
         paints: move stored_paints, spec: spec.clone(), body_idx: body_idx, base_idx: base_idx,
-        base_slot: spec.base_layer_slot.clone(), layers: move mut_layers,
-        backdrop_idx: mut_bidx, img: move mut_img, phase: mut_phase, fill_y: 0, copy_y: 0,
-        back_phase: 0, back_cursor: RasterIter {}, used: move mut_used,
+        base_slot: spec.base_layer_slot.clone(), back_layers: back_layers, layers: move stored_layers,
+        render_marks: render_marks,
+        backdrop_idx: bidx, img: move img, phase: phase, fill_y: 0, copy_y: 0,
+        back_pass: 0, back_layer_at: 0, back_cursor: RasterIter {}, used: move used,
         layer_at: 0, part_pass: 0, part_cursor: RasterIter {},
         out: [], finish_y: 0, pixel_sig: 0xcbf29ce484222325
     })
@@ -111,55 +124,39 @@ fn Previews.step_job(mut p: Previews, mut j: CardJob, mut painter: artery.paint.
         j.fill_y = to
         if to >= h {
             j.phase = 1
-            j.back_phase = 0
+            j.back_pass = 0
+            j.back_layer_at = 0
             j.back_cursor = RasterIter {}
         }
         return false
     }
     if j.phase == 1 {
-        let bi = j.backdrop_idx
-        let body_mesh = p.models[j.body_idx]
-        let base_opt = j.base_idx
-        let mut_bphase = j.back_phase
-        let mut_cursor = j.back_cursor
-        let mut_done = false
-        while !mut_done && mut_bphase < 4 {
-            let blend = mut_bphase >= 2
-            let is_base = (mut_bphase % 2) == 1
-            if is_base && base_opt is .None {
-                mut_bphase += 1
-                mut_cursor = RasterIter {}
+        while true {
+            if j.back_pass >= 2 {
+                j.phase = 2
+                return false
+            }
+            if j.back_layer_at >= j.back_layers.len() {
+                j.back_pass += 1
+                j.back_layer_at = 0
+                j.back_cursor = RasterIter {}
                 continue
             }
-            if is_base {
-                let .Some(bi2) = base_opt else { mut_bphase += 1; continue }
-                let mesh = p.models[bi2]
-                let used = std.mem.take(mut j.used)
-                mut_cursor = raster_step(mesh, j.spec.base_layer_slot.clone(), j.paints.view_of(), j.cam, blend, mut_cursor, mut p.backdrops[bi].img, mut used, RASTER_TRIS)
-                j.used = move used
-                if mut_cursor.part >= mesh.parts.len() {
-                    mut_bphase += 1
-                    mut_cursor = RasterIter {}
-                }
-            } else {
-                let used = std.mem.take(mut j.used)
-                mut_cursor = raster_step(body_mesh, "", j.paints.view_of(), j.cam, blend, mut_cursor, mut p.backdrops[bi].img, mut used, RASTER_TRIS)
-                j.used = move used
-                if mut_cursor.part >= body_mesh.parts.len() {
-                    mut_bphase += 1
-                    mut_cursor = RasterIter {}
-                }
+            let bi = j.backdrop_idx
+            let pair = j.back_layers[j.back_layer_at]
+            let mesh = p.models[pair.1]
+            let blend = j.back_pass != 0
+            let used = std.mem.take(mut j.used)
+            let mks = std.mem.take(mut p.marks)
+            j.back_cursor = raster_step(mesh, pair.0.clone(), j.paints.view_of(), j.cam, blend, j.back_cursor, mut p.backdrops[bi].img, mut used, j.render_marks.view_of(), mks.view_of(), RASTER_TRIS)
+            p.marks = move mks
+            j.used = move used
+            if j.back_cursor.part >= mesh.parts.len() {
+                j.back_layer_at += 1
+                j.back_cursor = RasterIter {}
             }
-            mut_done = true
+            return false
         }
-        j.back_phase = mut_bphase
-        j.back_cursor = mut_cursor
-        if mut_bphase >= 4 {
-            j.phase = 2
-        } else if mut_done {
-            // One slice per call keeps each step's work bounded.
-        }
-        return false
     }
     if j.phase == 2 {
         let bi = j.backdrop_idx
@@ -189,77 +186,275 @@ fn Previews.step_job(mut p: Previews, mut j: CardJob, mut painter: artery.paint.
         return false
     }
     if j.phase == 4 {
-        if j.layers.len() == 0 {
-            j.phase = 5
-            j.finish_y = 0
-            j.out = Vec.filled(j.size.to_u64() * j.size.to_u64() * 4, 255u8)
-            return false
-        }
-        while j.layer_at < j.layers.len() {
+        while true {
+            if j.part_pass >= 2 {
+                j.phase = 5
+                j.finish_y = 0
+                j.out = Vec.filled(j.size.to_u64() * j.size.to_u64() * 4, 255u8)
+                return false
+            }
+            if j.layer_at >= j.layers.len() {
+                j.part_pass += 1
+                j.layer_at = 0
+                j.part_cursor = RasterIter {}
+                continue
+            }
             let slot = j.layers[j.layer_at].0.clone()
             let mi = j.layers[j.layer_at].1
             let mesh = p.models[mi]
             let blend = j.part_pass != 0
             let used = std.mem.take(mut j.used)
-            j.part_cursor = raster_step(mesh, slot, j.paints.view_of(), j.cam, blend, j.part_cursor, mut j.img, mut used, RASTER_TRIS)
+            let mks = std.mem.take(mut p.marks)
+            j.part_cursor = raster_step(mesh, slot, j.paints.view_of(), j.cam, blend, j.part_cursor, mut j.img, mut used, j.render_marks.view_of(), mks.view_of(), RASTER_TRIS)
+            p.marks = move mks
             j.used = move used
             if j.part_cursor.part >= mesh.parts.len() {
                 j.layer_at += 1
                 j.part_cursor = RasterIter {}
-                if j.part_pass == 0 {
-                    return false
-                }
-            } else {
-                return false
             }
+            return false
         }
-        if j.part_pass == 0 {
-            j.part_pass = 1
-            j.layer_at = 0
-            j.part_cursor = RasterIter {}
-        } else {
-            j.phase = 5
-            j.finish_y = 0
-            j.out = Vec.filled(j.size.to_u64() * j.size.to_u64() * 4, 255u8)
-        }
-        return false
     }
     if j.phase == 5 {
         let h = j.img.h.to_u64()
         let to = std.num.min(j.finish_y + FINISH_ROWS, h)
-        let mut_out = std.mem.take(mut j.out)
-        j.img.finish_rows(mut mut_out, j.finish_y, to, j.spec.is_none)
+        let out = std.mem.take(mut j.out)
+        j.img.finish_rows(mut out, j.finish_y, to, j.spec.is_none)
         let from_byte = j.finish_y * j.size.to_u64() * 4
         let to_byte = to * j.size.to_u64() * 4
-        let mut_sig = j.pixel_sig
-        for k in from_byte..to_byte { mut_sig = phash_byte(mut_sig, mut_out[k]) }
-        j.pixel_sig = mut_sig
-        j.out = move mut_out
+        let sig = j.pixel_sig
+        for k in from_byte..to_byte { sig = phash_byte(sig, out[k]) }
+        j.pixel_sig = sig
+        j.out = move out
         j.finish_y = to
         if to >= h { j.phase = 6 }
         return false
     }
     // phase 6: finish and store
-    let mut_out = std.mem.take(mut j.out)
-    if j.spec.is_none { finish_none_emblem(mut mut_out, j.size) }
+    let out = std.mem.take(mut j.out)
+    if j.spec.is_none { finish_none_emblem(mut out, j.size) }
     let col_sig = colour_sig_for_mats(j.body_id.clone(), j.used.view_of(), paints)
     let used = std.mem.take(mut j.used)
-    let ok = p.store_picture(mut painter, j.key.clone(), j.body_id.clone(), j.size, col_sig, j.mesh_sig, j.pixel_sig, move used, mut_out.view_of())
+    let ok = p.store_picture(mut painter, j.key.clone(), j.body_id.clone(), j.size, col_sig, j.mesh_sig, j.pixel_sig, j.shape_sig, j.context_sig, j.cam.half, move used, out.view_of())
     if ok {
         p.clear_failure(j.key.clone(), j.body_id.clone())
     } else {
         p.record_failure(j.key.clone(), j.body_id.clone(), "no room in the interface atlas for this preview")
     }
-    j.out = move mut_out
+    j.out = move out
     j.used = []
     true
 }
 
-fn mesh_is_ready(p: Previews, path: str, version: u64) -> Option<u64> {
+fn mesh_is_ready(p: Previews, path: str, version: u64, shape_key: u64) -> Option<u64> {
     if p.find_mesh(path) is .Some(mi) {
-        if p.models[mi].version == version { return .Some(mi) }
+        if p.models[mi].version == version && p.models[mi].shape_key == shape_key { return .Some(mi) }
     }
     .None
+}
+
+fn owned_weights(weights: [(str, f32)]) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    for w in weights { out.push((w.0.clone(), w.1)) }
+    out
+}
+
+fn owned_stacks(stacks: [Vec<str>]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for s in stacks {
+        let row: Vec<str> = []
+        for n in s { row.push(n.clone()) }
+        out.push(move row)
+    }
+    out
+}
+
+fn owned_worlds(worlds: [(str, math.Transform)]) -> Vec<(str, math.Transform)> {
+    let out: Vec<(str, math.Transform)> = []
+    for pair in worlds { out.push((pair.0.clone(), pair.1)) }
+    out
+}
+
+fn preview_use_asset(spec: PreviewSpec, path: str) -> bool {
+    path == spec.body_file || (spec.base_layer_file.len > 0 && path == spec.base_layer_file) || path.ends_with(".gltf")
+}
+
+/// Ensures one model's mesh is ready for the current shape key. Answers (index, status, why):
+/// status 0 waits, 1 is ready with a valid index, 2 failed with `why`, 3 did one slice.
+fn Previews.advance_mesh(
+    mut p: Previews, mut assets: artery.assets.Assets, mut ask: artery.app.Requests,
+    path: str, use_asset: bool, mesh_key: u64, shape_file: Option<artery.assets.FileId>,
+    weights: [(str, f32)], stacks: [Vec<str>], body_worlds: [(str, math.Transform)], body_moved: bool
+) -> (i64, u8, str) {
+    let ver: u64 = 0
+    let mid = artery.assets.ModelId { at: 0 }
+    let fid = artery.assets.FileId { at: 0 }
+    if use_asset {
+        if p.find_model(path.clone()) is .None {
+            let _ = p.request_model_asset(mut assets, mut ask, path.clone())
+            return (-1, 0, "")
+        }
+        let .Some(id) = p.find_model(path.clone()) else { return (-1, 0, "") }
+        mid = id
+        match assets.model_state(id) {
+            .Waiting => { return (-1, 0, "") }
+            .Failed { why } => { return (-1, 2, "${path}: ${why}") }
+            .Ready => {}
+        }
+        ver = assets.model_version(id)
+        if mesh_is_ready(p, path.clone(), ver, mesh_key) is .Some(mi) { return (mi.to_i64(), 1, "") }
+    } else {
+        if p.find_file(path.clone()) is .None {
+            let _ = p.request_file(mut assets, mut ask, path.clone())
+            return (-1, 0, "")
+        }
+        let .Some(id) = p.find_file(path.clone()) else { return (-1, 0, "") }
+        fid = id
+        match assets.file_state(id) {
+            .Waiting => { return (-1, 0, "") }
+            .Failed { why } => { return (-1, 2, "${path}: ${why}") }
+            .Ready => {}
+        }
+        ver = assets.file_version(id)
+        if mesh_is_ready(p, path.clone(), ver, mesh_key) is .Some(mi) { return (mi.to_i64(), 1, "") }
+    }
+    let keep = false
+    if p.extract_job is .Some(ej) {
+        if ej.load.path == path && ej.load.version == ver && ej.load.from_assets == use_asset &&
+            !ej.load.geometry_only && ej.shape_key == mesh_key &&
+            (if use_asset { ej.load.model_id == mid } else { ej.load.file_id == fid }) { keep = true }
+    }
+    if !keep {
+        let w = owned_weights(weights)
+        let s = owned_stacks(stacks)
+        let bw = owned_worlds(body_worlds)
+        if use_asset {
+            p.extract_job = .Some(new_extract_job_asset(path.clone(), mid, ver, mesh_key, shape_file, move w, move s, move bw, body_moved))
+        } else {
+            p.extract_job = .Some(new_extract_job(path.clone(), fid, ver, mesh_key, .None, move w, move s, move bw, body_moved))
+        }
+        return (-1, 3, "")
+    }
+    let .Some(j0) = std.mem.take(mut p.extract_job) else { return (-1, 0, "") }
+    let job = j0
+    let res = job.step(assets)
+    if res == 2 {
+        let why = job.load.why.clone()
+        return (-1, 2, why)
+    }
+    if res == 1 {
+        let made = job.finish(p.frame)
+        let mi = p.put_mesh(move made)
+        return (mi.to_i64(), 1, "")
+    }
+    p.extract_job = .Some(move job)
+    (-1, 3, "")
+}
+
+fn shape_sidecar(path: str) -> str {
+    if path.ends_with(".glb") { return "${path[0..path.len()-4]}.shapes" }
+    if path.ends_with(".gltf") { return "${path[0..path.len()-5]}.shapes" }
+    ""
+}
+
+
+/// Requests a mark picture and reduces it to preview size in small batches.
+fn Previews.ensure_mark_tex(mut p: Previews, mut assets: artery.assets.Assets, mut ask: artery.app.Requests, path: str) -> (i64, u8, str) {
+    let mi: i64 = -1
+    for i in 0..p.marks.len() { if p.marks[i].path == path { mi = i.to_i64(); break } }
+    if mi < 0 {
+        let slot = p.marks.len()
+        if p.marks.len() >= MAX_MARK_CACHE {
+            let victim = 0u64
+            let best = std.u64.MAX
+            for i in 0..p.marks.len() { if p.marks[i].last_use < best { best = p.marks[i].last_use; victim = i } }
+            slot = victim
+        }
+        let pid = assets.picture(mut ask, path.clone())
+        if p.marks.len() <= slot {
+            p.marks.push(MarkTexEntry {
+                path: path.clone(), picture: pid, version: 0, state: 0, why: "", at: 0,
+                tex: PreviewTex { w: 1, h: 1, rgba: [255u8, 255, 255, 255].to_vec() }, last_use: p.frame
+            })
+        } else {
+            p.marks[slot] = MarkTexEntry {
+                path: path.clone(), picture: pid, version: 0, state: 0, why: "", at: 0,
+                tex: PreviewTex { w: 1, h: 1, rgba: [255u8, 255, 255, 255].to_vec() }, last_use: p.frame
+            }
+        }
+        mi = slot.to_i64()
+    }
+    let idx = mi.to_u64()
+    p.marks[idx].last_use = p.frame
+    let pid = p.marks[idx].picture
+    match assets.picture_state(pid) {
+        .Waiting => { return (mi, 0, "") }
+        .Failed { why } => {
+            p.marks[idx].state = 3
+            p.marks[idx].why = why.clone()
+            return (mi, 2, "${path}: ${why}")
+        }
+        .Ready => {}
+    }
+    let ver = assets.picture_version(pid)
+    if p.marks[idx].state == 2 && p.marks[idx].version == ver { return (mi, 1, "") }
+    if p.marks[idx].state == 0 || p.marks[idx].version != ver {
+        let src = assets.look_picture(pid)
+        let total = src.width.to_u64() * src.height.to_u64()
+        if src.width == 0 || src.height == 0 || src.texels.len() < total * 4 {
+            p.marks[idx].state = 3
+            p.marks[idx].why = "mark picture has no pixels of its size"
+            return (mi, 2, "${path}: mark picture has no pixels of its size")
+        }
+        let tw = std.num.min(src.width, MARK_TEX_MAX)
+        let th = std.num.min(src.height, MARK_TEX_MAX)
+        p.marks[idx].tex = PreviewTex { w: tw, h: th, rgba: Vec.filled(tw.to_u64() * th.to_u64() * 4, 0u8) }
+        p.marks[idx].version = ver
+        p.marks[idx].state = 1
+        p.marks[idx].at = 0
+        p.marks[idx].why = ""
+    }
+    if p.marks[idx].state == 1 {
+        let src = assets.look_picture(pid)
+        let (sw, sh) = (src.width.to_u64(), src.height.to_u64())
+        let (tw, th) = (p.marks[idx].tex.w.to_u64(), p.marks[idx].tex.h.to_u64())
+        let total = tw * th
+        let from = p.marks[idx].at
+        let to = std.num.min(from + MARK_TEX_BATCH, total)
+        let texels = std.mem.take(mut p.marks[idx].tex.rgba)
+        for di in from..to {
+            let dx = di % tw
+            let dy = di / tw
+            let x0 = dx * sw / tw
+            let x1 = std.num.max((dx + 1) * sw / tw, x0 + 1)
+            let y0 = dy * sh / th
+            let y1 = std.num.max((dy + 1) * sh / th, y0 + 1)
+            let (sr, sg, sb, sa, cnt): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let si = (sy * sw + sx) * 4
+                    let a = src.texels[si + 3].to_u64()
+                    sr += src.texels[si].to_u64() * a
+                    sg += src.texels[si + 1].to_u64() * a
+                    sb += src.texels[si + 2].to_u64() * a
+                    sa += a
+                    cnt += 1
+                }
+            }
+            let out = di * 4
+            if sa > 0 && cnt > 0 {
+                texels[out] = (sr / sa).to_u8()
+                texels[out + 1] = (sg / sa).to_u8()
+                texels[out + 2] = (sb / sa).to_u8()
+                texels[out + 3] = (sa / cnt).to_u8()
+            }
+        }
+        p.marks[idx].tex.rgba = move texels
+        p.marks[idx].at = to
+        if to >= total { p.marks[idx].state = 2 }
+        return (mi, 3, "")
+    }
+    (mi, 1, "")
 }
 
 /// One bounded slice of work for one choice. Answers 2 when it is ready or failed, 1 after doing
@@ -270,178 +465,224 @@ fn Previews.advance_spec(
     mut painter: artery.paint.Painter,
     mut ask: artery.app.Requests,
     spec: PreviewSpec,
-    paints: [(str, str, [f32; 3])]
+    paints: [(str, str, [f32; 3])],
+    weights: [(str, f32)],
+    stacks: [Vec<str>],
+    shape_sig: u64,
+    look_marks: [artery.appearance.LookMark]
 ) -> u8 {
     if p.failure(spec.key.clone(), spec.body_id.clone()).len() > 0 { return 2 }
     let .Some(fi) = p.find_frame(spec.frame_key.clone()) else { return 0 }
     if !p.frames[fi].ready {
         return p.advance_frame(mut assets, mut ask, fi)
     }
-    let cam = p.frames[fi].cam
-    let frame_sig = p.frames[fi].sig
     // A preview is never drawn without the required base layer.
     if spec.base_layer_slot.len == 0 {
         p.record_failure(spec.key.clone(), spec.body_id.clone(), "the character file has no required base layer")
         return 2
     }
-    let mut_base_provided = spec.base_layer_file.len > 0
-    if !mut_base_provided {
+    let base_provided = spec.base_layer_file.len > 0
+    if !base_provided {
         for pf in spec.part_files {
-            if pf.0 == spec.base_layer_slot && pf.1.len > 0 { mut_base_provided = true }
+            if pf.0 == spec.base_layer_slot && pf.1.len > 0 { base_provided = true }
         }
     }
-    if !mut_base_provided {
+    if !base_provided {
         p.record_failure(spec.key.clone(), spec.body_id.clone(), "no base layer part fits body ${spec.body_id}")
         return 2
     }
-    // Models shared with the standing figure come from the asset store; other parts are read
-    // straight from their files, without decoding images for bounds alone.
-    let paths: Vec<str> = []
-    paths.push(spec.body_file.clone())
-    if spec.base_layer_file.len > 0 { paths.push(spec.base_layer_file.clone()) }
-    for pf in spec.part_files { if pf.1.len > 0 { paths.push(pf.1.clone()) } }
-    for path in paths {
-        if path.len == 0 { continue }
-        let use_asset = path == spec.body_file || (spec.base_layer_file.len > 0 && path == spec.base_layer_file) || path.ends_with(".gltf")
-        let is_base = spec.base_layer_file.len > 0 && path == spec.base_layer_file
-        let mut_ver: u64 = 0
-        if use_asset {
-            if p.find_model(path.clone()) is .None {
-                if p.request_model_asset(mut assets, mut ask, path.clone()) { return 1 }
-                return 0
-            }
-            let .Some(id) = p.find_model(path.clone()) else { return 0 }
-            match assets.model_state(id) {
-                .Waiting => { return 0 }
-                .Failed { why } => {
-                    let msg = if is_base { "base layer ${path}: ${why}" } else { "${path}: ${why}" }
-                    p.record_failure(spec.key.clone(), spec.body_id.clone(), msg.clone())
-                    return 2
-                }
-                .Ready => {}
-            }
-            mut_ver = assets.model_version(id)
-            if p.bounds_for_path(assets, path.clone()) is .Some(bi) {
-                if p.bounds[bi].version == mut_ver && p.bounds[bi].why.len() > 0 {
-                    p.record_failure(spec.key.clone(), spec.body_id.clone(), p.bounds[bi].why.clone())
-                    return 2
-                }
-            }
-            if mesh_is_ready(p, path.clone(), mut_ver) is .None {
-                let mut_keep = false
-                if p.extract_job is .Some(ej) {
-                    if ej.load.path == path && ej.load.version == mut_ver && ej.load.from_assets && ej.load.model_id == id { mut_keep = true }
-                }
-                if !mut_keep {
-                    if std.mem.take(mut p.extract_job) is .Some(_) {}
-                    p.extract_job = .Some(new_extract_job_asset(path.clone(), id, mut_ver))
-                    return 1
-                }
-                let .Some(j) = std.mem.take(mut p.extract_job) else { return 0 }
-                let mut_ej = j
-                let res = mut_ej.step(assets)
-                if res == 2 {
-                    let why = mut_ej.load.why.clone()
-                    p.record_failure(spec.key.clone(), spec.body_id.clone(), why)
-                    return 2
-                }
-                if res == 1 {
-                    let made = mut_ej.finish(p.frame)
-                    let _ = p.put_mesh(move made)
-                } else {
-                    p.extract_job = .Some(move mut_ej)
-                }
-                return 1
-            }
-        } else {
-            if p.find_file(path.clone()) is .None {
-                if p.request_file(mut assets, mut ask, path.clone()) { return 1 }
-                return 0
-            }
-            let .Some(id) = p.find_file(path.clone()) else { return 0 }
-            match assets.file_state(id) {
-                .Waiting => { return 0 }
-                .Failed { why } => {
-                    let msg = "${path}: ${why}"
-                    p.record_failure(spec.key.clone(), spec.body_id.clone(), msg.clone())
-                    return 2
-                }
-                .Ready => {}
-            }
-            mut_ver = assets.file_version(id)
-            if p.bounds_for_path(assets, path.clone()) is .Some(bi) {
-                if p.bounds[bi].version == mut_ver && p.bounds[bi].why.len() > 0 {
-                    p.record_failure(spec.key.clone(), spec.body_id.clone(), p.bounds[bi].why.clone())
+    let mark_layers = marks_layers_for(spec.clone(), look_marks)
+    let render_marks: Vec<RenderMark> = []
+    let mark_ver_sig = 0u64
+    for ml in mark_layers {
+        if ml.opacity <= 0.0 || ml.file.len == 0 { continue }
+        let (ti, st, why) = p.ensure_mark_tex(mut assets, mut ask, ml.file.clone())
+        if st == 0 { return 0 }
+        if st == 2 {
+            p.record_failure(spec.key.clone(), spec.body_id.clone(), why.clone())
+            return 2
+        }
+        if st == 3 { return 1 }
+        let idx = ti.to_u64()
+        mark_ver_sig = pmix(mark_ver_sig, p.marks[idx].version)
+        render_marks.push(RenderMark { colour: ml.colour, opacity: ml.opacity, reaches: ml.reaches.clone(), tex_slot: idx.to_u32() })
+    }
+    let layer_sig = marks_sig_for_layers(mark_layers.view_of())
+    let shape_path = if spec.is_body_choice { "" } else { shape_sidecar(spec.body_file.clone()) }
+    let shape_file: Option<artery.assets.FileId> = .None
+    let shape_ver = 0u64
+    if shape_path.len > 0 {
+        if p.find_file(shape_path.clone()) is .None {
+            let _ = p.request_file(mut assets, mut ask, shape_path.clone())
+            return 0
+        }
+        let .Some(sf) = p.find_file(shape_path.clone()) else { return 0 }
+        match assets.file_state(sf) {
+            .Waiting => { return 0 }
+            .Failed { why } => {
+                if why != "there is no such file" {
+                    p.record_failure(spec.key.clone(), spec.body_id.clone(), "shapes ${shape_path}: ${why}")
                     return 2
                 }
             }
-            if mesh_is_ready(p, path.clone(), mut_ver) is .None {
-                let mut_keep = false
-                if p.extract_job is .Some(ej) {
-                    if ej.load.path == path && ej.load.version == mut_ver && !ej.load.from_assets && ej.load.file_id == id { mut_keep = true }
-                }
-                if !mut_keep {
-                    if std.mem.take(mut p.extract_job) is .Some(_) {}
-                    p.extract_job = .Some(new_extract_job(path.clone(), id, mut_ver))
-                    return 1
-                }
-                let .Some(j) = std.mem.take(mut p.extract_job) else { return 0 }
-                let mut_ej = j
-                let res = mut_ej.step(assets)
-                if res == 2 {
-                    let why = mut_ej.load.why.clone()
-                    p.record_failure(spec.key.clone(), spec.body_id.clone(), why)
-                    return 2
-                }
-                if res == 1 {
-                    let made = mut_ej.finish(p.frame)
-                    let _ = p.put_mesh(move made)
-                } else {
-                    p.extract_job = .Some(move mut_ej)
-                }
-                return 1
+            .Ready => {
+                shape_file = .Some(sf)
+                shape_ver = assets.file_version(sf)
             }
         }
     }
-    let body_ver = p.asset_version(assets, spec.body_file.clone())
-    let body_idx = mesh_is_ready(p, spec.body_file.clone(), body_ver) ?? 0
-    let base_idx_opt: Option<u64> = if spec.base_layer_file.len > 0 {
-        let v = p.asset_version(assets, spec.base_layer_file.clone())
-        mesh_is_ready(p, spec.base_layer_file.clone(), v)
-    } else { .None }
-    let layers: Vec<(str, u64)> = []
-    for pf in spec.part_files {
-        if pf.1.len() == 0 { continue }
-        let v = if pf.1.ends_with(".gltf") { p.asset_version(assets, pf.1.clone()) } else { p.file_version(assets, pf.1.clone()) }
-        if mesh_is_ready(p, pf.1.clone(), v) is .Some(mi) { layers.push((pf.0.clone(), mi)) }
+    // The body model comes first so its shaped bone worlds can pose every worn piece.
+    if p.find_model(spec.body_file.clone()) is .None {
+        let _ = p.request_model_asset(mut assets, mut ask, spec.body_file.clone())
+        return 0
     }
-    // A mesh version change bumps the card's key so the old picture is made afresh.
-    let mut_mesh_sig = pmix(0x123456789ABCDEF0, frame_sig)
-    mut_mesh_sig = pmix(mut_mesh_sig, p.asset_version(assets, spec.body_file.clone()))
-    if spec.base_layer_file.len > 0 { mut_mesh_sig = pmix(mut_mesh_sig, p.asset_version(assets, spec.base_layer_file.clone())) }
-    for pf in spec.part_files { let v = if pf.1.ends_with(".gltf") { p.asset_version(assets, pf.1.clone()) } else { p.file_version(assets, pf.1.clone()) }; mut_mesh_sig = pmix(mut_mesh_sig, v) }
-    mut_mesh_sig = hash_f32(mut_mesh_sig, cam.half)
+    let .Some(body_mid) = p.find_model(spec.body_file.clone()) else { return 0 }
+    match assets.model_state(body_mid) {
+        .Waiting => { return 0 }
+        .Failed { why } => {
+            let msg = if spec.body_file == spec.base_layer_file { "base layer ${spec.body_file}: ${why}" } else { "${spec.body_file}: ${why}" }
+            p.record_failure(spec.key.clone(), spec.body_id.clone(), msg)
+            return 2
+        }
+        .Ready => {}
+    }
+    let body_ver = assets.model_version(body_mid)
+    let no_weights: [(str, f32)] = []
+    let no_stacks: [Vec<str>] = []
+    let eff_weights: [(str, f32)] = if spec.is_body_choice { no_weights } else { weights }
+    let eff_stacks: [Vec<str>] = if spec.is_body_choice { no_stacks } else { stacks }
+    let eff_shape_sig = if spec.is_body_choice { 0u64 } else { shape_sig }
+    let shape_key = pmix(eff_shape_sig, shape_ver)
+    let mesh_key = pmix(shape_key, body_ver)
+    let (worlds, body_moved, rest_why) = p.rest_worlds(assets, spec.body_file.clone(), body_mid, body_ver, mesh_key, eff_weights)
+    if rest_why.len > 0 {
+        p.record_failure(spec.key.clone(), spec.body_id.clone(), rest_why)
+        return 2
+    }
+    let worlds_by_name: Vec<(str, math.Transform)> = []
+    let bm = assets.look_model(body_mid)
+    for i in 0..bm.nodes.len() { worlds_by_name.push((bm.nodes[i].name.clone(), worlds[i])) }
+
+    let body_idx = 0u64
+    let base_idx: Option<u64> = .None
+    let context_layers: Vec<(str, u64)> = []
+    let layers: Vec<(str, u64)> = []
+
+    // Body mesh.
+    {
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.body_file.clone(), true, mesh_key, shape_file, eff_weights, eff_stacks, worlds_by_name.view_of(), body_moved)
+        if st == 0 { return 0 }
+        if st == 2 {
+            let msg = if spec.body_file == spec.base_layer_file { "base layer ${why}" } else { why.clone() }
+            p.record_failure(spec.key.clone(), spec.body_id.clone(), msg)
+            return 2
+        }
+        if st == 3 { return 1 }
+        body_idx = mi.to_u64()
+    }
+    // Base layer mesh.
+    if spec.base_layer_file.len > 0 {
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.base_layer_file.clone(), true, mesh_key, .None, eff_weights, eff_stacks, worlds_by_name.view_of(), body_moved)
+        if st == 0 { return 0 }
+        if st == 2 {
+            p.record_failure(spec.key.clone(), spec.body_id.clone(), "base layer ${why}")
+            return 2
+        }
+        if st == 3 { return 1 }
+        base_idx = .Some(mi.to_u64())
+    }
+    // Other worn pieces on this person.
+    for pair in spec.context_files {
+        if pair.1.len == 0 { continue }
+        let ua = preview_use_asset(spec.clone(), pair.1.clone())
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, mesh_key, .None, eff_weights, eff_stacks, worlds_by_name.view_of(), body_moved)
+        if st == 0 { return 0 }
+        if st == 2 {
+            p.record_failure(spec.key.clone(), spec.body_id.clone(), why.clone())
+            return 2
+        }
+        if st == 3 { return 1 }
+        context_layers.push((pair.0.clone(), mi.to_u64()))
+    }
+    // The choice's own pieces.
+    for pair in spec.part_files {
+        if pair.1.len == 0 { continue }
+        let ua = preview_use_asset(spec.clone(), pair.1.clone())
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, mesh_key, .None, eff_weights, eff_stacks, worlds_by_name.view_of(), body_moved)
+        if st == 0 { return 0 }
+        if st == 2 {
+            let msg = if pair.0 == spec.base_layer_slot { "base layer ${why}" } else { why.clone() }
+            p.record_failure(spec.key.clone(), spec.body_id.clone(), msg)
+            return 2
+        }
+        if st == 3 { return 1 }
+        layers.push((pair.0.clone(), mi.to_u64()))
+    }
+    // Fit the choice: keep the slot's steady camera when it fits, otherwise widen for this choice.
+    let frame_cam = p.frames[fi].cam
+    let frame_sig = p.frames[fi].sig
+    let base_lo = p.frames[fi].box_lo
+    let base_hi = p.frames[fi].box_hi
+    let cam = frame_cam
+    let choice_has = false
+    let clo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let chi = math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for layer in layers {
+        let mesh = p.models[layer.1]
+        if mesh.has_bounds {
+            clo = math.Vec3.new(clo.x.min(mesh.min_b.x), clo.y.min(mesh.min_b.y), clo.z.min(mesh.min_b.z))
+            chi = math.Vec3.new(chi.x.max(mesh.max_b.x), chi.y.max(mesh.max_b.y), chi.z.max(mesh.max_b.z))
+            choice_has = true
+        }
+    }
+    if spec.is_body_choice {
+        let bmesh = p.models[body_idx]
+        if bmesh.has_bounds {
+            clo = math.Vec3.new(clo.x.min(bmesh.min_b.x), clo.y.min(bmesh.min_b.y), clo.z.min(bmesh.min_b.z))
+            chi = math.Vec3.new(chi.x.max(bmesh.max_b.x), chi.y.max(bmesh.max_b.y), chi.z.max(bmesh.max_b.z))
+            choice_has = true
+        }
+        if base_idx is .Some(bi) {
+            let bmesh = p.models[bi]
+            if bmesh.has_bounds {
+                clo = math.Vec3.new(clo.x.min(bmesh.min_b.x), clo.y.min(bmesh.min_b.y), clo.z.min(bmesh.min_b.z))
+                chi = math.Vec3.new(chi.x.max(bmesh.max_b.x), chi.y.max(bmesh.max_b.y), chi.z.max(bmesh.max_b.z))
+                choice_has = true
+            }
+        }
+    }
+    if choice_has {
+        cam = camera_for_choice(base_lo, base_hi, frame_cam, clo, chi)
+    }
+    let context_sig = card_context_sig(spec.context_files.view_of(), spec.mark_id.clone(), layer_sig)
+    let pix_sig = paints_sig(paints)
+    let mesh_sig = pmix(0x123456789ABCDEF0, frame_sig)
+    mesh_sig = pmix(mesh_sig, mesh_key)
+    mesh_sig = pmix(mesh_sig, mark_ver_sig)
+    mesh_sig = pmix(mesh_sig, context_sig)
+    mesh_sig = hash_cam(mesh_sig, cam)
     if p.find_slot_key(spec.key.clone()) is .Some(si) {
         let e = p.slots[si]
-        if e.body_id == spec.body_id && e.size == spec.size && e.mesh_sig == mut_mesh_sig {
+        if e.body_id == spec.body_id && e.size == spec.size && e.mesh_sig == mesh_sig {
             let col = colour_sig_for_mats(spec.body_id.clone(), e.used_mats.view_of(), paints)
-            if col == e.col_sig { return 2 }
+            if col == e.col_sig {
+                p.slots[si].shape_sig = shape_sig
+                return 2
+            }
         }
     }
-    let paint_sig = paints_sig(paints)
     let matching = if p.card_job is .Some(j) {
         j.key == spec.key && j.body_id == spec.body_id && j.size == spec.size &&
-            j.frame_sig == frame_sig && j.mesh_sig == mut_mesh_sig && j.paint_sig == paint_sig
+            j.frame_sig == frame_sig && j.mesh_sig == mesh_sig && j.paint_sig == pix_sig
     } else { false }
     if !matching {
         if std.mem.take(mut p.card_job) is .Some(_) {}
-        return p.start_job(spec, cam, frame_sig, body_idx, base_idx_opt, layers, mut_mesh_sig, paint_sig, paints)
+        let bake_key = pmix(pmix(mesh_key, mark_ver_sig), layer_sig)
+        return p.start_job(spec, cam, frame_sig, body_idx, base_idx, context_layers, layers, mesh_sig, pix_sig, paints, bake_key, shape_sig, context_sig, render_marks)
     }
     let .Some(job) = std.mem.take(mut p.card_job) else { return 0 }
     let done = p.step_job(mut job, mut painter, paints)
-    if done {
-        return 1
-    }
+    if done { return 1 }
     p.card_job = .Some(move job)
     1
 }
@@ -459,52 +700,71 @@ fn Previews.step_budget(
         p.last_step_ns = 0
         return
     }
-    let paints = paints_from_look(look)
+    let paints = paints_from_look(look.clone())
+    let weights = shape_weights_from(look.clone(), p.feeling.clone())
+    let stacks = shape_stacks_from(look.clone())
+    let shape_sig = shape_sig_for(weights.view_of(), stacks.view_of())
+    let look_marks: Vec<artery.appearance.LookMark> = if look is .Some(l) { l.marks.clone() } else { [] }
     // Insertion sort by scroll distance so the nearest choices get the frames first.
     let order: Vec<u64> = []
     for i in 0..p.wanted.len() { order.push(i) }
     for i in 1..order.len() {
         let cur = order[i]
         let cd = p.wanted[cur].dist
-        let mut_j = i
-        while mut_j > 0 && p.wanted[order[mut_j - 1]].dist > cd {
-            order[mut_j] = order[mut_j - 1]
-            mut_j -= 1
+        let j = i
+        while j > 0 && p.wanted[order[j - 1]].dist > cd {
+            order[j] = order[j - 1]
+            j -= 1
         }
-        order[mut_j] = cur
+        order[j] = cur
     }
     let max_slices = if budget_ns >= 10_000_000 { 100000u64 } else if budget_ns >= 1_000_000 { SLICES_PER_FRAME } else { 1u64 }
-    let mut_slices = 0u64
-    while mut_slices < max_slices {
-        let mut_progress = false
+    let slices = 0u64
+    while slices < max_slices {
+        let progress = false
         for oi in 0..order.len() {
-            let spec = p.wanted[order[oi]].clone()
+            let spec = p.wanted[order[oi]]
             if spec.dist > MAX_WANTED_DIST { break }
-            let res = p.advance_spec(mut assets, mut painter, mut ask, spec, paints.view_of())
+            let res = p.advance_spec(mut assets, mut painter, mut ask, spec, paints.view_of(), weights.view_of(), stacks.view_of(), shape_sig, look_marks.view_of())
             if res == 1 {
-                mut_progress = true
+                progress = true
                 break
             }
         }
-        if !mut_progress { break }
-        mut_slices += 1
+        if !progress { break }
+        slices += 1
     }
     // Prune stale frames and failures occasionally.
     if (p.frame % 120) == 0 {
         let kept: Vec<FrameEntry> = []
         for f in p.frames { if p.frame - f.last_seen < 240 { kept.push(f.clone()) } }
         if kept.len() <= MAX_FRAMES {
-            let mut_f = kept
-            p.frames = move mut_f
+            p.frames = kept
         }
         let kept_fail: Vec<FailureEntry> = []
         for f in p.failures { if p.frame - f.last_seen < 240 { kept_fail.push(f.clone()) } }
-        let mut_ff = kept_fail
-        p.failures = move mut_ff
+        p.failures = kept_fail
     }
     let dt = std.perf.now_ns() - t0
     p.last_step_ns = dt
     if dt > p.max_step_ns { p.max_step_ns = dt }
+}
+
+fn feelings_for_model(m: artery.model.Model) -> Vec<str> {
+    let out: Vec<str> = ["calm"]
+    let names: [str; 7] = ["glad", "angry", "sad", "surprised", "afraid", "disgusted", "blinking"]
+    let morphs: [str; 7] = ["Joy", "Angry", "Sorrow", "Surprised", "Fear", "Disgust", "Blink"]
+    for i in 0..7u64 {
+        let has = false
+        for mesh in m.meshes {
+            for morph in mesh.morphs {
+                if morph.name == morphs[i] { has = true; break }
+            }
+            if has { break }
+        }
+        if has { out.push(names[i].clone()) }
+    }
+    out
 }
 
 /// Steps the preview queue for a small slice of this frame. Safe in one browser thread.
@@ -515,5 +775,22 @@ pub fn State.step_previews(
     mut ask: artery.app.Requests,
     look: Option<artery.appearance.Look>
 ) {
+    if look is .Some(l) {
+        if l.body_file != s.previews.feeling_body || s.previews.feeling_choices.len() == 0 {
+            if s.previews.find_model(l.body_file.clone()) is .Some(mid) {
+                if assets.model_state(mid) is .Ready {
+                    let choices = feelings_for_model(assets.look_model(mid))
+                    s.previews.feeling_choices = choices
+                    s.previews.feeling_body = l.body_file.clone()
+                }
+            }
+        }
+    }
+    if s.previews.feeling_choices.len() > 0 {
+        let known = s.feeling == ""
+        for c in s.previews.feeling_choices { if c == s.feeling { known = true; break } }
+        if !known { s.feeling = "" }
+    }
+    s.previews.feeling = s.feeling.clone()
     s.previews.step_budget(mut assets, mut painter, mut ask, look, PREVIEW_STEP_NS)
 }

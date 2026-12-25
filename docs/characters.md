@@ -215,28 +215,54 @@ the same look bit for bit and the same text.
 
 ## Choice previews in the creator
 
-The creator panel shows each body, preset, slot choice and "None" as a small preview card on a
-neutral body of the same kind, always dressed in the required base layer and painted in the
-character's resolved colours. A preview is never drawn without its base layer: if the required
-base layer is missing or damaged the card stays a calm placeholder with the name and reports the
-reason instead of showing bare skin.
+The creator panel shows each body, preset, slot choice, mark and "None" as a preview card on the
+person's own body, always dressed in the required base layer and painted in the character's
+resolved colours. A preview is never drawn without its base layer: if the required base layer is
+missing or damaged the card stays a calm placeholder with the name and reports the reason instead
+of showing bare skin.
 
-- Every slot has one steady camera. It is fitted from the union of all fitting choices of that
-  slot, so the largest ear, horn or hairstyle stays in frame and every choice can be compared in
-  place. Presets in one group share one camera fitted to that group's slots, and all bodies share
-  one body camera. "None" uses its slot's camera and a muted picture with a clear slashed emblem.
-- Each preview is rendered near the pixel size it is shown at, including a larger interface
-  scale, and averages four rotated-grid samples per pixel with fixed studio light and exposure.
-  Matching colours and shared meshes reuse cached backdrops and model geometry.
+- Slot choices are shown on this person: their body, their body model's shape weights (its
+  `.shapes` sidecar, read and applied a slice at a time, with combinations and soft stacks), their
+  skin colour, active marks and the other pieces they wear. A slot's own current piece is left out
+  so the candidate replaces it; presets replace every slot they set; a "None" card shows the
+  person with that slot empty. Body cards show the candidate body dressed in its required base
+  layer. Worn pieces follow the body's shape-driven joint transforms and their own glTF morph
+  targets.
+- Every slot has one steady camera fitted to the part being chosen: the head for hair, ears and
+  horns; the eyes for brows and lashes; the lower face for beards and moustaches; the torso, waist,
+  legs, arms, feet or back for body-part slots; and the whole body for bodies and base layers. A
+  choice whose bounds leave its slot's steady camera gets its own wider camera instead of shrinking
+  every choice. Presets share a group camera unless one preset is too large for it. "None" uses its
+  slot's camera and a muted picture with a clear slashed emblem. Cards fill their thumbnail width.
+- Preview pictures are rendered near the pixel size they are shown at, including a larger
+  interface scale, and average four rotated-grid samples per pixel with fixed studio light and
+  exposure. Matching colours, shapes and shared meshes reuse cached person backdrops and model
+  geometry. Body `.shapes` files are streamed: only shapes with a nonzero weight are read and
+  applied, direct moves and soft stacks are accumulated in slices, and shaped meshes are cached by
+  shape signature. Worn pieces' `.shapes` sidecars are not loaded into previews; their glTF morph
+  targets and the body's shape-driven skeleton still apply.
+- Marks become picture cards on the face or body part where they sit (face, arms, back or legs),
+  shown on the person with that mark applied. Active marks' colour and opacity controls sit below
+  the mark cards; colours stay swatches, with the colour's label and hex code on hover. Mark
+  pictures are loaded through the asset store and reduced to 512-texel preview textures a batch of
+  pixels at a time; active marks paint the person's materials wherever their `reaches` names meet
+  and their texture coordinates exist.
+- A small feelings row under the view frames offers calm, glad, angry, sad, surprised, afraid,
+  disgusted and blinking. It drives looking only: `State.feeling` picks the body model morph target
+  named `Joy`, `Angry`, `Sorrow`, `Surprised`, `Fear`, `Disgust` or `Blink` plus the combined
+  targets those imply, and feelings whose target the body model lacks are left out. It is never
+  part of a resolved look, pins, saved looks or level data.
 - Work is queued nearest to the scroll window first and done in small slices: opening raw model
-  files, reading glTF data, extracting bounds and geometry, rasterizing triangles, copying and
-  tonemapping rows. The panel never waits for a whole model or picture inside one frame. Visible
-  pictures are refreshed when the body, size, mesh version or a colour that reaches a drawn
-  material changes; a colour on an unused material does not redraw anything.
-- The caches hold at most 48 extracted meshes, 128 bounds, 8 sampled backdrops and a bounded
-  number of atlas pictures (smaller at larger interface scales). Scrolling far leaves older
-  pictures behind and reuses their atlas slots. A storm of body, colour and scroll changes ends
-  in the same pictures as drawing the final state anew.
+  files, reading glTF data, streaming shapes, reducing mark pictures, extracting geometry,
+  rasterizing triangles, copying and tonemapping rows. The panel never waits for a whole model or
+  picture inside one frame. Visible pictures are refreshed when the body, size, mesh or shape
+  version, worn context pieces, marks or a colour that reaches a drawn material changes; a colour
+  on an unused material does not redraw anything.
+- The caches hold at most 48 extracted meshes, 128 bounds, 12 sampled backdrops, 4 shape-rest
+  caches, 32 mark textures and a bounded number of atlas pictures (smaller at larger interface
+  scales). Scrolling far leaves older pictures behind and reuses their atlas slots. A storm of
+  body, colour, mark, feeling and scroll changes ends in the same pictures as drawing the final
+  state anew.
 - Cards wrap or shorten long names and show the full name (or the load reason) as a tip on hover
   or focus. Arrow keys move card focus, the focused card scrolls into view, Enter chooses it, and
   search works as before. A FAILED choice gives its reason through `Previews.failure`; it does
