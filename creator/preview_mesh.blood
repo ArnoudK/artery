@@ -29,6 +29,7 @@ struct PreviewPartMesh {
     positions: Vec<math.Vec3>
     normals: Vec<math.Vec3>
     uvs: Vec<math.Vec2>
+    colors: Vec<math.Vec4>
     indices: Vec<u32>
     /// Triangle order sorted by vertex max-y bands, with offsets for BANDS + 1 edges.
     tri_order: Vec<u32>
@@ -48,6 +49,7 @@ struct PreviewMesh {
     tri_count: u64
     last_use: u64
     shape_key: u64
+    model_sig: u64
 }
 
 struct BoundsEntry {
@@ -234,8 +236,10 @@ struct ExtractJob {
     tex_idx: i32
     uv_scale: [f32; 2]
     uv_offset: [f32; 2]
+    colors: Vec<math.Vec4>
     want_uv: bool
     want_normals: bool
+    want_colors: bool
     min_y: f32
     max_y: f32
     positions: Vec<math.Vec3>
@@ -256,6 +260,7 @@ struct ExtractJob {
     has_bounds: bool
     tri_count: u64
     shape_key: u64
+    model_sig: u64
     shape_file: Option<artery.assets.FileId>
     weights: Vec<(str, f32)>
     stacks: Vec<Vec<str>>
@@ -282,7 +287,7 @@ struct ExtractJob {
 
 fn new_extract_job(
     path: str, file_id: artery.assets.FileId, version: u64,
-    shape_key: u64, shape_file: Option<artery.assets.FileId>,
+    shape_key: u64, model_sig: u64, shape_file: Option<artery.assets.FileId>,
     move weights: Vec<(str, f32)>, move stacks: Vec<Vec<str>>,
     move body_worlds: Vec<(str, math.Transform)>, body_moved: bool
 ) -> ExtractJob {
@@ -291,14 +296,14 @@ fn new_extract_job(
         vertex_at: 0, index_at: 0, vcount: 0, icount: 0,
         material: "", base_color: [0.70f32, 0.70, 0.72], tex_mul: [1.0f32, 1.0, 1.0],
         base_alpha: 1.0, alpha_mode: 0, cutoff: 0.5, two_sided: false, tex_idx: -1,
-        uv_scale: [1.0f32, 1.0], uv_offset: [0.0f32, 0.0], want_uv: false, want_normals: false,
+        uv_scale: [1.0f32, 1.0], uv_offset: [0.0f32, 0.0], colors: [], want_uv: false, want_normals: false, want_colors: false,
         min_y: std.f32.INFINITY, max_y: -std.f32.INFINITY,
         positions: [], normals: [], uvs: [], indices: [], bands: [], counts: [], order: [], band_offsets: [], band_fill: [], band_at: 0,
         parts: [], textures: [], img_map: [],
         lo: math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
         hi: math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY),
         has_bounds: false, tri_count: 0,
-        shape_key: shape_key, shape_file: shape_file, weights: weights, stacks: stacks,
+        shape_key: shape_key, model_sig: model_sig, shape_file: shape_file, weights: weights, stacks: stacks,
         body_worlds: body_worlds, body_moved: body_moved, shape_scanned: false, shape_entries: [],
         deform: false, source_len: 0, delta_pos: [], delta_norm: [], task_runs: [],
         run_at: 0, move_at: 0, stack_slot: [], stack_sums: [], stack_largest: [], stack_finish_at: 0,
@@ -308,11 +313,11 @@ fn new_extract_job(
 
 fn new_extract_job_asset(
     path: str, model_id: artery.assets.ModelId, version: u64,
-    shape_key: u64, shape_file: Option<artery.assets.FileId>,
+    shape_key: u64, model_sig: u64, shape_file: Option<artery.assets.FileId>,
     move weights: Vec<(str, f32)>, move stacks: Vec<Vec<str>>,
     move body_worlds: Vec<(str, math.Transform)>, body_moved: bool
 ) -> ExtractJob {
-    let job = new_extract_job(path, artery.assets.FileId { at: 0 }, version, shape_key, shape_file, move weights, move stacks, move body_worlds, body_moved)
+    let job = new_extract_job(path, artery.assets.FileId { at: 0 }, version, shape_key, model_sig, shape_file, move weights, move stacks, move body_worlds, body_moved)
     job.load = ModelLoad.from_asset(job.load.path.clone(), model_id, version)
     job
 }
@@ -380,9 +385,6 @@ fn mean_tex_linear(pic: artery.model.Picture) -> [f32; 3] {
     [sr / n, sg / n, sb / n]
 }
 
-fn skip_internal_material(name: str) -> bool {
-    name == "cornea" || name == "mouth" || name == "gums" || name == "tongue" || name == "teeth"
-}
 
 fn collect_mesh_tasks(m: artery.model.Model, node: u32, parent: math.Transform, mut tasks: Vec<MeshTask>) {
     let n = m.nodes[node.to_u64()]
@@ -467,10 +469,10 @@ fn ExtractJob.prepare_task(mut j: ExtractJob, raw: artery.model.Model, task: Mes
     j.uv_offset = [0.0f32, 0.0]
     j.want_uv = false
     j.want_normals = false
+    j.want_colors = false
     if part.material is .Some(m_idx) && m_idx.to_u64() < raw.materials.len() {
         let mat = raw.materials[m_idx.to_u64()]
         j.material = mat.name.clone()
-        if skip_internal_material(j.material) { return false }
         j.base_color = [mat.color.x, mat.color.y, mat.color.z]
         j.base_alpha = mat.color.w
         j.two_sided = mat.two_sided
@@ -500,11 +502,13 @@ fn ExtractJob.prepare_task(mut j: ExtractJob, raw: artery.model.Model, task: Mes
     }
     if part.uvs.len() == j.vcount { j.want_uv = true }
     j.want_normals = part.normals.len() == j.vcount
+    j.want_colors = part.colors.len() == j.vcount
     let vc = j.vcount
     let ic = j.icount
     j.positions = Vec.with_capacity(vc)
     j.normals = Vec.with_capacity(if j.want_normals { vc } else { 0 })
     j.uvs = Vec.with_capacity(if j.want_uv { vc } else { 0 })
+    j.colors = Vec.with_capacity(if j.want_colors { vc } else { 0 })
     j.indices = Vec.with_capacity(ic)
     j.bands.clear()
     j.counts.clear()
@@ -580,23 +584,23 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_by
             }
             j.morph_list = move morphs
             j.deform = j.body_moved || j.task_runs.len() > 0 || j.morph_list.len() > 0
+            j.task_joint_mats = []
+            j.task_node_world = .Some(part_node_world(raw, j.body_worlds.view_of(), task.node.to_u64()))
+            if task.skin is .Some(si) && si.to_u64() < raw.skins.len() {
+                let skin = raw.skins[si.to_u64()]
+                let mats: Vec<math.Transform> = []
+                for k in 0..skin.joints.len() {
+                    let jn = skin.joints[k].to_u64()
+                    let world = part_node_world(raw, j.body_worlds.view_of(), jn)
+                    let inv = if k < skin.inverse_rest.len() { skin.inverse_rest[k] } else { math.Transform.IDENTITY }
+                    mats.push(world.mul(inv))
+                }
+                j.task_joint_mats = move mats
+            }
             if j.deform {
                 if j.task_runs.len() > 0 || j.morph_list.len() > 0 {
                     j.delta_pos = Vec.filled(j.source_len, math.Vec3.ZERO)
                     j.delta_norm = Vec.filled(j.source_len, math.Vec3.ZERO)
-                }
-                if task.skin is .Some(si) && si.to_u64() < raw.skins.len() {
-                    let skin = raw.skins[si.to_u64()]
-                    let mats: Vec<math.Transform> = []
-                    for k in 0..skin.joints.len() {
-                        let jn = skin.joints[k].to_u64()
-                        let world = part_node_world(raw, j.body_worlds.view_of(), jn)
-                        let inv = if k < skin.inverse_rest.len() { skin.inverse_rest[k] } else { math.Transform.IDENTITY }
-                        mats.push(world.mul(inv))
-                    }
-                    j.task_joint_mats = move mats
-                } else {
-                    j.task_node_world = .Some(part_node_world(raw, j.body_worlds.view_of(), task.node.to_u64()))
                 }
                 j.run_at = 0
                 j.move_at = 0
@@ -763,7 +767,7 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_by
                 base_alpha: j.base_alpha, alpha_mode: j.alpha_mode, cutoff: j.cutoff,
                 two_sided: j.two_sided, tex_idx: j.tex_idx, uv_scale: j.uv_scale, uv_offset: j.uv_offset,
                 positions: std.mem.take(mut j.positions), normals: std.mem.take(mut j.normals),
-                uvs: std.mem.take(mut j.uvs), indices: std.mem.take(mut j.indices),
+                uvs: std.mem.take(mut j.uvs), colors: std.mem.take(mut j.colors), indices: std.mem.take(mut j.indices),
                 tri_order: if j.order.len() > 0 { std.mem.take(mut j.order) } else { [] },
                 tri_offsets: if j.band_offsets.len() > 0 { std.mem.take(mut j.band_offsets) } else { [] },
                 min_y: j.min_y, max_y: j.max_y
@@ -783,12 +787,10 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_by
                 let base_p = part.positions[v_i]
                 let dp = if j.delta_pos.len() > 0 && src < j.delta_pos.len() { j.delta_pos[src] } else { math.Vec3.ZERO }
                 let p0 = base_p.add(dp)
-                let v: math.Vec3 = if j.deform {
-                    if task.skin is .Some(si) && si.to_u64() < raw.skins.len() && part.joints.len() > v_i && part.weights.len() > v_i {
-                        skin_point(j.task_joint_mats.view_of(), part.joints[v_i], part.weights[v_i], p0)
-                    } else if j.task_node_world is .Some(tw) {
-                        tw.transform_point3(p0)
-                    } else { task.way.transform_point3(p0) }
+                let v: math.Vec3 = if task.skin is .Some(si) && si.to_u64() < raw.skins.len() && part.joints.len() > v_i && part.weights.len() > v_i {
+                    skin_point(j.task_joint_mats.view_of(), part.joints[v_i], part.weights[v_i], p0)
+                } else if j.task_node_world is .Some(tw) {
+                    tw.transform_point3(p0)
                 } else { task.way.transform_point3(p0) }
                 if v.y < j.min_y { j.min_y = v.y }
                 if v.y > j.max_y { j.max_y = v.y }
@@ -796,6 +798,7 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_by
                 j.hi = math.Vec3.new(j.hi.x.max(v.x), j.hi.y.max(v.y), j.hi.z.max(v.z))
                 j.has_bounds = true
                 j.positions.push(v)
+                if j.want_colors { j.colors.push(part.colors[v_i]) }
             }
             j.vertex_at += take
             if left <= take { left = 0 } else { left -= take }
@@ -808,12 +811,10 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_by
                 let src = if part.source_vertices.len() > v_i { part.source_vertices[v_i].to_u64() } else { v_i }
                 let dn = if j.delta_norm.len() > 0 && src < j.delta_norm.len() { j.delta_norm[src] } else { math.Vec3.ZERO }
                 let n0 = part.normals[v_i].add(dn)
-                let v: math.Vec3 = if j.deform {
-                    if task.skin is .Some(si) && si.to_u64() < raw.skins.len() && part.joints.len() > v_i && part.weights.len() > v_i {
-                        skin_normal(j.task_joint_mats.view_of(), part.joints[v_i], part.weights[v_i], n0)
-                    } else if j.task_node_world is .Some(tw) {
-                        tw.transform_vector3(n0).normalize_or_zero()
-                    } else { task.way.transform_vector3(n0).normalize_or_zero() }
+                let v: math.Vec3 = if task.skin is .Some(si) && si.to_u64() < raw.skins.len() && part.joints.len() > v_i && part.weights.len() > v_i {
+                    skin_normal(j.task_joint_mats.view_of(), part.joints[v_i], part.weights[v_i], n0)
+                } else if j.task_node_world is .Some(tw) {
+                    tw.transform_vector3(n0).normalize_or_zero()
                 } else { task.way.transform_vector3(n0).normalize_or_zero() }
                 j.normals.push(v)
             }
@@ -864,8 +865,13 @@ fn ExtractJob.step(mut j: ExtractJob, assets: artery.assets.Assets) -> u8 {
     }
     let .Some(m0) = std.mem.take(mut j.load.model) else { return 2 }
     let raw = m0
-    let empty: [u8] = []
-    let res = j.extract_slice(raw, empty)
+    let res = if j.shape_file is .Some(sfid) && assets.file_state(sfid) is .Ready {
+        let sv = assets.look_file(sfid)
+        j.extract_slice(raw, sv.view_of())
+    } else {
+        let empty: [u8] = []
+        j.extract_slice(raw, empty)
+    }
     j.load.model = .Some(move raw)
     res
 }
@@ -874,6 +880,6 @@ fn ExtractJob.finish(move j: ExtractJob, tick: u64) -> PreviewMesh {
     PreviewMesh {
         path: move j.load.path, version: j.load.version, parts: move j.parts, textures: move j.textures,
         min_b: j.lo, max_b: j.hi, has_bounds: j.has_bounds, tri_count: j.tri_count, last_use: tick,
-        shape_key: j.shape_key
+        shape_key: j.shape_key, model_sig: j.model_sig
     }
 }
