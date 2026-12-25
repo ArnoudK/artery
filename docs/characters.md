@@ -151,7 +151,12 @@ id or cross reference that names nothing is refused with the member or name.
   with texture coordinates that uses a material it reaches; on a V5 body that is the UV skin
   atlas, while pieces without texture coordinates are left as they are. If no surface with
   texture coordinates uses any material a mark reaches, the bake fails with a fault naming the
-  mark and the material.
+  mark and the material. Optional `adjust` makes the mark adjustable by place, size, turn and
+  mirror: `place` is the largest shift along texture U and V (both non-negative), `size` is a
+  closed range above zero, `turn` is a closed range in radians, and `mirror` is a flag. A mark
+  without `adjust` is fixed; a pin that adjusts it, or puts a value outside these bounds, is
+  refused with the mark id and the reason. Place, size and turn act on each painted stroke of the
+  mark picture around its own centre, and mirror flips it there.
 - `part_rules` is an optional list of compatibility rules. Each rule has `slot`, optional
   `parts` (part-id templates; empty means every part of the slot), `needs` and optional
   `allowed` (part-id templates; empty means any part). While a matching part of `slot` is
@@ -177,9 +182,12 @@ An `appearance` part names the character file (`character`), a pinned `body` id 
 empty), `controls` (`name`, `value`), `colours` (`name`, `choice` index), `marks` (`mark`, `on`),
 and `height` in metres or 0 to roll within the body's range. Optional later pins may give a free
 value: `colour_values` (`name`, `colour` linear triple) outside the palette, `mark_colours`
-(`mark`, `colour`) and `mark_opacities` (`mark`, `opacity`). A free colour or opacity outside 0
-to 1, an unknown name, a pin given twice or a colour pinned both by choice and by value is
-refused with a fault. An item with an appearance may
+(`mark`, `colour`), `mark_opacities` (`mark`, `opacity`) and `mark_adjusts` (`mark`, `place`
+pair, `size`, `turn`, `mirror`). A free colour or opacity outside 0 to 1, an adjustment outside
+the mark's `adjust` bounds, an unknown name, a pin given twice or a colour pinned both by choice
+and by value is refused with a fault. Unpinned adjustable marks roll place U and V, size, turn
+and mirror from streams of their own keyed by the mark id, so adding a mark never changes
+another. An item with an appearance may
 also have a `figure` for its rig, clip, speed and start, or stand in its rest pose without one.
 The figure's own file, pieces, morphs, height and soft stacks are ignored while an appearance
 is present.
@@ -209,9 +217,9 @@ takes over once its bake, GPU upload and coverage are ready.
 
 `Look.text(look)` writes a resolved look as version 1 JSON text: `body`, `body_file`, `height`,
 `pieces`, `slots` (with each slot's `keys`), `weights`, `soft_stacks`, `colours`, `materials`,
-`paints` and `marks`. Every `f32` is written as the eight lowercase hex digits of its 32-bit
-value, so awkward values such as negative zero, subnormals and quiet NaNs survive too. The same
-look always gives the same text.
+`paints` and `marks`, each mark with its colour, opacity, place pair, size, turn and mirror. Every
+`f32` is written as the eight lowercase hex digits of its 32-bit value, so awkward values such as
+negative zero, subnormals and quiet NaNs survive too. The same look always gives the same text.
 
 `Look.read(text)` reads that text back and checks every member, kind, hex string, array length
 and colour triple; a missing field, unknown or repeated member, wrong kind, bad hex or trailing
@@ -252,7 +260,9 @@ of showing bare skin.
   within its `view` region, instead of by the wide fixed view box; the card camera is centred on
   those painted bounds and keeps any neck or base layer geometry inside the square picture whole.
   Active marks' colour and opacity controls sit below
-  the mark cards; colours stay swatches, with the colour's label and hex code on hover. Mark
+  the mark cards, and an adjustable mark also has place, size, turn and mirror controls bounded by
+  its `adjust` entry; several marks can be adjusted at once. Colours stay swatches, with the
+  colour's label and hex code on hover. Mark
   pictures are loaded through the asset store and reduced to 512-texel preview textures a batch of
   pixels at a time; active marks paint the person's materials wherever their `reaches` names meet
   and their texture coordinates exist.
@@ -621,6 +631,7 @@ through. The toon look keeps its bands and narrows the bright rim on skin.
 
 `Look.pins(c, seed)` turns a resolved look back into pins for the character file `c`: the body,
 height, every slot part, every control that does something for the look's worn parts, every
-colour as a free value, every mark's on or off state, and the colour and opacity of each active
-mark. Resolving those pins gives the same
-look again bit for bit, so load, copy and paste keep exact colours, marks and rolls.
+colour as a free value, every mark's on or off state, the colour and opacity of each active
+mark, and the place, size, turn and mirror of each active adjustable mark. Resolving those pins
+gives the same look again bit for bit, so load, copy and paste keep exact colours, marks and
+rolls.

@@ -516,6 +516,8 @@ fn Previews.ensure_mark_tex(mut p: Previews, mut assets: artery.assets.Assets, m
         let tw = std.num.min(src.width, MARK_TEX_MAX)
         let th = std.num.min(src.height, MARK_TEX_MAX)
         p.marks[idx].tex = PreviewTex { w: tw, h: th, rgba: Vec.filled(tw.to_u64() * th.to_u64() * 4, 0u8) }
+        p.marks[idx].center = artery.character.mark_paint_center(src.to_owned())
+        p.marks[idx].patches = artery.character.mark_patches(src.to_owned())
         p.marks[idx].version = ver
         p.marks[idx].state = 1
         p.marks[idx].at = 0
@@ -564,10 +566,18 @@ fn Previews.ensure_mark_tex(mut p: Previews, mut assets: artery.assets.Assets, m
     (mi, 1, "")
 }
 
-fn mark_alpha_at(tex: PreviewTex, u: f32, v: f32) -> f32 {
+fn mark_alpha_at(tex: PreviewTex, u: f32, v: f32, place: [f32; 2], size: f32, turn: f32, mirror: bool, center: [f32; 2]) -> f32 {
     if tex.w == 0 || tex.h == 0 { return 0.0 }
-    let fu = u - u.floor()
-    let fv = v - v.floor()
+    let ct = (-turn).cos()
+    let st = (-turn).sin()
+    let inv = 1.0 / size.max(0.0001)
+    let du = u - center[0] - place[0]
+    let dv = v - center[1] - place[1]
+    let mut_su = center[0] + (ct * du - st * dv) * inv
+    let mut_sv = center[1] + (st * du + ct * dv) * inv
+    if mirror { mut_su = 2.0 * center[0] - mut_su }
+    let fu = mut_su - mut_su.floor()
+    let fv = mut_sv - mut_sv.floor()
     let x = std.num.min((fu * tex.w.to_f32()).floor().max(0.0).to_u64(), tex.w.to_u64() - 1)
     let y = std.num.min((fv * tex.h.to_f32()).floor().max(0.0).to_u64(), tex.h.to_u64() - 1)
     tex.rgba[(y * tex.w.to_u64() + x) * 4 + 3].to_f32() / 255.0
@@ -576,7 +586,7 @@ fn mark_alpha_at(tex: PreviewTex, u: f32, v: f32) -> f32 {
 /// Bounds of the body geometry whose UVs fall where the mark picture has paint. Only points
 /// inside `clip_lo..clip_hi` count, so a mark with paint on other body regions frames the region
 /// its view names.
-fn mark_painted_box(mesh: PreviewMesh, tex: PreviewTex, names: [str], clip_lo: math.Vec3, clip_hi: math.Vec3) -> (math.Vec3, math.Vec3, bool) {
+fn mark_painted_box(mesh: PreviewMesh, tex: PreviewTex, names: [str], clip_lo: math.Vec3, clip_hi: math.Vec3, place: [f32; 2], size: f32, turn: f32, mirror: bool, center: [f32; 2]) -> (math.Vec3, math.Vec3, bool) {
     let lo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
     let hi = math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
     let has = false
@@ -597,7 +607,10 @@ fn mark_painted_box(mesh: PreviewMesh, tex: PreviewTex, names: [str], clip_lo: m
             let a2 = pt.uvs[i2]
             let uc = (a0.x + a1.x + a2.x) / 3.0
             let vv = (a0.y + a1.y + a2.y) / 3.0
-            let a = mark_alpha_at(tex, uc, vv).max(mark_alpha_at(tex, a0.x, a0.y)).max(mark_alpha_at(tex, a1.x, a1.y)).max(mark_alpha_at(tex, a2.x, a2.y))
+            let a = mark_alpha_at(tex, uc, vv, place, size, turn, mirror, center)
+                .max(mark_alpha_at(tex, a0.x, a0.y, place, size, turn, mirror, center))
+                .max(mark_alpha_at(tex, a1.x, a1.y, place, size, turn, mirror, center))
+                .max(mark_alpha_at(tex, a2.x, a2.y, place, size, turn, mirror, center))
             if a < 0.02 { continue }
             for i in [i0, i1, i2] {
                 let p = pt.positions[i]
@@ -660,7 +673,11 @@ fn Previews.advance_spec(
         if st == 3 { return 1 }
         let idx = ti.to_u64()
         mark_ver_sig = pmix(mark_ver_sig, p.marks[idx].version)
-        render_marks.push(RenderMark { colour: ml.colour, opacity: ml.opacity, reaches: ml.reaches.clone(), tex_slot: idx.to_u32() })
+        render_marks.push(RenderMark {
+            colour: ml.colour, opacity: ml.opacity, reaches: ml.reaches.clone(), tex_slot: idx.to_u32(),
+            place: ml.place, size: ml.size, turn: ml.turn, mirror: ml.mirror, center: p.marks[idx].center,
+            patches: p.marks[idx].patches.clone()
+        })
     }
     let layer_sig = marks_sig_for_layers(mark_layers.view_of())
     // The body model comes first so its shaped bone worlds can pose every worn piece.
@@ -774,6 +791,9 @@ fn Previews.advance_spec(
             let sig = phash_str(sig, p.frames[fi].view_hint.clone())
             for r in spec.mark_reaches { sig = phash_str(sig, r) }
             let sig = hash_f32(hash_f32(hash_f32(hash_f32(hash_f32(hash_f32(sig, base_lo.x), base_lo.y), base_lo.z), base_hi.x), base_hi.y), base_hi.z)
+            let sig = hash_f32(hash_f32(hash_f32(sig, spec.mark_place[0]), spec.mark_place[1]), spec.mark_size)
+            let sig = hash_f32(sig, spec.mark_turn)
+            let sig = pmix(sig, if spec.mark_mirror { 1u64 } else { 0u64 })
             let found: i64 = -1
             for i in 0..p.mark_boxes.len() { if p.mark_boxes[i].sig == sig { found = i.to_i64(); break } }
             let mark_has = false
@@ -786,7 +806,7 @@ fn Previews.advance_spec(
                 mark_lo = p.mark_boxes[bi].lo
                 mark_hi = p.mark_boxes[bi].hi
             } else {
-                let (lo, hi, has) = mark_painted_box(p.models[body_idx], p.marks[mi].tex, spec.mark_reaches.view_of(), base_lo, base_hi)
+                let (lo, hi, has) = mark_painted_box(p.models[body_idx], p.marks[mi].tex, spec.mark_reaches.view_of(), base_lo, base_hi, [0.0f32, 0.0], 1.0, 0.0, false, [0.5f32, 0.5])
                 mark_has = has
                 mark_lo = lo
                 mark_hi = hi

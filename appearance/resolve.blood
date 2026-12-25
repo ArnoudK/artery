@@ -8,6 +8,7 @@ pub struct MarkPin { pub mark: str, pub on: bool }
 pub struct ColourValuePin { pub name: str, pub colour: [f32; 3] }
 pub struct MarkColourPin { pub mark: str, pub colour: [f32; 3] }
 pub struct MarkOpacityPin { pub mark: str, pub opacity: f32 }
+pub struct MarkAdjustPin { pub mark: str, pub place: [f32; 2], pub size: f32, pub turn: f32, pub mirror: bool }
 
 /// What a level's `appearance` part pins. An empty body, a zero height and absent entries are
 /// rolled from `seed`. Choices can be pinned by palette index or, for colours and marks, to a
@@ -22,13 +23,24 @@ pub struct Pins {
     pub colour_values: Vec<ColourValuePin> = []
     pub mark_colours: Vec<MarkColourPin> = []
     pub mark_opacities: Vec<MarkOpacityPin> = []
+    pub mark_adjusts: Vec<MarkAdjustPin> = []
     pub height: f32 = 0.0
 }
 
 pub struct LookSlot { pub slot: str, pub part: str, pub file: str, pub keys: Vec<(str, f32)>, pub asked: Vec<(str, f32)> = [] }
 /// A colour chosen for a material, on every slot when slot is empty or only the named slot.
 pub struct LookPaint { pub slot: str, pub material: str, pub colour: [f32; 3] }
-pub struct LookMark { pub id: str, pub file: str, pub reaches: Vec<str>, pub colour: [f32; 3], pub opacity: f32 }
+pub struct LookMark {
+    pub id: str
+    pub file: str
+    pub reaches: Vec<str>
+    pub colour: [f32; 3]
+    pub opacity: f32
+    pub place: [f32; 2] = [0.0f32, 0.0]
+    pub size: f32 = 1.0
+    pub turn: f32 = 0.0
+    pub mirror: bool = false
+}
 
 /// What a character looks like after pins and rolls: the body, the parts in their slots, the
 /// shape weights, the colours that reach materials and the marks that are on. A look can be the
@@ -186,6 +198,11 @@ fn find_mark_opacity(pins: Pins, id: str) -> Option<u64> {
     .None
 }
 
+fn find_mark_adjust(pins: Pins, id: str) -> Option<u64> {
+    for i in 0..pins.mark_adjusts.len() { if pins.mark_adjusts[i].mark == id { return .Some(i) } }
+    .None
+}
+
 fn check_colour3(c: [f32; 3], what: str) fails { Bad } {
     for i in 0..3u64 {
         let v = c[i]
@@ -274,6 +291,24 @@ fn check_pins(c: CharacterFile, p: Pins) fails { Bad } {
         if !pin.opacity.is_finite() || pin.opacity < 0.0 || pin.opacity > 1.0 {
             fail bad("mark \"${pin.mark}\" opacity must be from 0 to 1, not ${pin.opacity}")
         }
+    }
+    for i in 0..p.mark_adjusts.len() {
+        let pin = p.mark_adjusts[i]
+        for j in 0..i { if p.mark_adjusts[j].mark == pin.mark { fail bad("mark \"${pin.mark}\": adjustment pinned twice") } }
+        let found: Option<Mark> = .None
+        for m in c.marks { if m.id == pin.mark { found = .Some(m.clone()) } }
+        let .Some(m) = found else { fail bad("mark \"${pin.mark}\": not in the character file") }
+        let .Some(aj) = m.adjust else { fail bad("mark \"${pin.mark}\": is not adjustable") }
+        if !pin.place[0].is_finite() || !pin.place[1].is_finite() || pin.place[0].abs() > aj.place[0] || pin.place[1].abs() > aj.place[1] {
+            fail bad("mark \"${pin.mark}\" place is outside its bounds")
+        }
+        if !pin.size.is_finite() || pin.size < aj.size[0] || pin.size > aj.size[1] {
+            fail bad("mark \"${pin.mark}\" size is outside ${aj.size[0]} to ${aj.size[1]}")
+        }
+        if !pin.turn.is_finite() || pin.turn < aj.turn[0] || pin.turn > aj.turn[1] {
+            fail bad("mark \"${pin.mark}\" turn is outside ${aj.turn[0]} to ${aj.turn[1]}")
+        }
+        if pin.mirror && !aj.mirror { fail bad("mark \"${pin.mark}\" cannot mirror") }
     }
 }
 
@@ -386,6 +421,11 @@ pub fn Look.pins(look: Look, file: CharacterFile, seed: i64) -> Pins fails { Bad
             out.marks.push(MarkPin { mark: mark.id.clone(), on: true })
             out.mark_colours.push(MarkColourPin { mark: mark.id.clone(), colour: found.colour })
             out.mark_opacities.push(MarkOpacityPin { mark: mark.id.clone(), opacity: found.opacity })
+            if mark.adjust is .Some(_) {
+                out.mark_adjusts.push(MarkAdjustPin {
+                    mark: mark.id.clone(), place: found.place, size: found.size, turn: found.turn, mirror: found.mirror
+                })
+            }
         } else {
             out.marks.push(MarkPin { mark: mark.id.clone(), on: false })
         }
@@ -1033,7 +1073,29 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             m.colour
         }
         let opacity: f32 = if find_mark_opacity(p, m.id) is .Some(i) { p.mark_opacities[i].opacity } else { m.opacity }
-        marks.push(LookMark { id: m.id.clone(), file: m.file.clone(), reaches: m.reaches.clone(), colour: colour, opacity: opacity })
+        let place: [f32; 2] = [0.0f32, 0.0]
+        let size: f32 = 1.0
+        let turn: f32 = 0.0
+        let mirror = false
+        if find_mark_adjust(p, m.id) is .Some(ai) {
+            let pin = p.mark_adjusts[ai]
+            place = pin.place
+            size = pin.size
+            turn = pin.turn
+            mirror = pin.mirror
+        } else if m.adjust is .Some(aj) {
+            place = [
+                roll_range(stream(seed, "mark_place_x", m.id), -aj.place[0], aj.place[0]),
+                roll_range(stream(seed, "mark_place_y", m.id), -aj.place[1], aj.place[1])
+            ]
+            size = roll_range(stream(seed, "mark_size", m.id), aj.size[0], aj.size[1])
+            turn = roll_range(stream(seed, "mark_turn", m.id), aj.turn[0], aj.turn[1])
+            if aj.mirror && unit_of(stream(seed, "mark_mirror", m.id)) < 0.5 { mirror = true }
+        }
+        marks.push(LookMark {
+            id: m.id.clone(), file: m.file.clone(), reaches: m.reaches.clone(), colour: colour, opacity: opacity,
+            place: place, size: size, turn: turn, mirror: mirror
+        })
     }
     let active: Vec<(str, f32)> = []
     let sorted = sorted_weights(weights)
@@ -1072,6 +1134,9 @@ pub fn Look.same_geometry(a: Look, b: Look) -> bool {
         if a.marks[i].id != b.marks[i].id || a.marks[i].file != b.marks[i].file || a.marks[i].opacity.to_bits() != b.marks[i].opacity.to_bits() { return false }
         if !same_rgb(a.marks[i].colour, b.marks[i].colour) { return false }
         if !same_texts(a.marks[i].reaches.view_of(), b.marks[i].reaches.view_of()) { return false }
+        if a.marks[i].place[0].to_bits() != b.marks[i].place[0].to_bits() || a.marks[i].place[1].to_bits() != b.marks[i].place[1].to_bits() { return false }
+        if a.marks[i].size.to_bits() != b.marks[i].size.to_bits() || a.marks[i].turn.to_bits() != b.marks[i].turn.to_bits() { return false }
+        if a.marks[i].mirror != b.marks[i].mirror { return false }
     }
     if a.paints.len() != b.paints.len() { return false }
     for i in 0..a.paints.len() {
