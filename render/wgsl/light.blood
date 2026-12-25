@@ -354,32 +354,58 @@ fn r_skin_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
     return out;
 }
 
-// One lively catchlight on the wet front of an eye, there even in dull light.
-fn r_eye_catchlight(n: vec3f, p: Placed) -> f32 {
-    let v = normalize(frame.eye.xyz - p.world);
-    let to_light = normalize(-frame.forward.xyz * 0.9 - frame.right.xyz * 0.34 + frame.up.xyz * 0.42);
-    let nl = max(dot(n, to_light), 0.0);
-    if (nl <= 0.0) { return 0.0; }
-    let h = normalize(v + to_light);
-    let nh = saturate(dot(n, h));
-    return (pow(nh, 1800.0) + 0.025 * pow(nh, 250.0)) * nl;
-}
-
+// Cornea reflects the real shape and size of lights as one crisp catchlight (never a second
+// fake dot), and the submerged iris gathers warm translucent caustic light across its fibres.
 fn r_eye_light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    if (s.finish.x == 7.0) {
+        let n = s.normal;
+        let v = normalize(frame.eye.xyz - p.world);
+        let nv = clamp(dot(n, v), 0.0001, 1.0);
+        let r_dir = reflect(-v, n);
+        let cos_a = dot(r_dir, b.to);
+        // Physical angular radius of the lamp disc; cap gently at the eye so a broad room fill
+        // stays a soft sheen rather than a giant opaque patch while the key keeps its shape.
+        let ang = min(asin(min(b.size, 0.99)), 0.34);
+        let edge = max(0.028, s.roughness * 1.4);
+        let hi = cos(max(ang - edge * 0.45, 0.0));
+        let lo = cos(min(ang + edge, 1.56));
+        let disc = smoothstep(lo, hi, cos_a);
+        if (disc <= 0.0001) { return vec3f(0.0); }
+        let h = normalize(b.to + v);
+        let fresnel = s.gleam + (1.0 - s.gleam) * pow(1.0 - saturate(dot(v, h)), 5.0);
+        // Radiance of the lamp face is proportional to flux / solid angle: a strong key softbox
+        // reflects as one crisp luminous catchlight, while a wide dim fill stays nearly invisible.
+        let solid = R_PI * max(b.size * b.size, 0.0006);
+        let lid_veil = mix(0.35, 1.0, s.occlusion);
+        return b.color * (b.open / solid) * fresnel * disc * lid_veil * 2.2;
+    }
+    if (s.finish.x == 5.0) {
+        // Concave iris behind the corneal lens gathers soft warm refracted caustic light.
+        let nl = dot(s.normal, b.to);
+        let wrap = vec3f(0.45, 0.34, 0.24);
+        let fall = saturate((vec3f(nl) + wrap) / ((1.0 + wrap) * (1.0 + wrap)));
+        return s.color * (1.0 / R_PI) * fall * b.open * b.color * mix(0.35, 1.0, s.occlusion);
+    }
     return r_plain_light(s, p, b);
 }
 
 fn r_eye_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
-    var out = r_plain_ambient(s, p, a);
     if (s.finish.x == 7.0) {
-        let fresh = r_eye_catchlight(s.normal, p);
-        // A catchlight is a share of the light that fills the eye, so it fades out in the dark.
-        out += vec3f(1.25, 1.18, 1.02) * fresh * (r_luma(a.diffuse) * 0.05);
-    } else if (s.finish.x == 3.0) {
-        // A warm fill keeps the white from going grey, and a thin wet line sits at the lower lid.
-        let low = smoothstep(0.25, 0.62, -s.shape_normal.y) * (1.0 - smoothstep(0.68, 0.95, -s.shape_normal.y));
-        out += s.color * a.diffuse * 0.16;
-        out += s.color * (a.diffuse * 0.55 + a.mirror * 0.2) * low * 0.5;
+        // Real environment reflection on the wet cornea: calm blue sky wash inside rooms so
+        // pupils stay deep black while bright windows and open sky catch cleanly, and stay
+        // completely dark in a dark room with no synthetic dot.
+        let f = r_facing_of(s, p);
+        let calm = r_hair_sky(a.mirror);
+        let ml = r_luma(calm);
+        let dl = max(r_luma(a.diffuse), 1e-4);
+        let keep = smoothstep(0.35 * dl, 2.2 * dl, ml) * 0.62 + 0.10;
+        return calm * f.reflected * s.occlusion * keep;
+    }
+    var out = r_plain_ambient(s, p, a);
+    if (s.finish.x == 3.0) {
+        // Soft warm crevice bounce keeps shaded sclera alive without glowing white.
+        let low = smoothstep(0.28, 0.46, -s.shape_normal.y) * (1.0 - smoothstep(0.50, 0.66, -s.shape_normal.y));
+        out += a.mirror * low * 0.06 * s.occlusion;
     }
     return out;
 }
@@ -595,14 +621,22 @@ fn r_shade(given: Surface, p: Placed) -> vec3f {
 fn r_behind(s: Surface, p: Placed) -> vec3f {
     let v = normalize(frame.eye.xyz - p.world);
     let inside = refract(-v, s.normal, 1.0 / max(s.bending, 1.0));
-    let leaves = frame.view_proj * vec4f(p.world + inside * s.thickness, 1.0);
+    let eye_depth = dot(p.world - frame.eye.xyz, frame.forward.xyz);
+    var travel = s.thickness;
+    if (s.finish.x == 7.0) {
+        // Follow the actual distance from the cornea to the sunk iris behind it, so deep
+        // concave irises shift physically and shallower irises never pull in eyelid skin.
+        let gap = max(scene_depth(p.at) - eye_depth, 0.0);
+        travel = clamp(gap * 1.15, 0.0004, s.thickness);
+    }
+    let leaves = frame.view_proj * vec4f(p.world + inside * travel, 1.0);
     let straight = p.at / frame.time.zw;
     // The picture ends somewhere: near its edge the way is bent less. And what stands before the
     // thing is not behind it.
     let off = leaves.xy / max(leaves.w, 0.01) * vec2f(0.5, -0.5) + 0.5 - straight;
     let room = select(straight, 1.0 - straight, off > vec2f(0.0)) / max(abs(off) * 2.0, vec2f(1e-5));
     var uv = straight + off * saturate(min(room.x, room.y));
-    if (scene_depth(uv * frame.time.zw) < dot(p.world - frame.eye.xyz, frame.forward.xyz)) { uv = straight; }
+    if (scene_depth(uv * frame.time.zw) < eye_depth - 0.0003) { uv = straight; }
     let blur = s.roughness * s.roughness * saturate(s.bending * 2.0 - 2.0);
     return scene_blur(uv, blur * f32(textureNumLevels(r_solid_color) - 1));
 }

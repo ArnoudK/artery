@@ -538,11 +538,15 @@ grazing edges, while leather and silk or satin stay clean there. Cloth reads its
 from the material's own maps with mips and grows broader where the normal turns quickly, so the
 weave stays calm at a distance.
 
-Eyes use `sclera`, `limbus`, `iris`, `pupil` and a clear `cornea` dome. The sclera shades under
-the upper lid with a soft wet line; the limbus is a dark glossy ring; the iris carries radial
-fibres and a darker outer ring; the pupil is dark and glossy. The cornea bends the solid picture
-behind it so the iris shifts with the view, and carries one lively catchlight that remains in
-dull light. Models without a cornea still shade the four opaque parts.
+Eyes use `sclera`, `limbus`, `iris`, `pupil` and a clear `cornea` dome. The sclera is a calm warm
+off-white that darkens and turns pinker with faint capillaries toward the inner and outer corners,
+shades softly under the upper lid and lashes, and carries a thin wet line along the lower lid. The
+limbus is a dark smoky outer ring and the iris carries warped radial fibres, a warm collarette and a
+dark outer halo, both submerged behind the cornea without inner mirror glare. The pupil is an optical
+hole. The cornea bends the solid picture behind it at IOR 1.376 over the actual gap to the sunk iris
+so the iris shifts with the view on both sunk and shallower eye meshes, and reflects the actual lights
+and environment as one catchlight with the lamp's shape rather than a synthetic dot. Models without a
+cornea still get a wet shell over the iris and pupil.
 
 A model may carry `_DETAIL`, four values from 0 to 1 per vertex. On hair it holds the share of
 its length from root to tip, a number of its own lock, and how deep it lies from scalp to
