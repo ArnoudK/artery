@@ -150,8 +150,10 @@ fn Previews.step_job(mut p: Previews, mut j: CardJob, mut painter: artery.paint.
             let blend = j.back_pass != 0
             let used = std.mem.take(mut j.used)
             let mks = std.mem.take(mut p.marks)
-            j.back_cursor = raster_step(mesh, pair.0.clone(), j.paints.view_of(), j.cam, blend, j.back_cursor, mut p.backdrops[bi].img, mut used, j.render_marks.view_of(), mks.view_of(), RASTER_TRIS)
+            let wps = std.mem.take(mut p.warps)
+            j.back_cursor = raster_step(mesh, pair.0.clone(), j.paints.view_of(), j.cam, blend, j.back_cursor, mut p.backdrops[bi].img, mut used, j.render_marks.view_of(), mks.view_of(), wps.view_of(), RASTER_TRIS)
             p.marks = move mks
+            p.warps = move wps
             j.used = move used
             if j.back_cursor.part >= mesh.parts.len() {
                 j.back_layer_at += 1
@@ -207,8 +209,10 @@ fn Previews.step_job(mut p: Previews, mut j: CardJob, mut painter: artery.paint.
             let blend = j.part_pass != 0
             let used = std.mem.take(mut j.used)
             let mks = std.mem.take(mut p.marks)
-            j.part_cursor = raster_step(mesh, slot, j.paints.view_of(), j.cam, blend, j.part_cursor, mut j.img, mut used, j.render_marks.view_of(), mks.view_of(), RASTER_TRIS)
+            let wps = std.mem.take(mut p.warps)
+            j.part_cursor = raster_step(mesh, slot, j.paints.view_of(), j.cam, blend, j.part_cursor, mut j.img, mut used, j.render_marks.view_of(), mks.view_of(), wps.view_of(), RASTER_TRIS)
             p.marks = move mks
+            p.warps = move wps
             j.used = move used
             if j.part_cursor.part >= mesh.parts.len() {
                 j.layer_at += 1
@@ -334,7 +338,7 @@ fn mix_mesh_sig(h: u64, mesh: PreviewMesh) -> u64 {
 fn Previews.advance_mesh(
     mut p: Previews, mut assets: artery.assets.Assets, mut ask: artery.app.Requests,
     path: str, use_asset: bool, body_sig: u64, model_shape_sig: u64,
-    weights: [(str, f32)], stacks: [Vec<str>], body_worlds: [(str, math.Transform)]
+    weights: [(str, f32)], stacks: [Vec<str>], body_worlds: [(str, math.Transform)], scalp: Option<artery.model.Scalp>
 ) -> (i64, u8, str) {
     let ver: u64 = 0
     let mid = artery.assets.ModelId { at: 0 }
@@ -435,9 +439,9 @@ fn Previews.advance_mesh(
         let s = owned_stacks(stacks)
         let bw = owned_worlds(body_worlds)
         if use_asset {
-            p.extract_job = .Some(new_extract_job_asset(path.clone(), mid, ver, shape_key, model_sig, move shapes_file, move w, move s, move bw))
+            p.extract_job = .Some(new_extract_job_asset(path.clone(), mid, ver, shape_key, model_sig, move shapes_file, move w, move s, move bw, scalp))
         } else {
-            p.extract_job = .Some(new_extract_job(path.clone(), fid, ver, shape_key, model_sig, move shapes_file, move w, move s, move bw))
+            p.extract_job = .Some(new_extract_job(path.clone(), fid, ver, shape_key, model_sig, move shapes_file, move w, move s, move bw, scalp))
         }
         return (-1, 3, "")
     }
@@ -518,8 +522,6 @@ fn Previews.ensure_mark_tex(mut p: Previews, mut assets: artery.assets.Assets, m
         let tw = std.num.min(src.width, MARK_TEX_MAX)
         let th = std.num.min(src.height, MARK_TEX_MAX)
         p.marks[idx].tex = PreviewTex { w: tw, h: th, rgba: Vec.filled(tw.to_u64() * th.to_u64() * 4, 0u8) }
-        p.marks[idx].center = artery.character.mark_paint_center(src.to_owned())
-        p.marks[idx].patches = artery.character.mark_patches(src.to_owned())
         p.marks[idx].version = ver
         p.marks[idx].state = 1
         p.marks[idx].at = 0
@@ -568,27 +570,88 @@ fn Previews.ensure_mark_tex(mut p: Previews, mut assets: artery.assets.Assets, m
     (mi, 1, "")
 }
 
-fn mark_alpha_at(tex: PreviewTex, u: f32, v: f32, place: [f32; 2], size: f32, turn: f32, mirror: bool, center: [f32; 2]) -> f32 {
+fn mark_surface_key(mesh: PreviewMesh, material: str) -> u64 {
+    let h = phash_str(0x6D61726B53555246, mesh.path)
+    h = pmix(h, mesh.version)
+    h = pmix(h, mesh.model_sig)
+    h = pmix(h, mesh.shape_key)
+    phash_str(h, material)
+}
+
+fn Previews.mark_surface_slot(mut p: Previews, mesh_idx: u64, material: str) -> i64 {
+    let mesh = p.models[mesh_idx]
+    let key = mark_surface_key(mesh, material)
+    for i in 0..p.mark_surfaces.len() {
+        if p.mark_surfaces[i].key == key { p.mark_surfaces[i].last_use = p.frame; return i.to_i64() }
+    }
+    let parts: Vec<(str, Vec<math.Vec3>, Vec<math.Vec3>, Vec<math.Vec2>, Vec<u32>)> = []
+    for pt in mesh.parts {
+        if pt.material != material || pt.uvs.len() != pt.positions.len() { continue }
+        parts.push((pt.material.clone(), pt.positions.clone(), pt.normals.clone(), pt.uvs.clone(), pt.indices.clone()))
+    }
+    let surf = artery.character.MarkSurface.of_parts(parts, material)
+    if p.mark_surfaces.len() < MAX_MARK_SURFACE_CACHE {
+        p.mark_surfaces.push(MarkSurfaceEntry { key: key, surface: .Some(move surf), last_use: p.frame })
+        return (p.mark_surfaces.len() - 1).to_i64()
+    }
+    let victim = 0u64
+    let best = std.u64.MAX
+    for i in 0..p.mark_surfaces.len() { if p.mark_surfaces[i].last_use < best { best = p.mark_surfaces[i].last_use; victim = i } }
+    p.mark_surfaces[victim] = MarkSurfaceEntry { key: key, surface: .Some(move surf), last_use: p.frame }
+    victim.to_i64()
+}
+
+fn Previews.warped_mark_slot(
+    mut p: Previews, mesh_idx: u64, src_idx: u64,
+    place: [f32; 2], size: f32, turn: f32, mirror: bool, reaches: [str]
+) -> i64 {
+    if place[0] == 0.0 && place[1] == 0.0 && size == 1.0 && turn == 0.0 && !mirror { return -1 }
+    let src_tex = p.marks[src_idx].tex
+    if src_tex.w == 0 || src_tex.h == 0 { return -1 }
+    let mesh = p.models[mesh_idx]
+    let material = ""
+    for pt in mesh.parts {
+        for r in reaches { if pt.material == r { material = pt.material.clone(); break } }
+        if material.len > 0 { break }
+    }
+    if material.len == 0 { return -1 }
+    let key = phash_str(0x6D61726B57415250, p.marks[src_idx].path)
+    key = pmix(key, p.marks[src_idx].version)
+    key = pmix(key, mark_surface_key(mesh, material))
+    key = hash_f32(hash_f32(hash_f32(hash_f32(hash_f32(key, place[0]), place[1]), size), turn), if mirror { 1.0 } else { 0.0 })
+    for i in 0..p.warps.len() {
+        if p.warps[i].key == key { p.warps[i].last_use = p.frame; return i.to_i64() }
+    }
+    let si = p.mark_surface_slot(mesh_idx, material)
+    if si < 0 { return -1 }
+    let surf = std.mem.replace(mut p.mark_surfaces[si.to_u64()].surface, .None) ?? return -1
+    let pic = artery.model.Picture { name: p.marks[src_idx].path.clone(), width: src_tex.w, height: src_tex.h, texels: src_tex.rgba.clone() }
+    let layer = artery.character.MarkLayer {
+        id: p.marks[src_idx].path.clone(), colour: math.Vec3.ONE, opacity: 1.0, reaches: reaches.to_vec(),
+        picture: pic, place: place, size: size, turn: turn, mirror: mirror
+    }
+    let warped = artery.character.warp_mark(surf, layer, src_tex.w, src_tex.h)
+    p.mark_surfaces[si.to_u64()].surface = .Some(surf)
+    let entry = WarpEntry { key: key, tex: PreviewTex { w: src_tex.w, h: src_tex.h, rgba: move warped }, last_use: p.frame }
+    if p.warps.len() < MAX_WARP_CACHE { p.warps.push(move entry); return (p.warps.len() - 1).to_i64() }
+    let victim = 0u64
+    let best = std.u64.MAX
+    for i in 0..p.warps.len() { if p.warps[i].last_use < best { best = p.warps[i].last_use; victim = i } }
+    p.warps[victim] = move entry
+    victim.to_i64()
+}
+
+fn mark_alpha_at(tex: PreviewTex, u: f32, v: f32) -> f32 {
     if tex.w == 0 || tex.h == 0 { return 0.0 }
-    let ct = (-turn).cos()
-    let st = (-turn).sin()
-    let inv = 1.0 / size.max(0.0001)
-    let du = u - center[0] - place[0]
-    let dv = v - center[1] - place[1]
-    let mut_su = center[0] + (ct * du - st * dv) * inv
-    let mut_sv = center[1] + (st * du + ct * dv) * inv
-    if mirror { mut_su = 2.0 * center[0] - mut_su }
-    let fu = mut_su - mut_su.floor()
-    let fv = mut_sv - mut_sv.floor()
-    let x = std.num.min((fu * tex.w.to_f32()).floor().max(0.0).to_u64(), tex.w.to_u64() - 1)
-    let y = std.num.min((fv * tex.h.to_f32()).floor().max(0.0).to_u64(), tex.h.to_u64() - 1)
+    let x = std.num.min((u * tex.w.to_f32()).floor().max(0.0).to_u64(), tex.w.to_u64() - 1)
+    let y = std.num.min((v * tex.h.to_f32()).floor().max(0.0).to_u64(), tex.h.to_u64() - 1)
     tex.rgba[(y * tex.w.to_u64() + x) * 4 + 3].to_f32() / 255.0
 }
 
 /// Bounds of the body geometry whose UVs fall where the mark picture has paint. Only points
 /// inside `clip_lo..clip_hi` count, so a mark with paint on other body regions frames the region
 /// its view names.
-fn mark_painted_box(mesh: PreviewMesh, tex: PreviewTex, names: [str], clip_lo: math.Vec3, clip_hi: math.Vec3, place: [f32; 2], size: f32, turn: f32, mirror: bool, center: [f32; 2]) -> (math.Vec3, math.Vec3, bool) {
+fn mark_painted_box(mesh: PreviewMesh, tex: PreviewTex, names: [str], clip_lo: math.Vec3, clip_hi: math.Vec3) -> (math.Vec3, math.Vec3, bool) {
     let lo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
     let hi = math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
     let has = false
@@ -609,10 +672,10 @@ fn mark_painted_box(mesh: PreviewMesh, tex: PreviewTex, names: [str], clip_lo: m
             let a2 = pt.uvs[i2]
             let uc = (a0.x + a1.x + a2.x) / 3.0
             let vv = (a0.y + a1.y + a2.y) / 3.0
-            let a = mark_alpha_at(tex, uc, vv, place, size, turn, mirror, center)
-                .max(mark_alpha_at(tex, a0.x, a0.y, place, size, turn, mirror, center))
-                .max(mark_alpha_at(tex, a1.x, a1.y, place, size, turn, mirror, center))
-                .max(mark_alpha_at(tex, a2.x, a2.y, place, size, turn, mirror, center))
+            let a = mark_alpha_at(tex, uc, vv)
+                .max(mark_alpha_at(tex, a0.x, a0.y))
+                .max(mark_alpha_at(tex, a1.x, a1.y))
+                .max(mark_alpha_at(tex, a2.x, a2.y))
             if a < 0.02 { continue }
             for i in [i0, i1, i2] {
                 let p = pt.positions[i]
@@ -677,8 +740,7 @@ fn Previews.advance_spec(
         mark_ver_sig = pmix(mark_ver_sig, p.marks[idx].version)
         render_marks.push(RenderMark {
             colour: ml.colour, opacity: ml.opacity, reaches: ml.reaches.clone(), tex_slot: idx.to_u32(),
-            place: ml.place, size: ml.size, turn: ml.turn, mirror: ml.mirror, center: p.marks[idx].center,
-            patches: p.marks[idx].patches.clone()
+            place: ml.place, size: ml.size, turn: ml.turn, mirror: ml.mirror
         })
     }
     let layer_sig = marks_sig_for_layers(mark_layers.view_of())
@@ -720,7 +782,7 @@ fn Previews.advance_spec(
 
     // Body mesh.
     {
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.body_file.clone(), true, body_sig, body_shape_sig, eff_weights, eff_stacks, worlds_by_name.view_of())
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.body_file.clone(), true, body_sig, body_shape_sig, eff_weights, eff_stacks, worlds_by_name.view_of(), .None)
         if st == 0 { return 0 }
         if st == 2 {
             let msg = if spec.body_file == spec.base_layer_file { "base layer ${why}" } else { why.clone() }
@@ -730,11 +792,17 @@ fn Previews.advance_spec(
         if st == 3 { return 1 }
         body_idx = mi.to_u64()
     }
+    let scalp = p.models[body_idx].scalp
+    for k in 0..render_marks.len() {
+        let rm = render_marks[k]
+        let slot = p.warped_mark_slot(body_idx, rm.tex_slot.to_u64(), rm.place, rm.size, rm.turn, rm.mirror, rm.reaches.view_of())
+        render_marks[k].warp_slot = slot
+    }
     // Base layer mesh.
     if spec.base_layer_file.len > 0 {
         let base_weights = if spec.is_body_choice { Vec.new<(str, f32)>() } else { slot_shape_weights(eff_weights, look_slots, spec.base_layer_slot.clone()) }
         let base_sig = shape_sig_for(base_weights.view_of(), eff_stacks)
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.base_layer_file.clone(), true, body_sig, base_sig, base_weights.view_of(), eff_stacks, worlds_by_name.view_of())
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.base_layer_file.clone(), true, body_sig, base_sig, base_weights.view_of(), eff_stacks, worlds_by_name.view_of(), scalp)
         if st == 0 { return 0 }
         if st == 2 {
             p.record_failure(spec.key.clone(), spec.body_id.clone(), "base layer ${why}")
@@ -749,7 +817,7 @@ fn Previews.advance_spec(
         let ua = preview_use_asset(spec, pair.1.clone())
         let piece_weights = slot_shape_weights(eff_weights, look_slots, pair.0.clone())
         let piece_sig = shape_sig_for(piece_weights.view_of(), eff_stacks)
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, body_sig, piece_sig, piece_weights.view_of(), eff_stacks, worlds_by_name.view_of())
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, body_sig, piece_sig, piece_weights.view_of(), eff_stacks, worlds_by_name.view_of(), scalp)
         if st == 0 { return 0 }
         if st == 2 {
             p.record_failure(spec.key.clone(), spec.body_id.clone(), why.clone())
@@ -764,7 +832,7 @@ fn Previews.advance_spec(
         let ua = preview_use_asset(spec, pair.1.clone())
         let piece_weights = slot_shape_weights(eff_weights, look_slots, pair.0.clone())
         let piece_sig = shape_sig_for(piece_weights.view_of(), eff_stacks)
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, body_sig, piece_sig, piece_weights.view_of(), eff_stacks, worlds_by_name.view_of())
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, body_sig, piece_sig, piece_weights.view_of(), eff_stacks, worlds_by_name.view_of(), scalp)
         if st == 0 { return 0 }
         if st == 2 {
             let msg = if pair.0 == spec.base_layer_slot { "base layer ${why}" } else { why.clone() }
@@ -808,7 +876,13 @@ fn Previews.advance_spec(
                 mark_lo = p.mark_boxes[bi].lo
                 mark_hi = p.mark_boxes[bi].hi
             } else {
-                let (lo, hi, has) = mark_painted_box(p.models[body_idx], p.marks[mi].tex, spec.mark_reaches.view_of(), base_lo, base_hi, [0.0f32, 0.0], 1.0, 0.0, false, [0.5f32, 0.5])
+                let wslot: i64 = -1
+                for rm in render_marks { if rm.tex_slot.to_u64() == mi { wslot = rm.warp_slot; break } }
+                let (lo, hi, has) = if wslot >= 0 && wslot.to_u64() < p.warps.len() {
+                    mark_painted_box(p.models[body_idx], p.warps[wslot.to_u64()].tex, spec.mark_reaches.view_of(), base_lo, base_hi)
+                } else {
+                    mark_painted_box(p.models[body_idx], p.marks[mi].tex, spec.mark_reaches.view_of(), base_lo, base_hi)
+                }
                 mark_has = has
                 mark_lo = lo
                 mark_hi = hi

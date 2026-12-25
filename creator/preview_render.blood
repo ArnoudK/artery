@@ -303,6 +303,21 @@ fn rot_normal(n: math.Vec3, cy: f32, sy: f32, cx: f32, sx: f32) -> math.Vec3 {
     math.Vec3.new(x1, y2, z2).normalize_or_zero()
 }
 
+fn preview_fract(v: f32) -> f32 { v - v.floor() }
+fn preview_hash(lock: f32, salt: f32) -> f32 {
+    let k = (lock.max(0.0).min(1.0) * 255.0 + 0.5).floor()
+    let x = preview_fract((k + salt * 37.0) * 0.61803398875 + salt)
+    let y = preview_fract(x * x * 37.7 + x * 13.1 + salt * 5.3)
+    preview_fract(y * y * 21.3 + y * 7.91 + salt)
+}
+fn smooth_span(lo: f32, hi: f32, v: f32) -> f32 {
+    let t = ((v - lo) / (hi - lo)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
 /// Rasterizes up to `max_tris` triangles of one mesh's opaque or blended pass into `img`.
 fn raster_step(
     mesh: PreviewMesh,
@@ -315,6 +330,7 @@ fn raster_step(
     mut used_mats: Vec<(str, str, str)>,
     marks: [RenderMark],
     mark_texs: [MarkTexEntry],
+    warps: [WarpEntry],
     max_tris: u64
 ) -> RasterIter {
     let n = img.w.to_u64()
@@ -354,7 +370,9 @@ fn raster_step(
             continue
         }
         let raw_tint = paint_for(paints, slot_id, pt.material, side) ?? pt.base_color
-        let second = second_for(paints, slot_id, pt.material)
+        let tips = second_layer_for(paints, slot_id, pt.material, "tips")
+        let roots = second_layer_for(paints, slot_id, pt.material, "roots")
+        let streaks = second_layer_for(paints, slot_id, pt.material, "streaks")
         let has_uv = pt.uvs.len() == pt.positions.len()
         let has_nrm = pt.normals.len() == pt.positions.len()
         let has_col = pt.colors.len() == pt.positions.len()
@@ -419,28 +437,36 @@ fn raster_step(
                     let wc1 = ((sx2 - fx_c) * (sy0 - fy_c) - (sy2 - fy_c) * (sx0 - fx_c)) * inv_a
                     let wc2 = 1.0 - wc0 - wc1
                     let hue = raw_tint
-                    if has_det && second is .Some(sec) {
-                        let d0 = pt.details[i0]
-                        let d1 = pt.details[i1]
-                        let d2 = pt.details[i2]
-                        let dx = wc0 * d0.x + wc1 * d1.x + wc2 * d2.x
-                        let dy = wc0 * d0.y + wc1 * d1.y + wc2 * d2.y
-                        let layer = 0.0f32
-                        if sec.1 < 1.5 {
-                            let t = ((dx - 0.42) / 0.5).max(0.0).min(1.0)
-                            layer = t * t * (3.0 - 2.0 * t)
-                        } else if sec.1 < 2.5 {
-                            let t = ((dx - 0.04) / 0.46).max(0.0).min(1.0)
-                            layer = 1.0 - t * t * (3.0 - 2.0 * t)
-                        } else {
-                            let t = ((dy - 0.68) / 0.2).max(0.0).min(1.0)
-                            layer = t * t * (3.0 - 2.0 * t)
+                    if tips is .Some(_) || roots is .Some(_) || streaks is .Some(_) {
+                        let wp = wp0.scale(wc0).add(wp1.scale(wc1)).add(wp2.scale(wc2))
+                        let share: f32 = if has_det {
+                            let d0 = pt.details[i0]
+                            let d1 = pt.details[i1]
+                            let d2 = pt.details[i2]
+                            (wc0 * d0.x + wc1 * d1.x + wc2 * d2.x).max(0.0).min(1.0)
+                        } else { 0.5 }
+                        let lock: f32 = if has_det {
+                            let d0 = pt.details[i0]
+                            let d1 = pt.details[i1]
+                            let d2 = pt.details[i2]
+                            (wc0 * d0.y + wc1 * d1.y + wc2 * d2.y).max(0.0).min(1.0)
+                        } else { 0.0 }
+                        if streaks is .Some(c) {
+                            let s = preview_hash(lock, 0.83)
+                            hue = mix3(hue, c, smooth_span(0.72, 0.86, s))
                         }
-                        hue = [
-                            raw_tint[0] + (sec.0[0] - raw_tint[0]) * layer,
-                            raw_tint[1] + (sec.0[1] - raw_tint[1]) * layer,
-                            raw_tint[2] + (sec.0[2] - raw_tint[2]) * layer
-                        ]
+                        if mesh.scalp is .Some(sc) {
+                            if roots is .Some(c) {
+                                let rd = artery.model.Scalp.distance(sc, wp)
+                                let j = (preview_hash(lock, 0.47) - 0.5) * 0.010
+                                hue = mix3(hue, c, 1.0 - smooth_span(0.010, 0.050, rd + j))
+                            }
+                            if tips is .Some(c) {
+                                let td = artery.model.Scalp.hang_distance(sc, wp, share)
+                                let j = (preview_hash(lock, 0.11) - 0.5) * 0.012
+                                hue = mix3(hue, c, smooth_span(0.022, 0.10, td + j))
+                            }
+                        }
                     }
                     let tint: [f32; 3] = [hue[0] * pt.tex_mul[0], hue[1] * pt.tex_mul[1], hue[2] * pt.tex_mul[2]]
                     let base = (py.to_u64() * m + px.to_u64()) * SAMPLES
@@ -518,34 +544,19 @@ fn raster_step(
                             let reaches = false
                             for rname in rm.reaches { if rname == pt.material { reaches = true; break } }
                             if !reaches { continue }
-                            let slot = rm.tex_slot.to_u64()
-                            if slot >= mark_texs.len() { continue }
-                            let mt = mark_texs[slot].tex
-                            if mt.w == 0 || mt.h == 0 { continue }
-                            let identity = rm.place[0] == 0.0 && rm.place[1] == 0.0 && rm.size == 1.0 && rm.turn == 0.0 && !rm.mirror
-                            let mut_hit = identity
-                            let mut_su = u
-                            let mut_sv = v
-                            if !identity {
-                                let ct = (-rm.turn).cos()
-                                let st = (-rm.turn).sin()
-                                let inv = 1.0 / rm.size.max(0.0001)
-                                for patch in rm.patches {
-                                    let du = u - patch.center[0] - rm.place[0]
-                                    let dv = v - patch.center[1] - rm.place[1]
-                                    let mut_pu = patch.center[0] + (ct * du - st * dv) * inv
-                                    let mut_pv = patch.center[1] + (st * du + ct * dv) * inv
-                                    if rm.mirror { mut_pu = 2.0 * patch.center[0] - mut_pu }
-                                    if mut_pu < patch.lo[0] || mut_pu > patch.hi[0] || mut_pv < patch.lo[1] || mut_pv > patch.hi[1] { continue }
-                                    if mut_pu < 0.0 || mut_pu > 1.0 || mut_pv < 0.0 || mut_pv > 1.0 { continue }
-                                    mut_su = mut_pu
-                                    mut_sv = mut_pv
-                                    mut_hit = true
-                                    break
-                                }
+                            let sm: (f32, f32, f32, f32) = if rm.warp_slot >= 0 {
+                                let ws = rm.warp_slot.to_u64()
+                                if ws >= warps.len() { continue }
+                                let mt = warps[ws].tex
+                                if mt.w == 0 || mt.h == 0 { continue }
+                                sample_tex(mt, u, v, [1.0f32, 1.0f32], [0.0f32, 0.0f32])
+                            } else {
+                                let slot = rm.tex_slot.to_u64()
+                                if slot >= mark_texs.len() { continue }
+                                let mt = mark_texs[slot].tex
+                                if mt.w == 0 || mt.h == 0 { continue }
+                                sample_tex(mt, u, v, [1.0f32, 1.0f32], [0.0f32, 0.0f32])
                             }
-                            if !mut_hit { continue }
-                            let sm = sample_tex(mt, mut_su, mut_sv, [1.0f32, 1.0f32], [0.0f32, 0.0f32])
                             let a = clamp01(sm.3 * rm.opacity)
                             if a <= 0.0 { continue }
                             albedo[0] = albedo[0] * (1.0 - a) + rm.colour[0] * sm.0 * a

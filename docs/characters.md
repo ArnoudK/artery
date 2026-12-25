@@ -130,12 +130,13 @@ id or cross reference that names nothing is refused with the member or name.
   of slot ids), `where` (`tips`, `roots` or `streaks`) and `side` (`L` or `R`), which reaches
   that material only on the named slots, hair layer or side. An object with neither slot form
   names all slots like a plain material name; an empty or absent `side` names both sides.
-  Two colours may not reach the same material on overlapping slots in the same base layer and
-  overlapping sides, nor two second hair layers on overlapping slots; a base colour and one
-  second hair layer may share a material and slots, and left and right sides may take different
-  colours. A colour may not reach the same material twice on overlapping slots and layers.
-  Unknown slot names, both `slot` and `slots` together, a wrong `where` or `side`, and `where`
-  together with `side` are refused.
+  Two colours may not reach the same material on overlapping slots in the same layer and
+  overlapping sides, nor two second hair colours of the same `where` kind on overlapping slots.
+  A base colour and any of the three second hair layers (tips, roots and streaks) may share a
+  material and slots, separate colours may fill different hair layers on the same slots, and left
+  and right sides may take different colours. A colour may not reach the same material twice in
+  one layer on overlapping slots. Unknown slot names, both `slot` and `slots` together, a wrong
+  `where` or `side`, and `where` together with `side` are refused.
 - `colour_links` is an optional object mapping a colour id to another colour id in the file.
   An unpinned colour with a link takes the resolved colour of the colour it follows only while
   an independent roll of its own stream, `colour_link`, falls below the link's `link_chance`
@@ -156,11 +157,15 @@ id or cross reference that names nothing is refused with the member or name.
   atlas, while pieces without texture coordinates are left as they are. If no surface with
   texture coordinates uses any material a mark reaches, the bake fails with a fault naming the
   mark and the material. Optional `adjust` makes the mark adjustable by place, size, turn and
-  mirror: `place` is the largest shift along texture U and V (both non-negative), `size` is a
-  closed range above zero, `turn` is a closed range in radians, and `mirror` is a flag. A mark
-  without `adjust` is fixed; a pin that adjusts it, or puts a value outside these bounds, is
-  refused with the mark id and the reason. Place, size and turn act on each painted stroke of the
-  mark picture around its own centre, and mirror flips it there.
+  mirror: `place` is the largest shift across and up the rest surface in metres (both
+  non-negative), `size` is a closed range above zero, `turn` is a closed range in radians, and
+  `mirror` is a flag. A mark without `adjust` is fixed; a pin that adjusts it, or puts a value
+  outside these bounds, is refused with the mark id and the reason. Each connected painted area
+  of the mark is a decal on the rest surface: place slides it along the curved surface in metres,
+  size grows or shrinks it around its own centre, turn turns it about its surface normal (or its
+  limb axis for a closed band), and mirror puts it on the other side of the body across the
+  middle. Decals cross atlas seams, keep thin strokes, stay closed as bands, and follow the
+  creator shapes baked into the body.
 - `part_rules` is an optional list of compatibility rules. Each rule has `slot`, optional
   `parts` (part-id templates; empty means every part of the slot), `needs` and optional
   `allowed` (part-id templates; empty means any part). While a matching part of `slot` is
@@ -189,9 +194,9 @@ value: `colour_values` (`name`, `colour` linear triple) outside the palette, `ma
 (`mark`, `colour`), `mark_opacities` (`mark`, `opacity`) and `mark_adjusts` (`mark`, `place`
 pair, `size`, `turn`, `mirror`). A free colour or opacity outside 0 to 1, an adjustment outside
 the mark's `adjust` bounds, an unknown name, a pin given twice or a colour pinned both by choice
-and by value is refused with a fault. Unpinned adjustable marks roll place U and V, size, turn
-and mirror from streams of their own keyed by the mark id, so adding a mark never changes
-another. An item with an appearance may
+and by value is refused with a fault. Unpinned adjustable marks roll place across and up within
+the mark's metre bounds, size, turn and mirror from streams of their own keyed by the mark id,
+so adding a mark never changes another. An item with an appearance may
 also have a `figure` for its rig, clip, speed and start, or stand in its rest pose without one.
 The figure's own file, pieces, morphs, height and soft stacks are ignored while an appearance
 is present.
@@ -210,11 +215,16 @@ A colour choice reaches material names on every slot or on named slots and repla
 material's own colour on every figure instance; textures and vertex colours still multiply that
 choice, so the same linear choice means the same colour on any body. When garments share a
 material name such as `cloth`, slot reaches colour top, trousers, coat and belt apart. A reach
-with `where` adds a second hair colour layer on that material and slot: `tips` blends it toward
-the end of each strand, `roots` near the scalp and `streaks` selects whole locks from the hair's
-own detail. A material has one second hair layer per slot, so a file can define the second colour
-for one hair slot or for all of them by listing or omitting slots. A reach with `side` reaches
-only nodes whose name ends in `.L` or `.R`, so the two eyes can take colours apart. Colours
+with `where` adds one of three second hair colour layers on that material and slot: `tips`
+measures how far hanging hair lies below the crown and outside the head skin's scalp ellipsoid in
+metres (so raised curls, top pieces, buns and tie roots stay the base colour), `roots` blends out
+from the scalp over the first few centimetres, and `streaks` selects whole locks from the hair's
+own detail. Each lock's edge moves a few millimetres by a seeded
+hash so the change stays soft, the layers compose as streaks, roots and tips, and a short cut
+stays its base colour until its tips reach far enough out. A material has one second colour per
+slot and layer, so a file can define each layer for one hair slot or for all of them by listing
+or omitting slots. A reach with `side` reaches only nodes whose name ends in `.L` or `.R`, so
+the two eyes can take colours apart. Colours
 are per instance, so changing only colours updates the standing instance without a new bake or
 figure, characters with the same body, parts, shape weights, marks and soft stacks share one bake
 and figure even when their colours differ, and a reloaded model keeps an instance's chosen base,
@@ -272,8 +282,8 @@ of showing bare skin.
   Active marks' colour and opacity controls sit below
   the mark cards, and an adjustable mark also has place, size, turn and mirror controls bounded by
   its `adjust` entry; several marks can be adjusted at once. Each colour entry in the file,
-  including separate left and right eyes, per-hair-slot or all-slot reaches and a second hair
-  layer, appears with its swatches and a custom colour row; colours stay swatches with the
+  including separate left and right eyes, per-hair-slot or all-slot reaches and second hair
+  layers, appears with its swatches and a custom colour row; colours stay swatches with the
   colour's label and hex code on hover, and a linked colour follows its target until pinned. Mark
   pictures are loaded through the asset store and reduced to 512-texel preview textures a batch of
   pixels at a time; active marks paint the person's materials wherever their `reaches` names meet
@@ -290,8 +300,8 @@ of showing bare skin.
   version, worn context pieces, marks or a colour that reaches a drawn material changes; a colour
   on an unused material does not redraw anything.
 - The caches hold at most 48 extracted meshes, 128 bounds, 12 sampled backdrops, 4 shape-rest
-  caches, 32 mark textures and a bounded number of atlas pictures (smaller at larger interface
-  scales). Scrolling far leaves older pictures behind and reuses their atlas slots. A storm of
+  caches, 32 mark textures, 16 warped mark pictures, 4 mark rest surfaces and a bounded number
+  of atlas pictures (smaller at larger interface scales). Scrolling far leaves older pictures behind and reuses their atlas slots. A storm of
   body, colour, mark, feeling and scroll changes ends in the same pictures as drawing the final
   state anew.
 - Cards wrap or shorten long names and show the full name (or the load reason) as a tip on hover

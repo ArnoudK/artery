@@ -1,0 +1,441 @@
+/// The rest surface triangles a mark picture paints, with a spatial grid for finding target
+/// triangles and walking decal frames along the skin.
+namespace artery.character
+
+@derive(Copy) struct CloseHit { d2: f32, b: [f32; 3] }
+
+struct MarkSurface {
+    positions: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    uvs: Vec<math.Vec2>
+    indices: Vec<u32>
+    lo: math.Vec3
+    hi: math.Vec3
+    cell: f32
+    nx: i64
+    ny: i64
+    nz: i64
+    first: Vec<u32>
+    tris: Vec<u32>
+    mid_x: f32
+    has: bool
+}
+
+fn mark_cell_of(s: MarkSurface, p: math.Vec3) -> (i64, i64, i64) {
+    (
+        ((p.x - s.lo.x) / s.cell).floor().to_i64(),
+        ((p.y - s.lo.y) / s.cell).floor().to_i64(),
+        ((p.z - s.lo.z) / s.cell).floor().to_i64()
+    )
+}
+
+fn mark_cell_at(s: MarkSurface, x: i64, y: i64, z: i64) -> u64 {
+    ((z * s.ny + y) * s.nx + x).to_u64()
+}
+
+fn mark_i64_abs(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+fn mark_cell_clamp(s: MarkSurface, x: i64, y: i64, z: i64) -> (i64, i64, i64) {
+    let cx = if x < 0 { 0 } else if x >= s.nx { s.nx - 1 } else { x }
+    let cy = if y < 0 { 0 } else if y >= s.ny { s.ny - 1 } else { y }
+    let cz = if z < 0 { 0 } else if z >= s.nz { s.nz - 1 } else { z }
+    (cx, cy, cz)
+}
+
+/// Builds a mark surface from collected material triangles.
+fn mark_surface_finish(move positions: Vec<math.Vec3>, move normals: Vec<math.Vec3>, move uvs: Vec<math.Vec2>, move indices: Vec<u32>) -> MarkSurface {
+    let has = positions.len() > 0 && normals.len() == positions.len() && uvs.len() == positions.len()
+    let lo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let hi = math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY)
+    for p in positions {
+        lo = math.Vec3.new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+        hi = math.Vec3.new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+    }
+    if !has { lo = math.Vec3.ZERO; hi = math.Vec3.ZERO }
+    let extent = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z)
+    let cell = (extent / 32.0).max(0.04).min(0.12)
+    let nx = if has { ((hi.x - lo.x) / cell).floor().to_i64() + 1 } else { 1 }
+    let ny = if has { ((hi.y - lo.y) / cell).floor().to_i64() + 1 } else { 1 }
+    let nz = if has { ((hi.z - lo.z) / cell).floor().to_i64() + 1 } else { 1 }
+    let s = MarkSurface {
+        positions: positions, normals: normals, uvs: uvs, indices: indices,
+        lo: lo, hi: hi, cell: cell, nx: nx, ny: ny, nz: nz,
+        first: [], tris: [], mid_x: (lo.x + hi.x) * 0.5, has: has
+    }
+    if !has || s.indices.len() < 3 { return s }
+    let cells = (s.nx * s.ny * s.nz).to_u64()
+    let counts = Vec.filled(cells, 0u32)
+    let tri_count = s.indices.len() / 3
+    for ti in 0..tri_count {
+        let i0 = s.indices[ti * 3].to_u64()
+        let i1 = s.indices[ti * 3 + 1].to_u64()
+        let i2 = s.indices[ti * 3 + 2].to_u64()
+        let (a, b, c) = (s.positions[i0], s.positions[i1], s.positions[i2])
+        let (x0, y0, z0) = mark_cell_clamp(s, ((a.x.min(b.x).min(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.min(b.y).min(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.min(b.z).min(c.z) - s.lo.z) / s.cell).floor().to_i64())
+        let (x1, y1, z1) = mark_cell_clamp(s, ((a.x.max(b.x).max(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.max(b.y).max(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.max(b.z).max(c.z) - s.lo.z) / s.cell).floor().to_i64())
+        for z in z0..=z1 { for y in y0..=y1 { for x in x0..=x1 { counts[mark_cell_at(s, x, y, z)] += 1 } } }
+    }
+    let first = Vec.filled(cells + 1, 0u32)
+    for i in 0..cells { first[i + 1] = first[i] + counts[i] }
+    let tris = Vec.filled(first[cells].to_u64(), 0u32)
+    let fill = first.clone()
+    for ti in 0..tri_count {
+        let i0 = s.indices[ti * 3].to_u64()
+        let i1 = s.indices[ti * 3 + 1].to_u64()
+        let i2 = s.indices[ti * 3 + 2].to_u64()
+        let (a, b, c) = (s.positions[i0], s.positions[i1], s.positions[i2])
+        let (x0, y0, z0) = mark_cell_clamp(s, ((a.x.min(b.x).min(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.min(b.y).min(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.min(b.z).min(c.z) - s.lo.z) / s.cell).floor().to_i64())
+        let (x1, y1, z1) = mark_cell_clamp(s, ((a.x.max(b.x).max(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.max(b.y).max(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.max(b.z).max(c.z) - s.lo.z) / s.cell).floor().to_i64())
+        for z in z0..=z1 { for y in y0..=y1 { for x in x0..=x1 {
+            let ci = mark_cell_at(s, x, y, z)
+            tris[fill[ci].to_u64()] = ti.to_u32()
+            fill[ci] += 1
+        } } }
+    }
+    let out = s
+    out.first = first
+    out.tris = tris
+    out
+}
+
+/// Builds the material's rest surface triangles and the triangle grid they sit in.
+pub fn MarkSurface.of(m: artery.model.Model, material: u32) -> MarkSurface {
+    let positions: Vec<math.Vec3> = []
+    let normals: Vec<math.Vec3> = []
+    let uvs: Vec<math.Vec2> = []
+    let indices: Vec<u32> = []
+    for mesh in m.meshes {
+        for part in mesh.parts {
+            let .Some(mat) = part.material else { continue }
+            if mat != material { continue }
+            if part.uvs.len() != part.positions.len() || part.indices.len() < 3 { continue }
+            let base = positions.len().to_u32()
+            for v in 0..part.positions.len() {
+                positions.push(part.positions[v])
+                normals.push(if part.normals.len() == part.positions.len() { part.normals[v] } else { math.Vec3.Z })
+                uvs.push(part.uvs[v])
+            }
+            for i in 0..part.indices.len() {
+                let idx = part.indices[i].to_u64()
+                if idx >= part.positions.len() { indices.push(0) } else { indices.push((base.to_u64() + idx).to_u32()) }
+            }
+        }
+    }
+    mark_surface_finish(move positions, move normals, move uvs, move indices)
+}
+
+/// Builds a mark surface from preview parts whose material name matches `material`.
+pub fn MarkSurface.of_parts(parts: [(str, Vec<math.Vec3>, Vec<math.Vec3>, Vec<math.Vec2>, Vec<u32>)], material: str) -> MarkSurface {
+    let positions: Vec<math.Vec3> = []
+    let normals: Vec<math.Vec3> = []
+    let uvs: Vec<math.Vec2> = []
+    let indices: Vec<u32> = []
+    for part in parts {
+        if part.0 != material { continue }
+        if part.3.len() != part.1.len() || part.4.len() < 3 { continue }
+        let base = positions.len().to_u32()
+        for v in 0..part.1.len() {
+            positions.push(part.1[v])
+            normals.push(if part.2.len() == part.1.len() { part.2[v] } else { math.Vec3.Z })
+            uvs.push(part.3[v])
+        }
+        for i in 0..part.4.len() {
+            let idx = part.4[i].to_u64()
+            if idx >= part.1.len() { indices.push(0) } else { indices.push((base.to_u64() + idx).to_u32()) }
+        }
+    }
+    mark_surface_finish(move positions, move normals, move uvs, move indices)
+}
+
+fn mark_close_point(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> CloseHit {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return CloseHit { d2: ap.length_sq(), b: [1.0, 0.0, 0.0] } }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return CloseHit { d2: bp.length_sq(), b: [0.0, 1.0, 0.0] } }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let den = d1 - d3
+        let v = if den.abs() > 1e-12 { d1 / den } else { 0.0 }
+        let q = a.add(ab.scale(v))
+        return CloseHit { d2: q.sub(p).length_sq(), b: [1.0 - v, v, 0.0] }
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return CloseHit { d2: cp.length_sq(), b: [0.0, 0.0, 1.0] } }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let den = d2 - d6
+        let w = if den.abs() > 1e-12 { d2 / den } else { 0.0 }
+        let q = a.add(ac.scale(w))
+        return CloseHit { d2: q.sub(p).length_sq(), b: [1.0 - w, 0.0, w] }
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let den = (d4 - d3) + (d5 - d6)
+        let w = if den.abs() > 1e-12 { (d4 - d3) / den } else { 0.0 }
+        let q = b.add(c.sub(b).scale(w))
+        return CloseHit { d2: q.sub(p).length_sq(), b: [0.0, 1.0 - w, w] }
+    }
+    let denom = va + vb + vc
+    if denom.abs() < 1e-14 { return CloseHit { d2: 1e30, b: [1.0, 0.0, 0.0] } }
+    let v = vb / denom
+    let w = vc / denom
+    let u = 1.0 - v - w
+    let q = a.scale(u).add(b.scale(v)).add(c.scale(w))
+    CloseHit { d2: q.sub(p).length_sq(), b: [u, v, w] }
+}
+
+/// Closest point and surface normal on `s` to `p` whose normal faces `dir`, ignoring back-facing
+/// inner linings such as the inside of a mouth.
+fn MarkSurface.nearest_facing(s: MarkSurface, p: math.Vec3, dir: math.Vec3) -> Option<(math.Vec3, math.Vec3)> {
+    if !s.has { return .None }
+    let (qx, qy, qz) = mark_cell_of(s, p)
+    let best_d2 = 1e30f32
+    let best_p = math.Vec3.ZERO
+    let best_n = dir
+    let found = false
+    for r in 0..4i64 {
+        for dx in -r..=r {
+            for dy in -r..=r {
+                for dz in -r..=r {
+                    let reached = std.num.max(std.num.max(mark_i64_abs(dx), mark_i64_abs(dy)), mark_i64_abs(dz))
+                    if reached != r { continue }
+                    let (x, y, z) = (qx + dx, qy + dy, qz + dz)
+                    if x < 0 || y < 0 || z < 0 || x >= s.nx || y >= s.ny || z >= s.nz { continue }
+                    let ci = mark_cell_at(s, x, y, z)
+                    for k in s.first[ci].to_u64()..s.first[ci + 1].to_u64() {
+                        let ti = s.tris[k].to_u64()
+                        let i0 = s.indices[ti * 3].to_u64()
+                        let i1 = s.indices[ti * 3 + 1].to_u64()
+                        let i2 = s.indices[ti * 3 + 2].to_u64()
+                        let hit = mark_close_point(p, s.positions[i0], s.positions[i1], s.positions[i2])
+                        if hit.d2 >= best_d2 { continue }
+                        let b = hit.b
+                        let n = s.normals[i0].scale(b[0]).add(s.normals[i1].scale(b[1])).add(s.normals[i2].scale(b[2])).normalize_or_zero()
+                        if n.dot(dir) <= 0.15 { continue }
+                        best_d2 = hit.d2
+                        best_p = s.positions[i0].scale(b[0]).add(s.positions[i1].scale(b[1])).add(s.positions[i2].scale(b[2]))
+                        best_n = n
+                        found = true
+                    }
+                }
+            }
+        }
+        if found {
+            let reach = (r.to_f32() + 1.0) * s.cell
+            if r >= 3 || best_d2 <= reach * reach { break }
+        }
+    }
+    if found { .Some((best_p, best_n)) } else { .None }
+}
+
+/// Area-weighted mean surface normal of triangles facing `dir` inside `radius` metres of `p`, so
+/// a decal frame gliding over a nose or ridge follows the macro surface rather than one facet.
+fn MarkSurface.smooth_normal(s: MarkSurface, p: math.Vec3, dir: math.Vec3, radius: f32) -> Option<math.Vec3> {
+    if !s.has { return .None }
+    let r = math.Vec3.new(radius, radius, radius)
+    let tris = s.tris_in_box(p.sub(r), p.add(r))
+    let r2 = radius * radius
+    let sum_n = math.Vec3.ZERO
+    let sum_w = 0.0f32
+    for ti32 in tris {
+        let ti = ti32.to_u64()
+        let i0 = s.indices[ti * 3].to_u64()
+        let i1 = s.indices[ti * 3 + 1].to_u64()
+        let i2 = s.indices[ti * 3 + 2].to_u64()
+        let (a, b, c) = (s.positions[i0], s.positions[i1], s.positions[i2])
+        let mid = a.add(b).add(c).scale(1.0 / 3.0)
+        if mid.sub(p).length_sq() > r2 { continue }
+        let n = s.normals[i0].add(s.normals[i1]).add(s.normals[i2]).normalize_or_zero()
+        if n.dot(dir) <= 0.15 { continue }
+        let area = 0.5 * b.sub(a).cross(c.sub(a)).length()
+        sum_n = sum_n.add(n.scale(area.max(1e-7)))
+        sum_w += area.max(1e-7)
+    }
+    if sum_w <= 0.0 || sum_n.length() < 1e-5 { return .None }
+    .Some(sum_n.normalize_or_zero())
+}
+
+/// Unique triangles of `s` whose cells overlap the 3D box `[lo, hi]`.
+fn MarkSurface.tris_in_box(s: MarkSurface, lo: math.Vec3, hi: math.Vec3) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !s.has || s.indices.len() < 3 { return out }
+    let (x0, y0, z0) = mark_cell_clamp(s, ((lo.x - s.lo.x) / s.cell).floor().to_i64(), ((lo.y - s.lo.y) / s.cell).floor().to_i64(), ((lo.z - s.lo.z) / s.cell).floor().to_i64())
+    let (x1, y1, z1) = mark_cell_clamp(s, ((hi.x - s.lo.x) / s.cell).floor().to_i64(), ((hi.y - s.lo.y) / s.cell).floor().to_i64(), ((hi.z - s.lo.z) / s.cell).floor().to_i64())
+    let seen = Vec.filled(s.indices.len() / 3, false)
+    for z in z0..=z1 { for y in y0..=y1 { for x in x0..=x1 {
+        let ci = mark_cell_at(s, x, y, z)
+        for k in s.first[ci].to_u64()..s.first[ci + 1].to_u64() {
+            let ti = s.tris[k]
+            if !seen[ti.to_u64()] { seen[ti.to_u64()] = true; out.push(ti) }
+        }
+    } } }
+    out
+}
+
+const MARK_GRID2D: u64 = 32
+
+fn mark_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+fn mark_bary(u: f32, v: f32, q0: math.Vec2, q1: math.Vec2, q2: math.Vec2, denom: f32) -> [f32; 3] {
+    let w1 = ((u - q0.x) * (q2.y - q0.y) - (v - q0.y) * (q2.x - q0.x)) / denom
+    let w2 = ((q1.x - q0.x) * (v - q0.y) - (q1.y - q0.y) * (u - q0.x)) / denom
+    [1.0 - w1 - w2, w1, w2]
+}
+
+/// Smallest eigenvalue, middle eigenvalue and unit eigenvector for the smallest eigenvalue of a
+/// symmetric 3x3 matrix via Jacobi rotations.
+fn sym3_smallest(m00: f32, m01: f32, m02: f32, m11: f32, m12: f32, m22: f32) -> (f32, f32, math.Vec3) {
+    let a = [m00, m01, m02, m01, m11, m12, m02, m12, m22]
+    let v = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let pairs = [(0u64, 1u64), (0, 2), (1, 2)]
+    for _ in 0..8u64 {
+        for pair in pairs {
+            let (p, q) = pair
+            let apq = a[p * 3 + q]
+            if apq.abs() < 1e-9 { continue }
+            let app = a[p * 3 + p]
+            let aqq = a[q * 3 + q]
+            let tau = (aqq - app) / (2.0 * apq)
+            let t = if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) }
+            let c = 1.0 / (1.0 + t * t).sqrt()
+            let s = t * c
+            a[p * 3 + p] = app - t * apq
+            a[q * 3 + q] = aqq + t * apq
+            a[p * 3 + q] = 0.0
+            a[q * 3 + p] = 0.0
+            for r in 0..3u64 {
+                if r == p || r == q { continue }
+                let arp = a[r * 3 + p]
+                let arq = a[r * 3 + q]
+                let nrp = c * arp - s * arq
+                let nrq = s * arp + c * arq
+                a[r * 3 + p] = nrp; a[p * 3 + r] = nrp
+                a[r * 3 + q] = nrq; a[q * 3 + r] = nrq
+            }
+            for r in 0..3u64 {
+                let vrp = v[r * 3 + p]
+                let vrq = v[r * 3 + q]
+                v[r * 3 + p] = c * vrp - s * vrq
+                v[r * 3 + q] = s * vrp + c * vrq
+            }
+        }
+    }
+    let e = [a[0], a[4], a[8]]
+    let k0 = 0u64
+    if e[1] < e[k0] { k0 = 1 }
+    if e[2] < e[k0] { k0 = 2 }
+    let k2 = 0u64
+    if e[1] > e[k2] { k2 = 1 }
+    if e[2] > e[k2] { k2 = 2 }
+    let k1 = 3 - k0 - k2
+    let e1 = if k0 == k2 { e[0] } else { e[k1] }
+    let vec = math.Vec3.new(v[k0], v[3 + k0], v[6 + k0]).normalize_or_zero()
+    (e[k0], e1, vec)
+}
+
+@derive(Copy) struct SrcTri2D {
+    p0: math.Vec2
+    p1: math.Vec2
+    p2: math.Vec2
+    tz0: f32
+    tz1: f32
+    tz2: f32
+    uv0: math.Vec2
+    uv1: math.Vec2
+    uv2: math.Vec2
+    denom: f32
+}
+
+struct SourceGrid2D {
+    tris: Vec<SrcTri2D>
+    lo: math.Vec2
+    hi: math.Vec2
+    inv_u: f32
+    inv_v: f32
+    first: Vec<u32>
+    items: Vec<u32>
+}
+
+fn push_src_tri_2d(mut out: Vec<SrcTri2D>, p0: math.Vec2, p1: math.Vec2, p2: math.Vec2, tz0: f32, tz1: f32, tz2: f32, uv0: math.Vec2, uv1: math.Vec2, uv2: math.Vec2) {
+    let denom = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y)
+    if denom.abs() < 1e-12 { return }
+    out.push(SrcTri2D { p0: p0, p1: p1, p2: p2, tz0: tz0, tz1: tz1, tz2: tz2, uv0: uv0, uv1: uv1, uv2: uv2, denom: denom })
+}
+
+fn SourceGrid2D.build(move tris: Vec<SrcTri2D>) -> SourceGrid2D {
+    if tris.len() == 0 {
+        return SourceGrid2D { tris: [], lo: math.Vec2.ZERO, hi: math.Vec2.ZERO, inv_u: 1.0, inv_v: 1.0, first: [], items: [] }
+    }
+    let lo = math.Vec2.new(std.f32.INFINITY, std.f32.INFINITY)
+    let hi = math.Vec2.new(-std.f32.INFINITY, -std.f32.INFINITY)
+    for t in tris {
+        lo = math.Vec2.new(lo.x.min(t.p0.x).min(t.p1.x).min(t.p2.x), lo.y.min(t.p0.y).min(t.p1.y).min(t.p2.y))
+        hi = math.Vec2.new(hi.x.max(t.p0.x).max(t.p1.x).max(t.p2.x), hi.y.max(t.p0.y).max(t.p1.y).max(t.p2.y))
+    }
+    let du = (hi.x - lo.x).max(1e-5)
+    let dv = (hi.y - lo.y).max(1e-5)
+    let inv_u = MARK_GRID2D.to_f32() / du
+    let inv_v = MARK_GRID2D.to_f32() / dv
+    let cells = MARK_GRID2D * MARK_GRID2D
+    let counts = Vec.filled(cells, 0u32)
+    let lim = (MARK_GRID2D - 1).to_i64()
+    for t in tris {
+        let x0 = mark_clamp_i64(((t.p0.x.min(t.p1.x).min(t.p2.x) - lo.x) * inv_u).floor().to_i64(), 0, lim)
+        let x1 = mark_clamp_i64(((t.p0.x.max(t.p1.x).max(t.p2.x) - lo.x) * inv_u).floor().to_i64(), 0, lim)
+        let y0 = mark_clamp_i64(((t.p0.y.min(t.p1.y).min(t.p2.y) - lo.y) * inv_v).floor().to_i64(), 0, lim)
+        let y1 = mark_clamp_i64(((t.p0.y.max(t.p1.y).max(t.p2.y) - lo.y) * inv_v).floor().to_i64(), 0, lim)
+        for y in y0..=y1 { for x in x0..=x1 { counts[(y.to_u64() * MARK_GRID2D + x.to_u64())] += 1 } }
+    }
+    let first = Vec.filled(cells + 1, 0u32)
+    for i in 0..cells { first[i + 1] = first[i] + counts[i] }
+    let items = Vec.filled(first[cells].to_u64(), 0u32)
+    let fill = first.clone()
+    for ti in 0..tris.len() {
+        let t = tris[ti]
+        let x0 = mark_clamp_i64(((t.p0.x.min(t.p1.x).min(t.p2.x) - lo.x) * inv_u).floor().to_i64(), 0, lim)
+        let x1 = mark_clamp_i64(((t.p0.x.max(t.p1.x).max(t.p2.x) - lo.x) * inv_u).floor().to_i64(), 0, lim)
+        let y0 = mark_clamp_i64(((t.p0.y.min(t.p1.y).min(t.p2.y) - lo.y) * inv_v).floor().to_i64(), 0, lim)
+        let y1 = mark_clamp_i64(((t.p0.y.max(t.p1.y).max(t.p2.y) - lo.y) * inv_v).floor().to_i64(), 0, lim)
+        for y in y0..=y1 { for x in x0..=x1 {
+            let ci = y.to_u64() * MARK_GRID2D + x.to_u64()
+            items[fill[ci].to_u64()] = ti.to_u32()
+            fill[ci] += 1
+        } }
+    }
+    SourceGrid2D { tris: move tris, lo: lo, hi: hi, inv_u: inv_u, inv_v: inv_v, first: move first, items: move items }
+}
+
+/// Finds the source UV at `(u, v)` in the 2D decal grid, preferring the surface closest to `tz_ref`.
+fn SourceGrid2D.lookup(g: SourceGrid2D, u: f32, v: f32, tz_ref: f32, use_tz: bool) -> Option<math.Vec2> {
+    if g.tris.len() == 0 || u < g.lo.x - 1e-4 || u > g.hi.x + 1e-4 || v < g.lo.y - 1e-4 || v > g.hi.y + 1e-4 { return .None }
+    let gx = mark_clamp_i64(((u - g.lo.x) * g.inv_u).floor().to_i64(), 0, (MARK_GRID2D - 1).to_i64()).to_u64()
+    let gy = mark_clamp_i64(((v - g.lo.y) * g.inv_v).floor().to_i64(), 0, (MARK_GRID2D - 1).to_i64()).to_u64()
+    let ci = gy * MARK_GRID2D + gx
+    let best_d = 1e30f32
+    let best_uv = math.Vec2.ZERO
+    let hit = false
+    for k in g.first[ci].to_u64()..g.first[ci + 1].to_u64() {
+        let t = g.tris[g.items[k].to_u64()]
+        let b = mark_bary(u, v, t.p0, t.p1, t.p2, t.denom)
+        if b[0] < -0.002 || b[1] < -0.002 || b[2] < -0.002 { continue }
+        let d = if use_tz { (t.tz0 * b[0] + t.tz1 * b[1] + t.tz2 * b[2] - tz_ref).abs() } else { 0.0 }
+        if !hit || d < best_d {
+            best_d = d
+            best_uv = math.Vec2.new(
+                t.uv0.x * b[0] + t.uv1.x * b[1] + t.uv2.x * b[2],
+                t.uv0.y * b[0] + t.uv1.y * b[1] + t.uv2.y * b[2]
+            )
+            hit = true
+            if !use_tz { break }
+        }
+    }
+    if hit { .Some(best_uv) } else { .None }
+}

@@ -43,9 +43,9 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - Dressing and baking 21 styles on one head costs 31 s.
 - Creator previews read every worn piece's `.shapes` sidecar through the shared packed reader and apply it per part, which costs 4–19 ms of reading per changed model and keeps at most 64 MB of sidecar files in the asset store. Changing a shape or feeling invalidates the person mesh cache and re-extracts the visible person's meshes until they settle; body choice cards stay neutral and skip shape weights, and showing all four V5 body cards reads four 30 MB body models. In the browser, scrolling through all V5 hair, beard and ear cards read 69 sidecars (about 21 MB) and left wasm memory at its 755 MB high-water mark.
-- Adjusting a mark's place, size, turn or mirror moves each painted stroke of its picture within the body texture atlas, not across the curved body surface; mirror flips the picture in place instead of moving it to the opposite side of the body.
-- Coloured hair tips start too near the scalp on short hair, and change over in blocks between layered strands.
-- A hair material has at most one second colour layer per slot, so tips, roots and streaks cannot all show at once, and a single reach cannot set both `where` and `side`; creator previews blend that second layer with fixed root-tip and lock thresholds under flat studio shading.
+- A mark whose picture paints separate rest-surface islands transforms each island around its own centre as its own decal. Adjusted mark preview cards warp against the first body material a mark reaches, so a mark reaching a worn garment warps only in the dressed figure.
+- Measuring hair tips and roots from the scalp needs skin weighted to a `Head` node on the model; a model without that head skin has no scalp ellipsoid, so its tip and root layers stay at the base colour.
+- A hair layer colour reach cannot set `where` and `side` together, and creator preview cards blend hair layers with the same thresholds under flat studio shading rather than the figure's full strand lighting.
 - Creator previews do not simplify dense geometry; a full-person backdrop with several clothing pieces costs more triangles than a head-only one.
 
 ## World and walkers

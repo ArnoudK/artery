@@ -54,6 +54,7 @@ struct PreviewMesh {
     last_use: u64
     shape_key: u64
     model_sig: u64
+    scalp: Option<artery.model.Scalp> = .None
 }
 
 struct BoundsEntry {
@@ -279,13 +280,18 @@ struct ExtractJob {
     morph_at: u64
     task_joint_mats: Vec<math.Transform>
     task_node_world: Option<math.Transform>
+    scalp: Option<artery.model.Scalp>
+    head_skin_slot: i64
+    scalp_lo: math.Vec3
+    scalp_hi: math.Vec3
+    scalp_has: bool
 }
 
 fn new_extract_job(
     path: str, file_id: artery.assets.FileId, version: u64,
     shape_key: u64, model_sig: u64, move shapes: Option<artery.character.Shapes>,
     move weights: Vec<(str, f32)>, move stacks: Vec<Vec<str>>,
-    move body_worlds: Vec<(str, math.Transform)>
+    move body_worlds: Vec<(str, math.Transform)>, scalp: Option<artery.model.Scalp>
 ) -> ExtractJob {
     ExtractJob {
         load: ModelLoad.new(path, file_id, version, false), tasks_ready: false, tasks: [], task_at: 0, phase: 1,
@@ -301,7 +307,11 @@ fn new_extract_job(
         has_bounds: false, tri_count: 0,
         shape_key: shape_key, model_sig: model_sig, shapes: move shapes, weights: move weights, stacks: move stacks,
         body_worlds: move body_worlds, source_len: 0, delta_pos: [], delta_norm: [],
-        morph_list: [], morph_at: 0, task_joint_mats: [], task_node_world: .None
+        morph_list: [], morph_at: 0, task_joint_mats: [], task_node_world: .None, scalp: scalp,
+        head_skin_slot: -1,
+        scalp_lo: math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
+        scalp_hi: math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY),
+        scalp_has: false
     }
 }
 
@@ -309,9 +319,9 @@ fn new_extract_job_asset(
     path: str, model_id: artery.assets.ModelId, version: u64,
     shape_key: u64, model_sig: u64, move shapes: Option<artery.character.Shapes>,
     move weights: Vec<(str, f32)>, move stacks: Vec<Vec<str>>,
-    move body_worlds: Vec<(str, math.Transform)>
+    move body_worlds: Vec<(str, math.Transform)>, scalp: Option<artery.model.Scalp>
 ) -> ExtractJob {
-    let job = new_extract_job(path, artery.assets.FileId { at: 0 }, version, shape_key, model_sig, move shapes, move weights, move stacks, move body_worlds)
+    let job = new_extract_job(path, artery.assets.FileId { at: 0 }, version, shape_key, model_sig, move shapes, move weights, move stacks, move body_worlds, scalp)
     job.load = ModelLoad.from_asset(job.load.path.clone(), model_id, version)
     job
 }
@@ -528,6 +538,21 @@ fn ExtractJob.prepare_task(mut j: ExtractJob, raw: artery.model.Model, task: Mes
     j.morph_at = 0
     j.task_joint_mats = []
     j.task_node_world = .None
+    j.head_skin_slot = -1
+    if j.scalp is .None && part.material is .Some(m_idx) && m_idx.to_u64() < raw.materials.len() && task.skin is .Some(si) && si.to_u64() < raw.skins.len() {
+        let mat = raw.materials[m_idx.to_u64()]
+        let skin_like = mat.name == "skin" || (if mat.extras is .Some(text) { text.contains("skin_wrap") } else { false })
+        if skin_like && part.joints.len() == j.vcount && part.weights.len() == j.vcount {
+            let head_node: i64 = -1
+            for i in 0..raw.nodes.len() { if raw.nodes[i].name == "Head" { head_node = i.to_i64(); break } }
+            if head_node >= 0 {
+                let skin = raw.skins[si.to_u64()]
+                for k in 0..skin.joints.len() {
+                    if skin.joints[k].to_i64() == head_node { j.head_skin_slot = k.to_i64(); break }
+                }
+            }
+        }
+    }
     true
 }
 
@@ -726,6 +751,18 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model) -> u8 {
                 j.hi = math.Vec3.new(j.hi.x.max(v.x), j.hi.y.max(v.y), j.hi.z.max(v.z))
                 j.has_bounds = true
                 j.positions.push(v)
+                if j.head_skin_slot >= 0 {
+                    let joint = part.joints[v_i]
+                    let hw = 0.0f32
+                    for wk in 0..4u64 {
+                        if joint[wk].to_i64() == j.head_skin_slot { hw += part.weights[v_i][wk] }
+                    }
+                    if hw > 0.5 {
+                        j.scalp_lo = math.Vec3.new(j.scalp_lo.x.min(v.x), j.scalp_lo.y.min(v.y), j.scalp_lo.z.min(v.z))
+                        j.scalp_hi = math.Vec3.new(j.scalp_hi.x.max(v.x), j.scalp_hi.y.max(v.y), j.scalp_hi.z.max(v.z))
+                        j.scalp_has = true
+                    }
+                }
                 if j.want_colors { j.colors.push(part.colors[v_i]) }
                 if j.want_details { j.details.push(part.details[v_i]) }
             }
@@ -795,9 +832,16 @@ fn ExtractJob.step(mut j: ExtractJob, assets: artery.assets.Assets) -> u8 {
 }
 
 fn ExtractJob.finish(move j: ExtractJob, tick: u64) -> PreviewMesh {
+    let scalp: Option<artery.model.Scalp> = if j.scalp is .Some(s) {
+        .Some(s)
+    } else if j.scalp_has {
+        let center = j.scalp_lo.add(j.scalp_hi).scale(0.5)
+        let half = j.scalp_hi.sub(j.scalp_lo).scale(0.5)
+        .Some(artery.model.Scalp { center: center, radii: math.Vec3.new(half.x.max(0.001), half.y.max(0.001), half.z.max(0.001)) })
+    } else { .None }
     PreviewMesh {
         path: move j.load.path, version: j.load.version, parts: move j.parts, textures: move j.textures,
         min_b: j.lo, max_b: j.hi, has_bounds: j.has_bounds, tri_count: j.tri_count, last_use: tick,
-        shape_key: j.shape_key, model_sig: j.model_sig
+        shape_key: j.shape_key, model_sig: j.model_sig, scalp: scalp
     }
 }

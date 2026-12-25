@@ -22,7 +22,7 @@ struct MarkPlan {
     height: u64
     image: Option<u32>
     mark_at: u64
-    pixel_at: u64
+    surface: Option<MarkSurface> = .None
     done: bool
 }
 
@@ -81,7 +81,7 @@ fn plan_marks(c: Character) -> Vec<MarkPlan> fails { Broken } {
             h = std.num.max(h, c.marks[j].picture.height.to_u64())
         }
         plans.push(MarkPlan {
-            material: mi.to_u32(), marks: matched, width: w, height: h, image: .None, mark_at: 0, pixel_at: 0, done: false
+            material: mi.to_u32(), marks: matched, width: w, height: h, image: .None, mark_at: 0, surface: .None, done: false
         })
     }
     for k in 0..c.marks.len() {
@@ -126,120 +126,18 @@ fn blend_mark_pixel(mut texels: Vec<u8>, at: u64, sr: f32, sg: f32, sb: f32, sa:
     texels[at + 3] = mark_byte(out_a)
 }
 
-/// One patch of paint in a mark picture, in UV coordinates, for local place, size, turn and mirror.
-pub struct MarkPatch {
-    pub center: [f32; 2]
-    pub lo: [f32; 2]
-    pub hi: [f32; 2]
-}
-
-/// Splits a mark picture's paint into patches on a control grid, so transforms act on each
-/// painted stroke instead of dragging it across unrelated parts of the body texture atlas.
-pub fn mark_patches(pic: artery.model.Picture) -> Vec<MarkPatch> {
-    let out: Vec<MarkPatch> = []
-    let (w, h) = (pic.width.to_u64(), pic.height.to_u64())
-    if w == 0 || h == 0 || pic.texels.len() < w * h * 4 { return out }
-    let grid: u64 = 96
-    let mask = Vec.filled(grid * grid, false)
-    for gy in 0..grid {
-        let sy = std.num.min(((gy.to_f32() + 0.5) / grid.to_f32() * h.to_f32()).floor().max(0.0).to_u64(), h - 1)
-        for gx in 0..grid {
-            let sx = std.num.min(((gx.to_f32() + 0.5) / grid.to_f32() * w.to_f32()).floor().max(0.0).to_u64(), w - 1)
-            if pic.texels[(sy * w + sx) * 4 + 3] > 16 { mask[gy * grid + gx] = true }
-        }
-    }
-    let seen = Vec.filled(grid * grid, false)
-    for gy in 0..grid {
-        for gx in 0..grid {
-            let at = gy * grid + gx
-            if !mask[at] || seen[at] { continue }
-            let stack: Vec<u64> = [at].to_vec()
-            seen[at] = true
-            let x0 = gx
-            let y0 = gy
-            let x1 = gx
-            let y1 = gy
-            let bounds = [x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32()]
-            while stack.len() > 0 {
-                let cur = stack[stack.len() - 1]
-                stack.truncate(stack.len() - 1)
-                let cx = cur % grid
-                let cy = cur / grid
-                bounds[0] = bounds[0].min(cx.to_f32())
-                bounds[1] = bounds[1].min(cy.to_f32())
-                bounds[2] = bounds[2].max(cx.to_f32() + 1.0)
-                bounds[3] = bounds[3].max(cy.to_f32() + 1.0)
-                for dy in -1i64..1i64 {
-                    for dx in -1i64..1i64 {
-                        let nx = cx.to_i64() + dx
-                        let ny = cy.to_i64() + dy
-                        if nx < 0 || ny < 0 || nx >= grid.to_i64() || ny >= grid.to_i64() { continue }
-                        let ni = (ny * grid.to_i64() + nx).to_u64()
-                        if mask[ni] && !seen[ni] { seen[ni] = true; stack.push(ni) }
-                    }
-                }
-            }
-            let pad = 1.0 / grid.to_f32()
-            let lo = [(bounds[0] / grid.to_f32() - pad).max(0.0), (bounds[1] / grid.to_f32() - pad).max(0.0)]
-            let hi = [((bounds[2] + 1.0) / grid.to_f32() + pad).min(1.0), ((bounds[3] + 1.0) / grid.to_f32() + pad).min(1.0)]
-            out.push(MarkPatch { center: [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5], lo: lo, hi: hi })
-        }
-    }
-    out
-}
-
-pub fn mark_paint_center(pic: artery.model.Picture) -> [f32; 2] {
-    let patches = mark_patches(pic)
-    if patches.len() == 0 { return [0.5f32, 0.5] }
-    let lo = [1.0f32, 1.0]
-    let hi = [0.0f32, 0.0]
-    for p in patches {
-        lo[0] = lo[0].min(p.lo[0]); lo[1] = lo[1].min(p.lo[1])
-        hi[0] = hi[0].max(p.hi[0]); hi[1] = hi[1].max(p.hi[1])
-    }
-    [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]
-}
-
-fn mark_source_uv(u: f32, v: f32, patch: MarkPatch, mark: MarkLayer) -> (f32, f32) {
-    let ct = (-mark.turn).cos()
-    let st = (-mark.turn).sin()
-    let inv = 1.0 / mark.size.max(0.0001)
-    let du = u - patch.center[0] - mark.place[0]
-    let dv = v - patch.center[1] - mark.place[1]
-    let mut_su = patch.center[0] + (ct * du - st * dv) * inv
-    let mut_sv = patch.center[1] + (st * du + ct * dv) * inv
-    if mark.mirror { mut_su = 2.0 * patch.center[0] - mut_su }
-    (mut_su, mut_sv)
-}
-
-fn apply_mark_range(mut texels: Vec<u8>, tw: u64, th: u64, mark: MarkLayer, patches: [MarkPatch], from: u64, to: u64) {
+fn apply_identity_mark(mut texels: Vec<u8>, tw: u64, th: u64, mark: MarkLayer) {
     let pic = mark.picture
     let (mw, mh) = (pic.width.to_u64(), pic.height.to_u64())
     if mw == 0 || mh == 0 { return }
-    let identity = mark.place[0] == 0.0 && mark.place[1] == 0.0 && mark.size == 1.0 && mark.turn == 0.0 && !mark.mirror
-    for idx in from..to {
+    let total = tw * th
+    for idx in 0..total {
         let tx = idx % tw
         let ty = idx / tw
         let u = (tx.to_f32() + 0.5) / tw.to_f32()
         let v = (ty.to_f32() + 0.5) / th.to_f32()
-        let mut_hit = identity
-        let mut_su = u
-        let mut_sv = v
-        if !identity {
-            mut_hit = false
-            for patch in patches {
-                let (su, sv) = mark_source_uv(u, v, patch, mark)
-                if su < patch.lo[0] || su > patch.hi[0] || sv < patch.lo[1] || sv > patch.hi[1] { continue }
-                if su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0 { continue }
-                mut_su = su
-                mut_sv = sv
-                mut_hit = true
-                break
-            }
-        }
-        if !mut_hit { continue }
-        let px = std.num.min((mut_su * mw.to_f32()).floor().max(0.0).to_u64(), mw - 1)
-        let py = std.num.min((mut_sv * mh.to_f32()).floor().max(0.0).to_u64(), mh - 1)
+        let px = std.num.min((u * mw.to_f32()).floor().max(0.0).to_u64(), mw - 1)
+        let py = std.num.min((v * mh.to_f32()).floor().max(0.0).to_u64(), mh - 1)
         let at = (py * mw + px) * 4
         let ma = pic.texels[at + 3].to_f32() / 255.0
         if ma <= 0.0 { continue }
@@ -251,51 +149,69 @@ fn apply_mark_range(mut texels: Vec<u8>, tw: u64, th: u64, mark: MarkLayer, patc
         blend_mark_pixel(mut texels, idx * 4, sr, sg, sb, sa)
     }
 }
-/// Works on the mark overlays for about `budget` source texels, starting each overlay image.
-fn step_marks(mut b: Baking, budget: u64) -> u64 {
-    let spent: u64 = 0
-    while spent < budget && !b.mark_done {
-        let pi: i64 = -1
-        for i in 0..b.mark_plans.len() {
-            if !b.mark_plans[i].done { pi = i.to_i64(); break }
-        }
-        if pi < 0 { b.mark_done = true; break }
-        let p = pi.to_u64()
-        if b.mark_plans[p].image is .None {
-            let mi = b.mark_plans[p].material.to_u64()
-            let w = b.mark_plans[p].width
-            let h = b.mark_plans[p].height
-            let image = b.model.images.len().to_u32()
-            b.model.images.push(artery.model.Picture {
-                name: "marks:${b.mark_plans[p].material}", width: w.to_u32(), height: h.to_u32(), texels: Vec.filled(w * h * 4, 0)
-            })
-            let use = if b.model.materials[mi].color_map is .Some(t) {
-                let x = t
-                x.image = image
-                x
-            } else { artery.model.TextureUse { image: image } }
-            b.model.materials[mi].mark_map = .Some(use)
-            b.mark_plans[p].image = .Some(image)
-            continue
-        }
-        let image = b.mark_plans[p].image ?? 0
-        let mark_idx = b.mark_plans[p].marks[b.mark_plans[p].mark_at]
-        let mark = b.marks[mark_idx]
-        let patches = b.mark_patches[mark_idx].view_of()
-        let total = b.mark_plans[p].width * b.mark_plans[p].height
-        let at = b.mark_plans[p].pixel_at
-        if at >= total {
-            b.mark_plans[p].mark_at += 1
-            b.mark_plans[p].pixel_at = 0
-            if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() { b.mark_plans[p].done = true }
-            continue
-        }
-        let take = std.num.min(budget - spent, total - at)
-        let texels = std.mem.take(mut b.model.images[image.to_u64()].texels)
-        apply_mark_range(mut texels, b.mark_plans[p].width, b.mark_plans[p].height, mark, patches, at, at + take)
-        b.model.images[image.to_u64()].texels = move texels
-        b.mark_plans[p].pixel_at += take
-        spent += take
+
+fn apply_warped_mark(mut texels: Vec<u8>, warped: [u8], mark: MarkLayer) {
+    let n = warped.len() / 4
+    for i in 0..n {
+        let at = i * 4
+        let a = warped[at + 3].to_f32() / 255.0
+        if a <= 0.0 { continue }
+        let sa = a * mark.opacity
+        if sa <= 0.0 { continue }
+        let sr = mark_srgb_encode(mark.colour.x * mark_srgb_decode(warped[at].to_f32() / 255.0)) * 255.0
+        let sg = mark_srgb_encode(mark.colour.y * mark_srgb_decode(warped[at + 1].to_f32() / 255.0)) * 255.0
+        let sb = mark_srgb_encode(mark.colour.z * mark_srgb_decode(warped[at + 2].to_f32() / 255.0)) * 255.0
+        blend_mark_pixel(mut texels, at, sr, sg, sb, sa)
     }
-    spent
+}
+/// Works on the mark overlays one whole mark at a time, leaving each overlay image begun.
+fn step_marks(mut b: Baking, budget: u64) -> u64 {
+    if budget == 0 || b.mark_done { return 0 }
+    let pi: i64 = -1
+    for i in 0..b.mark_plans.len() {
+        if !b.mark_plans[i].done { pi = i.to_i64(); break }
+    }
+    if pi < 0 { b.mark_done = true; return 0 }
+    let p = pi.to_u64()
+    let mi = b.mark_plans[p].material.to_u64()
+    if b.mark_plans[p].image is .None {
+        let w = b.mark_plans[p].width
+        let h = b.mark_plans[p].height
+        let image = b.model.images.len().to_u32()
+        b.model.images.push(artery.model.Picture {
+            name: "marks:${mi}", width: w.to_u32(), height: h.to_u32(), texels: Vec.filled(w * h * 4, 0)
+        })
+        let use = if b.model.materials[mi].color_map is .Some(t) {
+            let x = t
+            x.image = image
+            x
+        } else { artery.model.TextureUse { image: image } }
+        b.model.materials[mi].mark_map = .Some(use)
+        b.mark_plans[p].image = .Some(image)
+    }
+    if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() {
+        b.mark_plans[p].done = true
+        return 1
+    }
+    let mark_idx = b.mark_plans[p].marks[b.mark_plans[p].mark_at]
+    let mark = b.marks[mark_idx]
+    let image = b.mark_plans[p].image ?? 0
+    let (tw, th) = (b.mark_plans[p].width, b.mark_plans[p].height)
+    let texels = std.mem.take(mut b.model.images[image.to_u64()].texels)
+    let identity = mark.place[0] == 0.0 && mark.place[1] == 0.0 && mark.size == 1.0 && mark.turn == 0.0 && !mark.mirror
+    if identity {
+        apply_identity_mark(mut texels, tw, th, mark)
+    } else {
+        if b.mark_plans[p].surface is .None {
+            b.mark_plans[p].surface = .Some(MarkSurface.of(b.model, b.mark_plans[p].material))
+        }
+        let warped = if b.mark_plans[p].surface is .Some(surf) {
+            warp_mark(surf, mark, tw.to_u32(), th.to_u32())
+        } else { Vec.filled(tw * th * 4, 0u8) }
+        apply_warped_mark(mut texels, warped.view_of(), mark)
+    }
+    b.model.images[image.to_u64()].texels = move texels
+    b.mark_plans[p].mark_at += 1
+    if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() { b.mark_plans[p].done = true }
+    1
 }
