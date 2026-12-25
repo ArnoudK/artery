@@ -3,6 +3,7 @@ namespace artery.appearance
 
 pub struct PartPin { pub slot: str, pub part: str }
 pub struct ControlPin { pub name: str, pub value: f32 }
+pub struct ControlOffsetPin { pub name: str, pub offset: f32 }
 pub struct ColourPin { pub name: str, pub choice: i64 }
 pub struct MarkPin { pub mark: str, pub on: bool }
 pub struct ColourValuePin { pub name: str, pub colour: [f32; 3] }
@@ -18,6 +19,7 @@ pub struct Pins {
     pub seed: i64 = 0
     pub parts: Vec<PartPin> = []
     pub controls: Vec<ControlPin> = []
+    pub control_offsets: Vec<ControlOffsetPin> = []
     pub colours: Vec<ColourPin> = []
     pub marks: Vec<MarkPin> = []
     pub colour_values: Vec<ColourValuePin> = []
@@ -28,6 +30,16 @@ pub struct Pins {
 }
 
 pub struct LookSlot { pub slot: str, pub part: str, pub file: str, pub keys: Vec<(str, f32)>, pub asked: Vec<(str, f32)> = [] }
+/// Resolved own and driven value and side offset of one active control.
+pub struct LookControl {
+    pub name: str
+    pub value: f32
+    pub driven: f32 = 0.0
+    pub offset: f32 = 0.0
+    pub driven_offset: f32 = 0.0
+}
+/// One shape weight that differs between the left (+X) and right (-X) sides of the character.
+pub struct LookSideWeight { pub name: str, pub left: f32, pub right: f32 }
 /// A colour chosen for a material, on every slot when slot is empty or only the named slot.
 pub struct LookPaint { pub slot: str, pub material: str, pub colour: [f32; 3], pub side: str = "", pub where: str = "" }
 pub struct LookMark {
@@ -52,6 +64,8 @@ pub struct Look {
     pub pieces: Vec<str>
     pub slots: Vec<LookSlot>
     pub weights: Vec<(str, f32)>
+    pub side_weights: Vec<LookSideWeight> = []
+    pub controls: Vec<LookControl> = []
     pub soft_stacks: Vec<Vec<str>>
     pub colours: Vec<(str, [f32; 3])>
     /// Material colours for callers that do not tell slots apart.
@@ -163,6 +177,28 @@ fn sorted_weights(xs: Vec<(str, f32)>) -> Vec<(str, f32)> {
     out
 }
 
+fn sorted_side_weights(xs: Vec<LookSideWeight>) -> Vec<LookSideWeight> {
+    let out: Vec<LookSideWeight> = []
+    let used = Vec.filled(xs.len(), false)
+    for _ in 0..xs.len() {
+        let best: i64 = -1
+        for i in 0..xs.len() {
+            if used[i] { continue }
+            if best < 0 || xs[i].name < xs[best.to_u64()].name { best = i.to_i64() }
+        }
+        if best < 0 { break }
+        let at = best.to_u64()
+        used[at] = true
+        out.push(LookSideWeight { name: xs[at].name.clone(), left: xs[at].left, right: xs[at].right })
+    }
+    out
+}
+
+fn find_control_offset_pin(pins: Pins, name: str) -> Option<u64> {
+    for i in 0..pins.control_offsets.len() { if pins.control_offsets[i].name == name { return .Some(i) } }
+    .None
+}
+
 fn find_pin_part(pins: Pins, slot: str) -> Option<str> {
     for i in 0..pins.parts.len() { if pins.parts[i].slot == slot { return .Some(pins.parts[i].part.clone()) } }
     .None
@@ -245,6 +281,16 @@ fn check_pins(c: CharacterFile, p: Pins) fails { Bad } {
             fail bad("control \"${pin.name}\": ${pin.value} is outside ${bounds[0]} to ${bounds[1]}")
         }
     }
+    for i in 0..p.control_offsets.len() {
+        let pin = p.control_offsets[i]
+        for j in 0..i { if p.control_offsets[j].name == pin.name { fail bad("control \"${pin.name}\": offset pinned twice") } }
+        let .Some(ci) = find_control(c.controls, pin.name) else { fail bad("control \"${pin.name}\": not in the character file") }
+        let ctl = c.controls[ci]
+        if !ctl.sides { fail bad("control \"${pin.name}\": does not allow side offsets") }
+        if !pin.offset.is_finite() || pin.offset.abs() > ctl.offset {
+            fail bad("control \"${pin.name}\": offset ${pin.offset} is outside ${-ctl.offset} to ${ctl.offset}")
+        }
+    }
     for i in 0..p.colours.len() {
         let pin = p.colours[i]
         for j in 0..i { if p.colours[j].name == pin.name { fail bad("colour \"${pin.name}\": pinned twice") } }
@@ -312,14 +358,87 @@ fn check_pins(c: CharacterFile, p: Pins) fails { Bad } {
     }
 }
 
-fn apply_control(ctl: Control, value: f32, mut weights: Vec<(str, f32)>) {
-    if ctl.key != "" {
-        if value != 0.0 { set_weight(mut weights, ctl.key, value) }
-    } else if value < 0.0 {
-        set_weight(mut weights, ctl.negative, -value)
-    } else if value > 0.0 {
-        set_weight(mut weights, ctl.positive, value)
+fn set_side_weight(mut xs: Vec<LookSideWeight>, name: str, left: f32, right: f32) {
+    for i in 0..xs.len() {
+        if xs[i].name == name { xs[i].left = left; xs[i].right = right; return }
     }
+    xs.push(LookSideWeight { name: name.clone(), left: left, right: right })
+}
+
+fn apply_control(ctl: Control, value: f32, offset: f32, bounds: [f32; 2], mut weights: Vec<(str, f32)>, mut side_weights: Vec<LookSideWeight>) {
+    if ctl.key == "" && ctl.negative == "" && ctl.positive == "" { return }
+    if !ctl.sides || offset == 0.0 {
+        if ctl.key != "" {
+            if value != 0.0 { set_weight(mut weights, ctl.key, value) }
+        } else if value < 0.0 {
+            set_weight(mut weights, ctl.negative, -value)
+        } else if value > 0.0 {
+            set_weight(mut weights, ctl.positive, value)
+        }
+        return
+    }
+    let lv = (value + offset).max(bounds[0]).min(bounds[1])
+    let rv = (value - offset).max(bounds[0]).min(bounds[1])
+    if lv.to_bits() == rv.to_bits() {
+        if ctl.key != "" {
+            if lv != 0.0 { set_weight(mut weights, ctl.key, lv) }
+        } else if lv < 0.0 {
+            set_weight(mut weights, ctl.negative, -lv)
+        } else if lv > 0.0 {
+            set_weight(mut weights, ctl.positive, lv)
+        }
+        return
+    }
+    if ctl.key != "" {
+        if lv != 0.0 || rv != 0.0 { set_side_weight(mut side_weights, ctl.key, lv, rv) }
+    } else {
+        let lp = if lv > 0.0 { lv } else { 0.0 }
+        let rp = if rv > 0.0 { rv } else { 0.0 }
+        let ln = if lv < 0.0 { -lv } else { 0.0 }
+        let rn = if rv < 0.0 { -rv } else { 0.0 }
+        if lp != 0.0 || rp != 0.0 { set_side_weight(mut side_weights, ctl.positive, lp, rp) }
+        if ln != 0.0 || rn != 0.0 { set_side_weight(mut side_weights, ctl.negative, ln, rn) }
+    }
+}
+
+/// Coherent seeded asymmetry offset for a sided control scaled by `amount` (the whole-face
+/// even-to-uneven value). One seed chooses one dominant side and coupled per-feature weights
+/// rather than independent noise per slider.
+fn coherent_uneven_offset(seed: u64, ctl: Control, amount: f32) -> f32 {
+    if !ctl.sides || amount == 0.0 || ctl.offset_roll <= 0.0 { return 0.0 }
+    let sign = if (stream(seed, "uneven_pattern", "side") & 1) == 0 { 1.0f64 } else { -1.0f64 }
+    let fk = if ctl.feature != "" { ctl.feature } else { ctl.group }
+    let fw = 0.6 + 0.4 * unit_of(stream(seed, "uneven_feature", fk))
+    let cw = 0.75 + 0.25 * unit_of(stream(seed, "uneven_ctl", ctl.id))
+    let raw = (amount.to_f64() * sign * fw * cw * ctl.offset_roll.to_f64()).to_f32()
+    raw.max(-ctl.offset).min(ctl.offset)
+}
+
+/// Topological order of controls so every leader comes before the controls it drives.
+fn control_drive_order(controls: [Control]) -> Vec<u64> {
+    let n = controls.len()
+    let indeg = Vec.filled(n, 0u64)
+    for ci in 0..n {
+        for d in controls[ci].drives {
+            if find_control(controls, d.control) is .Some(ti) { indeg[ti] += 1 }
+        }
+    }
+    let done = Vec.filled(n, false)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let pick: i64 = -1
+        for ci in 0..n {
+            if !done[ci] && indeg[ci] == 0 { pick = ci.to_i64(); break }
+        }
+        if pick < 0 { break }
+        let at = pick.to_u64()
+        done[at] = true
+        order.push(at)
+        for d in controls[at].drives {
+            if find_control(controls, d.control) is .Some(ti) { indeg[ti] -= 1 }
+        }
+    }
+    order
 }
 
 fn colour_link_of(c: CharacterFile, id: str) -> Option<str> {
@@ -370,6 +489,11 @@ fn look_mark(look: Look, id: str) -> Option<LookMark> {
     .None
 }
 
+fn look_control(look: Look, id: str) -> Option<LookControl> {
+    for c in look.controls { if c.name == id { return .Some(c.clone()) } }
+    .None
+}
+
 /// Pins that resolve to this look again with the given character file. Every slot, control,
 /// resolved colour, active mark and mark colour and opacity is pinned, so a loaded or copied look
 /// keeps its body, shape, colours and marks even if the file's palettes or rolls change.
@@ -382,6 +506,11 @@ pub fn Look.pins(look: Look, file: CharacterFile, seed: i64) -> Pins fails { Bad
         let known = false
         for slot in file.slots { if slot.id == ls.slot { known = true } }
         if !known { fail bad("the look names slot \"${ls.slot}\", which the character file does not have") }
+    }
+    for lc in look.controls {
+        if find_control(file.controls, lc.name) is .None {
+            fail bad("the look names control \"${lc.name}\", which the character file does not have")
+        }
     }
     for slot in file.slots {
         let found = false
@@ -396,21 +525,60 @@ pub fn Look.pins(look: Look, file: CharacterFile, seed: i64) -> Pins fails { Bad
     }
     let chosen_parts: Vec<(str, str)> = []
     for ls in look.slots { chosen_parts.push((ls.slot.clone(), ls.part.clone())) }
+    let has_controls = look.controls.len() > 0
+    let uneven_id = ""
+    let uneven_eff = 0.0f32
     for ctl in file.controls {
         if ctl.bodies.len() > 0 && !ctl.bodies.contains(look.body) { continue }
         if file.control_refusal(look.body, ctl, chosen_parts.view_of()) != "" { continue }
-        let value: f32 = if ctl.key != "" {
+        let bounds = ctl.bounds_for(look.body)
+        let value: f32 = if has_controls {
+            if look_control(look, ctl.id) is .Some(lc) { lc.value } else { 0.0 }
+        } else if ctl.key != "" {
             look_weight(look, ctl.key) ?? 0.0
         } else if look_weight(look, ctl.negative) is .Some(w) && w != 0.0 {
             -w
         } else if look_weight(look, ctl.positive) is .Some(w) && w != 0.0 {
             w
         } else { 0.0 }
-        let bounds = ctl.bounds_for(look.body)
         if value < bounds[0] || value > bounds[1] {
             fail bad("the look puts control \"${ctl.id}\" at $value, outside ${bounds[0]} to ${bounds[1]}")
         }
         out.controls.push(ControlPin { name: ctl.id.clone(), value: value })
+        if ctl.uneven {
+            uneven_id = ctl.id.clone()
+            uneven_eff = if look_control(look, ctl.id) is .Some(lc) { (lc.value + lc.driven).max(bounds[0]).min(bounds[1]) } else { value }
+        }
+    }
+    // Keep the uneven slider value when every sided offset reproduces bit-for-bit under `seed`;
+    // if `seed` flips the pattern past a control's own offset limit, zero uneven and pin exact offsets.
+    let seed_u = seed.to_u64()
+    let keep_uneven = true
+    let exact_offsets: Vec<ControlOffsetPin> = []
+    let kept_offsets: Vec<ControlOffsetPin> = []
+    for ctl in file.controls {
+        if !ctl.sides { continue }
+        if ctl.bodies.len() > 0 && !ctl.bodies.contains(look.body) { continue }
+        if file.control_refusal(look.body, ctl, chosen_parts.view_of()) != "" { continue }
+        let .Some(lc) = look_control(look, ctl.id) else { continue }
+        let eff_off = (lc.offset + lc.driven_offset).max(-ctl.offset).min(ctl.offset)
+        if eff_off.abs() > ctl.offset { fail bad("the look puts control \"${ctl.id}\" offset at $eff_off, outside ${-ctl.offset} to ${ctl.offset}") }
+        exact_offsets.push(ControlOffsetPin { name: ctl.id.clone(), offset: eff_off })
+        let d2 = coherent_uneven_offset(seed_u, ctl, uneven_eff)
+        let own2 = if d2.to_bits() == lc.driven_offset.to_bits() { lc.offset } else { eff_off - d2 }
+        if own2.abs() > ctl.offset || ((own2 + d2).max(-ctl.offset).min(ctl.offset)).to_bits() != eff_off.to_bits() {
+            keep_uneven = false
+        } else {
+            kept_offsets.push(ControlOffsetPin { name: ctl.id.clone(), offset: own2 })
+        }
+    }
+    if keep_uneven {
+        out.control_offsets = move kept_offsets
+    } else {
+        if uneven_id != "" {
+            for cp in mut out.controls { if cp.name == uneven_id { cp.value = 0.0 } }
+        }
+        out.control_offsets = move exact_offsets
     }
     for col in file.colours {
         let .Some(rgb) = look_colour(look, col.id) else { fail bad("the look has no colour \"${col.id}\"") }
@@ -603,6 +771,38 @@ pub fn CharacterFile.prune_pins(c: CharacterFile, body: str, pins: Pins) -> (Pin
         }
     }
     out.controls = kept_controls
+    let kept_offsets: Vec<ControlOffsetPin> = []
+    for pin in out.control_offsets {
+        let mut_drop = false
+        let mut_why = ""
+        let clamped_off = pin.offset
+        for ctl in c.controls {
+            if ctl.id != pin.name { continue }
+            if !ctl.sides || (ctl.bodies.len() > 0 && !ctl.bodies.contains(body)) {
+                mut_drop = true
+                mut_why = "does not fit body $body"
+                break
+            }
+            if clamped_off < -ctl.offset { clamped_off = -ctl.offset }
+            else if clamped_off > ctl.offset { clamped_off = ctl.offset }
+            for cond in ctl.when {
+                let .Some(got) = find_pin_part(out, cond.slot) else { continue }
+                if got == "" { mut_drop = true; mut_why = "needs ${slot_label(c, cond.slot)}"; break }
+                if cond.parts.len() > 0 && !template_matches(got, body, cond.parts.view_of()) {
+                    mut_drop = true
+                    mut_why = "does nothing with ${slot_label(c, cond.slot)} ${part_label(c, cond.slot, got)}"
+                    break
+                }
+            }
+            if mut_drop { break }
+        }
+        if mut_drop {
+            notes.push("Dropped ${pin.name} offset: $mut_why")
+        } else {
+            kept_offsets.push(ControlOffsetPin { name: pin.name.clone(), offset: clamped_off })
+        }
+    }
+    out.control_offsets = kept_offsets
     let msg = ""
     for n in notes {
         if msg.len > 0 { msg = "$msg; $n" } else { msg = n.clone() }
@@ -951,24 +1151,31 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
     let ctl_active = Vec.filled(n_ctls, false)
     let ctl_pinned = Vec.filled(n_ctls, false)
     let ctl_vals = Vec.filled(n_ctls, 0.0f32)
+    let ctl_driven = Vec.filled(n_ctls, 0.0f32)
+    let ctl_eff = Vec.filled(n_ctls, 0.0f32)
+    let ctl_lo = Vec.filled(n_ctls, 0.0f32)
+    let ctl_hi = Vec.filled(n_ctls, 0.0f32)
     let ctl_roll_lo = Vec.filled(n_ctls, 0.0f32)
     let ctl_roll_hi = Vec.filled(n_ctls, 0.0f32)
+    let has_leader = Vec.filled(n_ctls, false)
     for ci in 0..n_ctls {
         let ctl = c.controls[ci]
         if ctl.bodies.len() > 0 && !ctl.bodies.contains(body.id) {
-            if find_control_pin(p, ctl.id) is .Some(_) {
+            if find_control_pin(p, ctl.id) is .Some(_) || find_control_offset_pin(p, ctl.id) is .Some(_) {
                 fail bad("control \"${ctl.id}\": does not fit body ${body.id}")
             }
             continue
         }
         let why = c.control_refusal(body.id.clone(), ctl, chosen_all.view_of())
         if why != "" {
-            if find_control_pin(p, ctl.id) is .Some(_) { fail bad("control \"${ctl.id}\": $why") }
+            if find_control_pin(p, ctl.id) is .Some(_) || find_control_offset_pin(p, ctl.id) is .Some(_) { fail bad("control \"${ctl.id}\": $why") }
             continue
         }
         let bounds = ctl.bounds_for(body.id)
         let r = ctl.roll_for(body.id)
         ctl_active[ci] = true
+        ctl_lo[ci] = bounds[0]
+        ctl_hi[ci] = bounds[1]
         ctl_roll_lo[ci] = r[0]
         ctl_roll_hi[ci] = r[1]
         if find_control_pin(p, ctl.id) is .Some(i) {
@@ -984,8 +1191,38 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             if style_value is .Some(sv) && sv.is_finite() && sv >= bounds[0] && sv <= bounds[1] {
                 ctl_vals[ci] = sv
                 ctl_pinned[ci] = true
+            }
+        }
+    }
+    for ci in 0..n_ctls {
+        if !ctl_active[ci] { continue }
+        for d in c.controls[ci].drives {
+            if find_control(c.controls, d.control) is .Some(ti) && ctl_active[ti] { has_leader[ti] = true }
+        }
+    }
+    // Roll leaders first in topological order, then followers closely round their driven values.
+    let order = control_drive_order(c.controls.view_of())
+    for ci in order {
+        if !ctl_active[ci] { continue }
+        let ctl = c.controls[ci]
+        if !ctl_pinned[ci] {
+            if !has_leader[ci] {
+                ctl_vals[ci] = roll_bell(seed, ctl.id, ctl_roll_lo[ci], ctl_roll_hi[ci])
             } else {
-                ctl_vals[ci] = roll_bell(seed, ctl.id, r[0], r[1])
+                let anchor = clamp_zero(ctl_roll_lo[ci], ctl_roll_hi[ci])
+                let raw = roll_bell(seed, ctl.id, ctl_roll_lo[ci], ctl_roll_hi[ci]).to_f64() - anchor
+                let tightness = if ctl.level == "detail" { 0.35 } else if ctl.level == "main" { 0.55 } else { 0.5 }
+                let own = (raw * tightness).to_f32()
+                let drv = ctl_driven[ci]
+                let eff = (own + drv).max(ctl_roll_lo[ci]).min(ctl_roll_hi[ci])
+                ctl_vals[ci] = (eff - drv).max(ctl_lo[ci]).min(ctl_hi[ci])
+            }
+        }
+        let eff = (ctl_vals[ci] + ctl_driven[ci]).max(ctl_lo[ci]).min(ctl_hi[ci])
+        ctl_eff[ci] = eff
+        for d in ctl.drives {
+            if find_control(c.controls, d.control) is .Some(ti) && ctl_active[ti] {
+                ctl_driven[ti] += eff * d.factor
             }
         }
     }
@@ -998,7 +1235,7 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             let .Some(ci) = find_control(c.controls, cid) else { continue }
             if !ctl_active[ci] || ctl_pinned[ci] { continue }
             let anchor = clamp_zero(ctl_roll_lo[ci], ctl_roll_hi[ci])
-            let d = ctl_vals[ci].to_f64() - anchor
+            let d = ctl_eff[ci].to_f64() - anchor
             sum_sq += d * d
             idxs.push(ci)
         }
@@ -1006,13 +1243,43 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
             let scale = lim / sum_sq.sqrt()
             for ci in idxs {
                 let anchor = clamp_zero(ctl_roll_lo[ci], ctl_roll_hi[ci])
-                let v = (anchor + (ctl_vals[ci].to_f64() - anchor) * scale).to_f32()
-                ctl_vals[ci] = v.max(ctl_roll_lo[ci]).min(ctl_roll_hi[ci])
+                let target = (anchor + (ctl_eff[ci].to_f64() - anchor) * scale).to_f32().max(ctl_roll_lo[ci]).min(ctl_roll_hi[ci])
+                ctl_vals[ci] = (target - ctl_driven[ci]).max(ctl_lo[ci]).min(ctl_hi[ci])
             }
         }
     }
+    // Final topological pass after budgets so driven values and effective values stay exact.
+    for ci in 0..n_ctls { ctl_driven[ci] = 0.0 }
+    let uneven_amount = 0.0f32
+    let has_uneven_ctl = false
+    for ci in order {
+        if !ctl_active[ci] { continue }
+        let ctl = c.controls[ci]
+        let eff = (ctl_vals[ci] + ctl_driven[ci]).max(ctl_lo[ci]).min(ctl_hi[ci])
+        ctl_eff[ci] = eff
+        if ctl.uneven { has_uneven_ctl = true; uneven_amount = eff }
+        for d in ctl.drives {
+            if find_control(c.controls, d.control) is .Some(ti) && ctl_active[ti] {
+                ctl_driven[ti] += eff * d.factor
+            }
+        }
+    }
+    let side_weights: Vec<LookSideWeight> = []
+    let controls_out: Vec<LookControl> = []
     for ci in 0..n_ctls {
-        if ctl_active[ci] { apply_control(c.controls[ci], ctl_vals[ci], mut weights) }
+        if !ctl_active[ci] { continue }
+        let ctl = c.controls[ci]
+        let drv_off = if ctl.sides {
+            if has_uneven_ctl { coherent_uneven_offset(seed, ctl, uneven_amount) } else { 0.0 }
+        } else { 0.0 }
+        let own_off = if ctl.sides {
+            if find_control_offset_pin(p, ctl.id) is .Some(oi) { p.control_offsets[oi].offset } else { 0.0 }
+        } else { 0.0 }
+        let eff_off = if ctl.sides { (own_off + drv_off).max(-ctl.offset).min(ctl.offset) } else { 0.0 }
+        controls_out.push(LookControl {
+            name: ctl.id.clone(), value: ctl_vals[ci], driven: ctl_driven[ci], offset: own_off, driven_offset: drv_off
+        })
+        apply_control(ctl, ctl_eff[ci], eff_off, [ctl_lo[ci], ctl_hi[ci]], mut weights, mut side_weights)
     }
     let colours: Vec<(str, [f32; 3])> = []
     let materials: Vec<(str, [f32; 3])> = []
@@ -1101,9 +1368,13 @@ pub fn CharacterFile.resolve(c: CharacterFile, p: Pins) -> Look fails { Bad } {
     let active: Vec<(str, f32)> = []
     let sorted = sorted_weights(weights)
     for pair in sorted { if pair.1 != 0.0 { active.push((pair.0.clone(), pair.1)) } }
+    let active_sides: Vec<LookSideWeight> = []
+    let sorted_sides = sorted_side_weights(side_weights)
+    for sw in sorted_sides { if sw.left != 0.0 || sw.right != 0.0 { active_sides.push(sw.clone()) } }
     Look {
         body: body.id.clone(), body_file: body.file.clone(), height: height, pieces: pieces, slots: slots_out,
-        weights: move active, soft_stacks: c.soft_stacks.clone(), colours: move colours, materials: move materials, paints: move paints, marks: move marks
+        weights: move active, side_weights: move active_sides, controls: move controls_out,
+        soft_stacks: c.soft_stacks.clone(), colours: move colours, materials: move materials, paints: move paints, marks: move marks
     }
 }
 
@@ -1125,6 +1396,10 @@ pub fn Look.same_geometry(a: Look, b: Look) -> bool {
     if a.weights.len() != b.weights.len() { return false }
     for i in 0..a.weights.len() {
         if a.weights[i].0 != b.weights[i].0 || a.weights[i].1.to_bits() != b.weights[i].1.to_bits() { return false }
+    }
+    if a.side_weights.len() != b.side_weights.len() { return false }
+    for i in 0..a.side_weights.len() {
+        if a.side_weights[i].name != b.side_weights[i].name || a.side_weights[i].left.to_bits() != b.side_weights[i].left.to_bits() || a.side_weights[i].right.to_bits() != b.side_weights[i].right.to_bits() { return false }
     }
     if a.soft_stacks.len() != b.soft_stacks.len() { return false }
     for i in 0..a.soft_stacks.len() {

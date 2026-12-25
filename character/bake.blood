@@ -4,6 +4,9 @@ namespace artery.character
 struct ActiveShape {
     tuck: bool
     weight: f32
+    left: f32
+    right: f32
+    sided: bool
     vertices: Vec<u32>
     positions: Vec<math.Vec3>
     normals: Vec<math.Vec3>
@@ -18,6 +21,8 @@ struct BakePlan { mesh: u32, primitive: u32, active: Vec<ActiveShape> }
 struct BakingPart {
     plan: BakePlan
     part: artery.model.Part
+    /// Rest X of each vertex when any active shape is sided; empty otherwise.
+    rest_x: Vec<f32>
     /// What all Tuck shapes and their combinations move each vertex together.
     tucks: Vec<math.Vec3>
     tucked: Vec<bool>
@@ -67,8 +72,9 @@ pub fn Character.bake(c: Character) -> Baking fails { Broken } {
             let copies = copies_of(part.source_vertices.view_of(), sm.vertex_count)
             let group = c.mesh_groups[mesh]
             for sh in sm.shapes {
-                let weight = c.shape_weight(sh, group)
-                if weight == 0.0 || sh.moves.count == 0 { continue }
+                let (wl, wr, sided) = c.shape_sides(sh, group)
+                if (wl == 0.0 && wr == 0.0) || sh.moves.count == 0 { continue }
+                let weight = if sided { (wl + wr) * 0.5 } else { wl }
                 let stack: Option<u64> = .None
                 for i in 0..c.stacks.len() {
                     for name in c.stacks[i] { if name == sh.name { stack = .Some(i) } }
@@ -79,7 +85,7 @@ pub fn Character.bake(c: Character) -> Baking fails { Broken } {
                 if part.source_vertices.len() > 0 { moves = spread(moves, copies) }
                 let Moves { vertices, positions, normals } = move moves
                 if vertices.len() == 0 { continue }
-                active.push(ActiveShape { tuck: sh.name.starts_with("Tuck") && weight > 0.0, weight: weight, vertices: move vertices, positions: move positions, normals: move normals, stack: stack, morph: morph })
+                active.push(ActiveShape { tuck: sh.name.starts_with("Tuck") && (wl > 0.0 || wr > 0.0), weight: weight, left: wl, right: wr, sided: sided, vertices: move vertices, positions: move positions, normals: move normals, stack: stack, morph: morph })
             }
             if active.len() > 0 {
                 queue.push(.Some(BakePlan { mesh: mesh.to_u32(), primitive: sm.primitive, active: move active }))
@@ -133,15 +139,24 @@ fn open_part(m: artery.model.Model, move plan: BakePlan, stack_count: u64) -> Ba
     let largest: Vec<Vec<f32>> = []
     let uses_stack = false
     let hides = false
-    for sh in plan.active { if sh.tuck { hides = true } }
-    for sh in plan.active { if sh.stack is .Some(_) { uses_stack = true } }
+    let any_sided = false
+    for sh in plan.active {
+        if sh.tuck { hides = true }
+        if sh.stack is .Some(_) { uses_stack = true }
+        if sh.sided { any_sided = true }
+    }
+    let rest_x: Vec<f32> = if any_sided {
+        let xs: Vec<f32> = Vec.with_capacity(n)
+        for p in part.positions { xs.push(p.x) }
+        xs
+    } else { [] }
     if uses_stack {
         for _ in 0..stack_count {
             sums.push(Vec.filled(n, math.Vec3.ZERO))
             largest.push(Vec.filled(n, 0.0f32))
         }
     }
-    BakingPart { tucks: if hides { Vec.filled(n, math.Vec3.ZERO) } else { [] }, tucked: Vec.filled(n, false), plan: move plan, part: part, touched: move touched, sums: move sums, largest: move largest, phase: .Shapes, item: 0, at: 0, finish_at: 0, done: false }
+    BakingPart { rest_x: move rest_x, tucks: if hides { Vec.filled(n, math.Vec3.ZERO) } else { [] }, tucked: Vec.filled(n, false), plan: move plan, part: part, touched: move touched, sums: move sums, largest: move largest, phase: .Shapes, item: 0, at: 0, finish_at: 0, done: false }
 }
 
 /// One step of a part's bake, up to `budget` vertices or sparse moves.
@@ -154,10 +169,12 @@ fn step_part(mut cur: BakingPart, budget: u64) -> u64 {
             let shape = cur.plan.active[cur.item]
             let total = shape.vertices.len()
             let take = std.num.min(left, total - cur.at)
-            let w = shape.weight
+            let base_w = shape.weight
             let stack = shape.stack
             for j in cur.at..cur.at + take {
                 let vert = shape.vertices[j].to_u64()
+                let w = if shape.sided { side_weight_at(cur.rest_x[vert], shape.left, shape.right) } else { base_w }
+                if w == 0.0 { continue }
                 let delta = shape.positions[j].scale(w)
                 if shape.morph is .Some(m) {
                     cur.part.morphs[m].positions[vert] = cur.part.morphs[m].positions[vert].add(delta)

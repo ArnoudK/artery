@@ -1,0 +1,301 @@
+/// Compact shareable look codes carrying every resolved field, control value and side offset
+/// bit for bit, checked by version and checksum.
+namespace artery.appearance
+
+const CODE_PREFIX: str = "artery2:"
+const CODE_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+fn code_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn code_put_f32(mut out: Vec<u8>, v: f32) { code_put_u32(mut out, v.to_bits()) }
+
+fn code_put_str(mut out: Vec<u8>, s: str) {
+    code_put_u32(mut out, s.len.to_u32())
+    for i in 0..s.len { out.push(s.byte(i)) }
+}
+
+fn code_put_colour(mut out: Vec<u8>, c: [f32; 3]) {
+    code_put_f32(mut out, c[0]); code_put_f32(mut out, c[1]); code_put_f32(mut out, c[2])
+}
+
+fn code_put_texts(mut out: Vec<u8>, xs: [str]) {
+    code_put_u32(mut out, xs.len.to_u32())
+    for x in xs { code_put_str(mut out, x) }
+}
+
+fn code_put_weights(mut out: Vec<u8>, xs: [(str, f32)]) {
+    code_put_u32(mut out, xs.len.to_u32())
+    for x in xs { code_put_str(mut out, x.0); code_put_f32(mut out, x.1) }
+}
+
+@overflow(wrap)
+fn code_checksum(bytes: [u8]) -> u32 {
+    let h: u32 = 2166136261u32
+    for b in bytes { h = (h ^ b.to_u32()) * 16777619u32 }
+    h
+}
+
+fn base64url_encode(bytes: [u8]) -> str {
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < bytes.len {
+        let a = bytes[i].to_u32()
+        let b = if i + 1 < bytes.len { bytes[i + 1].to_u32() } else { 0u32 }
+        let c = if i + 2 < bytes.len { bytes[i + 2].to_u32() } else { 0u32 }
+        let n = (a << 16) | (b << 8) | c
+        let i0 = ((n >> 18) & 63).to_u64()
+        let i1 = ((n >> 12) & 63).to_u64()
+        let i2 = ((n >> 6) & 63).to_u64()
+        let i3 = (n & 63).to_u64()
+        out.push_str(CODE_ALPHABET[i0..i0 + 1])
+        out.push_str(CODE_ALPHABET[i1..i1 + 1])
+        if i + 1 < bytes.len { out.push_str(CODE_ALPHABET[i2..i2 + 1]) }
+        if i + 2 < bytes.len { out.push_str(CODE_ALPHABET[i3..i3 + 1]) }
+        i += 3
+    }
+    out.finish()
+}
+
+fn base64url_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a' + 26).to_i32() }
+    if b >= '0' && b <= '9' { return (b - '0' + 52).to_i32() }
+    if b == '-' { return 62 }
+    if b == '_' { return 63 }
+    -1
+}
+
+fn base64url_decode(text: str) -> Vec<u8> fails { Bad } {
+    if text.len % 4 == 1 { fail bad("the look code length is invalid") }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < text.len {
+        let rem = text.len - i
+        let v0 = base64url_val(text.byte(i))
+        let v1 = base64url_val(text.byte(i + 1))
+        if v0 < 0 || v1 < 0 { fail bad("the look code has a character outside base64url") }
+        let v2 = if rem >= 3 { base64url_val(text.byte(i + 2)) } else { 0 }
+        let v3 = if rem >= 4 { base64url_val(text.byte(i + 3)) } else { 0 }
+        if v2 < 0 || v3 < 0 { fail bad("the look code has a character outside base64url") }
+        let n = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6) | v3.to_u32()
+        out.push(((n >> 16) & 255).to_u8())
+        if rem >= 3 { out.push(((n >> 8) & 255).to_u8()) }
+        if rem >= 4 { out.push((n & 255).to_u8()) }
+        i += 4
+    }
+    out
+}
+
+fn code_take_u32(bytes: [u8], mut at: u64, what: str) -> u32 fails { Bad } {
+    if at + 4 > bytes.len { fail bad("the look code ends early while reading $what") }
+    let v = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+    at += 4
+    v
+}
+
+fn code_take_f32(bytes: [u8], mut at: u64, what: str) -> f32 fails { Bad } {
+    let f = std.f32.from_bits(code_take_u32(bytes, mut at, what)?)
+    if !f.is_finite() { fail bad("the look code has a non-finite number in $what") }
+    f
+}
+
+fn code_take_str(bytes: [u8], mut at: u64, what: str) -> str fails { Bad } {
+    let n = code_take_u32(bytes, mut at, what)?.to_u64()
+    if n > 65536 || at + n > bytes.len { fail bad("the look code ends early while reading $what") }
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { raw.push(bytes[at + i]) }
+    at += n
+    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail bad("the look code has invalid UTF-8 in $what") }
+}
+
+fn code_take_colour(bytes: [u8], mut at: u64, what: str) -> [f32; 3] fails { Bad } {
+    [code_take_f32(bytes, mut at, what)?, code_take_f32(bytes, mut at, what)?, code_take_f32(bytes, mut at, what)?]
+}
+
+fn code_take_texts(bytes: [u8], mut at: u64, what: str) -> Vec<str> fails { Bad } {
+    let n = code_take_u32(bytes, mut at, what)?.to_u64()
+    if n > 4096 { fail bad("the look code has too many entries in $what") }
+    let out: Vec<str> = []
+    for _ in 0..n { out.push(code_take_str(bytes, mut at, what)?) }
+    out
+}
+
+fn code_take_weights(bytes: [u8], mut at: u64, what: str) -> Vec<(str, f32)> fails { Bad } {
+    let n = code_take_u32(bytes, mut at, what)?.to_u64()
+    if n > 4096 { fail bad("the look code has too many entries in $what") }
+    let out: Vec<(str, f32)> = []
+    for _ in 0..n { out.push((code_take_str(bytes, mut at, what)?, code_take_f32(bytes, mut at, what)?)) }
+    out
+}
+
+/// Encodes a resolved look as a compact shareable code (`artery2:...`) with exact float bits,
+/// control values, side offsets and a checksum.
+pub fn Look.code(look: Look) -> str {
+    let payload: Vec<u8> = []
+    code_put_u32(mut payload, 2u32)
+    code_put_str(mut payload, look.body)
+    code_put_str(mut payload, look.body_file)
+    code_put_f32(mut payload, look.height)
+    code_put_texts(mut payload, look.pieces.view_of())
+    code_put_u32(mut payload, look.slots.len().to_u32())
+    for s in look.slots {
+        code_put_str(mut payload, s.slot)
+        code_put_str(mut payload, s.part)
+        code_put_str(mut payload, s.file)
+        code_put_weights(mut payload, s.keys.view_of())
+    }
+    code_put_weights(mut payload, look.weights.view_of())
+    code_put_u32(mut payload, look.side_weights.len().to_u32())
+    for sw in look.side_weights {
+        code_put_str(mut payload, sw.name)
+        code_put_f32(mut payload, sw.left)
+        code_put_f32(mut payload, sw.right)
+    }
+    code_put_u32(mut payload, look.controls.len().to_u32())
+    for lc in look.controls {
+        code_put_str(mut payload, lc.name)
+        code_put_f32(mut payload, lc.value)
+        code_put_f32(mut payload, lc.driven)
+        code_put_f32(mut payload, lc.offset)
+        code_put_f32(mut payload, lc.driven_offset)
+    }
+    code_put_u32(mut payload, look.soft_stacks.len().to_u32())
+    for st in look.soft_stacks { code_put_texts(mut payload, st.view_of()) }
+    code_put_u32(mut payload, look.colours.len().to_u32())
+    for c in look.colours { code_put_str(mut payload, c.0); code_put_colour(mut payload, c.1) }
+    code_put_u32(mut payload, look.materials.len().to_u32())
+    for m in look.materials { code_put_str(mut payload, m.0); code_put_colour(mut payload, m.1) }
+    code_put_u32(mut payload, look.paints.len().to_u32())
+    for p in look.paints {
+        code_put_str(mut payload, p.slot); code_put_str(mut payload, p.material)
+        code_put_colour(mut payload, p.colour)
+        code_put_str(mut payload, p.side); code_put_str(mut payload, p.where)
+    }
+    code_put_u32(mut payload, look.marks.len().to_u32())
+    for m in look.marks {
+        code_put_str(mut payload, m.id); code_put_str(mut payload, m.file)
+        code_put_texts(mut payload, m.reaches.view_of())
+        code_put_colour(mut payload, m.colour)
+        code_put_f32(mut payload, m.opacity)
+        code_put_f32(mut payload, m.place[0]); code_put_f32(mut payload, m.place[1])
+        code_put_f32(mut payload, m.size); code_put_f32(mut payload, m.turn)
+        payload.push(if m.mirror { 1u8 } else { 0u8 })
+    }
+    let crc = code_checksum(payload.view_of())
+    code_put_u32(mut payload, crc)
+    "${CODE_PREFIX}${base64url_encode(payload.view_of())}"
+}
+
+/// Decodes a shareable look code written by `Look.code`, refusing old, unknown or damaged codes
+/// with a reason.
+pub fn Look.from_code(text: str) -> Look fails { Bad } {
+    let trimmed = text.trim()
+    if trimmed.starts_with("artery1:") {
+        fail bad("the look code is version 1, which lacks control values and side offsets")
+    }
+    if !trimmed.starts_with(CODE_PREFIX) {
+        fail bad("the look code must begin with \"$CODE_PREFIX\"")
+    }
+    let bytes = base64url_decode(trimmed[CODE_PREFIX.len..trimmed.len].clone())?
+    if bytes.len() < 8 { fail bad("the look code is too short") }
+    let body_len = bytes.len() - 4
+    let at_crc = body_len
+    let want_crc = code_take_u32(bytes.view_of(), mut at_crc, "checksum")?
+    let payload: Vec<u8> = Vec.with_capacity(body_len)
+    for i in 0..body_len { payload.push(bytes[i]) }
+    if code_checksum(payload.view_of()) != want_crc { fail bad("the look code checksum does not match") }
+    let at = 0u64
+    let ver = code_take_u32(payload.view_of(), mut at, "version")?
+    if ver != 2 { fail bad("the look code version must be 2, not $ver") }
+    let body = code_take_str(payload.view_of(), mut at, "body")?
+    let body_file = code_take_str(payload.view_of(), mut at, "body_file")?
+    let height = code_take_f32(payload.view_of(), mut at, "height")?
+    let pieces = code_take_texts(payload.view_of(), mut at, "pieces")?
+    let n_slots = code_take_u32(payload.view_of(), mut at, "slots")?.to_u64()
+    if n_slots > 4096 { fail bad("the look code has too many slots") }
+    let slots: Vec<LookSlot> = []
+    for _ in 0..n_slots {
+        slots.push(LookSlot {
+            slot: code_take_str(payload.view_of(), mut at, "slot")?,
+            part: code_take_str(payload.view_of(), mut at, "slot part")?,
+            file: code_take_str(payload.view_of(), mut at, "slot file")?,
+            keys: code_take_weights(payload.view_of(), mut at, "slot keys")?
+        })
+    }
+    let weights = code_take_weights(payload.view_of(), mut at, "weights")?
+    let n_sides = code_take_u32(payload.view_of(), mut at, "side_weights")?.to_u64()
+    if n_sides > 4096 { fail bad("the look code has too many side_weights") }
+    let side_weights: Vec<LookSideWeight> = []
+    for _ in 0..n_sides {
+        side_weights.push(LookSideWeight {
+            name: code_take_str(payload.view_of(), mut at, "side_weights")?,
+            left: code_take_f32(payload.view_of(), mut at, "side_weights left")?,
+            right: code_take_f32(payload.view_of(), mut at, "side_weights right")?
+        })
+    }
+    let n_ctls = code_take_u32(payload.view_of(), mut at, "controls")?.to_u64()
+    if n_ctls > 4096 { fail bad("the look code has too many controls") }
+    let controls: Vec<LookControl> = []
+    for _ in 0..n_ctls {
+        controls.push(LookControl {
+            name: code_take_str(payload.view_of(), mut at, "controls")?,
+            value: code_take_f32(payload.view_of(), mut at, "controls value")?,
+            driven: code_take_f32(payload.view_of(), mut at, "controls driven")?,
+            offset: code_take_f32(payload.view_of(), mut at, "controls offset")?,
+            driven_offset: code_take_f32(payload.view_of(), mut at, "controls driven_offset")?
+        })
+    }
+    let n_stacks = code_take_u32(payload.view_of(), mut at, "soft_stacks")?.to_u64()
+    if n_stacks > 1024 { fail bad("the look code has too many soft_stacks") }
+    let soft_stacks: Vec<Vec<str>> = []
+    for _ in 0..n_stacks { soft_stacks.push(code_take_texts(payload.view_of(), mut at, "soft_stacks")?) }
+    let n_cols = code_take_u32(payload.view_of(), mut at, "colours")?.to_u64()
+    if n_cols > 4096 { fail bad("the look code has too many colours") }
+    let colours: Vec<(str, [f32; 3])> = []
+    for _ in 0..n_cols { colours.push((code_take_str(payload.view_of(), mut at, "colours")?, code_take_colour(payload.view_of(), mut at, "colours")?)) }
+    let n_mats = code_take_u32(payload.view_of(), mut at, "materials")?.to_u64()
+    if n_mats > 4096 { fail bad("the look code has too many materials") }
+    let materials: Vec<(str, [f32; 3])> = []
+    for _ in 0..n_mats { materials.push((code_take_str(payload.view_of(), mut at, "materials")?, code_take_colour(payload.view_of(), mut at, "materials")?)) }
+    let n_paints = code_take_u32(payload.view_of(), mut at, "paints")?.to_u64()
+    if n_paints > 4096 { fail bad("the look code has too many paints") }
+    let paints: Vec<LookPaint> = []
+    for _ in 0..n_paints {
+        paints.push(LookPaint {
+            slot: code_take_str(payload.view_of(), mut at, "paints slot")?,
+            material: code_take_str(payload.view_of(), mut at, "paints material")?,
+            colour: code_take_colour(payload.view_of(), mut at, "paints colour")?,
+            side: code_take_str(payload.view_of(), mut at, "paints side")?,
+            where: code_take_str(payload.view_of(), mut at, "paints where")?
+        })
+    }
+    let n_marks = code_take_u32(payload.view_of(), mut at, "marks")?.to_u64()
+    if n_marks > 4096 { fail bad("the look code has too many marks") }
+    let marks: Vec<LookMark> = []
+    for _ in 0..n_marks {
+        let id = code_take_str(payload.view_of(), mut at, "marks id")?
+        let file = code_take_str(payload.view_of(), mut at, "marks file")?
+        let reaches = code_take_texts(payload.view_of(), mut at, "marks reaches")?
+        let colour = code_take_colour(payload.view_of(), mut at, "marks colour")?
+        let opacity = code_take_f32(payload.view_of(), mut at, "marks opacity")?
+        let px = code_take_f32(payload.view_of(), mut at, "marks place x")?
+        let py = code_take_f32(payload.view_of(), mut at, "marks place y")?
+        let size = code_take_f32(payload.view_of(), mut at, "marks size")?
+        let turn = code_take_f32(payload.view_of(), mut at, "marks turn")?
+        if at >= payload.len() { fail bad("the look code ends early while reading marks mirror") }
+        let mb = payload[at]; at += 1
+        if mb > 1 { fail bad("the look code has an invalid mirror flag") }
+        marks.push(LookMark { id: id, file: file, reaches: reaches, colour: colour, opacity: opacity, place: [px, py], size: size, turn: turn, mirror: mb == 1 })
+    }
+    if at != payload.len() { fail bad("the look code has trailing bytes") }
+    Look {
+        body: body, body_file: body_file, height: height, pieces: pieces, slots: slots, weights: weights,
+        side_weights: side_weights, controls: controls, soft_stacks: soft_stacks, colours: colours,
+        materials: materials, paints: paints, marks: marks
+    }
+}

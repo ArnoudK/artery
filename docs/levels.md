@@ -635,6 +635,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `seed` | whole 0 to 9007199254740991 | `0` | Seed of every choice not pinned |
 | `parts` | list of group { slot part } | `[]` | Parts pinned by slot; an empty part pins the slot empty |
 | `controls` | list of group { name value } | `[]` | Control values pinned by control id |
+| `control_offsets` | list of group { name offset } | `[]` | Left-right offsets pinned by control id; may be left out |
 | `colours` | list of group { name choice } | `[]` | Colour choices pinned by colour id |
 | `marks` | list of group { mark on } | `[]` | Skin marks pinned on or off by mark id |
 | `colour_values` | list of group { name colour } | `[]` | Free linear colours pinned by colour id, instead of a palette choice; may be left out |

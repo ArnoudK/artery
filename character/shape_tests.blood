@@ -628,3 +628,131 @@ test "a vertex split for tangents moves every copy alike" {
     assert part.normals[0].x > 0.3 && part.normals[3].x > 0.3
     assert part.normals[0].dot(v3(0.4, 0.0, 1.0).normalize_or_zero()) > 0.9999
 }
+
+test "sided shapes blend smoothly across the midline, move eye joints and blink per side, and match uniform bit for bit at zero offset" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    // Body with left eye (+0.03), midline (0.0), mid-band (+0.00225, -0.00225) and right eye (-0.03) vertices plus a Blink morph.
+    let xs = [0.03f32, 0.00225, 0.0, -0.00225, -0.03]
+    let pos: Vec<math.Vec3> = []
+    let nrm: Vec<math.Vec3> = []
+    let tan: Vec<math.Vec4> = []
+    for x in xs {
+        pos.push(v3(x, 1.5, 0.05))
+        nrm.push(v3(0.0, 0.0, 1.0))
+        tan.push(v3(1.0, 0.0, 0.0).extend(1.0))
+    }
+    let part = plain_part(pos.clone(), nrm.clone(), tan.clone())
+    part.morphs = [artery.model.Morph { positions: Vec.filled(5, v3(0.0, -0.01, 0.0)), normals: Vec.filled(5, math.Vec3.ZERO) }].to_vec()
+    let m = artery.model.Model {
+        nodes: [
+            artery.model.Node { name: "Head", rest: artery.world.Pose { at: v3(0.0, 1.5, 0.0) }, children: [1, 2], mesh: .Some(0) },
+            artery.model.Node {
+                name: "Shape_Eye.L", parent: .Some(0), rest: artery.world.Pose { at: v3(0.032, 0.0, 0.05) }, children: [3],
+                extras: .Some("{\"shape_transform\":{\"entries\":[{\"key\":\"EyesHigh\",\"translation\":[0,0.02,0]}]}}")
+            },
+            artery.model.Node {
+                name: "Shape_Eye.R", parent: .Some(0), rest: artery.world.Pose { at: v3(-0.032, 0.0, 0.05) }, children: [4],
+                extras: .Some("{\"shape_transform\":{\"entries\":[{\"key\":\"EyesHigh\",\"translation\":[0,0.02,0]}]}}")
+            },
+            artery.model.Node { name: "Eye.L", parent: .Some(1), children: [], rest: artery.world.Pose {} },
+            artery.model.Node { name: "Eye.R", parent: .Some(2), children: [], rest: artery.world.Pose {} }
+        ].to_vec(),
+        roots: [0u32].to_vec(),
+        meshes: [artery.model.Mesh { name: "head", parts: [part], morphs: [artery.model.MorphName { name: "Blink", weight: 0.0 }].to_vec() }].to_vec(),
+        materials: [artery.model.Material { name: "skin" }].to_vec(), images: [], skins: [], clips: []
+    }
+    let sh_all = [
+        ShapeIn { name: "EyesHigh", vertices: [0u32, 1, 2, 3, 4].to_vec(), positions: Vec.filled(5, v3(0.0, 0.02, 0.0)), normals: Vec.filled(5, math.Vec3.ZERO) },
+        ShapeIn { name: "EyesHigh>Blink", vertices: [0u32, 4].to_vec(), positions: [v3(0.0, -0.004, 0.0), v3(0.0, -0.004, 0.0)].to_vec(), normals: Vec.filled(2, math.Vec3.ZERO) }
+    ]
+    let bytes = one_shapes_bytes(0, 0, 5, sh_all)
+    // Zero offset: set_side_key(w, w) must match set_key(w) bit for bit.
+    let u = d.between(0.0, 1.0)
+    let c_u = Character.new(m.clone())?
+    c_u.shapes(0, Shapes.read(bytes.view_of())?)?
+    c_u.set_key("EyesHigh", u)
+    let c_s0 = Character.new(m.clone())?
+    c_s0.shapes(0, Shapes.read(bytes.view_of())?)?
+    c_s0.set_side_key("EyesHigh", u, u)
+    let b_u = bake_once(c_u, 1000)?
+    let b_s0 = bake_once(c_s0, 1000)?
+    for i in 0..5u64 {
+        assert b_u.meshes[0].parts[0].positions[i].x.to_bits() == b_s0.meshes[0].parts[0].positions[i].x.to_bits()
+        assert b_u.meshes[0].parts[0].positions[i].y.to_bits() == b_s0.meshes[0].parts[0].positions[i].y.to_bits()
+        assert b_u.meshes[0].parts[0].positions[i].z.to_bits() == b_s0.meshes[0].parts[0].positions[i].z.to_bits()
+    }
+    assert c_u.look_key() == c_s0.look_key()
+
+    // Distinct left/right weights: left moves by wl, right by wr, midline smoothly in between.
+    let wl = d.between(0.5, 1.0)
+    let wr = d.between(0.0, 0.3)
+    let c_asym = Character.new(m.clone())?
+    c_asym.shapes(0, Shapes.read(bytes.view_of())?)?
+    c_asym.set_side_key("EyesHigh", wl, wr)
+    assert c_asym.look_key() != c_u.look_key()
+    let b_asym = bake_once(c_asym, 1000)?
+    let p_out = b_asym.meshes[0].parts[0]
+    assert (p_out.positions[0].y - (1.5 + 0.02 * wl)).abs() < 0.0001
+    assert (p_out.positions[4].y - (1.5 + 0.02 * wr)).abs() < 0.0001
+    // Midline (x = 0) gets exact average; +0.00225 > midline > -0.00225 smoothly.
+    assert (p_out.positions[2].y - (1.5 + 0.02 * 0.5 * (wl + wr))).abs() < 0.0001
+    assert p_out.positions[0].y > p_out.positions[1].y && p_out.positions[1].y > p_out.positions[2].y
+    assert p_out.positions[2].y > p_out.positions[3].y && p_out.positions[3].y > p_out.positions[4].y
+    // Blink morph target follows left and right sides too.
+    assert (p_out.morphs[0].positions[0].y - (-0.01 - 0.004 * wl)).abs() < 0.0001
+    assert (p_out.morphs[0].positions[4].y - (-0.01 - 0.004 * wr)).abs() < 0.0001
+    // Eye joints move independently, and Gaze aims both eyes at the same point in space.
+    let sk = c_asym.skeleton()
+    let poses = sk.rest.clone()
+    let weights = sk.morph_rest.clone()
+    c_asym.pose(mut poses, mut weights)
+    let el = sk.model_pose(poses.view_of(), 3).at
+    let er = sk.model_pose(poses.view_of(), 4).at
+    assert (el.y - (1.5 + 0.02 * wl)).abs() < 0.0001
+    assert (er.y - (1.5 + 0.02 * wr)).abs() < 0.0001
+    let g_l = sk.gaze([("Eye.L", 1.0)], "Eye.L", math.Vec3.Z)?
+    let g_r = sk.gaze([("Eye.R", 1.0)], "Eye.R", math.Vec3.Z)?
+    let (ll, lr) = (artery.animate.Look {}, artery.animate.Look {})
+    let target = v3(0.15, 1.65, 1.2)
+    for _ in 0..40 {
+        ll.aim(sk, g_l, mut poses, .Some(target), 0.05)
+        lr.aim(sk, g_r, mut poses, .Some(target), 0.05)
+    }
+    let aim_l = sk.model_pose(poses.view_of(), 3)
+    let aim_r = sk.model_pose(poses.view_of(), 4)
+    assert aim_l.turn.mul_vec3(math.Vec3.Z).dot(target.sub(aim_l.at).normalize_or_zero()) > 0.999
+    assert aim_r.turn.mul_vec3(math.Vec3.Z).dot(target.sub(aim_r.at).normalize_or_zero()) > 0.999
+    // Shapes.apply_part_sided matches Character.bake on positions.
+    let direct_pos = pos.clone()
+    let direct_nrm: Vec<math.Vec3> = []
+    assert Shapes.read(bytes.view_of())?.apply_part_sided(0, 0, [], [("EyesHigh", wl, wr)], [], mut direct_pos, mut direct_nrm)?
+    for i in 0..5u64 { assert direct_pos[i].distance(p_out.positions[i]) < 0.0001 }
+
+    // A worn head part dressed onto the character (e.g. brows/lashes) also receives left/right side weights.
+    let brow_pos = [v3(0.035, 1.54, 0.06), v3(-0.035, 1.54, 0.06)].to_vec()
+    let brow_part = plain_part(brow_pos.clone(), Vec.filled(2, v3(0.0, 0.0, 1.0)), Vec.filled(2, v3(1.0, 0.0, 0.0).extend(1.0)))
+    brow_part.morphs = [artery.model.Morph { positions: Vec.filled(2, v3(0.0, -0.002, 0.0)), normals: Vec.filled(2, math.Vec3.ZERO) }].to_vec()
+    let brow_model = artery.model.Model {
+        nodes: [
+            artery.model.Node { name: "Head", children: [1], rest: artery.world.Pose { at: v3(0.0, 1.5, 0.0) } },
+            artery.model.Node { name: "Brows", parent: .Some(0), children: [], rest: artery.world.Pose {}, mesh: .Some(0) }
+        ].to_vec(),
+        roots: [0u32].to_vec(),
+        meshes: [artery.model.Mesh { name: "brows", parts: [brow_part], morphs: [artery.model.MorphName { name: "Blink", weight: 0.0 }].to_vec() }].to_vec(),
+        materials: [artery.model.Material { name: "brow" }].to_vec(), images: [], skins: [], clips: []
+    }
+    let brow_bytes = one_shapes_bytes(0, 0, 2, [
+        ShapeIn { name: "EyesHigh", vertices: [0u32, 1].to_vec(), positions: [v3(0.0, 0.02, 0.0), v3(0.0, 0.02, 0.0)].to_vec(), normals: Vec.filled(2, math.Vec3.ZERO) },
+        ShapeIn { name: "EyesHigh>Blink", vertices: [0u32, 1].to_vec(), positions: [v3(0.0, -0.004, 0.0), v3(0.0, -0.004, 0.0)].to_vec(), normals: Vec.filled(2, math.Vec3.ZERO) }
+    ])
+    let c_worn = c_asym.clone()
+    let base = c_worn.mesh_base()
+    c_worn.dress_slot(brow_model, [], "brows")?
+    c_worn.shapes(base, Shapes.read(brow_bytes.view_of())?)?
+    let b_worn = bake_once(c_worn, 1000)?
+    let bp = b_worn.meshes[base.to_u64()].parts[0]
+    assert (bp.positions[0].y - (1.54 + 0.02 * wl)).abs() < 0.0001
+    assert (bp.positions[1].y - (1.54 + 0.02 * wr)).abs() < 0.0001
+    assert (bp.morphs[0].positions[0].y - (-0.002 - 0.004 * wl)).abs() < 0.0001
+    assert (bp.morphs[0].positions[1].y - (-0.002 - 0.004 * wr)).abs() < 0.0001
+}

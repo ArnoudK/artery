@@ -51,6 +51,23 @@ pub struct Slot {
     pub parts: Vec<SlotPart>
 }
 
+/// One control led by another control by a signed factor.
+pub struct Drive {
+    pub control: str
+    pub factor: f32
+}
+
+/// One named face or body feature grouping main and detail controls, with its best creator view.
+pub struct Feature {
+    pub id: str
+    pub label: str
+    pub group: str = ""
+    pub view: str = "face"
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub zoom: f32 = 1.0
+}
+
 pub struct Control {
     pub id: str
     pub label: str
@@ -63,11 +80,25 @@ pub struct Control {
     pub body_bounds: Vec<(str, [f32; 2])> = []
     /// Per-body random roll range `[low, high]` overriding `roll`.
     pub body_roll: Vec<(str, [f32; 2])> = []
-    /// Shape key for a one-sided control; empty for an opposing pair.
+    /// Shape key for a one-sided control; empty for an opposing pair or pure leader.
     pub key: str
     /// Opposing shape keys when `key` is empty.
     pub negative: str
     pub positive: str
+    /// Controls led by this control's effective value, each multiplied by `factor`.
+    pub drives: Vec<Drive> = []
+    /// Whether this control can differ left (+X) and right (-X) by an offset in `[-offset, offset]`.
+    pub sides: bool = false
+    /// Maximum side offset magnitude when `sides` is true.
+    pub offset: f32 = 0.0
+    /// Side offset roll amplitude at unevenness 1 when `sides` is true.
+    pub offset_roll: f32 = 0.0
+    /// Feature id this control belongs to, empty when ungrouped by feature.
+    pub feature: str = ""
+    /// `"main"`, `"detail"`, or empty when no hierarchy level is declared.
+    pub level: str = ""
+    /// True on the single whole-face even-to-uneven control driving seeded side offsets.
+    pub uneven: bool = false
     /// Slots that must hold a compatible part for this control to do anything.
     pub when: Vec<Condition> = []
 }
@@ -225,6 +256,7 @@ pub struct CharacterFile {
     pub part_rules: Vec<PartRule> = []
     pub style_rolls: Vec<StyleRoll> = []
     pub control_budgets: Vec<ControlBudget> = []
+    pub features: Vec<Feature> = []
     pub soft_stacks: Vec<Vec<str>>
 }
 
@@ -276,6 +308,10 @@ fn as_whole(x: std.json.Value, key: str, what: str) -> i64 fails { Bad } {
 fn as_bool(x: std.json.Value, key: str, what: str) -> bool fails { Bad } {
     let .Some(b) = x.as_bool() else { fail bad("$what \"$key\" must be true or false") }
     b
+}
+
+fn opt_bool(v: std.json.Value, key: str, what: str, fallback: bool) -> bool fails { Bad } {
+    if opt_value(v, key) is .Some(x) { as_bool(x, key, what)? } else { fallback }
 }
 
 fn req_text(v: std.json.Value, key: str, what: str) -> str fails { Bad } {
@@ -573,8 +609,47 @@ fn parse_bounds_object(x: std.json.Value, key: str, what: str, strict_order: boo
     out
 }
 
+fn parse_drives(v: std.json.Value, what: str) -> Vec<Drive> fails { Bad } {
+    let items = opt_list(v, "drives", what)?
+    let out: Vec<Drive> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let dw = "$what drive ${i + 1}"
+        only(item, ["control", "factor"], dw)?
+        let target = req_text(item, "control", dw)?
+        valid_name(target, "$dw control")?
+        let factor = as_finite_num(req_value(item, "factor", dw)?, "factor", dw)?
+        if factor == 0.0 { fail bad("$dw factor must not be zero") }
+        for prev in out { if prev.control == target { fail bad("$what drives control $target twice") } }
+        out.push(Drive { control: target, factor: factor })
+    }
+    out
+}
+
+fn parse_features(root: std.json.Value) -> Vec<Feature> fails { Bad } {
+    let items = opt_list(root, "features", "the character file")?
+    let out: Vec<Feature> = []
+    for i in 0..items.len() {
+        let v = items[i]
+        let what = "the character file feature ${i + 1}"
+        only(v, ["id", "label", "group", "view", "yaw", "pitch", "zoom"], what)?
+        let id = req_text(v, "id", what)?
+        valid_name(id, "$what id")?
+        let label = req_text(v, "label", what)?
+        if label.len == 0 { fail bad("$what needs a label") }
+        let group = opt_text(v, "group", what, "")?
+        let view = preview_view(v, "feature \"$id\"")?
+        let yaw = if opt_value(v, "yaw") is .Some(x) { as_finite_num(x, "yaw", what)? } else { 0.0 }
+        let pitch = if opt_value(v, "pitch") is .Some(x) { as_finite_num(x, "pitch", what)? } else { 0.0 }
+        let zoom = if opt_value(v, "zoom") is .Some(x) { as_finite_num(x, "zoom", what)? } else { 1.0 }
+        if zoom <= 0.0 { fail bad("$what zoom must be above zero") }
+        out.push(Feature { id: id, label: label, group: group, view: view, yaw: yaw, pitch: pitch, zoom: zoom })
+    }
+    out
+}
+
 fn parse_control(v: std.json.Value, what: str) -> Control fails { Bad } {
-    only(v, ["id", "label", "group", "bodies", "low", "high", "roll", "body_bounds", "body_roll", "key", "negative", "positive", "when"], what)?
+    only(v, ["id", "label", "group", "bodies", "low", "high", "roll", "body_bounds", "body_roll", "key", "negative", "positive", "drives", "sides", "offset", "offset_roll", "feature", "level", "uneven", "when"], what)?
     let id = req_text(v, "id", what)?
     valid_name(id, "$what id")?
     let label = req_text(v, "label", what)?
@@ -598,22 +673,56 @@ fn parse_control(v: std.json.Value, what: str) -> Control fails { Bad } {
     let key = opt_text(v, "key", what, "")?
     let negative = opt_text(v, "negative", what, "")?
     let positive = opt_text(v, "positive", what, "")?
+    let drives = parse_drives(v, what)?
+    let uneven = opt_bool(v, "uneven", what, false)?
+    let sides = opt_bool(v, "sides", what, false)?
+    let has_off = has(v, "offset")
+    let has_off_roll = has(v, "offset_roll")
+    let offset = 0.0f32
+    let offset_roll = 0.0f32
+    if sides {
+        if !has_off { fail bad("$what with sides needs \"offset\"") }
+        if !has_off_roll { fail bad("$what with sides needs \"offset_roll\"") }
+        offset = as_finite_num(req_value(v, "offset", what)?, "offset", what)?
+        offset_roll = as_finite_num(req_value(v, "offset_roll", what)?, "offset_roll", what)?
+        if offset <= 0.0 { fail bad("$what offset must be above zero") }
+        if offset > high - low { fail bad("$what offset must not exceed its range") }
+        if offset_roll < 0.0 || offset_roll > offset { fail bad("$what offset_roll must be from 0 to offset") }
+    } else if has_off || has_off_roll {
+        fail bad("$what sets offset or offset_roll without sides: true")
+    }
+    if uneven {
+        if sides { fail bad("$what uneven control cannot have sides: true") }
+        if low < 0.0 || high <= 0.0 { fail bad("$what uneven control must have low >= 0 and high > 0") }
+    }
+    let feature = opt_text(v, "feature", what, "")?
+    if feature != "" { valid_name(feature, "$what feature")? }
+    let level = opt_text(v, "level", what, "")?
+    if level != "" && level != "main" && level != "detail" {
+        fail bad("$what level must be main or detail, not \"$level\"")
+    }
     if key != "" {
         if negative != "" || positive != "" { fail bad("$what has a key and negative or positive keys") }
         if low < 0.0 { fail bad("$what one-sided low must not be below zero") }
         for pair in body_bounds {
             if pair.1[0] < 0.0 { fail bad("$what body_bounds for ${pair.0} one-sided low must not be below zero") }
         }
-    } else {
+    } else if negative != "" || positive != "" {
         if negative == "" || positive == "" { fail bad("$what needs key, or negative and positive keys") }
         if negative == positive { fail bad("$what negative and positive keys must differ") }
         if !(low < 0.0 && high > 0.0) { fail bad("$what opposing keys need a range that spans zero") }
         for pair in body_bounds {
             if !(pair.1[0] < 0.0 && pair.1[1] > 0.0) { fail bad("$what body_bounds for ${pair.0} opposing keys need a range that spans zero") }
         }
+    } else if drives.len() == 0 && !uneven {
+        fail bad("$what needs key, negative and positive keys, drives or uneven")
     }
     let when = parse_when(v, what)?
-    Control { id: id, label: label, group: group, bodies: bodies, low: low, high: high, roll: roll, body_bounds: body_bounds, body_roll: body_roll, key: key, negative: negative, positive: positive, when: when }
+    Control {
+        id: id, label: label, group: group, bodies: bodies, low: low, high: high, roll: roll,
+        body_bounds: body_bounds, body_roll: body_roll, key: key, negative: negative, positive: positive,
+        drives: drives, sides: sides, offset: offset, offset_roll: offset_roll, feature: feature, level: level, uneven: uneven, when: when
+    }
 }
 
 fn parse_control_budgets(root: std.json.Value) -> Vec<ControlBudget> fails { Bad } {
@@ -1063,10 +1172,21 @@ fn validate(c: CharacterFile) fails { Bad } {
             if !fits_body(c.slots[ps].parts[pi], b.id) { fail bad("body ${b.id} chooses part ${pair.1}, which does not fit it") }
         }
     }
+    let feature_ids: Vec<str> = []
+    for f in c.features { feature_ids.push(f.id.clone()) }
+    check_unique_text(feature_ids, "the character file features")?
     let control_ids: Vec<str> = []
     let key_names: Vec<str> = []
+    let uneven_count = 0u64
     for ctl in c.controls {
         control_ids.push(ctl.id.clone())
+        if ctl.uneven {
+            uneven_count += 1
+            if uneven_count > 1 { fail bad("control ${ctl.id}: only one control may set uneven: true") }
+        }
+        if ctl.feature != "" && c.features.len() > 0 && !feature_ids.contains(ctl.feature) {
+            fail bad("control ${ctl.id} names the unknown feature ${ctl.feature}")
+        }
         if ctl.low >= ctl.high { fail bad("control ${ctl.id} must have low below high") }
         if ctl.roll[0] < ctl.low || ctl.roll[1] > ctl.high { fail bad("control ${ctl.id} roll must lie within its bounds") }
         for bid in ctl.bodies {
@@ -1087,6 +1207,9 @@ fn validate(c: CharacterFile) fails { Bad } {
             if r[0] < bounds[0] || r[1] > bounds[1] {
                 fail bad("control ${ctl.id} roll [${r[0]}, ${r[1]}] for body ${b.id} lies outside its bounds [${bounds[0]}, ${bounds[1]}]")
             }
+            if ctl.sides && ctl.offset > bounds[1] - bounds[0] {
+                fail bad("control ${ctl.id} offset ${ctl.offset} exceeds body ${b.id} range [${bounds[0]}, ${bounds[1]}]")
+            }
         }
         for cond in ctl.when {
             let .Some(si) = find_slot_index(c.slots, cond.slot) else { fail bad("control ${ctl.id} when names the unknown slot ${cond.slot}") }
@@ -1096,12 +1219,26 @@ fn validate(c: CharacterFile) fails { Bad } {
         }
         if ctl.key != "" {
             key_names.push(ctl.key.clone())
-        } else {
+        } else if ctl.negative != "" || ctl.positive != "" {
             key_names.push(ctl.negative.clone())
             key_names.push(ctl.positive.clone())
         }
     }
     check_unique_text(control_ids, "the character file controls")?
+    // Check that every driven control exists and that drives form no loop.
+    for ctl in c.controls {
+        for d in ctl.drives {
+            if d.control == ctl.id { fail bad("control ${ctl.id} drives itself") }
+            if find_control(c.controls, d.control) is .None {
+                fail bad("control ${ctl.id} drives unknown control ${d.control}")
+            }
+        }
+    }
+    let state = Vec.filled(c.controls.len(), 0u8)
+    for start in 0..c.controls.len() {
+        if state[start] != 0 { continue }
+        check_drive_cycle(c.controls.view_of(), start, mut state)?
+    }
     // One shape key is driven by one control only.
     for i in 0..key_names.len() {
         if key_names[i].trim() == "" { fail bad("the character file controls have an empty shape key") }
@@ -1315,6 +1452,16 @@ fn validate(c: CharacterFile) fails { Bad } {
     }
 }
 
+fn check_drive_cycle(controls: [Control], at: u64, mut state: [u8]) fails { Bad } {
+    state[at] = 1
+    for d in controls[at].drives {
+        let .Some(next) = find_control(controls, d.control) else { continue }
+        if state[next] == 1 { fail bad("control ${controls[at].id} drives ${d.control} in a loop") }
+        if state[next] == 0 { check_drive_cycle(controls, next, mut state)? }
+    }
+    state[at] = 2
+}
+
 fn find_control(controls: [Control], id: str) -> Option<u64> {
     for i in 0..controls.len() { if controls[i].id == id { return .Some(i) } }
     .None
@@ -1323,7 +1470,7 @@ fn find_control(controls: [Control], id: str) -> Option<u64> {
 /// Reads a `.character.json` file and checks all of it.
 pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail bad("the character file is not JSON") }
-    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "slot_sets", "part_rules", "style_rolls", "control_budgets", "soft_stacks"], "the character file")?
+    only(root, ["version", "bodies", "slots", "controls", "presets", "colours", "colour_links", "marks", "mark_limit", "slot_sets", "part_rules", "style_rolls", "control_budgets", "features", "soft_stacks"], "the character file")?
     let version = as_whole(req_value(root, "version", "the character file")?, "version", "the character file")?
     if version != 1 { fail bad("the character file version must be 1, not $version") }
     let bodies: Vec<Body> = []
@@ -1353,10 +1500,11 @@ pub fn CharacterFile.read(text: str) -> CharacterFile fails { Bad } {
     let part_rules = parse_part_rules(root)?
     let style_rolls = parse_style_rolls(root)?
     let control_budgets = parse_control_budgets(root)?
+    let features = parse_features(root)?
     let soft_stacks = parse_stacks(root, "the character file")?
     let c = CharacterFile {
         version: version, bodies: bodies, slots: slots, controls: controls, presets: presets, colours: colours, colour_links: colour_links, marks: marks,
-        mark_limit: mark_limit, slot_sets: slot_sets, part_rules: part_rules, style_rolls: style_rolls, control_budgets: control_budgets, soft_stacks: soft_stacks
+        mark_limit: mark_limit, slot_sets: slot_sets, part_rules: part_rules, style_rolls: style_rolls, control_budgets: control_budgets, features: features, soft_stacks: soft_stacks
     }
     validate(c)?
     c

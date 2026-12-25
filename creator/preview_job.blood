@@ -338,7 +338,7 @@ fn mix_mesh_sig(h: u64, mesh: PreviewMesh) -> u64 {
 fn Previews.advance_mesh(
     mut p: Previews, mut assets: artery.assets.Assets, mut ask: artery.app.Requests,
     path: str, use_asset: bool, body_sig: u64, model_shape_sig: u64,
-    weights: [(str, f32)], stacks: [Vec<str>], body_worlds: [(str, math.Transform)], scalp: Option<artery.model.Scalp>
+    weights: [(str, f32)], side_weights: [(str, f32, f32)], stacks: [Vec<str>], body_worlds: [(str, math.Transform)], scalp: Option<artery.model.Scalp>
 ) -> (i64, u8, str) {
     let ver: u64 = 0
     let mid = artery.assets.ModelId { at: 0 }
@@ -388,7 +388,7 @@ fn Previews.advance_mesh(
     let side_path = shape_sidecar(path)
     let shape_file: Option<artery.assets.FileId> = .None
     let side_ver = 0u64
-    if side_path.len > 0 && weights_have_value(weights) {
+    if side_path.len > 0 && (weights_have_value(weights) || side_weights.len > 0) {
         if p.find_file(side_path.clone()) is .None {
             let _ = p.request_file(mut assets, mut ask, side_path.clone())
             return (-1, 0, "")
@@ -436,12 +436,14 @@ fn Previews.advance_mesh(
             p.prune_shape_files(mut assets)
         }
         let w = owned_weights(weights)
+        let sw: Vec<(str, f32, f32)> = []
+        for x in side_weights { sw.push((x.0.clone(), x.1, x.2)) }
         let s = owned_stacks(stacks)
         let bw = owned_worlds(body_worlds)
         if use_asset {
-            p.extract_job = .Some(new_extract_job_asset(path.clone(), mid, ver, shape_key, model_sig, move shapes_file, move w, move s, move bw, scalp))
+            p.extract_job = .Some(new_extract_job_asset(path, mid, ver, shape_key, model_sig, move shapes_file, move w, move sw, move s, move bw, scalp))
         } else {
-            p.extract_job = .Some(new_extract_job(path.clone(), fid, ver, shape_key, model_sig, move shapes_file, move w, move s, move bw, scalp))
+            p.extract_job = .Some(new_extract_job(path, fid, ver, shape_key, model_sig, move shapes_file, move w, move sw, move s, move bw, scalp))
         }
         return (-1, 3, "")
     }
@@ -703,6 +705,7 @@ fn Previews.advance_spec(
     spec: PreviewSpec,
     paints: [(str, str, [f32; 3], str, str)],
     weights: [(str, f32)],
+    side_weights: [(str, f32, f32)],
     stacks: [Vec<str>],
     shape_sig: u64,
     look_slots: [artery.appearance.LookSlot],
@@ -765,12 +768,14 @@ fn Previews.advance_spec(
     }
     let body_ver = assets.model_version(body_mid)
     let no_weights: [(str, f32)] = []
+    let no_sides: [(str, f32, f32)] = []
     let no_stacks: [Vec<str>] = []
     let eff_weights: [(str, f32)] = if spec.is_body_choice { no_weights } else { weights }
+    let eff_sides: [(str, f32, f32)] = if spec.is_body_choice { no_sides } else { side_weights }
     let eff_stacks: [Vec<str>] = if spec.is_body_choice { no_stacks } else { stacks }
-    let body_shape_sig = if spec.is_body_choice { 0u64 } else { shape_sig_for(eff_weights, eff_stacks) }
+    let body_shape_sig = if spec.is_body_choice { 0u64 } else { shape_sig_for_sided(eff_weights, eff_sides, eff_stacks) }
     let body_sig = pmix(body_shape_sig, body_ver)
-    let (worlds, _body_moved, rest_why) = p.rest_worlds(assets, spec.body_file.clone(), body_mid, body_ver, body_sig, eff_weights)
+    let (worlds, _body_moved, rest_why) = p.rest_worlds(assets, spec.body_file, body_mid, body_ver, body_sig, eff_weights, eff_sides)
     if rest_why.len > 0 {
         p.record_failure(spec.key.clone(), spec.body_id.clone(), rest_why)
         return 2
@@ -786,7 +791,7 @@ fn Previews.advance_spec(
 
     // Body mesh.
     {
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.body_file.clone(), true, body_sig, body_shape_sig, eff_weights, eff_stacks, worlds_by_name.view_of(), .None)
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.body_file, true, body_sig, body_shape_sig, eff_weights, eff_sides, eff_stacks, worlds_by_name.view_of(), .None)
         if st == 0 { return 0 }
         if st == 2 {
             let msg = if spec.body_file == spec.base_layer_file { "base layer ${why}" } else { why.clone() }
@@ -809,8 +814,8 @@ fn Previews.advance_spec(
     // Base layer mesh.
     if spec.base_layer_file.len > 0 {
         let base_weights = if spec.is_body_choice { Vec.new<(str, f32)>() } else { slot_shape_weights(eff_weights, look_slots, spec.base_layer_slot.clone()) }
-        let base_sig = shape_sig_for(base_weights.view_of(), eff_stacks)
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.base_layer_file.clone(), true, body_sig, base_sig, base_weights.view_of(), eff_stacks, worlds_by_name.view_of(), scalp)
+        let base_sig = shape_sig_for_sided(base_weights.view_of(), eff_sides, eff_stacks)
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, spec.base_layer_file, true, body_sig, base_sig, base_weights.view_of(), eff_sides, eff_stacks, worlds_by_name.view_of(), scalp)
         if st == 0 { return 0 }
         if st == 2 {
             p.record_failure(spec.key.clone(), spec.body_id.clone(), "base layer ${why}")
@@ -824,8 +829,8 @@ fn Previews.advance_spec(
         if pair.1.len == 0 { continue }
         let ua = preview_use_asset(spec, pair.1.clone())
         let piece_weights = slot_shape_weights(eff_weights, look_slots, pair.0.clone())
-        let piece_sig = shape_sig_for(piece_weights.view_of(), eff_stacks)
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, body_sig, piece_sig, piece_weights.view_of(), eff_stacks, worlds_by_name.view_of(), scalp)
+        let piece_sig = shape_sig_for_sided(piece_weights.view_of(), eff_sides, eff_stacks)
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1, ua, body_sig, piece_sig, piece_weights.view_of(), eff_sides, eff_stacks, worlds_by_name.view_of(), scalp)
         if st == 0 { return 0 }
         if st == 2 {
             p.record_failure(spec.key.clone(), spec.body_id.clone(), why.clone())
@@ -839,8 +844,8 @@ fn Previews.advance_spec(
         if pair.1.len == 0 { continue }
         let ua = preview_use_asset(spec, pair.1.clone())
         let piece_weights = slot_shape_weights(eff_weights, look_slots, pair.0.clone())
-        let piece_sig = shape_sig_for(piece_weights.view_of(), eff_stacks)
-        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1.clone(), ua, body_sig, piece_sig, piece_weights.view_of(), eff_stacks, worlds_by_name.view_of(), scalp)
+        let piece_sig = shape_sig_for_sided(piece_weights.view_of(), eff_sides, eff_stacks)
+        let (mi, st, why) = p.advance_mesh(mut assets, mut ask, pair.1, ua, body_sig, piece_sig, piece_weights.view_of(), eff_sides, eff_stacks, worlds_by_name.view_of(), scalp)
         if st == 0 { return 0 }
         if st == 2 {
             let msg = if pair.0 == spec.base_layer_slot { "base layer ${why}" } else { why.clone() }
@@ -994,10 +999,11 @@ fn Previews.step_budget(
     let paints = paints_from_look(look.clone())
     let base_weights = shape_weights_from(look.clone(), p.feeling.clone())
     let weights = base_weights
+    let side_weights = side_weights_from(look)
     let stacks = shape_stacks_from(look.clone())
     let look_slots: Vec<artery.appearance.LookSlot> = if look is .Some(l) { l.slots.clone() } else { [] }
     let look_marks: Vec<artery.appearance.LookMark> = if look is .Some(l) { l.marks.clone() } else { [] }
-    let shape_sig = shape_sig_with_slots(shape_sig_for(weights.view_of(), stacks.view_of()), look_slots.view_of())
+    let shape_sig = shape_sig_with_slots(shape_sig_for_sided(weights.view_of(), side_weights.view_of(), stacks.view_of()), look_slots.view_of())
     // Insertion sort by scroll distance so the nearest choices get the frames first.
     let order: Vec<u64> = []
     for i in 0..p.wanted.len() { order.push(i) }
@@ -1018,7 +1024,7 @@ fn Previews.step_budget(
         for oi in 0..order.len() {
             let spec = p.wanted[order[oi]]
             if spec.dist > MAX_WANTED_DIST { break }
-            let res = p.advance_spec(mut assets, mut painter, mut ask, spec, paints.view_of(), weights.view_of(), stacks.view_of(), shape_sig, look_slots.view_of(), look_marks.view_of())
+            let res = p.advance_spec(mut assets, mut painter, mut ask, spec, paints.view_of(), weights.view_of(), side_weights.view_of(), stacks.view_of(), shape_sig, look_slots.view_of(), look_marks.view_of())
             if res == 1 {
                 progress = true
                 break

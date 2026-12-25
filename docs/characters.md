@@ -16,6 +16,11 @@ seconds; +Y is up and a bone points along its own +Y.
   (`mesh_base` 0) or to a garment (`mesh_base` was `Character.mesh_base(c)` before dressing).
 - `Character.set_stacks(mut c, stacks)` makes named shapes add softly together.
 - `Character.set_key(c, name, weight)` sets a shape key, a tuck key or a morph weight.
+- `Character.set_side_key(c, name, left, right)` applies one shape key with distinct weights on
+  the left (`+X`) and right (`-X`), blended smoothly over the middle 9 mm (`±4.5 mm`), to body
+  and dressed worn-part meshes, morph targets such as `Blink`, shape-driven joints such as
+  `Shape_Eye.L`/`Shape_Eye.R`, and `hold` offsets. Equal `left` and `right` produce the same
+  bits as `set_key`.
 
 `Character.pose(c, mut poses, mut weights)` applies all extras to a pose and weights made by
 animation: shape-driven joints, then driven helper bones, then correctives. `Character.play(c,
@@ -78,13 +83,26 @@ id or cross reference that names nothing is refused with the member or name.
   same shape is unaffected, two target slots can be asked different weights for one shape,
   and an ask of zero overrides a slider or part key on that target part only. A slot may be
   empty only when `may_be_empty` is true; a part id is unique.
-- `controls` lists `id`, `label`, optional `group`, optional `bodies`, `low`, `high`, optional
-  `roll` (defaults to the full bounds), optional `body_bounds` (body id to `[low, high]` hard
-  slider and pin bounds overriding `low` and `high` for that body), optional `body_roll` (body
-  id to `[low, high]` random range overriding `roll` for that body; each body's roll range must
-  lie inside its hard bounds), either `key` (one shape key, `low` at least 0) or
-  `negative` and `positive` (opposing keys with a range that spans 0), and optional `when`
-  (a list of conditions). Each condition names a `slot` and optionally `parts` (part-id
+- `features` is an optional list of face or body feature entries (`id`, `label`, optional
+  `group`, `view`, and optional camera hints `yaw`, `pitch` and `zoom` for creators).
+- `controls` lists `id`, `label`, optional `group`, optional `feature` (validated against
+  `features` when present), optional `level` (`main` or `detail`), optional `bodies`, `low`,
+  `high`, optional `roll` (defaults to the full bounds), optional `body_bounds` (body id to
+  `[low, high]` hard slider and pin bounds overriding `low` and `high` for that body), optional
+  `body_roll` (body id to `[low, high]` random range overriding `roll` for that body; each
+  body's roll range must lie inside its hard bounds), optional `drives` (a list of
+  `{"control": id, "factor": number}` entries driven by this control's effective value),
+  optional `uneven` (`true` on at most one whole-face even-to-uneven control, whose effective
+  value scales one coherent seeded asymmetry pattern across sided controls), optional `sides`
+  (`true` with required `offset` above 0 and `offset_roll` from 0 to `offset`; left takes
+  `effective + offset` and right takes `effective - offset`, held to hard bounds, applied
+  through one shape blended smoothly over the middle 9 mm), either `key` (one shape key, `low`
+  at least 0) or `negative` and `positive` (opposing keys with a range that spans 0), or
+  neither when the control has `drives` or `uneven`, and optional `when` (a list of
+  conditions). What reaches a control is its own value plus all driven contributions from its
+  leaders, held to hard bounds; moving a leader never overwrites a person's own value. Unknown
+  drive targets, self-loops and cycles are refused when the file is read. Each `when` condition
+  names a `slot` and optionally `parts` (part-id
   templates where `{body}` becomes the chosen body id). A control whose condition fails is not
   rolled or applied, so creators hide sliders that do nothing for the worn style; a pinned
   control whose condition fails is refused with a reason. Each listed part must exist and fit
@@ -92,12 +110,16 @@ id or cross reference that names nothing is refused with the member or name.
   their factors and are refused as control keys, so they are never offered as sliders.
 - `control_budgets` is an optional list of soft magnitude caps across related rolled controls
   (`id`, `controls` naming at least two controls, `limit` above 0, and optional `body_limit`
-  mapping body ids to positive limits that replace `limit` on those bodies). Each unpinned
-  control rolls with a bell-shaped distribution across its body's `roll` range (averaging two
-  independent streams keyed by the control id); then, for each budget in file order, if the
-  Euclidean norm of its active unpinned controls' departures from neutral (the nearest point
-  to 0 inside each control's roll range) exceeds the budget's limit, those unpinned controls
-  are scaled together toward neutral so the norm matches the limit. Individual features can
+  mapping body ids to positive limits that replace `limit` on those bodies). Unpinned controls
+  roll in leader-first topological order: root leaders roll with a bell-shaped distribution
+  across their body's `roll` range (averaging two independent streams keyed by the control id),
+  and controls driven by a leader roll tighter departures around their driven value; then, for
+  each budget in file order, if the Euclidean norm of its active unpinned controls' departures
+  from neutral (the nearest point to 0 inside each control's roll range) exceeds the budget's
+  limit, those unpinned controls are scaled together toward neutral so the norm matches the
+  limit. When an `uneven` control is active, its value scales one coherent per-seed asymmetry
+  pattern (one dominant side with coupled feature and control weights) rather than independent
+  noise per slider. Individual features can
   still be prominent while a group of jaw, cheek or facial sliders cannot all hit extreme values
   at once. Pinned controls and preset values are untouched. Because controls now use bell-shaped
   rolls, per-body ranges and budgets, existing seeds roll different faces than before; the same
@@ -191,12 +213,15 @@ id or cross reference that names nothing is refused with the member or name.
 
 An `appearance` part names the character file (`character`), a pinned `body` id or empty, a
 `seed` from 0 to 9007199254740991, pinned `parts` (`slot`, `part`; an empty part pins the slot
-empty), `controls` (`name`, `value`), `colours` (`name`, `choice` index), `marks` (`mark`, `on`),
+empty), `controls` (`name`, `value`), optional `control_offsets` (`name`, `offset` for sided
+controls, left adds `offset` and right subtracts it), `colours` (`name`, `choice` index),
+`marks` (`mark`, `on`),
 and `height` in metres or 0 to roll within the body's range. Optional later pins may give a free
 value: `colour_values` (`name`, `colour` linear triple) outside the palette, `mark_colours`
 (`mark`, `colour`), `mark_opacities` (`mark`, `opacity`) and `mark_adjusts` (`mark`, `place`
 pair, `size`, `turn`, `mirror`). A free colour or opacity outside 0 to 1, an adjustment outside
-the mark's `adjust` bounds, an unknown name, a pin given twice or a colour pinned both by choice
+the mark's `adjust` bounds, an offset on a non-sided control or outside its `offset` bound, an
+unknown name, a pin given twice or a colour pinned both by choice
 and by value is refused with a fault. Unpinned adjustable marks roll place across and up within
 the mark's metre bounds, size, turn and mirror from streams of their own keyed by the mark id,
 so adding a mark never changes another. An item with an appearance may
@@ -235,19 +260,24 @@ side and second hair colours by material name and slot. A slot or slider change
 builds the new look while the old figure stays standing and its clip continues; the new figure
 takes over once its bake, GPU upload and coverage are ready.
 
-### Saving a look as text
+### Saving a look as text and code
 
-`Look.text(look)` writes a resolved look as version 1 JSON text: `body`, `body_file`, `height`,
-`pieces`, `slots` (with each slot's `keys`), `weights`, `soft_stacks`, `colours`, `materials`,
-`paints` (each with its slot, material, colour, side and hair layer) and `marks`, each mark with
-its colour, opacity, place pair, size, turn and mirror. Every
+`Look.text(look)` writes a resolved look as version 2 JSON text: `body`, `body_file`, `height`,
+`pieces`, `slots` (with each slot's `keys`), `weights`, `side_weights` (`name`, `left`,
+`right`), `controls` (`name`, `value`, `driven`, `offset`, `driven_offset`), `soft_stacks`,
+`colours`, `materials`, `paints` (each with its slot, material, colour, side and hair layer)
+and `marks`, each mark with its colour, opacity, place pair, size, turn and mirror. Every
 `f32` is written as the eight lowercase hex digits of its 32-bit value, so awkward values such as
 negative zero, subnormals and quiet NaNs survive too. The same look always gives the same text.
 
 `Look.read(text)` reads that text back and checks every member, kind, hex string, array length
-and colour triple; a missing field, unknown or repeated member, wrong kind, bad hex or trailing
-trouble fails with a reason and no default is put in its place. Reading and writing again gives
-the same look bit for bit and the same text.
+and colour triple; old version 1 looks, a missing field, unknown or repeated member, wrong
+kind, bad hex or trailing trouble fail with a reason and no default is put in its place.
+Reading and writing again gives the same look bit for bit and the same text.
+
+`Look.code(look)` encodes the same resolved look into a compact `artery2:` base64url code with
+a 32-bit checksum; `Look.from_code(text)` checks the version prefix, encoding, checksum, float
+values and bounds, refusing old `artery1:` or damaged codes with a reason.
 
 ## Choice previews in the creator
 

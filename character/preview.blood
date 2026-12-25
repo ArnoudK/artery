@@ -9,25 +9,48 @@ pub struct Preview {
     pub parts: Vec<Shift>
 }
 
-fn preview_mesh_weight(c: Character, name: str, keys: [ShapeKey], group: u32) -> f32 {
-    for k in c.group_keys.clone() { if k.group == group && k.name == name { return k.value } }
-    key_value(keys, name)
+fn preview_mesh_sides(c: Character, name: str, keys: [ShapeKey], group: u32) -> (f32, f32, bool) {
+    for k in c.group_keys.clone() { if k.group == group && k.name == name { return (k.value, k.value, false) } }
+    for k in keys {
+        if k.name == name {
+            if k.sided { return (k.left, k.right, true) }
+            return (k.value, k.value, false)
+        }
+    }
+    (0.0, 0.0, false)
 }
 
-fn preview_shape_weight(c: Character, sh: NamedShape, keys: [ShapeKey], group: u32) -> f32 {
-    if sh.factors.len() == 0 { return preview_mesh_weight(c, sh.name, keys, group) }
-    let w: f32 = 1.0
-    for f in sh.factors { w *= preview_mesh_weight(c, f, keys, group) }
-    w
+fn preview_shape_sides(c: Character, sh: NamedShape, keys: [ShapeKey], group: u32) -> (f32, f32, bool) {
+    if sh.factors.len() == 0 { return preview_mesh_sides(c, sh.name, keys, group) }
+    let (wl, wr, sided) = (1.0f32, 1.0f32, false)
+    for f in sh.factors {
+        let (fl, fr, fs) = preview_mesh_sides(c, f, keys, group)
+        wl *= fl; wr *= fr
+        if fs { sided = true }
+    }
+    if wl.to_bits() == wr.to_bits() { (wl, wl, false) } else { (wl, wr, sided) }
 }
 
 /// Replaces the authored weights on this instance without changing the shared character.
 pub fn Character.preview(c: Character, weights: [(str, f32)]) -> Preview {
+    Character.preview_sided(c, weights, [])
+}
+
+/// Replaces the authored weights and side weights on this instance without changing the shared character.
+pub fn Character.preview_sided(c: Character, weights: [(str, f32)], side_weights: [(str, f32, f32)]) -> Preview {
     let keys = c.keys.clone()
-    for k in mut keys { k.value = 0.0 }
+    for k in mut keys { k.value = 0.0; k.left = 0.0; k.right = 0.0; k.sided = false }
     for (name, value) in weights {
         let i = key_slot(mut keys, name)
-        keys[i].value = value
+        keys[i].value = value; keys[i].left = value; keys[i].right = value; keys[i].sided = false
+    }
+    for (name, lv, rv) in side_weights {
+        let i = key_slot(mut keys, name)
+        if lv.to_bits() == rv.to_bits() {
+            keys[i].value = lv; keys[i].left = lv; keys[i].right = lv; keys[i].sided = false
+        } else {
+            keys[i].value = (lv + rv) * 0.5; keys[i].left = lv; keys[i].right = rv; keys[i].sided = true
+        }
     }
     let parts: Vec<Shift> = []
     for set in c.shapes {
@@ -36,25 +59,32 @@ pub fn Character.preview(c: Character, weights: [(str, f32)]) -> Preview {
             let part = c.model.meshes[mesh].parts[sm.primitive]
             let group = if mesh < c.mesh_groups.len() { c.mesh_groups[mesh] } else { 0 }
             let points: Vec<math.Vec3> = []
+            let rest_x: Vec<f32> = []
             let changed: Vec<bool> = Vec.filled(c.stacks.len(), false)
             for sh in sm.shapes {
                 // What a slider changes about an expression waits for the bake.
                 if sh.on != "" { continue }
-                let delta = preview_shape_weight(c, sh, keys.view_of(), group) - preview_shape_weight(c, sh, c.keys.view_of(), group)
-                if delta == 0.0 { continue }
+                let (nl, nr, ns) = preview_shape_sides(c, sh, keys.view_of(), group)
+                let (ol, or_, os) = preview_shape_sides(c, sh, c.keys.view_of(), group)
+                let (dl, dr) = (nl - ol, nr - or_)
+                if dl == 0.0 && dr == 0.0 { continue }
                 if points.len() == 0 { points = Vec.filled(sm.vertex_count.to_u64(), math.Vec3.ZERO) }
                 let stack = for i in 0..c.stacks.len() { if c.stacks[i].contains(sh.name) { break Option.Some(i) } } else { Option.None }
                 if stack is .Some(i) { changed[i] = true; continue }
+                let sided = ns || os || dl.to_bits() != dr.to_bits()
+                if sided && rest_x.len() == 0 { rest_x = preview_rest_x(part, sm.vertex_count.to_u64()) }
                 let moves = sm.unpack(sh, false)
                 for j in 0..moves.vertices.len() {
-                    let v = moves.vertices[j]
-                    points[v] = points[v].add(moves.positions[j].scale(delta))
+                    let v = moves.vertices[j].to_u64()
+                    let d = if sided { side_weight_at(rest_x[v], dl, dr) } else { dl }
+                    points[v] = points[v].add(moves.positions[j].scale(d))
                 }
             }
             for i in 0..changed.len() {
                 if !changed[i] { continue }
-                preview_stack(sm, c.stacks[i], c.keys, -1.0, mut points)
-                preview_stack(sm, c.stacks[i], keys, 1.0, mut points)
+                if rest_x.len() == 0 { rest_x = preview_rest_x(part, sm.vertex_count.to_u64()) }
+                preview_stack(sm, c.stacks[i], c.keys, rest_x.view_of(), -1.0, mut points)
+                preview_stack(sm, c.stacks[i], keys, rest_x.view_of(), 1.0, mut points)
             }
             if points.len() > 0 && part.source_vertices.len() > 0 {
                 let expanded: Vec<math.Vec3> = []
@@ -65,6 +95,19 @@ pub fn Character.preview(c: Character, weights: [(str, f32)]) -> Preview {
         }
     }
     Preview { keys: move keys, parts: move parts }
+}
+
+fn preview_rest_x(part: artery.model.Part, count: u64) -> Vec<f32> {
+    let out = Vec.filled(count, 0.0f32)
+    if part.source_vertices.len() == 0 {
+        for i in 0..std.num.min(count, part.positions.len()) { out[i] = part.positions[i].x }
+    } else {
+        for i in 0..part.source_vertices.len() {
+            let sv = part.source_vertices[i].to_u64()
+            if sv < count { out[sv] = part.positions[i].x }
+        }
+    }
+    out
 }
 
 /// Applies the same pose rules with this instance's provisional joint positions.
@@ -78,16 +121,17 @@ pub fn Character.preview_pose(c: Character, preview: Preview, mut poses: [artery
     join_all(c.joined, mut weights)
 }
 
-fn preview_stack(sm: ShapeMesh, stack: Vec<str>, keys: [ShapeKey], sign: f32, mut points: [math.Vec3]) {
+fn preview_stack(sm: ShapeMesh, stack: Vec<str>, keys: [ShapeKey], rest_x: [f32], sign: f32, mut points: [math.Vec3]) {
     let sums = Vec.filled(points.len, math.Vec3.ZERO)
     let largest = Vec.filled(points.len, 0.0f32)
     for sh in sm.shapes {
         if !stack.contains(sh.name) { continue }
-        let w = key_weight(sh, keys)
-        if w == 0.0 { continue }
+        let (wl, wr, sided) = key_sides(sh, keys)
+        if wl == 0.0 && wr == 0.0 { continue }
         let moves = sm.unpack(sh, false)
         for j in 0..moves.vertices.len() {
-            let v = moves.vertices[j]
+            let v = moves.vertices[j].to_u64()
+            let w = if sided { side_weight_at(rest_x[v], wl, wr) } else { wl }
             let d = moves.positions[j].scale(w)
             sums[v] = sums[v].add(d)
             largest[v] = largest[v].max(d.length())

@@ -248,26 +248,71 @@ pub fn shape_name_weight(weights: [(str, f32)], name: str) -> f32 {
     w
 }
 
-/// The weight of a shape in one fixed pose: what it changes about a live morph counts as far as
-/// that morph is there.
-fn posed_weight(sh: NamedShape, keys: [ShapeKey], weights: [(str, f32)]) -> f32 {
-    let w = key_weight(sh, keys)
-    if sh.on == "" { w } else { w * shape_name_weight(weights, sh.on) }
+fn key_sides(sh: NamedShape, keys: [ShapeKey]) -> (f32, f32, bool) {
+    if sh.factors.len() == 0 {
+        for k in keys {
+            if k.name == sh.name {
+                if k.sided { return (k.left, k.right, true) }
+                return (k.value, k.value, false)
+            }
+        }
+        return (0.0, 0.0, false)
+    }
+    let (wl, wr, sided) = (1.0f32, 1.0f32, false)
+    for f in sh.factors {
+        let (fl, fr, fs) = (0.0f32, 0.0f32, false)
+        for k in keys {
+            if k.name == f {
+                if k.sided { fl = k.left; fr = k.right; fs = true }
+                else { fl = k.value; fr = k.value }
+                break
+            }
+        }
+        wl *= fl; wr *= fr
+        if fs { sided = true }
+    }
+    if wl.to_bits() == wr.to_bits() { (wl, wl, false) } else { (wl, wr, sided) }
+}
+
+fn posed_sides(sh: NamedShape, keys: [ShapeKey], weights: [(str, f32)]) -> (f32, f32, bool) {
+    let (wl, wr, sided) = key_sides(sh, keys)
+    if sh.on == "" { return (wl, wr, sided) }
+    let mw = shape_name_weight(weights, sh.on)
+    let (pl, pr) = (wl * mw, wr * mw)
+    if pl.to_bits() == pr.to_bits() { (pl, pl, false) } else { (pl, pr, sided) }
 }
 
 /// Adds the weighted moves of one mesh primitive to source-vertex `positions` and `normals`,
-/// with soft stacks adding softly, and answers whether any shape moved. Moves are read with
-/// `ShapeMesh.unpack`; shape weights follow the file's combinations, and normals are left alone
-/// when none are given.
+/// with soft stacks adding softly, and answers whether any shape moved.
 pub fn Shapes.apply_part(
     s: Shapes, mesh: u32, primitive: u32, weights: [(str, f32)], stacks: [Vec<str>],
+    mut positions: [math.Vec3], mut normals: [math.Vec3]
+) -> bool fails { Broken } {
+    Shapes.apply_part_sided(s, mesh, primitive, weights, [], stacks, mut positions, mut normals)?
+}
+
+/// Like `Shapes.apply_part`, also applying `side_weights` `(name, left, right)` blended smoothly
+/// across the 9 mm midline band.
+pub fn Shapes.apply_part_sided(
+    s: Shapes, mesh: u32, primitive: u32, weights: [(str, f32)], side_weights: [(str, f32, f32)], stacks: [Vec<str>],
     mut positions: [math.Vec3], mut normals: [math.Vec3]
 ) -> bool fails { Broken } {
     let keys: Vec<ShapeKey> = []
     for w in weights {
         if !w.1.is_finite() { fail bad("shape ${w.0} has a weight that is not a number") }
         let at = key_slot(mut keys, w.0)
-        keys[at].value = w.1
+        keys[at].value = w.1; keys[at].left = w.1; keys[at].right = w.1; keys[at].sided = false
+    }
+    let has_sided = false
+    for sw in side_weights {
+        if !sw.1.is_finite() || !sw.2.is_finite() { fail bad("shape ${sw.0} has a side weight that is not a number") }
+        let at = key_slot(mut keys, sw.0)
+        if sw.1.to_bits() == sw.2.to_bits() {
+            keys[at].value = sw.1; keys[at].left = sw.1; keys[at].right = sw.1; keys[at].sided = false
+        } else {
+            keys[at].value = (sw.1 + sw.2) * 0.5; keys[at].left = sw.1; keys[at].right = sw.2; keys[at].sided = true
+            has_sided = true
+        }
     }
     if normals.len > 0 && normals.len != positions.len {
         fail bad("normals for mesh $mesh primitive $primitive are for ${normals.len} vertices, the part has ${positions.len}")
@@ -277,9 +322,15 @@ pub fn Shapes.apply_part(
         if sm.vertex_count.to_u64() != positions.len {
             fail bad("shapes for mesh $mesh primitive $primitive are for ${sm.vertex_count} vertices, the part has ${positions.len}")
         }
+        let rest_x: Vec<f32> = if has_sided {
+            let xs: Vec<f32> = Vec.with_capacity(positions.len)
+            for p in positions { xs.push(p.x) }
+            xs
+        } else { [] }
         let used = Vec.filled(stacks.len(), false)
         for sh in sm.shapes {
-            if sh.moves.count == 0 || posed_weight(sh, keys.view_of(), weights) == 0.0 { continue }
+            let (wl, wr, _) = posed_sides(sh, keys.view_of(), weights)
+            if sh.moves.count == 0 || (wl == 0.0 && wr == 0.0) { continue }
             for i in 0..stacks.len() {
                 if stacks[i].contains(sh.name) { used[i] = true }
             }
@@ -296,8 +347,8 @@ pub fn Shapes.apply_part(
         }
         let moved = false
         for sh in sm.shapes {
-            let w = posed_weight(sh, keys.view_of(), weights)
-            if w == 0.0 || sh.moves.count == 0 { continue }
+            let (wl, wr, sided) = posed_sides(sh, keys.view_of(), weights)
+            if (wl == 0.0 && wr == 0.0) || sh.moves.count == 0 { continue }
             moved = true
             let stack = -1i64
             for i in 0..stacks.len() {
@@ -307,6 +358,8 @@ pub fn Shapes.apply_part(
             for j in 0..mv.vertices.len() {
                 let v = mv.vertices[j].to_u64()
                 if v >= positions.len { fail bad("shape ${sh.name} moves vertex $v of ${positions.len}") }
+                let w = if sided { side_weight_at(rest_x[v], wl, wr) } else { wl }
+                if w == 0.0 { continue }
                 let dp = mv.positions[j].scale(w)
                 if stack >= 0 {
                     let st = stack.to_u64()
