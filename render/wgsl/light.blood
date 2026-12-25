@@ -76,6 +76,8 @@ struct R_Facing {
 
 // How fast the normal turns from pixel to pixel, squared.
 var<private> r_turning: f32;
+// Scale-invariant surface curvature (0 flat to 1 tightly curved features such as nose wings and lids).
+var<private> r_curvature: f32;
 // How far hair's strand direction turns across the width of a highlight, including the jump
 // between neighbouring locks, for this pixel.
 var<private> r_hair_turn: f32;
@@ -235,47 +237,65 @@ fn r_hair_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
     return out;
 }
 
-// Skin light fills softly round its shadow edge, carries a broad soft sheen and a small oily
-// one, and lets warm light through where the model says flesh is thin.
+// Skin light scatters red further than blue by surface curvature and thickness, adds two
+// dielectric gloss lobes (broad epidermal sheen and tight oily sebum) driven by regional
+// roughness, and transmits warm light through thin ears, nostrils, lips and fingers.
 fn r_skin_light(s: Surface, p: Placed, b: Beam) -> vec3f {
-    var diffuse_surface = s;
-    diffuse_surface.finish = vec4f(0.0);
-    diffuse_surface.roughness = 1.0;
-    diffuse_surface.gleam = 0.0;
-    diffuse_surface.metal = 0.0;
-    diffuse_surface.thin = vec3f(0.0);
-    diffuse_surface.coat = 0.0;
-    var out = r_plain_light(diffuse_surface, p, b);
     let n = s.normal;
+    let ns = s.shape_normal;
     let l = b.to;
     let nl = dot(n, l);
+    let nls = dot(ns, l);
+    let wrap = saturate(s.finish.z);
+    let thinness = saturate(1.0 - p.detail.x);
+    let curv = r_curvature;
+    // Red blurs fine relief while blue stays sharp, matching real dermal scatter depths.
+    let nl_rgb = vec3f(
+        mix(nl, nls, 0.65 * wrap),
+        mix(nl, nls, 0.30 * wrap),
+        mix(nl, nls, 0.08 * wrap)
+    );
+    let scat = wrap * mix(0.40, 0.92, max(curv * 0.75, thinness * 0.85));
+    let w = vec3f(0.42, 0.18, 0.08) * scat;
+    let fall = saturate((nl_rgb + w) / ((1.0 + w) * (1.0 + w)));
+    let open = pow(vec3f(b.open), 1.0 / (1.0 + 1.5 * s.soft));
     let v = normalize(frame.eye.xyz - p.world);
     let nv = clamp(dot(n, v), 0.0001, 1.0);
     let h = normalize(l + v);
     let nh = saturate(dot(n, h));
-    let fresnel = 0.03 + 0.97 * pow(1.0 - saturate(dot(v, h)), 5.0);
-    let wet = saturate(0.25 + 0.9 * s.finish.w);
-    if (nl > 0.0) {
-        let broad = r_gloss(nh, nv, nl, pow(0.54, 4.0), b.size);
-        let oily = r_gloss(nh, nv, nl, pow(0.19 + 0.08 * wet, 4.0), b.size);
-        out += b.color * b.open * fresnel * (broad * 0.16 + oily * (0.003 + 0.007 * wet));
+    // Neutral dielectric Fresnel (IOR ~1.40 -> F0 = 0.028) keeps dark skin luminous, never grey.
+    let fresnel = 0.028 + 0.972 * pow(1.0 - saturate(dot(v, h)), 5.0);
+    let shine = clamp(s.finish.y, 0.0, 2.0);
+    let oily_mask = saturate(s.finish.w);
+    let keep_diff = 1.0 - saturate(fresnel * (0.45 + 0.20 * oily_mask) * min(shine, 1.4));
+    var out = s.color * keep_diff * (1.0 / R_PI) * fall * open * b.color;
+    // Subtle warm haemoglobin band along the terminator, strongest at nose, lids, lips and ears.
+    let band = exp(-pow((nls + 0.04) / (0.24 + 0.12 * curv), 2.0));
+    let sss_hue = s.color * vec3f(0.90, 0.20, 0.06) + vec3f(0.006, 0.001, 0.0003) * sqrt(max(r_luma(s.color), 0.001));
+    out += sss_hue * b.color * open * band * scat * (0.07 + 0.15 * max(curv * 0.65, thinness)) * (1.0 / R_PI);
+    // Two dielectric gloss lobes: soft epidermal sheen plus a controlled oily highlight.
+    if (nl > 0.0 && nls > -0.1 && shine > 0.001) {
+        let r_base = clamp(s.roughness, 0.22, 0.88);
+        let r_broad = clamp(r_base * 1.12, 0.46, 0.88);
+        let r_oily = clamp(r_base * mix(0.68, 0.54, oily_mask), 0.25, 0.46);
+        let wide = min(0.25 * r_turning, 0.18);
+        let a2_broad = saturate(pow(r_broad, 4.0) + wide);
+        let a2_oily = saturate(pow(r_oily, 4.0) + wide);
+        let broad = r_gloss(nh, nv, nl, a2_broad, b.size);
+        let oily = r_gloss(nh, nv, nl, a2_oily, b.size);
+        let w_broad = 0.46 * shine;
+        let w_oily = mix(0.04, 0.16, oily_mask) * shine;
+        let geo = smoothstep(-0.06, 0.08, nls);
+        out += b.color * b.open * geo * fresnel * (broad * w_broad + oily * w_oily);
     }
-    let thinness = saturate(1.0 - p.detail.x);
-    let behind = saturate(0.25 - 0.75 * nl);
-    // The skin's own pigment takes its share of what comes through.
-    let warm = s.color * vec3f(1.9, 0.6, 0.35);
-    out += warm * b.color * b.open * thinness * thinness * 0.3 * behind * (1.0 / R_PI);
+    // Back-lit warm red transmission through thin ears, nostrils, lips and fingers.
+    let behind = saturate(0.18 - 0.82 * nls);
+    let warm = s.color * vec3f(1.85, 0.48, 0.22);
+    out += warm * b.color * b.open * thinness * thinness * (0.38 * wrap) * behind * (1.0 / R_PI);
     return out;
 }
 
 fn r_skin_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
-    var diffuse_surface = s;
-    diffuse_surface.finish = vec4f(0.0);
-    diffuse_surface.roughness = 1.0;
-    diffuse_surface.gleam = 0.02;
-    diffuse_surface.metal = 0.0;
-    diffuse_surface.thin = vec3f(0.0);
-    diffuse_surface.coat = 0.0;
     // Flesh mixes the light that falls on it from all sides, so the blue of the sky and the
     // colour of the ground do not lie side by side in patches where a face bends.
     let v = normalize(frame.eye.xyz - p.world);
@@ -287,24 +307,36 @@ fn r_skin_ambient(s: Surface, p: Placed, a: Around) -> vec3f {
     // Keep the sky cool, but let skin scatter it through its own warmth: open shade under a
     // blue sky must not turn pale skin blue.
     let cool = (hue - vec3f(1.0)) * luma;
-    let diff = vec3f(luma) + cool * vec3f(0.72, 0.46, 0.27) + vec3f(luma) * vec3f(0.075, 0.028, 0.008);
-    let mirror_luma = dot(a.mirror, vec3f(0.2126, 0.7152, 0.0722));
-    let mirror = vec3f(mirror_luma) + (a.mirror - vec3f(mirror_luma)) * vec3f(0.76, 0.58, 0.44);
-    var out = r_plain_ambient(diffuse_surface, p, Around(diff, mirror, a.coat));
+    let diff = vec3f(luma) + cool * vec3f(0.72, 0.46, 0.27) + vec3f(luma) * vec3f(0.065, 0.024, 0.008);
     let n = s.normal;
     let nv = clamp(dot(n, v), 0.0001, 1.0);
-    let fresnel = 0.03 + 0.97 * pow(1.0 - nv, 5.0);
-    out += mirror * fresnel * 0.06;
-    // Warm light fills flesh from every side, and shade stays alive.
+    let shine = clamp(s.finish.y, 0.0, 2.0);
+    let oily_mask = saturate(s.finish.w);
+    let r_base = clamp(s.roughness, 0.22, 0.88);
+    let r_broad = clamp(r_base * 1.12, 0.46, 0.88);
+    let r_oily = clamp(r_base * mix(0.68, 0.54, oily_mask), 0.25, 0.46);
+    let t_broad = r_table(nv, r_broad);
+    let t_oily = r_table(nv, r_oily);
+    let refl_broad = (0.028 * t_broad.x + t_broad.y) * 0.42 * shine;
+    let refl_oily = (0.028 * t_oily.x + t_oily.y) * mix(0.04, 0.16, oily_mask) * shine;
+    let keep_diff = 1.0 - saturate(refl_broad + refl_oily);
+    // Multi-bounce cavity AO warms crevices (nostrils, lid folds, ears) instead of darkening to grey.
+    let cavity = r_bounced(s.color * vec3f(1.10, 0.90, 0.84), s.occlusion);
+    var out = s.color * keep_diff * diff * cavity;
+    if (shine > 0.001) {
+        let spec_occ_broad = saturate(pow(nv + s.occlusion, exp2(-16.0 * r_broad * r_broad - 1.0)) - 1.0 + s.occlusion);
+        let spec_occ_oily = saturate(pow(nv + s.occlusion, exp2(-16.0 * r_oily * r_oily - 1.0)) - 1.0 + s.occlusion);
+        let mirror_oily = r_around_mirror(p.world, reflect(-v, n), r_oily);
+        out += a.mirror * refl_broad * spec_occ_broad + mirror_oily * refl_oily * spec_occ_oily;
+    }
+    // Warm subsurface fill keeps shaded flesh alive across both pale and dark skins.
     let thinness = saturate(1.0 - p.detail.x);
-    out += s.color * vec3f(0.86, 0.35, 0.16) * luma * (0.16 + 0.1 * s.finish.w) * (0.55 + 0.45 * s.occlusion);
-    out += s.color * vec3f(0.6, 0.12, 0.04) * diff * thinness * thinness * 0.16;
-    out += s.color * diff * s.finish.w * 0.06;
-    // The lower hemisphere fills eye sockets and the underside of the jaw.
-    // In a room sample the local probes, so this cannot bring sky through walls.
+    out += s.color * vec3f(0.75, 0.30, 0.14) * luma * (0.12 + 0.08 * oily_mask) * (0.55 + 0.45 * s.occlusion);
+    out += s.color * vec3f(0.65, 0.14, 0.04) * diff * thinness * thinness * 0.18;
+    // Lower hemisphere bounce fills eye sockets and the underside of the jaw from local probes.
     let below = r_around_diffuse(p.world, s.shape_normal, vec3f(0.0, -1.0, 0.0), v);
-    let wrap = saturate(0.65 - n.y * 0.35);
-    out += s.color * below * vec3f(0.58, 0.42, 0.32) * wrap * (0.6 + 0.4 * s.occlusion);
+    let wrap_low = saturate(0.65 - n.y * 0.35);
+    out += s.color * below * vec3f(0.54, 0.40, 0.31) * wrap_low * (0.6 + 0.4 * s.occlusion);
     return out;
 }
 
@@ -466,6 +498,7 @@ const SHADE_WGSL: str = r"
 fn r_shade(given: Surface, p: Placed) -> vec3f {
     var s = given;
     r_turning = dot(dpdx(s.normal), dpdx(s.normal)) + dot(dpdy(s.normal), dpdy(s.normal));
+    r_curvature = clamp((length(fwidth(s.shape_normal)) / max(length(fwidth(p.world)), 1e-4)) * 0.008, 0.0, 0.85);
     // Strand direction turns over about the fifteen pixels a highlight spreads, and
     // neighbouring locks shift it by up to 0.07 along the strand.
     let strand = normalize(given.grain);

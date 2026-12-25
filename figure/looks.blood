@@ -158,9 +158,17 @@ fn sampler_of(t: artery.model.TextureUse) -> u64 {
 fn look_floats(x: artery.model.Material) -> Vec<f32> {
     let finish = try { finish_of(x)? } catch { Unfit { .. } => { assert false; return [] } }
     let skin = finish.wrap
+    let gloss_mode: f32 = if finish.kind == 2 {
+        let has_map = x.rough_metal_map is .Some(_)
+        if finish.gloss == 2 { 2.0 }
+        else if has_map { if finish.detail_masks { 3.0 } else { 1.0 } }
+        else { 0.0 }
+    } else { 0.0 }
+    let detail_masks: f32 = if finish.kind == 2 && finish.detail_masks { 1.0 } else { 0.0 }
+    let pore_scale: f32 = if finish.kind == 2 { finish.pore_scale } else { 1.0 }
     let cutoff: f32 = match x.alpha { .Holes { cutoff } => cutoff, _ => 0.5 }
     let emission = if x.unlit { math.Vec3.ZERO } else { x.emission }
-    let out: Vec<f32> = [x.color.x, x.color.y, x.color.z, x.color.w, emission.x, emission.y, emission.z, x.relief, x.roughness, x.metal, x.occlusion, cutoff, skin, 0.0, 0.0, 0.0]
+    let out: Vec<f32> = [x.color.x, x.color.y, x.color.z, x.color.w, emission.x, emission.y, emission.z, x.relief, x.roughness, x.metal, x.occlusion, cutoff, skin, gloss_mode, detail_masks, pore_scale]
     for map in maps_of(x) {
         let t = map ?? artery.model.TextureUse { image: 0 }
         // The image's place of three corners says all of the way there.
@@ -178,7 +186,7 @@ fn look_floats(x: artery.model.Material) -> Vec<f32> {
     out.push(finish.strand)
     out.push(finish.wrap)
     out.push(0.0)
-    // Standard surface extras: coat, sheen, thin, soft, clear/glass and murk.
+    // Standard surface extras: coat, sheen, thin, soft, clear/glass, murk and skin tuning.
     for v in [
         x.coat, x.coat_roughness, x.stretch, 0.0
         x.sheen.x, x.sheen.y, x.sheen.z, x.sheen_roughness
@@ -186,6 +194,7 @@ fn look_floats(x: artery.model.Material) -> Vec<f32> {
         x.soft.x, x.soft.y, x.soft.z, 0.0
         x.clear, x.bending, x.thickness, 0.0
         x.murk.x, x.murk.y, x.murk.z, 0.0
+        finish.redness, finish.shine, finish.pores, finish.freckles
     ] { out.push(v) }
     // Room for a shader's own colours and numbers in a look of its own.
     for _ in 0..24u64 { out.push(0.0) }
@@ -201,6 +210,16 @@ fn look_floats(x: artery.model.Material) -> Vec<f32> {
     strand: f32
     /// How far warm light spreads under skin.
     wrap: f32
+    /// Skin regional gloss source: 0 auto, 1 required roughness map, 2 required _DETAIL.y mask.
+    gloss: u32
+    /// Whether skin reads regional redness and pore/freckle masks from _DETAIL.zw.
+    detail_masks: bool
+    /// Skin appearance multipliers from material extras.
+    redness: f32
+    shine: f32
+    pores: f32
+    freckles: f32
+    pore_scale: f32
 }
 
 fn finish_name(kind: u32) -> str {
@@ -211,9 +230,17 @@ fn finish_name(kind: u32) -> str {
     }
 }
 
+fn skin_extra_num(doc: std.json.Doc, name: str, key: str, low: f32, high: f32, fallback: f32, has_skin: bool) -> f32 fails { Unfit } {
+    let .Some(value) = doc.root().get(key) else { return fallback }
+    if !has_skin { fail Unfit { what: "material $name uses $key without skin_wrap" } }
+    let .Some(n) = value.as_f64() else { fail Unfit { what: "material $name needs $key between $low and $high" } }
+    if n < low.to_f64() || n > high.to_f64() { fail Unfit { what: "material $name needs $key between $low and $high" } }
+    n.to_f32()
+}
+
 /// Reads what is wrong with a material's extras, or its finish.
 fn finish_of(x: artery.model.Material) -> Finish fails { Unfit } {
-    let none = Finish { kind: 0, strand: 0.0, wrap: 0.0 }
+    let none = Finish { kind: 0, strand: 0.0, wrap: 0.0, gloss: 0, detail_masks: false, redness: 1.0, shine: 1.0, pores: 1.0, freckles: 0.0, pore_scale: 1.0 }
     let .Some(text) = x.extras else { return none }
     let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => fail Unfit { what: "material ${x.name} has invalid extras" } }
     let root = doc.root()
@@ -257,9 +284,33 @@ fn finish_of(x: artery.model.Material) -> Finish fails { Unfit } {
             out.kind = kind
         }
     }
+    if root.get("skin_gloss") is .Some(value) {
+        if !has_skin { fail Unfit { what: "material ${x.name} uses skin_gloss without skin_wrap" } }
+        let .Some(word) = value.as_str() else { fail Unfit { what: "material ${x.name} needs skin_gloss to be \"map\" or \"detail\"" } }
+        if word == "map" {
+            if x.rough_metal_map is .None { fail Unfit { what: "material ${x.name} asks for skin_gloss \"map\" without a roughness map" } }
+            out.gloss = 1
+        } else if word == "detail" {
+            out.gloss = 2
+        } else {
+            fail Unfit { what: "material ${x.name} has skin_gloss \"$word\", which must be \"map\" or \"detail\"" }
+        }
+    }
+    if root.get("skin_mask") is .Some(value) {
+        if !has_skin { fail Unfit { what: "material ${x.name} uses skin_mask without skin_wrap" } }
+        let .Some(word) = value.as_str() else { fail Unfit { what: "material ${x.name} needs skin_mask to be \"detail\"" } }
+        if word == "detail" { out.detail_masks = true }
+        else { fail Unfit { what: "material ${x.name} has skin_mask \"$word\", which must be \"detail\"" } }
+    }
+    out.redness = skin_extra_num(doc, x.name, "skin_redness", 0.0, 2.0, 1.0, has_skin)?
+    out.shine = skin_extra_num(doc, x.name, "skin_shine", 0.0, 2.0, 1.0, has_skin)?
+    out.pores = skin_extra_num(doc, x.name, "skin_pores", 0.0, 2.0, 1.0, has_skin)?
+    out.freckles = skin_extra_num(doc, x.name, "skin_freckles", 0.0, 2.0, 0.0, has_skin)?
+    out.pore_scale = skin_extra_num(doc, x.name, "skin_pore_scale", 0.2, 5.0, 1.0, has_skin)?
     if has_skin {
         if out.kind == 1 && out.strand == 0.0 { fail Unfit { what: "material ${x.name} cannot be both fibre and skin" } }
         if out.kind != 0 { fail Unfit { what: "material ${x.name} cannot be both ${finish_name(out.kind)} and skin" } }
+        if x.roughness <= 0.0 || x.roughness > 1.0 { fail Unfit { what: "skin material ${x.name} needs roughness above 0 and at most 1" } }
         out.kind = 2
     }
     out

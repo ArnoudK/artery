@@ -541,12 +541,16 @@ dull light. Models without a cornea still shade the four opaque parts.
 
 A model may carry `_DETAIL`, four values from 0 to 1 per vertex. On hair it holds the share of
 its length from root to tip, a number of its own lock, and how deep it lies from scalp to
-outside; a combed sheet without single locks has 0.5 for the first two. On skin it holds the
+outside; a combed sheet without single locks has 0.5 for the first two. On skin `x` holds the
 thickness of the flesh, 1 for closed thick places such as the forehead, lower at lips,
-eyelids, ears and fingers. The values follow vertices when normals or tangents split a mesh and
+eyelids, ears and fingers; `y` holds optional regional gloss (0 dull cheeks to 1 shiny nose,
+forehead and lips); `z` holds optional regional redness (0 neutral to 1 flushed nose, cheeks,
+ears, lids and lips); and `w` holds optional pore and freckle weight (0 smooth lips and lids to
+1 open pores and freckle zones). The values follow vertices when normals or tangents split a mesh and
 through dressing, baking, hidden-triangle removal and detail levels. A model without `_DETAIL`
-still loads: skin takes closed thickness, ordinary surfaces ignore it, and opaque or masked
-hair is refused with the reason that its part has no detail. Blended hair layers need no detail
+still loads unless a material asks for `"skin_gloss": "detail"` or `"skin_mask": "detail"`: skin
+otherwise keeps closed thickness, ordinary surfaces ignore it, and opaque or masked hair is
+refused with the reason that its part has no detail. Blended hair layers need no detail
 and shade as short fibres.
 
 Hair shades along its strand with a white highlight beside one in the hair's colour, light
@@ -554,14 +558,46 @@ that crosses it between strands, and soft light through its depth and tips from 
 the strand direction turns quickly across a highlight or between neighbouring locks, as on
 curls and beards, the highlights widen into a soft sheen instead of breaking into dashes.
 
-Skin shades with a soft broad sheen and a smaller oily one in the thinner places, warm light
-round the edge of shadow, red light through thin ears, nose and fingers, fine relief that
-fades with distance, and slight colour variation. In open shade the flesh mixes the light of
-all sides, so that sky and ground do not lie side by side in patches, and the sky's colour is
-calmed and warmed so pale faces stay alive instead of turning blue. Without
-`_DETAIL` it keeps closed thickness and the old warm scatter. Where the sun is behind, thin
-skin lets light through by its thickness from `_DETAIL`, and hair by its depth and lock ends,
-both checking how thick the shadow blocker is so a thick head or inner hair blocks it.
+Skin shades with two dielectric gloss lobes (a soft broad epidermal sheen and a tighter oily
+sebum lobe, both neutral white so dark skin stays luminous), regional roughness from a painted
+`metallicRoughnessTexture` or `_DETAIL.y`, tiling pores and fine dermal lines that fade with
+distance before aliasing, curvature- and thickness-driven red scatter along shadow edges, warm
+transmission through thin ears, nostrils, lips and fingers, and multiplicative organic colour
+variation (redness, yellow and cool undertones, and freckles) relative to the chosen skin tone.
+In open shade the flesh mixes the light of all sides, warms crevices by multi-bounce occlusion,
+and calms cool sky cast so pale faces stay alive instead of turning blue. Where a light stands
+behind, thin skin lets light through by its thickness from `_DETAIL`, and hair by its depth and
+lock ends, both checking how thick the shadow blocker is so a thick head or inner hair blocks it.
+
+### Skin materials
+
+Set `"extras": {"skin_wrap": 0.58}` on the glTF material for skin shading (value in `0` to `1`;
+roughness must be in `(0, 1]`). What a skin model supplies:
+
+- **`baseColorTexture`**: relative albedo variation (redness at nose, cheeks, ears, lids; yellow
+  and blue undertones; lip tint) painted relative to white `(1, 1, 1)` so multiplying by the
+  chosen skin tone works on pale and dark skins alike.
+- **`normalTexture`**: macro and medium sculpt relief (lid creases, lip creases, nose wings,
+  folds). Fine pores and dermal micro-lines are tiled by the shader and fade with distance.
+- **`metallicRoughnessTexture`**: green channel is regional skin roughness (`~0.28–0.38` shiny on
+  nose tip, bridge, forehead T-zone and lips; `~0.55–0.72` dull on cheeks, temples, jaw and
+  neck). Set `"skin_gloss": "map"` in `extras` to require this map at load time (missing or
+  all-zero green channel is refused with a reason).
+- **`occlusionTexture`**: red channel is cavity occlusion (nostrils, ear folds, eye and mouth
+  corners).
+- **`_DETAIL` (`VEC4`, normalized unsigned bytes)**: `x` thickness (`0` thin ears, nostrils,
+  lips, lids, fingers; `1` thick skull, forehead, cheeks); optional `y` regional gloss (`0` dull
+  to `1` shiny, required non-zero when `"skin_gloss": "detail"`); optional `z` regional redness
+  and `w` pore/freckle weight (required non-zero when `"skin_mask": "detail"`).
+- **Optional material tuning in `extras`**: `"skin_redness"`, `"skin_shine"`, `"skin_pores"`,
+  `"skin_freckles"` (each `0` to `2`, defaults `1, 1, 1, 0`), and `"skin_pore_scale"` (`0.2` to
+  `5`, default `1`). Wrong names, missing required maps or `_DETAIL`, or out-of-range values are
+  refused with a reason.
+
+At runtime `Figures.set_skin(id, SkinLook { redness, shine, pores, freckles })` leads those four
+amounts per instance (`0` to `2`), multiplying `redness`, `shine` and `pores` and adding
+`freckles` relative to the chosen skin colour. On ears, a higher `skin_wrap` or lower `_DETAIL.x`
+lets more warm red light through. The toon look keeps its bands and narrows the bright rim on skin.
 
 ## `.shapes` files
 
@@ -676,13 +712,6 @@ with the desktop one.
   characters or soft bodies, and there is no distance at which secondary springs sleep.
 - `artery.character` does not read game2's `.character.ron` templates. Callers pass garment
   tuck keys to `Character.dress`.
-
-### Skin materials
-
-Set `"extras": {"skin_wrap": 0.58}` on the glTF material for a warm transition into
-shade, a little sheen and light through thin parts. The value runs from 0 to 1.
-Leave it out for ordinary surfaces. On ears, a value near 1 lets more red light
-through. The toon look keeps its bands and narrows the bright rim on skin.
 
 ### Loading a look back
 

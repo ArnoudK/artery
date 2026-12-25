@@ -1197,3 +1197,122 @@ test "kept answers about solid models equal fresh ones while models come, go, hi
         }
     }
 }
+
+test "skin extras validate gloss, masks and amounts and refuse broken skin maps"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let gpu = artery.gpu.Stream.new()
+    let f = Figures.new(mut gpu, artery.app.Host.read(0, 48000))
+    let (red, shine, pores, freck, scale) = (
+        d.between(0.0, 2.0), d.between(0.0, 2.0), d.between(0.0, 2.0), d.between(0.0, 2.0), d.between(0.2, 5.0)
+    )
+    let m = artery.model.Material {
+        name: "face$seed", roughness: d.between(0.2, 1.0), metal: 0.0
+        rough_metal_map: .Some(artery.model.TextureUse { image: 0 })
+        extras: .Some("{\"skin_wrap\":0.58,\"skin_gloss\":\"map\",\"skin_mask\":\"detail\",\"skin_redness\":$red,\"skin_shine\":$shine,\"skin_pores\":$pores,\"skin_freckles\":$freck,\"skin_pore_scale\":$scale}")
+    }
+    let floats = look_floats(m)
+    assert floats.len() == LOOK_FLOATS
+    assert floats[13] == 3.0 && floats[14] == 1.0 && (floats[15] - scale).abs() < 0.0001
+    assert (floats[116] - red).abs() < 0.0001 && (floats[117] - shine).abs() < 0.0001
+    assert (floats[118] - pores).abs() < 0.0001 && (floats[119] - freck).abs() < 0.0001
+    // Wrong names, missing maps and out-of-range amounts are refused with a reason.
+    for (bad, want) in [
+        (r#"{"skin_gloss":"map"}"#, "skin_wrap"),
+        (r#"{"skin_wrap":0.5,"skin_gloss":"guess"}"#, "skin_gloss"),
+        (r#"{"skin_wrap":0.5,"skin_mask":"uv"}"#, "skin_mask"),
+        (r#"{"skin_wrap":0.5,"skin_redness":2.5}"#, "skin_redness"),
+        (r#"{"skin_wrap":0.5,"skin_shine":-0.1}"#, "skin_shine"),
+        (r#"{"skin_wrap":0.5,"skin_pores":"lots"}"#, "skin_pores"),
+        (r#"{"skin_wrap":0.5,"skin_freckles":3.0}"#, "skin_freckles"),
+        (r#"{"skin_wrap":0.5,"skin_pore_scale":0.1}"#, "skin_pore_scale")
+    ] {
+        let b = artery.model.Material { name: "bad$seed", roughness: 0.8, metal: 0.0, extras: .Some(bad.clone()) }
+        let why = try { let _ = finish_of(b)?; "" } catch { Unfit { what } => what }
+        assert why.contains("bad$seed") && why.contains(want)
+    }
+    let no_map = artery.model.Material { name: "nomap", roughness: 0.8, metal: 0.0, extras: .Some(r#"{"skin_wrap":0.5,"skin_gloss":"map"}"#) }
+    let why_nomap = try { let _ = finish_of(no_map)?; "" } catch { Unfit { what } => what }
+    assert why_nomap.contains("nomap") && why_nomap.contains("roughness map")
+    let zero_r = artery.model.Material { name: "zeror", roughness: 0.0, metal: 0.0, extras: .Some(r#"{"skin_wrap":0.5}"#) }
+    let why_r = try { let _ = finish_of(zero_r)?; "" } catch { Unfit { what } => what }
+    assert why_r.contains("zeror") && why_r.contains("roughness")
+    // Empty roughness map on skin is refused at load time.
+    let part = artery.model.Part {
+        positions: [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)]
+        normals: [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0)]
+        tangents: [], uvs: [math.Vec2.ZERO, math.Vec2.X, math.Vec2.Y], uvs2: [], colors: [], details: []
+        joints: [], weights: [], indices: [0, 1, 2], material: .Some(0), morphs: []
+    }
+    let empty_img = artery.model.Picture { name: "empty", width: 2, height: 2, texels: Vec.filled(16, 0) }
+    let empty_mat = artery.model.Material {
+        name: "emptyr", roughness: 0.8, metal: 0.0, rough_metal_map: .Some(artery.model.TextureUse { image: 0 })
+        extras: .Some(r#"{"skin_wrap":0.5,"skin_gloss":"map"}"#)
+    }
+    let why_empty = try {
+        let _ = f.add(artery.model.Model {
+            nodes: [artery.model.Node { name: "n", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0],
+            meshes: [artery.model.Mesh { name: "m", parts: [part.clone()], morphs: [] }], materials: [empty_mat], images: [empty_img], skins: [], clips: []
+        })?
+        ""
+    } catch { Unfit { what } => what }
+    assert why_empty.contains("emptyr") && why_empty.contains("empty roughness map")
+    // skin_gloss "detail" with missing or all-zero _DETAIL.y is refused.
+    let det_mat = artery.model.Material { name: "detg", roughness: 0.8, metal: 0.0, extras: .Some(r#"{"skin_wrap":0.5,"skin_gloss":"detail"}"#) }
+    let why_nodet = try {
+        let _ = f.add(artery.model.Model {
+            nodes: [artery.model.Node { name: "n", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0],
+            meshes: [artery.model.Mesh { name: "m", parts: [part.clone()], morphs: [] }], materials: [det_mat.clone()], images: [], skins: [], clips: []
+        })?
+        ""
+    } catch { Unfit { what } => what }
+    assert why_nodet.contains("detg") && why_nodet.contains("_DETAIL")
+    let zero_det = part.clone()
+    zero_det.details = [math.Vec4.new(0.8, 0.0, 0.0, 0.0), math.Vec4.new(0.8, 0.0, 0.0, 0.0), math.Vec4.new(0.8, 0.0, 0.0, 0.0)]
+    let why_zerodet = try {
+        let _ = f.add(artery.model.Model {
+            nodes: [artery.model.Node { name: "n", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0],
+            meshes: [artery.model.Mesh { name: "m", parts: [zero_det], morphs: [] }], materials: [det_mat], images: [], skins: [], clips: []
+        })?
+        ""
+    } catch { Unfit { what } => what }
+    assert why_zerodet.contains("detg") && why_zerodet.contains("_DETAIL.y")
+}
+
+test "set_skin draws natural and toon skin through the stream checker"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (gpu, checker) = (artery.gpu.Stream.new(), artery.gpu.Checker.new())
+    let r = artery.render.Renderer.new(mut gpu)
+    let f = Figures.new(mut gpu, artery.app.Host.read(0, 48000))
+    let part = artery.model.Part {
+        positions: [v3(-0.1, 0.0, 0.0), v3(0.1, 0.0, 0.0), v3(0.0, 0.2, 0.0)]
+        normals: [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0)]
+        tangents: [math.Vec4.new(1.0, 0.0, 0.0, 1.0), math.Vec4.new(1.0, 0.0, 0.0, 1.0), math.Vec4.new(1.0, 0.0, 0.0, 1.0)]
+        uvs: [math.Vec2.ZERO, math.Vec2.X, math.Vec2.Y], uvs2: [], colors: []
+        details: [math.Vec4.new(0.7, 0.8, 0.6, 0.5), math.Vec4.new(0.5, 0.3, 0.4, 0.7), math.Vec4.new(0.9, 0.6, 0.5, 0.8)]
+        joints: [], weights: [], indices: [0, 1, 2], material: .Some(0), morphs: []
+    }
+    let img = artery.model.Picture { name: "rough", width: 2, height: 2, texels: [0, 110, 0, 255, 0, 160, 0, 255, 0, 140, 0, 255, 0, 180, 0, 255] }
+    let mat = artery.model.Material {
+        name: "skin", roughness: 1.0, metal: 0.0, rough_metal_map: .Some(artery.model.TextureUse { image: 0 })
+        extras: .Some(r#"{"skin_wrap":0.58,"skin_gloss":"map","skin_mask":"detail"}"#)
+    }
+    let fig = f.add(artery.model.Model {
+        nodes: [artery.model.Node { name: "head", children: [], rest: artery.world.Pose {}, mesh: .Some(0) }], roots: [0],
+        meshes: [artery.model.Mesh { name: "face", parts: [part], morphs: [] }], materials: [mat], images: [img], skins: [], clips: []
+    })?
+    while !f.is_ready(fig) { f.load(mut r, mut gpu, 100000) }
+    let inst = f.spawn(fig, math.Transform.IDENTITY)
+    f.set_skin(inst, SkinLook { redness: d.between(0.0, 2.0), shine: d.between(0.0, 2.0), pores: d.between(0.0, 2.0), freckles: d.between(0.0, 2.0) })
+    let cam = artery.render.Camera { eye: v3(0.0, 0.1, 1.0), target: v3(0.0, 0.1, 0.0), fov: 0.6, near: 0.05 }
+    let light = artery.render.Light.at(12.0, 172.0, 0.82)
+    let draws: Vec<artery.render.Draw> = []
+    for toon in [false, true] {
+        f.set_toon(inst, if toon { .Some(artery.render.Toon {}) } else { .None })
+        f.settle(mut gpu)
+        draws.clear()
+        f.draws(mut r, mut gpu, cam, 180, mut draws)
+        r.draw(mut gpu, 320, 180, 0.016, cam, light, [], draws)
+        checker.read(gpu)?
+        gpu.begin()
+    }
+}

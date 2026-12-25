@@ -96,7 +96,7 @@ A `Scene` holds what there is: things, draws, lamps, decals, mirrors, a grid of 
 
 An error in a simpler level of a part is kept under `detail` pixels.
 
-GlTF material `extras` choose a figure's finish: hair, skin, eye parts or named cloth; wrong names are faults. Models may carry `_DETAIL`, four values per vertex kept through splits, dressing, baking and detail levels; hair uses its length, lock number and depth, and skin its thickness. Opaque and masked hair parts without it are faults; blended shadow cards shade as short fibres.
+GlTF material `extras` choose a figure's finish: hair, skin, eye parts or named cloth; wrong names and missing required maps are faults. Models may carry `_DETAIL`, four values per vertex kept through splits, dressing, baking and detail levels; hair uses its length, lock number and depth, and skin its thickness plus optional regional gloss, redness and pore/freckle masks. Skin reads regional gloss from `metallicRoughnessTexture` or `_DETAIL.y`, and `Figures.set_skin` leads per-instance `redness`, `shine`, `pores` and `freckles` amounts. Opaque and masked hair parts without `_DETAIL` are faults; blended shadow cards shade as short fibres.
 
 ## Animation
 
