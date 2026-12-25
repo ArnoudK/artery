@@ -638,6 +638,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `colour_values` | list of group { name colour } | `[]` | Free linear colours pinned by colour id, instead of a palette choice; may be left out |
 | `mark_colours` | list of group { mark colour } | `[]` | Free linear colours pinned by mark id; may be left out |
 | `mark_opacities` | list of group { mark opacity } | `[]` | Free opacities pinned by mark id; may be left out |
+| `mark_adjusts` | list of group { mark place size turn mirror } | `[]` | Place, size, turn and mirror pinned by mark id; may be left out |
 | `height` | number 0.0 to 1000.0 m | `0.0` | Metres from feet to top; 0 rolls within the body's range |
 | `shaders` | list of group { material shader shader_properties } | `[]` | Own surface shaders by material name; may be left out |
 

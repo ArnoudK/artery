@@ -114,7 +114,7 @@ struct PreviewEntry {
     shape_sig: u64
     context_sig: u64
     cam_half: f32
-    used_mats: Vec<(str, str)>
+    used_mats: Vec<(str, str, str)>
     last_seen: u64
 }
 
@@ -391,39 +391,73 @@ fn card_context_sig(context_files: [(str, str)], mark_id: str, layer_sig: u64) -
     pmix(h, layer_sig)
 }
 
-fn paint_for(paints: [(str, str, [f32; 3])], slot: str, mat: str) -> Option<[f32; 3]> {
+/// Which side suffix a node name carries: L, R or empty for both.
+fn side_of_node(name: str) -> str {
+    if name.ends_with(".L") { return "L" }
+    if name.ends_with(".R") { return "R" }
+    ""
+}
+
+/// The base colour paint for a material on one slot and side, preferring a named slot and side
+/// over a reach that names neither.
+fn paint_for(paints: [(str, str, [f32; 3], str, str)], slot: str, mat: str, side: str) -> Option<[f32; 3]> {
     let found: Option<[f32; 3]> = .None
+    let best: i64 = -1
     for p in paints {
-        if p.1 != mat { continue }
-        if p.0 == slot && slot.len() > 0 { return .Some(p.2) }
-        if p.0.len() == 0 { found = .Some(p.2) }
+        if p.1 != mat || p.3.len() > 0 && p.3 != side || p.4.len() > 0 { continue }
+        let slot_score: i64 = if p.0 == slot && slot.len() > 0 { 2 } else if p.0.len() == 0 { 0 } else { continue }
+        let side_score: i64 = if p.3.len() > 0 { 1 } else { 0 }
+        let score = slot_score + side_score
+        if score > best || best < 0 { found = .Some(p.2); best = score }
     }
     found
 }
 
-fn paints_from_look(look: Option<artery.appearance.Look>) -> Vec<(str, str, [f32; 3])> {
-    let out: Vec<(str, str, [f32; 3])> = []
+/// The secondary hair colour paint for a material on one slot, as its colour and layer mode.
+fn second_for(paints: [(str, str, [f32; 3], str, str)], slot: str, mat: str) -> Option<([f32; 3], f32)> {
+    let found: Option<([f32; 3], f32)> = .None
+    let best: i64 = -1
+    for p in paints {
+        if p.1 != mat || p.4.len() == 0 || p.3.len() > 0 { continue }
+        let slot_score: i64 = if p.0 == slot && slot.len() > 0 { 2 } else if p.0.len() == 0 { 0 } else { continue }
+        if slot_score <= best && best >= 0 { continue }
+        let mode: f32 = if p.4 == "tips" { 1.0 } else if p.4 == "roots" { 2.0 } else if p.4 == "streaks" { 3.0 } else { 0.0 }
+        if mode <= 0.0 { continue }
+        found = .Some((p.2, mode))
+        best = slot_score
+    }
+    found
+}
+
+fn paints_from_look(look: Option<artery.appearance.Look>) -> Vec<(str, str, [f32; 3], str, str)> {
+    let out: Vec<(str, str, [f32; 3], str, str)> = []
     let .Some(l) = look else { return out }
-    for p in l.paints { out.push((p.slot.clone(), p.material.clone(), p.colour)) }
+    for p in l.paints { out.push((p.slot.clone(), p.material.clone(), p.colour, p.side.clone(), p.where.clone())) }
     out
 }
 
-fn colour_sig_for_mats(body_id: str, used_mats: [(str, str)], paints: [(str, str, [f32; 3])]) -> u64 {
+fn colour_sig_for_mats(body_id: str, used_mats: [(str, str, str)], paints: [(str, str, [f32; 3], str, str)]) -> u64 {
     let h = phash_str(0xcbf29ce484222325, body_id)
     for m in used_mats {
-        h = phash_str(phash_str(h, m.0), m.1)
-        if paint_for(paints, m.0, m.1) is .Some(rgb) {
+        h = phash_str(phash_str(phash_str(h, m.0), m.1), m.2)
+        if paint_for(paints, m.0, m.1, m.2) is .Some(rgb) {
             h = phash_rgb(h, rgb)
         } else {
             h = pmix(h, 0x55AA55AA)
+        }
+        if second_for(paints, m.0, m.1) is .Some(sec) {
+            h = phash_rgb(h, sec.0)
+            h = pmix(h, sec.1.to_bits().to_u64())
+        } else {
+            h = pmix(h, 0xAA55AA55)
         }
     }
     h
 }
 
-fn add_used_mat(mut mats: Vec<(str, str)>, slot: str, mat: str) {
-    for m in mats { if m.0 == slot && m.1 == mat { return } }
-    mats.push((slot.clone(), mat.clone()))
+fn add_used_mat(mut mats: Vec<(str, str, str)>, slot: str, mat: str, side: str) {
+    for m in mats { if m.0 == slot && m.1 == mat && m.2 == side { return } }
+    mats.push((slot.clone(), mat.clone(), side.clone()))
 }
 
 fn Previews.find_file(p: Previews, path: str) -> Option<artery.assets.FileId> {
@@ -678,7 +712,7 @@ pub fn Previews.failure(p: Previews, key: str, body_id: str) -> str {
 /// Returns a ready picture for `key` if one exists for this body and pixel size, using the
 /// frame's already worked-out paint list and shape signature. `fresh` is true when its material
 /// colours and person shapes also match them.
-pub fn Previews.picture_fresh(mut p: Previews, key: str, body_id: str, size: u32, paints: [(str, str, [f32; 3])], shape_sig: u64) -> Option<(artery.paint.Picture, bool)> {
+pub fn Previews.picture_fresh(mut p: Previews, key: str, body_id: str, size: u32, paints: [(str, str, [f32; 3], str, str)], shape_sig: u64) -> Option<(artery.paint.Picture, bool)> {
     for i in 0..p.slots.len() {
         if p.slots[i].key != key { continue }
         p.slots[i].last_seen = p.frame

@@ -42,6 +42,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Dressing and baking 21 styles on one head costs 31 s.
 - Creator previews read every worn piece's `.shapes` sidecar through the shared packed reader and apply it per part, which costs 4–19 ms of reading per changed model and keeps at most 64 MB of sidecar files in the asset store. Changing a shape or feeling invalidates the person mesh cache and re-extracts the visible person's meshes until they settle; body choice cards stay neutral and skip shape weights, and showing all four V5 body cards reads four 30 MB body models. In the browser, scrolling through all V5 hair, beard and ear cards read 69 sidecars (about 21 MB) and left wasm memory at its 755 MB high-water mark.
 - Adjusting a mark's place, size, turn or mirror moves each painted stroke of its picture within the body texture atlas, not across the curved body surface; mirror flips the picture in place instead of moving it to the opposite side of the body.
+- A hair material has at most one second colour layer per slot, so tips, roots and streaks cannot all show at once, and a single reach cannot set both `where` and `side`; creator previews blend that second layer with fixed root-tip and lock thresholds under flat studio shading.
 - Creator previews do not simplify dense geometry; a full-person backdrop with several clothing pieces costs more triangles than a head-only one.
 
 ## World and walkers

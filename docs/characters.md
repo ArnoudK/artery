@@ -126,12 +126,16 @@ id or cross reference that names nothing is refused with the member or name.
   over presets, and without a roll those slots roll one by one as usual.
 - `colours` lists `id`, `label`, `reaches`, `choices` (RGB linear triples, each channel 0 to 1)
   and optional `link_chance` (from 0 to 1, default 1). Each entry in `reaches` is either a material name, which reaches that material on every
-  slot, or an object with `material` and either `slot` (one slot id) or `slots` (a non-empty list
-  of slot ids), which reaches that material only on the named slots. An object with neither
-  names all slots like a plain material name. Two colours may not reach the same material on the
-  same slot or with either one reaching all slots; a colour may not reach the same material
-  twice on overlapping slots. Unknown slot names and both `slot` and `slots` together are
-  refused.
+  slot, or an object with `material` and any of `slot` (one slot id), `slots` (a non-empty list
+  of slot ids), `where` (`tips`, `roots` or `streaks`) and `side` (`L` or `R`), which reaches
+  that material only on the named slots, hair layer or side. An object with neither slot form
+  names all slots like a plain material name; an empty or absent `side` names both sides.
+  Two colours may not reach the same material on overlapping slots in the same base layer and
+  overlapping sides, nor two second hair layers on overlapping slots; a base colour and one
+  second hair layer may share a material and slots, and left and right sides may take different
+  colours. A colour may not reach the same material twice on overlapping slots and layers.
+  Unknown slot names, both `slot` and `slots` together, a wrong `where` or `side`, and `where`
+  together with `side` are refused.
 - `colour_links` is an optional object mapping a colour id to another colour id in the file.
   An unpinned colour with a link takes the resolved colour of the colour it follows only while
   an independent roll of its own stream, `colour_link`, falls below the link's `link_chance`
@@ -205,11 +209,16 @@ refused with a fault on the `appearance` part that names the slot or part and th
 A colour choice reaches material names on every slot or on named slots and replaces the
 material's own colour on every figure instance; textures and vertex colours still multiply that
 choice, so the same linear choice means the same colour on any body. When garments share a
-material name such as `cloth`, slot reaches colour top, trousers, coat and belt apart. Colours
+material name such as `cloth`, slot reaches colour top, trousers, coat and belt apart. A reach
+with `where` adds a second hair colour layer on that material and slot: `tips` blends it toward
+the end of each strand, `roots` near the scalp and `streaks` selects whole locks from the hair's
+own detail. A material has one second hair layer per slot, so a file can define the second colour
+for one hair slot or for all of them by listing or omitting slots. A reach with `side` reaches
+only nodes whose name ends in `.L` or `.R`, so the two eyes can take colours apart. Colours
 are per instance, so changing only colours updates the standing instance without a new bake or
 figure, characters with the same body, parts, shape weights, marks and soft stacks share one bake
-and figure even when their colours differ, and a reloaded model keeps an instance's chosen
-colours by material name and slot. A slot or slider change
+and figure even when their colours differ, and a reloaded model keeps an instance's chosen base,
+side and second hair colours by material name and slot. A slot or slider change
 builds the new look while the old figure stays standing and its clip continues; the new figure
 takes over once its bake, GPU upload and coverage are ready.
 
@@ -217,7 +226,8 @@ takes over once its bake, GPU upload and coverage are ready.
 
 `Look.text(look)` writes a resolved look as version 1 JSON text: `body`, `body_file`, `height`,
 `pieces`, `slots` (with each slot's `keys`), `weights`, `soft_stacks`, `colours`, `materials`,
-`paints` and `marks`, each mark with its colour, opacity, place pair, size, turn and mirror. Every
+`paints` (each with its slot, material, colour, side and hair layer) and `marks`, each mark with
+its colour, opacity, place pair, size, turn and mirror. Every
 `f32` is written as the eight lowercase hex digits of its 32-bit value, so awkward values such as
 negative zero, subnormals and quiet NaNs survive too. The same look always gives the same text.
 
@@ -261,8 +271,10 @@ of showing bare skin.
   those painted bounds and keeps any neck or base layer geometry inside the square picture whole.
   Active marks' colour and opacity controls sit below
   the mark cards, and an adjustable mark also has place, size, turn and mirror controls bounded by
-  its `adjust` entry; several marks can be adjusted at once. Colours stay swatches, with the
-  colour's label and hex code on hover. Mark
+  its `adjust` entry; several marks can be adjusted at once. Each colour entry in the file,
+  including separate left and right eyes, per-hair-slot or all-slot reaches and a second hair
+  layer, appears with its swatches and a custom colour row; colours stay swatches with the
+  colour's label and hex code on hover, and a linked colour follows its target until pinned. Mark
   pictures are loaded through the asset store and reduced to 512-texel preview textures a batch of
   pixels at a time; active marks paint the person's materials wherever their `reaches` names meet
   and their texture coordinates exist.
