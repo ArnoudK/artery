@@ -41,7 +41,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## Creator
 
 - Dressing and baking 21 styles on one head costs 31 s.
-- Creator previews leave out worn pieces' `.shapes` sidecars (422 files, 2.1 GB in the V5 folder; a hair base is 13 MB), so hair and beard length/wave/volume sliders and cloth tuck shapes do not change preview cards; glTF feeling morphs and the body's shape-driven skeleton still do. The body's `.shapes` sidecar is loaded through the asset store and streamed (55.7 MB for the lean woman; the seed-123 look activates 319 shapes and 1.04 M moves), cached per shape signature rather than paid per card. Changing a shape or feeling invalidates the person mesh cache and re-extracts the visible person's meshes until they settle; body choice cards stay neutral and skip shape weights, and showing all four V5 body cards reads four 30 MB body models.
+- Creator previews read every worn piece's `.shapes` sidecar through the shared packed reader and apply it per part, which costs 4–19 ms of reading per changed model and keeps at most 64 MB of sidecar files in the asset store. Changing a shape or feeling invalidates the person mesh cache and re-extracts the visible person's meshes until they settle; body choice cards stay neutral and skip shape weights, and showing all four V5 body cards reads four 30 MB body models. In the browser, scrolling through all V5 hair, beard and ear cards read 69 sidecars (about 21 MB) and left wasm memory at its 755 MB high-water mark.
 - Creator previews do not simplify dense geometry; a full-person backdrop with several clothing pieces costs more triangles than a head-only one.
 
 ## World and walkers
@@ -59,7 +59,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Browser and network
 
-- A browser's memory ends at 4 GB. Six different people take 1.7 GB and sixteen 1.9 GB. Every model and shapes file that was read stays in memory, so a level with very many different models may still stop the page.
+- A browser's memory ends at 4 GB. Six different people take 1.7 GB and sixteen 1.9 GB. Every model file that was read, and every shapes file of a person in a level, stays in memory, so a level with very many different models may still stop the page.
 - Opening things while playing stops the browser for 0.2–1.1 s.
 - A game in the browser always joins `127.0.0.1:8765`; no address can be typed.
 - The view in the browser and on the desktop may differ by a few steps of 255 with water and effects.

@@ -61,9 +61,12 @@ id or cross reference that names nothing is refused with the member or name.
 - `bodies` lists `id`, `label`, `file`, `height` (`[low, high]` metres), `weight`, optional
   `keys` (shape key weights that fit parts to this body, such as `BodyMale`) and optional
   `defaults` (slot id to part id, or `null` for an empty slot).
-- `slots` lists `id`, `label`, optional `group`, `may_be_empty`, optional `none_weight`, and
-  `parts`. A part has `id`, `label`, `file`, `bodies` (the body ids it fits), `weight`,
-  optional `keys`, and optional `asks` (a list of shapes the part asks of another worn slot).
+- `slots` lists `id`, `label`, optional `group`, `view`, `may_be_empty`, optional `none_weight`,
+  and `parts`. `view` chooses the slot's creator preview camera and is one of `body`, `head`,
+  `eyes`, `lower_face`, `face`, `torso`, `waist`, `legs`, `arms`, `feet` or `back`; a missing or
+  other value is refused with the slot id and the reason. A part has `id`, `label`, `file`,
+  `bodies` (the body ids it fits), `weight`, optional `keys`, and optional `asks` (a list of
+  shapes the part asks of another worn slot).
   Each ask has `slot` (the other slot whose worn part takes the shape), `shape`, `weight`,
   and optional `when` (`{"slot": id, "filled": true|false}`) so an ask only applies while that
   slot holds a part or is empty. Active asks are gathered across the worn parts: if two asks
@@ -134,8 +137,10 @@ id or cross reference that names nothing is refused with the member or name.
   an independent roll of its own stream, `colour_link`, falls below the link's `link_chance`
   (the chance to follow the linked colour); otherwise it rolls its own palette choice. Pinning it by palette choice or free value keeps
   its own colour. Unknown ids, following itself and rings of links are refused.
-- `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `reaches`, `colour`,
-  `opacity` and `chance`. Optional `body_chance` maps a body id to a chance from 0 to 1 that
+- `marks` lists `id`, `label`, `file` (a PNG, JPEG or WebP picture), `view`, `reaches`, `colour`,
+  `opacity` and `chance`. `view` is where the mark's creator preview camera frames it and takes
+  the same values as a slot's `view`, refused in the same way when missing or wrong. Optional
+  `body_chance` maps a body id to a chance from 0 to 1 that
   replaces `chance` on that body; optional `skin_lighten` from 0 to 1 makes an active mark's
   default colour the resolved `skin` colour lifted that share toward white, unless the mark's
   colour is pinned; optional top-level `mark_limit` caps how many chance-rolled marks (not pins)
@@ -221,13 +226,13 @@ resolved colours. A preview is never drawn without its base layer: if the requir
 missing or damaged the card stays a calm placeholder with the name and reports the reason instead
 of showing bare skin.
 
-- Slot choices are shown on this person: their body, their body model's shape weights (its
-  `.shapes` sidecar, read and applied a slice at a time, with combinations and soft stacks), their
+- Slot choices are shown on this person: their body, the body's shape weights and the chosen
+  slot's shape weights (with each model's `.shapes` sidecar, combinations and soft stacks), their
   skin colour, active marks and the other pieces they wear. A slot's own current piece is left out
   so the candidate replaces it; presets replace every slot they set; a "None" card shows the
   person with that slot empty. Body cards show the candidate body dressed in its required base
-  layer. Worn pieces follow the body's shape-driven joint transforms and their own glTF morph
-  targets.
+  layer. Worn pieces follow the body's shape-driven joint transforms, their own `.shapes` sidecar
+  and their glTF morph targets.
 - Every slot has one steady camera fitted to the part being chosen: the head for hair, ears and
   horns; the eyes for brows and lashes; the lower face for beards and moustaches; the torso, waist,
   legs, arms, feet or back for body-part slots; and the whole body for bodies and base layers. A
@@ -237,10 +242,11 @@ of showing bare skin.
 - Preview pictures are rendered near the pixel size they are shown at, including a larger
   interface scale, and average four rotated-grid samples per pixel with fixed studio light and
   exposure. Matching colours, shapes and shared meshes reuse cached person backdrops and model
-  geometry. Body `.shapes` files are streamed: only shapes with a nonzero weight are read and
-  applied, direct moves and soft stacks are accumulated in slices, and shaped meshes are cached by
-  shape signature. Worn pieces' `.shapes` sidecars are not loaded into previews; their glTF morph
-  targets and the body's shape-driven skeleton still apply.
+  geometry. Every model's `.shapes` sidecar is read through `artery.character.Shapes.read` and
+  applied through `Shapes.apply_part`, so combinations and soft stacks have one reader; shaped
+  meshes are cached by shape signature. The raw sidecar files stay in the asset store under a
+  64 MB least-recently-used bound (raw model files are released after extraction), and the
+  V5 hair, beard and face cards together read about 21 MB of sidecars.
 - Marks become picture cards on the face or body part where they sit (face, arms, back or legs),
   shown on the person with that mark applied. Active marks' colour and opacity controls sit below
   the mark cards; colours stay swatches, with the colour's label and hex code on hover. Mark

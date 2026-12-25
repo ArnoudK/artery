@@ -261,24 +261,13 @@ struct ExtractJob {
     tri_count: u64
     shape_key: u64
     model_sig: u64
-    shape_file: Option<artery.assets.FileId>
+    shapes: Option<artery.character.Shapes>
     weights: Vec<(str, f32)>
     stacks: Vec<Vec<str>>
     body_worlds: Vec<(str, math.Transform)>
-    body_moved: bool
-    shape_scanned: bool
-    shape_entries: Vec<ShapeEntry>
-    deform: bool
     source_len: u64
     delta_pos: Vec<math.Vec3>
     delta_norm: Vec<math.Vec3>
-    task_runs: Vec<ShapeEntry>
-    run_at: u64
-    move_at: u64
-    stack_slot: Vec<i64>
-    stack_sums: Vec<Vec<math.Vec3>>
-    stack_largest: Vec<Vec<f32>>
-    stack_finish_at: u64
     morph_list: Vec<(u64, f32)>
     morph_at: u64
     task_joint_mats: Vec<math.Transform>
@@ -287,9 +276,9 @@ struct ExtractJob {
 
 fn new_extract_job(
     path: str, file_id: artery.assets.FileId, version: u64,
-    shape_key: u64, model_sig: u64, shape_file: Option<artery.assets.FileId>,
+    shape_key: u64, model_sig: u64, move shapes: Option<artery.character.Shapes>,
     move weights: Vec<(str, f32)>, move stacks: Vec<Vec<str>>,
-    move body_worlds: Vec<(str, math.Transform)>, body_moved: bool
+    move body_worlds: Vec<(str, math.Transform)>
 ) -> ExtractJob {
     ExtractJob {
         load: ModelLoad.new(path, file_id, version, false), tasks_ready: false, tasks: [], task_at: 0, phase: 1,
@@ -303,21 +292,19 @@ fn new_extract_job(
         lo: math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY),
         hi: math.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY),
         has_bounds: false, tri_count: 0,
-        shape_key: shape_key, model_sig: model_sig, shape_file: shape_file, weights: weights, stacks: stacks,
-        body_worlds: body_worlds, body_moved: body_moved, shape_scanned: false, shape_entries: [],
-        deform: false, source_len: 0, delta_pos: [], delta_norm: [], task_runs: [],
-        run_at: 0, move_at: 0, stack_slot: [], stack_sums: [], stack_largest: [], stack_finish_at: 0,
+        shape_key: shape_key, model_sig: model_sig, shapes: move shapes, weights: move weights, stacks: move stacks,
+        body_worlds: move body_worlds, source_len: 0, delta_pos: [], delta_norm: [],
         morph_list: [], morph_at: 0, task_joint_mats: [], task_node_world: .None
     }
 }
 
 fn new_extract_job_asset(
     path: str, model_id: artery.assets.ModelId, version: u64,
-    shape_key: u64, model_sig: u64, shape_file: Option<artery.assets.FileId>,
+    shape_key: u64, model_sig: u64, move shapes: Option<artery.character.Shapes>,
     move weights: Vec<(str, f32)>, move stacks: Vec<Vec<str>>,
-    move body_worlds: Vec<(str, math.Transform)>, body_moved: bool
+    move body_worlds: Vec<(str, math.Transform)>
 ) -> ExtractJob {
-    let job = new_extract_job(path, artery.assets.FileId { at: 0 }, version, shape_key, model_sig, shape_file, move weights, move stacks, move body_worlds, body_moved)
+    let job = new_extract_job(path, artery.assets.FileId { at: 0 }, version, shape_key, model_sig, move shapes, move weights, move stacks, move body_worlds)
     job.load = ModelLoad.from_asset(job.load.path.clone(), model_id, version)
     job
 }
@@ -408,6 +395,7 @@ fn build_mesh_tasks(m: artery.model.Model) -> Vec<MeshTask> {
 }
 
 fn find_body_world(worlds: [(str, math.Transform)], name: str) -> Option<math.Transform> {
+    if name.len == 0 { return .None }
     for pair in worlds { if pair.0 == name { return .Some(pair.1) } }
     .None
 }
@@ -422,8 +410,6 @@ fn part_node_world(raw: artery.model.Model, worlds: [(str, math.Transform)], nod
     let .Some(parent) = n.parent else { return local }
     part_node_world(raw, worlds, parent.to_u64()).mul(local)
 }
-
-const SHAPE_BATCH: u64 = 2048
 
 fn skin_point(mats: [math.Transform], joints: [u16; 4], weights: [f32; 4], p: math.Vec3) -> math.Vec3 {
     let out = math.Vec3.ZERO
@@ -525,16 +511,8 @@ fn ExtractJob.prepare_task(mut j: ExtractJob, raw: artery.model.Model, task: Mes
         for sv in part.source_vertices { if sv.to_u64() + 1 > most { most = sv.to_u64() + 1 } }
     } else { most = vc }
     j.source_len = most
-    j.deform = false
     j.delta_pos = []
     j.delta_norm = []
-    j.task_runs = []
-    j.run_at = 0
-    j.move_at = 0
-    j.stack_sums = []
-    j.stack_largest = []
-    j.stack_slot = Vec.filled(j.stacks.len(), -1i64)
-    j.stack_finish_at = 0
     j.morph_list = []
     j.morph_at = 0
     j.task_joint_mats = []
@@ -542,7 +520,7 @@ fn ExtractJob.prepare_task(mut j: ExtractJob, raw: artery.model.Model, task: Mes
     true
 }
 
-fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_bytes: [u8]) -> u8 {
+fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model) -> u8 {
     let left = EXTRACT_BATCH
     while left > 0 {
         if j.phase == 1 {
@@ -556,34 +534,50 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_by
             continue
         }
         if j.phase == 9 {
-            if !j.shape_scanned {
-                j.shape_scanned = true
-                if shape_bytes.len > 0 {
-                    let (entries, why) = scan_shape_file(shape_bytes, j.weights.view_of(), j.stacks.view_of())
-                    if why.len > 0 {
-                        j.load.why = "${j.load.path}: $why"
-                        return 2
-                    }
-                    j.shape_entries = move entries
-                }
-            }
             let task = j.tasks[j.task_at]
-            let runs: Vec<ShapeEntry> = []
-            for e in j.shape_entries {
-                if e.mesh == task.mesh && e.primitive == task.part { runs.push(e) }
-            }
-            j.task_runs = move runs
             let mesh_morphs = raw.meshes[task.mesh.to_u64()].morphs
             let part = raw.meshes[task.mesh.to_u64()].parts[task.part.to_u64()]
             let morphs: Vec<(u64, f32)> = []
             if mesh_morphs.len() == part.morphs.len() {
                 for k in 0..mesh_morphs.len() {
-                    let w = shape_name_weight(j.weights.view_of(), mesh_morphs[k].name.clone())
+                    let w = artery.character.shape_name_weight(j.weights.view_of(), mesh_morphs[k].name.clone())
                     if w != 0.0 { morphs.push((k, w)) }
                 }
             }
             j.morph_list = move morphs
-            j.deform = j.body_moved || j.task_runs.len() > 0 || j.morph_list.len() > 0
+            if j.shapes is .Some(shapes) && j.source_len > 0 {
+                let src_pos = Vec.filled(j.source_len, math.Vec3.ZERO)
+                let src_nrm: Vec<math.Vec3> = if j.want_normals { Vec.filled(j.source_len, math.Vec3.ZERO) } else { [] }
+                for v_i in 0..j.vcount {
+                    let src = if part.source_vertices.len() > v_i { part.source_vertices[v_i].to_u64() } else { v_i }
+                    if src < j.source_len {
+                        src_pos[src] = part.positions[v_i]
+                        if j.want_normals { src_nrm[src] = part.normals[v_i] }
+                    }
+                }
+                let why = ""
+                let applied: Option<bool> = try {
+                    .Some(shapes.apply_part(task.mesh, task.part, j.weights.view_of(), j.stacks.view_of(), mut src_pos, mut src_nrm)?)
+                } catch { artery.character.Broken { reason } => { why = reason; .None } }
+                if why.len > 0 {
+                    j.load.why = "${j.load.path}: $why"
+                    return 2
+                }
+                if applied is .Some(true) {
+                    j.delta_pos = Vec.filled(j.source_len, math.Vec3.ZERO)
+                    if j.want_normals { j.delta_norm = Vec.filled(j.source_len, math.Vec3.ZERO) }
+                    for v_i in 0..j.vcount {
+                        let src = if part.source_vertices.len() > v_i { part.source_vertices[v_i].to_u64() } else { v_i }
+                        if src >= j.source_len { continue }
+                        j.delta_pos[src] = src_pos[src].sub(part.positions[v_i])
+                        if j.want_normals { j.delta_norm[src] = src_nrm[src].sub(part.normals[v_i]) }
+                    }
+                }
+            }
+            if j.morph_list.len() > 0 && j.delta_pos.len() == 0 {
+                j.delta_pos = Vec.filled(j.source_len, math.Vec3.ZERO)
+                if j.want_normals { j.delta_norm = Vec.filled(j.source_len, math.Vec3.ZERO) }
+            }
             j.task_joint_mats = []
             j.task_node_world = .Some(part_node_world(raw, j.body_worlds.view_of(), task.node.to_u64()))
             if task.skin is .Some(si) && si.to_u64() < raw.skins.len() {
@@ -597,89 +591,12 @@ fn ExtractJob.extract_slice(mut j: ExtractJob, raw: artery.model.Model, shape_by
                 }
                 j.task_joint_mats = move mats
             }
-            if j.deform {
-                if j.task_runs.len() > 0 || j.morph_list.len() > 0 {
-                    j.delta_pos = Vec.filled(j.source_len, math.Vec3.ZERO)
-                    j.delta_norm = Vec.filled(j.source_len, math.Vec3.ZERO)
-                }
-                j.run_at = 0
-                j.move_at = 0
-                j.stack_finish_at = 0
-                j.morph_at = 0
-                j.stack_slot = Vec.filled(j.stacks.len(), -1i64)
-                j.stack_sums = []
-                j.stack_largest = []
-                j.phase = 10
-            } else {
-                j.phase = 2
-                j.vertex_at = 0
-            }
+            j.morph_at = 0
+            j.phase = if j.morph_list.len() > 0 { 10 } else { 2 }
+            j.vertex_at = 0
             continue
         }
         if j.phase == 10 {
-            if j.run_at >= j.task_runs.len() {
-                j.phase = 11
-                j.stack_finish_at = 0
-                continue
-            }
-            let e = j.task_runs[j.run_at]
-            let stack_slot: i64 = if e.stack >= 0 {
-                let st = e.stack.to_u64()
-                if st < j.stack_slot.len() {
-                    let have = j.stack_slot[st]
-                    if have < 0 {
-                        let idx = j.stack_sums.len()
-                        j.stack_sums.push(Vec.filled(j.source_len, math.Vec3.ZERO))
-                        j.stack_largest.push(Vec.filled(j.source_len, 0.0f32))
-                        j.stack_slot[st] = idx.to_i64()
-                        idx.to_i64()
-                    } else { have }
-                } else { -1 }
-            } else { -1 }
-            let take = std.num.min(left, e.count - j.move_at)
-            let dp = std.mem.take(mut j.delta_pos)
-            let dn = std.mem.take(mut j.delta_norm)
-            let sums = std.mem.take(mut j.stack_sums)
-            let largest = std.mem.take(mut j.stack_largest)
-            let why = add_shape_moves(e, shape_bytes, j.move_at, take, mut dp, mut dn, j.source_len, j.want_normals, mut sums, mut largest, stack_slot)
-            j.delta_pos = move dp
-            j.delta_norm = move dn
-            j.stack_sums = move sums
-            j.stack_largest = move largest
-            if why.len > 0 {
-                j.load.why = "${j.load.path}: $why"
-                return 2
-            }
-            j.move_at += take
-            if j.move_at >= e.count { j.run_at += 1; j.move_at = 0 }
-            if take < left { left -= take } else { left = 0 }
-            continue
-        }
-        if j.phase == 11 {
-            if j.stack_sums.len() == 0 {
-                j.phase = 12
-                j.morph_at = 0
-                continue
-            }
-            if j.stack_finish_at >= j.source_len {
-                j.phase = 12
-                j.morph_at = 0
-                continue
-            }
-            let to = std.num.min(j.stack_finish_at + SHAPE_BATCH, j.source_len)
-            let take = to - j.stack_finish_at
-            let dp = std.mem.take(mut j.delta_pos)
-            let sums = std.mem.take(mut j.stack_sums)
-            let largest = std.mem.take(mut j.stack_largest)
-            finish_shape_stacks(mut dp, sums.view_of(), largest.view_of(), j.stack_finish_at, to)
-            j.delta_pos = move dp
-            j.stack_sums = move sums
-            j.stack_largest = move largest
-            j.stack_finish_at = to
-            if take < left { left -= take } else { left = 0 }
-            continue
-        }
-        if j.phase == 12 {
             if j.morph_list.len() == 0 || j.morph_at >= j.vcount {
                 j.phase = 2
                 j.vertex_at = 0
@@ -856,22 +773,11 @@ fn ExtractJob.step(mut j: ExtractJob, assets: artery.assets.Assets) -> u8 {
     }
     if j.load.from_assets {
         let raw = assets.look_model(j.load.model_id)
-        if j.shape_file is .Some(fid) && assets.file_state(fid) is .Ready {
-            let sv = assets.look_file(fid)
-            return j.extract_slice(raw, sv.view_of())
-        }
-        let empty: [u8] = []
-        return j.extract_slice(raw, empty)
+        return j.extract_slice(raw)
     }
     let .Some(m0) = std.mem.take(mut j.load.model) else { return 2 }
     let raw = m0
-    let res = if j.shape_file is .Some(sfid) && assets.file_state(sfid) is .Ready {
-        let sv = assets.look_file(sfid)
-        j.extract_slice(raw, sv.view_of())
-    } else {
-        let empty: [u8] = []
-        j.extract_slice(raw, empty)
-    }
+    let res = j.extract_slice(raw)
     j.load.model = .Some(move raw)
     res
 }
