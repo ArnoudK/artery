@@ -291,6 +291,21 @@ fn clouds(dir: vec3f) -> vec4f {
     let above = sky_light(vec3f(0.0, 1.0, 0.0));
     return vec4f((sun * phase * 6.4 * shade + above * (1.1 + 0.6 * shade)) * (1.0 - kept), kept);
 }
+
+// Analytical optical depth of the fog layer from `start` out toward the sky along `dir`.
+fn sky_fog_tau(dir: vec3f, start: f32) -> f32 {
+    if (frame.haze.x <= 0.0) { return 0.0; }
+    let base_far = max(frame.fog.y, 60.0);
+    // Paths near the horizon travel much further through the lower layer than paths overhead.
+    let reach = mix(base_far, base_far * 4.0, exp(-max(dir.y, 0.0) * 10.0));
+    let rest = max(reach - start, 0.0);
+    if (rest <= 0.0) { return 0.0; }
+    let low = frame.eye.y + dir.y * start - frame.haze.z;
+    let rise = dir.y * rest * frame.haze.y;
+    var thin = exp(-max(low, 0.0) * frame.haze.y);
+    if (abs(rise) > 0.001) { thin *= (1.0 - exp(-rise)) / rise; }
+    return frame.haze.x * min(thin, 4.0) * rest;
+}
 "
 
 /// Paints the sky into a cube, from which all rougher views of it come.
@@ -387,7 +402,12 @@ fn moon(dir: vec3f) -> vec4f {
 /// The sky behind everything, without stars: air, clouds, sun and moon are smoothed over time.
 const SKY_PASS_WGSL: str = r"
 @group(0) @binding(6) var sky_fog: texture_3d<f32>;
+@group(0) @binding(7) var sky_probes: texture_2d<f32>;
 struct Corner { @builtin(position) at: vec4f, @location(0) across: vec2f }
+
+fn sky_diffuse(n: vec3f) -> vec3f {
+    return textureSampleLevel(sky_probes, smooth_clamped, (vec2f(64.0, 0.0) + 1.0 + r_fold(n) * 14.0) / vec2f(textureDimensions(sky_probes)), 0.0).rgb;
+}
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> Corner {
     let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
@@ -413,7 +433,20 @@ struct Corner { @builtin(position) at: vec4f, @location(0) across: vec2f }
         out += frame.sun.rgb * smoothstep(0.99994, 0.99998, dot(dir, frame.to_sun.xyz)) * 20.0;
     }
     var sky = out * veil.a + veil.rgb;
-    if ((frame.lists.w & R_HAS_FOG) != 0u) {
+    let has_fog = (frame.lists.w & R_HAS_FOG) != 0u;
+    if (frame.haze.x > 0.0) {
+        let start = select(0.0, frame.fog.y, has_fog);
+        let tau = sky_fog_tau(dir, start);
+        if (tau > 0.0) {
+            let c = dot(dir, frame.to_sun.xyz);
+            let g = frame.haze.w;
+            let phase = (1.0 - g * g) / (4.0 * R_PI * pow(1.0 + g * g - 2.0 * g * c, 1.5));
+            let around = sky_diffuse(vec3f(0.0, 1.0, 0.0)) * 0.6 + sky_diffuse(vec3f(0.0, -1.0, 0.0)) * 0.4;
+            let fog_color = frame.sun.rgb * phase * frame.fog.z + around;
+            sky = mix(fog_color, sky, exp(-tau));
+        }
+    }
+    if (has_fog) {
         let on = in.at.xy / frame.time.zw;
         let far = textureSampleLevel(sky_fog, smooth_clamped, vec3f(on, 1.0), 0.0);
         sky = sky * far.a + far.rgb;
@@ -439,7 +472,8 @@ const STARS_PASS_WGSL: str = r"
     let m = moon(dir);
     let clear = clear_up(dir);
     let veil = clouds(dir);
-    let sky_dots = stars(dir, 2.0 * length(frame.up.xyz) / size.y) * (1.0 - m.a) * clear * air.more.x * veil.a;
+    let fog_kept = exp(-sky_fog_tau(dir, 0.0));
+    let sky_dots = stars(dir, 2.0 * length(frame.up.xyz) / size.y) * (1.0 - m.a) * clear * air.more.x * veil.a * fog_kept;
     return vec4f(min(base.rgb + sky_dots, vec3f(60000.0)), base.a);
 }
 "

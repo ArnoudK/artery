@@ -13,7 +13,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Light
 
-- Fog fades the sky into its light only where the fog volume is drawn; with no fog cells the horizon sky stays clear.
 - Automatic room lighting fits the first camera. Furniture can shorten its six rays, and a doorway can extend the grid into the next room. A changed fit needs fresh light. Use a fixed `light_grid` for large or connected rooms.
 - Contact shadows see a margin 75% wider than the picture; a caster further past the edge still fades.
 - Fog shafts are carried on the fog volume, so very narrow openings still blur through its cells, and low quality draws no fog volume.
