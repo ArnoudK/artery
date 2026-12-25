@@ -60,49 +60,99 @@ fn r_blockers(uv: vec2f, layer: i32, depth: f32, radius: f32, turn: f32, low: ve
 var<private> r_seep: f32;
 var<private> r_skin: bool;
 
+// Bilinear transmittance at sub-texel coordinate `tc`, so soft shadows under close studio lamps
+// stay smooth without stair steps even when one shadow texel covers several screen pixels.
+fn r_through_tap(tc: vec2f, layer: i32, own: f32, near: f32, far: f32, least: vec2i, most: vec2i) -> f32 {
+    let base = vec2i(floor(tc));
+    let f = tc - vec2f(base);
+    let d00 = textureLoad(r_shadows, clamp(base, least, most), layer, 0);
+    let d10 = textureLoad(r_shadows, clamp(base + vec2i(1, 0), least, most), layer, 0);
+    let d01 = textureLoad(r_shadows, clamp(base + vec2i(0, 1), least, most), layer, 0);
+    let d11 = textureLoad(r_shadows, clamp(base + vec2i(1, 1), least, most), layer, 0);
+    let t00 = select((own - d00) * near, own - far / max(near - d00, 1e-6), far > 0.0);
+    let t10 = select((own - d10) * near, own - far / max(near - d10, 1e-6), far > 0.0);
+    let t01 = select((own - d01) * near, own - far / max(near - d01, 1e-6), far > 0.0);
+    let t11 = select((own - d11) * near, own - far / max(near - d11, 1e-6), far > 0.0);
+    let v00 = 1.0 - smoothstep(0.0, 1.35, t00 / r_seep);
+    let v10 = 1.0 - smoothstep(0.0, 1.35, t10 / r_seep);
+    let v01 = 1.0 - smoothstep(0.0, 1.35, t01 / r_seep);
+    let v11 = 1.0 - smoothstep(0.0, 1.35, t11 / r_seep);
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+// Smooth blocker distance in metres for `r_through`: averages blocker depth bilinearly across
+// each tap's four shadow texels so the penumbra radius never jumps across texel boundaries.
+fn r_through_behind(at: vec2f, layer: i32, own: f32, near: f32, far: f32, radius_px: f32, least: vec2i, most: vec2i) -> f32 {
+    let lo_f = vec2f(least);
+    let hi_f = vec2f(most);
+    var sum = 0.0;
+    var count = 0.0;
+    for (var i = 0; i < R_SEARCH_TAPS; i++) {
+        var tc = at;
+        if (i > 0) { tc += r_on_disc(i - 1, max(R_SEARCH_TAPS - 1, 1), 0.0) * radius_px; }
+        tc = clamp(tc, lo_f, hi_f);
+        let base = vec2i(floor(tc));
+        let f = tc - vec2f(base);
+        let w = vec4f((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+        let d00 = textureLoad(r_shadows, clamp(base, least, most), layer, 0);
+        let d10 = textureLoad(r_shadows, clamp(base + vec2i(1, 0), least, most), layer, 0);
+        let d01 = textureLoad(r_shadows, clamp(base + vec2i(0, 1), least, most), layer, 0);
+        let d11 = textureLoad(r_shadows, clamp(base + vec2i(1, 1), least, most), layer, 0);
+        let b = vec4f(
+            select((own - d00) * near, own - far / max(near - d00, 1e-6), far > 0.0),
+            select((own - d10) * near, own - far / max(near - d10, 1e-6), far > 0.0),
+            select((own - d01) * near, own - far / max(near - d01, 1e-6), far > 0.0),
+            select((own - d11) * near, own - far / max(near - d11, 1e-6), far > 0.0),
+        );
+        let hit = smoothstep(vec4f(0.002), vec4f(0.012), b) * w;
+        sum += dot(max(b, vec4f(0.0)), hit);
+        count += dot(vec4f(1.0), hit);
+    }
+    return select(0.0, sum / count, count > 0.001);
+}
+
 // The share of light that comes through to a soft thing. Each texel near by tells how thick what
 // stands before the light is, and light fades with that thickness. Texels weigh in and out by their
-// distance, so neither the edge of a shadow nor a step in thickness shows the grid of the map.
+// distance and bilinearly across sub-texel coordinates, so neither the edge of a shadow nor a step
+// in thickness shows the grid of the map.
 // Without `far`, `near` is the metres of the map's whole depth and `own` a depth in it. With it, the
 // map is a lamp's face, `near` and `far` turn its depths into metres, `own` is in metres, and
 // `lamp_wide` is the lamp's physical radius in metres for soft area shadows.
 fn r_through(uv: vec2f, layer: i32, own: f32, near: f32, far: f32, texel: f32, lamp_wide: f32, low: vec2f, high: vec2f) -> f32 {
     let size = f32(textureDimensions(r_shadows).x);
     let at = clamp(uv, low, high) * size - 0.5;
+    let least = vec2i(low * size);
+    let most = max(vec2i(high * size) - 1, least);
+    let lo_f = vec2f(least);
+    let hi_f = vec2f(most);
     var spread = 0.0022;
     if (far == 0.0 && r_has(R_HAS_SOFT_SUN)) {
         // A close fold stays crisp. Under a distant blocker, light reaches further across the edge
         // of the shadow, and skin scatters it a little wider still.
-        let blocker = r_blockers(uv, layer, own - 0.006 / near, 0.014 / (size * texel), 0.0, low, high);
-        if (blocker >= 0.0) {
-            spread += min(0.008, (own - blocker) * near * (frame.soft.x + select(0.0, 0.055, r_skin)));
+        let behind_m = r_through_behind(at, layer, own, near, 0.0, 0.014 / max(texel, 1e-5), least, most);
+        if (behind_m > 0.0) {
+            spread += min(0.008, behind_m * (frame.soft.x + select(0.0, 0.055, r_skin)));
         }
     } else if (far > 0.0 && lamp_wide > 0.0 && r_has(R_HAS_SOFT_SUN)) {
         // Area lamp penumbra starts softly from the lamp's size and widens behind a blocker,
         // so a studio softbox casts smooth shadows under nose, lip, chin and sockets.
         spread = max(spread, lamp_wide * 0.018);
-        let own_depth = near - far / max(own, 1e-4);
-        let search_uv = min(lamp_wide / max(size * texel, 1e-4), 18.0 / size);
-        let before = r_blockers(uv, layer, own_depth - (far / max(own * own, 1e-4)) * 0.004, search_uv, 0.0, low, high);
-        if (before >= 0.0) {
-            let blocker_m = far / max(near - before, 1e-6);
-            let behind_m = max(own - blocker_m, 0.0);
-            let penumbra = lamp_wide * behind_m / max(blocker_m, 0.05);
+        let search_px = min(lamp_wide / max(texel, 1e-4), 18.0);
+        let behind_m = r_through_behind(at, layer, own, near, far, search_px, least, most);
+        if (behind_m > 0.0) {
+            let blocker_m = max(own - behind_m, 0.05);
+            let penumbra = lamp_wide * behind_m / blocker_m;
             spread += min(penumbra * 0.95, 0.095);
         }
     }
     let radius_px = clamp(spread / max(texel, 1e-5) * 2.2, 1.5, 22.0);
-    let least = vec2i(low * size);
-    let most = max(vec2i(high * size) - 1, least);
     var lit = 0.0;
     var sum = 0.0;
     for (var i = 0; i < 25; i++) {
         let off = r_on_disc(i, 25, 0.0);
         let weight = exp(-dot(off, off) * 1.8);
-        let sample_at = clamp(vec2i(round(at + off * radius_px)), least, most);
-        let d = textureLoad(r_shadows, sample_at, layer, 0);
-        let thick = select((own - d) * near, own - far / max(near - d, 1e-6), far > 0.0);
-        lit += weight * (1.0 - smoothstep(0.0, 1.35, thick / r_seep));
+        let tc = clamp(at + off * radius_px, lo_f, hi_f);
+        lit += weight * r_through_tap(tc, layer, own, near, far, least, most);
         sum += weight;
     }
     return lit / max(sum, 1e-6);
@@ -233,7 +283,7 @@ fn r_nearest_of(l: vec3f, r: vec3f, size: f32) -> vec3f {
 }
 
 // The share of a lamp that reaches a point, by the face of its shadows that looks that way.
-fn r_lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, at: vec2f) -> f32 {
+fn r_lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, at: vec2f, skinned: bool) -> f32 {
     let head = r_lamps[lamp * 4u];
     let more = r_lamps[lamp * 4u + 3u];
     if (more.z < 0.0) { return 1.0; }
@@ -263,13 +313,13 @@ fn r_lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, a
     let near = min(max(reach * 0.002, wide), reach * 0.5);
     let a = reach / (reach - near);
     let b = near * a;
+    let turn = select(r_dither(at + 5.0), 0.0, skinned);
     var transmitted = 0.0;
     if (r_seep > 0.0) { transmitted = r_through(uv, layer, p.w, a, b, texel, wide, low, high); }
     if (r_seep > texel) { return transmitted; }
     if (wide <= 0.0 || !r_has(R_HAS_SOFT_SUN)) { return max(transmitted, r_tent_shadow(uv, layer, depth, low, high)); }
     let share = 2.0 * half_texel / (texel);
     let widest = min(wide * share, 24.0 * 2.0 * half_texel);
-    let turn = r_dither(at + 5.0);
     let before = r_blockers(uv, layer, depth - b / (p.w * p.w) * widest / share * slope * 2.0, widest, turn, low, high);
     if (before < 0.0) { return max(transmitted, r_tent_shadow(uv, layer, depth, low, high)); }
     let blocker = b / (a - before);
@@ -316,7 +366,7 @@ fn r_lamp_beam(lamp: u32, p: Placed, r: vec3f, normal: vec3f, both: bool, skinne
     var open = 1.0;
     let facing_it = select(-1.0, 1.0, r_seep > 0.0 || dot(normal, l) > 0.0);
     if (any(light > vec3f(0.0))) {
-        open = r_lamp_shadow(lamp, p.world, normal * facing_it, l, sqrt(away2), p.at);
+        open = r_lamp_shadow(lamp, p.world, normal * facing_it, l, sqrt(away2), p.at, skinned);
         if (!R_SEE_THROUGH && more.z >= 0.0 && frame.soft.y > 0.0 && open > 0.0) {
             let contact = r_contact(p.world, normal * facing_it, l, skinned);
             let soften = saturate(smoothstep(0.0, 0.035, r_seep) * 0.65 + size * 1.1);

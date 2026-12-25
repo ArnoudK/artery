@@ -15,7 +15,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Light
 
-- The soft shadow of a studio lamp under a chin shows stairs close by, where one shadow texel is larger than a picture's pixel.
 - Automatic room lighting fits the first camera. Furniture can shorten its six rays, and a doorway can extend the grid into the next room. A changed fit needs fresh light. Use a fixed `light_grid` for large or connected rooms.
 - A probe inside a person or another skinned figure is not cleared. It looks out through skin, which has one side, but two-sided clothes can darken it for a moment.
 - Contact shadows see a margin 75% wider than the picture; a caster further past the edge still fades.
