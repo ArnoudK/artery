@@ -2,7 +2,7 @@
 namespace artery.figure
 
 /// A piece of an instance to draw at a level.
-@derive(Copy) struct Item { instance: u32, piece: u32, level: u32, kind: u32, look: u32 }
+@derive(Copy) struct Item { instance: u32, piece: u32, level: u32, kind: u32, look: u32, coverage: u32 }
 const NO_LOOK: u32 = 0xFFFFFFFF
 
 /// Adds what a camera needs to draw all instances, for a picture `height` pixels high. The
@@ -25,7 +25,18 @@ pub fn Figures.draws(mut f: Figures, mut r: artery.render.Renderer, mut gpu: art
         if f.instances[i].toon is .Some(_) { any_toon = true }
         let pixel = away / scale
         let level = f.common_level(of, i, pixel)
-        for p in 0..f.figures[of].pieces.len() { f.add_item(mut r, mut gpu, i, of, p, level) }
+        let fine = level.floor().to_u64()
+        let (low, high) = f.instances[i].coverage
+        let split = low + (high - low) * (1.0 - (level - fine.to_f32()))
+        for p in 0..f.figures[of].pieces.len() {
+            let shape = f.figures[of].pieces[p].shape
+            if f.figures[of].shapes[shape.to_u64()].levels.len() == 1 {
+                f.add_item(mut r, mut gpu, i, of, p, 0, low, high)
+            } else {
+                f.add_item(mut r, mut gpu, i, of, p, fine, low, split)
+                if split < high { f.add_item(mut r, mut gpu, i, of, p, fine + 1, split, high) }
+            }
+        }
     }
     std.slice.sort_u64(mut f.keys)
     let first = f.moving.thing_count
@@ -55,11 +66,11 @@ const INDEX: u64 = 0x1FFFFF
 
 /// The one level all the pieces of a figure use at this distance: the finest any piece needs,
 /// so body and garments change level together. `pixel` is how many metres a pixel covers there.
-fn Figures.common_level(f: Figures, of: u64, i: u64, pixel: f32) -> u64 {
-    let level: u64 = u64.MAX
+fn Figures.common_level(f: Figures, of: u64, i: u64, pixel: f32) -> f32 {
+    let level: f32 = 1e30
     let figure = f.figures[of]
     let inst = f.instances[i]
-    if figure.making is .Some(_) { return 0 }
+    if figure.making is .Some(_) { return 0.0 }
     for p in 0..figure.pieces.len() {
         let piece = figure.pieces[p]
         let u = piece.of_use.to_u64()
@@ -71,14 +82,22 @@ fn Figures.common_level(f: Figures, of: u64, i: u64, pixel: f32) -> u64 {
         // A part with no coarser mesh stays unchanged at every distance.
         if levels.len == 1 { continue }
         let at: u64 = 0
-        while at + 1 < levels.len && levels[at + 1].error <= allowed { at += 1 }
-        if at < level { level = at }
+        while at + 1 < levels.len && levels[at + 1].error * 1.1 <= allowed { at += 1 }
+        let share = if at + 1 < levels.len {
+            ((allowed / levels[at + 1].error - 0.9) * 5.0).max(0.0).min(1.0)
+        } else { 0.0 }
+        level = level.min(at.to_f32() + share)
     }
-    if level != u64.MAX { level } else { 0 }
+    if level < 1e30 { level } else { 0.0 }
 }
 
 /// `level` is the level every piece of the figure uses at this distance.
-fn Figures.add_item(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, i: u64, of: u64, p: u64, level: u64) {
+fn Figures.add_item(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, i: u64, of: u64, p: u64, level: u64, low: f32, high: f32) {
+    let lo = (low * 127.0).round().to_u32()
+    let hi = (high * 127.0).round().to_u32()
+    if lo >= hi { return }
+    // The fourteen bits between the morph count and the two flags.
+    let coverage = (lo << 16) | ((127 - hi) << 23)
     let piece = f.figures[of].pieces[p]
     let u = piece.of_use.to_u64()
     let now = f.instances[i].uses[u]
@@ -120,7 +139,7 @@ fn Figures.add_item(mut f: Figures, mut r: artery.render.Renderer, mut gpu: arte
     let chosen = if shape.levels.len() == 1 { 0 } else { level }
     let key = (kind.to_u64() & 255) << 56 | (of & 0xFFF) << 44 | (p & 0xFFF) << 32 | (chosen & 7) << 29 | (cell & 255).to_u64() << INDEX_BITS
     f.keys.push(key | f.items.len())
-    f.items.push(Item { instance: i.to_u32(), piece: p.to_u32(), level: chosen.to_u32(), kind: kind, look: look })
+    f.items.push(Item { instance: i.to_u32(), piece: p.to_u32(), level: chosen.to_u32(), kind: kind, look: look, coverage: coverage })
 }
 
 /// Writes a `Thing` for each item in the order they are drawn.
@@ -150,7 +169,7 @@ fn Figures.write_things(mut f: Figures, mut gpu: artery.gpu.Stream, any_toon: bo
         push_rows(mut f.words, i.before[node])
         for v in [i.tint.x, i.tint.y, i.tint.z, i.tint.w] { f.words.push(v.to_bits()) }
         let active = i.actives[item.piece.to_u64()]
-        for w in [u.joints, u.joints_before, active[0], active[1] | (if u.is_mirrored(piece.kind) { 0x80000000u32 } else { 0u32 })] { f.words.push(w) }
+        for w in [u.joints, u.joints_before, active[0], active[1] | item.coverage | (if u.is_mirrored(piece.kind) { 0x80000000u32 } else { 0u32 })] { f.words.push(w) }
         let tone = math.Vec4.new(0.0, 0.0, 0.0, 0.0)
         let shape = of.shapes[piece.shape.to_u64()]
         if shape.material is .Some(m) && m.to_u64() < i.tints.len() {

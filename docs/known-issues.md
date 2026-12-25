@@ -23,7 +23,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - What cannot be seen behind something near is still drawn (no culling by depth).
 - Soft sprites sort within their batch when given the camera. Ribbons and separate batches still sort as whole draws.
-- See-through models cost a draw each. Detail levels switch without a fade.
+- See-through models cost a draw each. Widely different detail models can show a stipple in the transition without temporal smoothing.
 - Underwater light uses a wave approximation and direct sunlight. It does not trace the shadows of objects between the surface and the bed.
 
 ## People

@@ -42,7 +42,7 @@ struct Things {
     /// What moved, came or went since the last picture.
     moved: Vec<Ball>
     all_moved: bool
-    picks: Vec<u32>
+    picks: Vec<(u32, u32)>
     space: u64
     pick_space: u64
     rows_buffer: artery.gpu.Buffer
@@ -55,7 +55,7 @@ fn Things.new(mut gpu: artery.gpu.Stream) -> Things {
     Things {
         rows: [], meshes: [], materials: [], ids: [], moves: [], rank: [], order: [], runs: [], x: [], y: [], z: [], r: [], by_id: [], moved: []
         all_moved: true, picks: [], space: 64, pick_space: 256, rows_buffer: gpu.buffer(artery.gpu.STORAGE, bytes)
-        before_buffer: gpu.buffer(artery.gpu.STORAGE, bytes), picks_buffer: gpu.buffer(artery.gpu.STORAGE, 1024)
+        before_buffer: gpu.buffer(artery.gpu.STORAGE, bytes), picks_buffer: gpu.buffer(artery.gpu.STORAGE, 2048)
     }
 }
 
@@ -251,7 +251,7 @@ fn Things.gather(mut t: Things, s: Sight, meshes: [MeshOnGpu], materials: [Mater
     let zero: simd<f32, 8> = std.simd.f32x8.splat(0.0)
     let least: simd<f32, 8> = std.simd.f32x8.splat(s.least)
     // By level of detail: the rows of the run at hand.
-    let levels: [Vec<u32>; 4] = [[], [], [], []]
+    let levels: [Vec<(u32, u32)>; 4] = [[], [], [], []]
     for run in t.runs {
         let mesh = meshes[run.mesh.to_u64()]
         let through = materials[run.material.to_u64()].through
@@ -273,24 +273,31 @@ fn Things.gather(mut t: Things, s: Sight, meshes: [MeshOnGpu], materials: [Mater
                 let i = t.order[n].to_u64()
                 let pick = i.to_u32() | (if t.moves[i] { MOVES } else { 0 })
                 if mesh.coarser is .None && !through {
-                    t.picks.push(pick)
+                    t.picks.push((pick, 0xffff0000))
                     continue
                 }
                 let away = v3(t.x[n], t.y[n], t.z[n]).sub(s.eye)
                 let (level, which) = (0u64, run.mesh)
                 let share: f32 = t.r[n] / (away.length() * s.tall).max(0.0001)
+                let low = 0u32
                 loop {
-                    let .Some(c) = meshes[which.to_u64()].coarser else { break }
-                    if share >= c.1 || level == 3 { break }
+                    let next = meshes[which.to_u64()].coarser
+                    let high = 65535u32
+                    if next is .Some(c) && level < 3 {
+                        high = std.num.max(low, (smooth(0.9, 1.1, share / c.1) * 65535.0).round().to_u32())
+                    }
+                    if high > low {
+                        let pair = (pick, low | (high << 16))
+                        if through {
+                            out.push(Item { draw: artery.gpu.NONE, mesh: which, material: run.material, first: t.picks.len().to_u32(), instances: 1, deep: away.dot(s.forward) })
+                            t.picks.push(pair)
+                        } else { levels[level].push(pair) }
+                    }
+                    if high == 65535 { break }
+                    let .Some(c) = next else { break }
                     which = c.0
+                    low = high
                     level += 1
-                }
-                if through {
-                    // Each on its own, since they are drawn from far to near.
-                    out.push(Item { draw: artery.gpu.NONE, mesh: which, material: run.material, first: t.picks.len().to_u32(), instances: 1, deep: away.dot(s.forward) })
-                    t.picks.push(pick)
-                } else {
-                    levels[level].push(pick)
                 }
             }
             at += 8
@@ -327,7 +334,9 @@ fn Things.write_picks(mut t: Things, mut g: Graph, mut gpu: artery.gpu.Stream) {
     if t.pick_space < t.picks.len() {
         while t.pick_space < t.picks.len() { t.pick_space = t.pick_space * 2 }
         g.free_buffer(mut gpu, t.picks_buffer)
-        t.picks_buffer = gpu.buffer(artery.gpu.STORAGE, t.pick_space * 4)
+        t.picks_buffer = gpu.buffer(artery.gpu.STORAGE, t.pick_space * 8)
     }
-    gpu.write(t.picks_buffer, 0, t.picks)
+    let words: Vec<u32> = Vec.with_capacity(t.picks.len() * 2)
+    for pair in t.picks { words.push(pair.0); words.push(pair.1) }
+    gpu.write(t.picks_buffer, 0, words)
 }
