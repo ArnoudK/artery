@@ -591,6 +591,8 @@ model supplies:
   dark skins alike.
 - **`normalTexture`**: macro and medium sculpt relief (lid folds, vertical lip lines, nose wings,
   creases). Fine pores and dermal micro-lines are tiled by the shader and fade with distance.
+  Pores, freckles and mottling lie in the layout (`texCoord`) of this map. Where a layout draws a
+  part four times finer than the rest, such as a head beside its body, they keep their true size.
 - **`metallicRoughnessTexture`**: green channel is regional skin roughness (`~0.28–0.38` shiny on
   nose tip, bridge, forehead T-zone and lips; `~0.58–0.72` dull on cheeks, temples, jaw and
   neck). Set `"skin_gloss": "map"` in `extras` to require this map at load time (missing or
