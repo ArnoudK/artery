@@ -582,8 +582,8 @@ fn surface(p: Placed, front: bool) -> Surface {
         }
     } else if (look.finish.x == 1.0) {
         // Stranded hair: keep true pigment across all hair colours (black to white and unnatural),
-        // add anti-aliased per-strand value/hue/roughness/shift variation across U + lock ID,
-        // and darken gently toward the scalp roots and inner layers.
+        // break shine into distinct strands at every UV density (caps, buns and single locks)
+        // using both the strand texture/relief and three anti-aliased noise octaves.
         let baked = clamp(p.color.r, 0.0, 1.0);
         let share = saturate(p.detail.x);
         let lock = saturate(p.detail.y);
@@ -591,22 +591,26 @@ fn surface(p: Placed, front: bool) -> Surface {
         let lock_rnd = hair_hash(lock, 0.29);
         let lock_rnd2 = hair_hash(lock, 0.71);
         let u_step = max(abs(uv_dx.x), abs(uv_dy.x));
+        let keep_broad = 1.0 - smoothstep(0.16, 0.46, u_step * 16.0);
         let keep_clump = 1.0 - smoothstep(0.16, 0.44, u_step * 42.0);
-        let keep_strand = 1.0 - smoothstep(0.14, 0.42, u_step * 145.0);
+        let keep_strand = 1.0 - smoothstep(0.14, 0.42, u_step * 110.0);
         // Gentle weave along V so individual strands separate naturally without rigid stripes.
+        let n_broad = skin_noise(vec2f(p.uv.x * 16.0 + lock_rnd * 23.0, p.uv.y * 1.4 + lock_rnd2 * 7.0)) - 0.5;
         let n_clump = skin_noise(vec2f(p.uv.x * 42.0 + lock_rnd * 37.0, p.uv.y * 2.2 + lock_rnd2 * 11.0)) - 0.5;
-        let n_strand = skin_noise(vec2f(p.uv.x * 145.0 + lock_rnd2 * 53.0, p.uv.y * 4.5 + lock_rnd * 17.0)) - 0.5;
-        let strand_val = 1.0 + (lock_rnd - 0.5) * 0.14 + n_clump * 0.16 * keep_clump + n_strand * 0.24 * keep_strand;
+        let n_strand = skin_noise(vec2f(p.uv.x * 110.0 + lock_rnd2 * 53.0, p.uv.y * 4.0 + lock_rnd * 17.0)) - 0.5;
+        let tex_strand = saturate((sampled.r - 0.56) / 0.44) - 0.5;
+        let strand_mix = tex_strand * 0.65 + n_broad * 0.55 * keep_broad + n_clump * 0.60 * keep_clump + n_strand * 0.55 * keep_strand;
+        let strand_val = 1.0 + (lock_rnd - 0.5) * 0.14 + strand_mix * 0.34;
         // Subtle warm/cool per-strand pigment drift (strongest on natural mid-tones, calm on white/black).
         let lum = dot(pigment, vec3f(0.2126, 0.7152, 0.0722));
         let mid_sat = smoothstep(0.015, 0.10, lum) * (1.0 - smoothstep(0.65, 0.90, lum));
-        let hue_shift = ((lock_rnd2 - 0.5) * 0.65 + n_clump * 0.75 * keep_clump) * mid_sat;
+        let hue_shift = ((lock_rnd2 - 0.5) * 0.65 + (n_broad * keep_broad + n_clump * keep_clump) * 0.55) * mid_sat;
         let strand_hue = vec3f(1.0 + hue_shift * 0.12, 1.0 + hue_shift * 0.02, 1.0 - hue_shift * 0.14);
         let root_tip = mix(0.76, 1.08, smoothstep(0.0, 0.85, share));
-        s.color = sampled.rgb * pigment * strand_hue * root_tip * clamp(strand_val, 0.72, 1.28) * mix(1.0, baked, 0.28);
+        s.color = sampled.rgb * pigment * strand_hue * root_tip * clamp(strand_val, 0.68, 1.32) * mix(1.0, baked, 0.28);
         s.metal = 0.0;
         s.gleam = 0.046;
-        let rough_var = (lock_rnd2 - 0.5) * 0.07 + n_strand * 0.09 * keep_strand;
+        let rough_var = (lock_rnd2 - 0.5) * 0.07 + strand_mix * 0.12;
         s.roughness = clamp(look.rest.x + rough_var, 0.22, 0.92);
         s.occlusion *= mix(0.58, 1.0, depth) * mix(0.82, 1.0, smoothstep(0.0, 0.22, share));
         s.soft = vec3f(0.0);
@@ -616,16 +620,20 @@ fn surface(p: Placed, front: bool) -> Surface {
         if (look.finish.y > 0.5) { grain = hair_along(p, s.shape_normal); }
         s.grain = grain;
         // Fine cylindrical strand normal ripple across U (fades before aliasing -> zero shimmer).
+        let across = normalize(p.tangent.xyz - s.shape_normal * dot(p.tangent.xyz, s.shape_normal));
         if (keep_strand > 0.001) {
-            let ridge = sin((p.uv.x * 145.0 + lock_rnd * 19.0) * 6.2831853) * 0.14 * keep_strand;
-            let across = normalize(p.tangent.xyz - s.shape_normal * dot(p.tangent.xyz, s.shape_normal));
+            let ridge = sin((p.uv.x * 110.0 + lock_rnd * 19.0) * 6.2831853) * 0.14 * keep_strand;
+            s.normal = normalize(s.normal + across * ridge);
+        } else if (keep_broad > 0.001) {
+            let ridge = sin((p.uv.x * 16.0 + lock_rnd * 19.0) * 6.2831853) * 0.09 * keep_broad;
             s.normal = normalize(s.normal + across * ridge);
         }
-        // Per-strand highlight shift jitter in finish.z breaks any rigid crown band into staggered
-        // silk-like strands without shimmering as the camera moves.
-        s.finish.z = (lock_rnd - 0.5) * 0.075 + n_clump * 0.065 * keep_clump + n_strand * 0.055 * keep_strand;
-        // Store per-strand specular modulation in finish.w.
-        s.finish.w = clamp(1.0 + n_clump * 0.28 * keep_clump + n_strand * 0.36 * keep_strand, 0.65, 1.35);
+        // Per-strand highlight shift jitter in finish.z breaks curved cap/bun highlights into
+        // staggered silk-like strands instead of continuous grey bands.
+        s.finish.z = (lock_rnd - 0.5) * 0.09 + bump.x * 0.065 + strand_mix * 0.14;
+        // High-contrast per-strand specular modulation in finish.w keeps hair colour visible
+        // between bright strand glints.
+        s.finish.w = clamp(0.92 + strand_mix * 1.15, 0.24, 1.75);
     } else if (look.finish.x == 2.0) {
         var r_use = clamp(s.roughness, 0.18, 0.88);
         var oily_use = saturate((0.66 - r_use) / 0.36);

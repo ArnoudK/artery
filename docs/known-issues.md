@@ -5,7 +5,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## Shaders and materials
 
 - The lower lid rim and inner eye corner of the V5 heads other than the lean woman have one fixed pink. On dark skin they glow like a painted line until the models take the skin colour there.
-- Hair cards are cut at half their alpha, so their edges are hard. The shine of tied-back hair lies on it as broad greyish bands. Lashes and brows cast no shadow; the shade on the eyeball comes from the eye shader.
+- Hair cards are cut at half their alpha, so their edges are hard. Lashes and brows cast no shadow; the shade on the eyeball comes from the eye shader.
 - Cloth weave uses the model’s UV scale. Coarse silhouettes still show through silk highlights.
 - Unlit veils use display colour for alpha-over blending. Additive effects and canvases that store raw light stay in scene units.
 - On models without a cornea, the wet shell follows the iris and pupil normals. Flat eye cards have no curvature of their own.
