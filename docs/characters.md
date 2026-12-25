@@ -158,14 +158,17 @@ id or cross reference that names nothing is refused with the member or name.
   texture coordinates uses any material a mark reaches, the bake fails with a fault naming the
   mark and the material. Optional `adjust` makes the mark adjustable by place, size, turn and
   mirror: `place` is the largest shift across and up the rest surface in metres (both
-  non-negative), `size` is a closed range above zero, `turn` is a closed range in radians, and
-  `mirror` is a flag. A mark without `adjust` is fixed; a pin that adjusts it, or puts a value
-  outside these bounds, is refused with the mark id and the reason. Each connected painted area
-  of the mark is a decal on the rest surface: place slides it along the curved surface in metres,
-  size grows or shrinks it around its own centre, turn turns it about its surface normal (or its
-  limb axis for a closed band), and mirror puts it on the other side of the body across the
-  middle. Decals cross atlas seams, keep thin strokes, stay closed as bands, and follow the
-  creator shapes baked into the body.
+  non-negative), `size` is a closed range above zero, `turn` is a closed range in radians,
+  `mirror` is a flag, and required `roll` gives the tighter `place`, `size`, `turn` and `mirror`
+  bounds used when rolling an unpinned mark (each must lie inside `adjust`'s bounds; missing or
+  outside bounds are refused with a reason). A mark without `adjust` is fixed; a pin that adjusts
+  it, or puts a value outside `adjust`'s bounds, is refused with the mark id and the reason. Each
+  connected painted area of the mark is a decal on the rest surface: place slides it along the
+  curved surface in metres, size grows or shrinks it around its own centre, turn turns it about
+  its surface normal (or its limb axis for a closed band), and mirror puts it on the other side of
+  the body across the middle. Decals cross atlas seams, keep thin strokes, stay closed as bands,
+  and follow the creator shapes baked into the body. A moved mark whose picture paints no surface
+  on the material fails with the mark id and the reason.
 - `part_rules` is an optional list of compatibility rules. Each rule has `slot`, optional
   `parts` (part-id templates; empty means every part of the slot), `needs` and optional
   `allowed` (part-id templates; empty means any part). While a matching part of `slot` is

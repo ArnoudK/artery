@@ -439,3 +439,159 @@ fn SourceGrid2D.lookup(g: SourceGrid2D, u: f32, v: f32, tz_ref: f32, use_tz: boo
     }
     if hit { .Some(best_uv) } else { .None }
 }
+
+const MARK_OCC: u64 = 256
+
+fn mark_less_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn mark_occ_index(v: f32, n: u64) -> u64 {
+    let x = (v * n.to_f32()).floor().to_i64()
+    if x < 0 { 0 } else if x >= n.to_i64() { n - 1 } else { x.to_u64() }
+}
+
+fn mark_pic_alpha(pic: artery.model.Picture, u: f32, v: f32) -> u8 {
+    let w = pic.width.to_u64()
+    let h = pic.height.to_u64()
+    if w == 0 || h == 0 { return 0 }
+    let x = mark_clamp_i64((u * w.to_f32()).floor().to_i64(), 0, w.to_i64() - 1).to_u64()
+    let y = mark_clamp_i64((v * h.to_f32()).floor().to_i64(), 0, h.to_i64() - 1).to_u64()
+    pic.texels[(y * w + x) * 4 + 3]
+}
+
+fn mark_pic_sample(pic: artery.model.Picture, u: f32, v: f32) -> [f32; 4] {
+    let w = pic.width.to_u64()
+    let h = pic.height.to_u64()
+    if w == 0 || h == 0 || pic.texels.len() < w * h * 4 { return [0.0f32, 0.0, 0.0, 0.0] }
+    let fx = (u * w.to_f32() - 0.5).max(0.0).min(w.to_f32() - 1.0)
+    let fy = (v * h.to_f32() - 0.5).max(0.0).min(h.to_f32() - 1.0)
+    let x0 = fx.floor().to_u64()
+    let y0 = fy.floor().to_u64()
+    let x1 = mark_less_u64(x0 + 1, w - 1)
+    let y1 = mark_less_u64(y0 + 1, h - 1)
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let i00 = (y0 * w + x0) * 4
+    let i10 = (y0 * w + x1) * 4
+    let i01 = (y1 * w + x0) * 4
+    let i11 = (y1 * w + x1) * 4
+    let out = [0.0f32, 0.0, 0.0, 0.0]
+    for c in 0..4u64 {
+        let a = pic.texels[i00 + c].to_f32() * (1.0 - tx) + pic.texels[i10 + c].to_f32() * tx
+        let b = pic.texels[i01 + c].to_f32() * (1.0 - tx) + pic.texels[i11 + c].to_f32() * tx
+        out[c] = (a * (1.0 - ty) + b * ty) / 255.0
+    }
+    out
+}
+
+@derive(Copy) struct PaintedSample {
+    pos: math.Vec3
+    nrm: math.Vec3
+    weight: f32
+}
+
+fn sample_tri_painted(surface: MarkSurface, pic: artery.model.Picture, ti: u64) -> Option<PaintedSample> {
+    let i0 = surface.indices[ti * 3].to_u64()
+    let i1 = surface.indices[ti * 3 + 1].to_u64()
+    let i2 = surface.indices[ti * 3 + 2].to_u64()
+    let (p0, p1, p2) = (surface.positions[i0], surface.positions[i1], surface.positions[i2])
+    let (n0, n1, n2) = (surface.normals[i0], surface.normals[i1], surface.normals[i2])
+    let (u0, u1, u2) = (surface.uvs[i0], surface.uvs[i1], surface.uvs[i2])
+    let area = 0.5 * p1.sub(p0).cross(p2.sub(p0)).length()
+    let pts = [(1.0f32 / 3.0, 1.0f32 / 3.0, 1.0f32 / 3.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.5, 0.5, 0.0), (0.5, 0.0, 0.5), (0.0, 0.5, 0.5)]
+    let (sum_p, sum_n, sum_w) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32)
+    for b in pts {
+        let a = mark_pic_alpha(pic, u0.x * b.0 + u1.x * b.1 + u2.x * b.2, u0.y * b.0 + u1.y * b.1 + u2.y * b.2)
+        if a > 8 {
+            let w = (a.to_f32() / 255.0) * area.max(1e-7)
+            sum_p = sum_p.add(p0.scale(b.0).add(p1.scale(b.1)).add(p2.scale(b.2)).scale(w))
+            sum_n = sum_n.add(n0.scale(b.0).add(n1.scale(b.1)).add(n2.scale(b.2)).normalize_or_zero().scale(w))
+            sum_w += w
+        }
+    }
+    if sum_w > 0.0 {
+        return .Some(PaintedSample { pos: sum_p.scale(1.0 / sum_w), nrm: sum_n.normalize_or_zero(), weight: sum_w })
+    }
+    let denom = (u1.x - u0.x) * (u2.y - u0.y) - (u2.x - u0.x) * (u1.y - u0.y)
+    if denom.abs() < 1e-12 { return .None }
+    let (pw, ph) = (pic.width.to_u64(), pic.height.to_u64())
+    let x0 = mark_clamp_i64((u0.x.min(u1.x).min(u2.x) * pw.to_f32()).floor().to_i64(), 0, pw.to_i64() - 1)
+    let x1 = mark_clamp_i64((u0.x.max(u1.x).max(u2.x) * pw.to_f32()).ceil().to_i64(), 0, pw.to_i64() - 1)
+    let y0 = mark_clamp_i64((u0.y.min(u1.y).min(u2.y) * ph.to_f32()).floor().to_i64(), 0, ph.to_i64() - 1)
+    let y1 = mark_clamp_i64((u0.y.max(u1.y).max(u2.y) * ph.to_f32()).ceil().to_i64(), 0, ph.to_i64() - 1)
+    let sx = std.num.max((x1 - x0 + 1) / 16, 1)
+    let sy = std.num.max((y1 - y0 + 1) / 16, 1)
+    let py = y0
+    while py <= y1 {
+        let px = x0
+        while px <= x1 {
+            let a = pic.texels[(py.to_u64() * pw + px.to_u64()) * 4 + 3]
+            if a > 8 {
+                let b = mark_bary((px.to_f32() + 0.5) / pw.to_f32(), (py.to_f32() + 0.5) / ph.to_f32(), u0, u1, u2, denom)
+                if b[0] >= -0.01 && b[1] >= -0.01 && b[2] >= -0.01 {
+                    let w = (a.to_f32() / 255.0) * area.max(1e-7)
+                    sum_p = sum_p.add(p0.scale(b[0]).add(p1.scale(b[1])).add(p2.scale(b[2])).scale(w))
+                    sum_n = sum_n.add(n0.scale(b[0]).add(n1.scale(b[1])).add(n2.scale(b[2])).normalize_or_zero().scale(w))
+                    sum_w += w
+                }
+            }
+            px += sx
+        }
+        py += sy
+    }
+    if sum_w > 0.0 { .Some(PaintedSample { pos: sum_p.scale(1.0 / sum_w), nrm: sum_n.normalize_or_zero(), weight: sum_w }) } else { .None }
+}
+
+/// Checks whether a mark picture paints any triangle of `material` on `m`. Fast-paths on triangle
+/// vertices and centres so real marks return immediately without scanning a 2048-texel picture.
+fn material_has_painted_uv(m: artery.model.Model, material: u32, pic: artery.model.Picture) -> bool {
+    let (pw, ph) = (pic.width.to_u64(), pic.height.to_u64())
+    if pw == 0 || ph == 0 || pic.texels.len() < pw * ph * 4 { return false }
+    let pts = [(1.0f32 / 3.0, 1.0f32 / 3.0, 1.0f32 / 3.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.5, 0.5, 0.0), (0.5, 0.0, 0.5), (0.0, 0.5, 0.5)]
+    for mesh in m.meshes {
+        for p in mesh.parts {
+            if p.material != .Some(material) || p.uvs.len() != p.positions.len() { continue }
+            for ti in 0..p.indices.len() / 3 {
+                let (u0, u1, u2) = (p.uvs[p.indices[ti * 3].to_u64()], p.uvs[p.indices[ti * 3 + 1].to_u64()], p.uvs[p.indices[ti * 3 + 2].to_u64()])
+                for b in pts {
+                    if mark_pic_alpha(pic, u0.x * b.0 + u1.x * b.1 + u2.x * b.2, u0.y * b.0 + u1.y * b.1 + u2.y * b.2) > 8 { return true }
+                }
+            }
+        }
+    }
+    let occ = Vec.filled(MARK_OCC * MARK_OCC, 0u8)
+    let any = false
+    for y in 0..ph { let gy = y * MARK_OCC / ph; for x in 0..pw { if pic.texels[(y * pw + x) * 4 + 3] > 8 { occ[gy * MARK_OCC + x * MARK_OCC / pw] = 1; any = true } } }
+    if !any { return false }
+    let stride = MARK_OCC + 1
+    let pref = Vec.filled(stride * stride, 0u32)
+    for y in 0..MARK_OCC { let row = 0u32; for x in 0..MARK_OCC { row += occ[y * MARK_OCC + x].to_u32(); pref[(y + 1) * stride + (x + 1)] = pref[y * stride + (x + 1)] + row } }
+    for mesh in m.meshes {
+        for p in mesh.parts {
+            if p.material != .Some(material) || p.uvs.len() != p.positions.len() { continue }
+            for ti in 0..p.indices.len() / 3 {
+                let (u0, u1, u2) = (p.uvs[p.indices[ti * 3].to_u64()], p.uvs[p.indices[ti * 3 + 1].to_u64()], p.uvs[p.indices[ti * 3 + 2].to_u64()])
+                let (x0, x1) = (mark_occ_index(u0.x.min(u1.x).min(u2.x), MARK_OCC), mark_occ_index(u0.x.max(u1.x).max(u2.x), MARK_OCC))
+                let (y0, y1) = (mark_occ_index(u0.y.min(u1.y).min(u2.y), MARK_OCC), mark_occ_index(u0.y.max(u1.y).max(u2.y), MARK_OCC))
+                if pref[(y1 + 1) * stride + (x1 + 1)].to_i64() - pref[y0 * stride + (x1 + 1)].to_i64() - pref[(y1 + 1) * stride + x0].to_i64() + pref[y0 * stride + x0].to_i64() <= 0 { continue }
+                let denom = (u1.x - u0.x) * (u2.y - u0.y) - (u2.x - u0.x) * (u1.y - u0.y)
+                if denom.abs() < 1e-12 { continue }
+                let (px0, px1) = (mark_clamp_i64((u0.x.min(u1.x).min(u2.x) * pw.to_f32()).floor().to_i64(), 0, pw.to_i64() - 1), mark_clamp_i64((u0.x.max(u1.x).max(u2.x) * pw.to_f32()).ceil().to_i64(), 0, pw.to_i64() - 1))
+                let (py0, py1) = (mark_clamp_i64((u0.y.min(u1.y).min(u2.y) * ph.to_f32()).floor().to_i64(), 0, ph.to_i64() - 1), mark_clamp_i64((u0.y.max(u1.y).max(u2.y) * ph.to_f32()).ceil().to_i64(), 0, ph.to_i64() - 1))
+                let (sx, sy) = (std.num.max((px1 - px0 + 1) / 16, 1), std.num.max((py1 - py0 + 1) / 16, 1))
+                let py = py0
+                while py <= py1 {
+                    let px = px0
+                    while px <= px1 {
+                        if pic.texels[(py.to_u64() * pw + px.to_u64()) * 4 + 3] > 8 {
+                            let b = mark_bary((px.to_f32() + 0.5) / pw.to_f32(), (py.to_f32() + 0.5) / ph.to_f32(), u0, u1, u2, denom)
+                            if b[0] >= -0.01 && b[1] >= -0.01 && b[2] >= -0.01 { return true }
+                        }
+                        px += sx
+                    }
+                    py += sy
+                }
+            }
+        }
+    }
+    false
+}

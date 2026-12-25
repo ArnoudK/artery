@@ -22,7 +22,10 @@ struct MarkPlan {
     height: u64
     image: Option<u32>
     mark_at: u64
+    pixel_at: u64
     surface: Option<MarkSurface> = .None
+    warp: Option<MarkWarp> = .None
+    warped: Vec<u8> = []
     done: bool
 }
 
@@ -35,6 +38,10 @@ fn mark_names(mark: MarkLayer) -> str {
     let out = ""
     for r in mark.reaches { out = if out == "" { r.clone() } else { "$out, $r" } }
     out
+}
+
+fn mark_is_identity(mark: MarkLayer) -> bool {
+    mark.place[0] == 0.0 && mark.place[1] == 0.0 && mark.size == 1.0 && mark.turn == 0.0 && !mark.mirror
 }
 
 fn material_has_uv(m: artery.model.Model, material: u32) -> bool {
@@ -73,15 +80,25 @@ fn plan_marks(c: Character) -> Vec<MarkPlan> fails { Broken } {
         }
         if matched.len() == 0 { continue }
         if !material_has_uv(c.model, mi.to_u32()) { continue }
+        let any_moved = false
         let w: u64 = 1
         let h: u64 = 1
         for j in matched {
             used[j] = true
             w = std.num.max(w, c.marks[j].picture.width.to_u64())
             h = std.num.max(h, c.marks[j].picture.height.to_u64())
+            if !mark_is_identity(c.marks[j]) { any_moved = true }
+        }
+        if any_moved {
+            for j in matched {
+                if !mark_is_identity(c.marks[j]) && !material_has_painted_uv(c.model, mi.to_u32(), c.marks[j].picture) {
+                    fail bad("mark ${c.marks[j].id} paints no surface on ${mat.name}")
+                }
+            }
         }
         plans.push(MarkPlan {
-            material: mi.to_u32(), marks: matched, width: w, height: h, image: .None, mark_at: 0, surface: .None, done: false
+            material: mi.to_u32(), marks: matched, width: w, height: h, image: .None, mark_at: 0, pixel_at: 0,
+            surface: .None, warp: .None, warped: [], done: false
         })
     }
     for k in 0..c.marks.len() {
@@ -126,12 +143,11 @@ fn blend_mark_pixel(mut texels: Vec<u8>, at: u64, sr: f32, sg: f32, sb: f32, sa:
     texels[at + 3] = mark_byte(out_a)
 }
 
-fn apply_identity_mark(mut texels: Vec<u8>, tw: u64, th: u64, mark: MarkLayer) {
+fn apply_identity_slice(mut texels: Vec<u8>, tw: u64, th: u64, mark: MarkLayer, from: u64, to: u64) {
     let pic = mark.picture
     let (mw, mh) = (pic.width.to_u64(), pic.height.to_u64())
     if mw == 0 || mh == 0 { return }
-    let total = tw * th
-    for idx in 0..total {
+    for idx in from..to {
         let tx = idx % tw
         let ty = idx / tw
         let u = (tx.to_f32() + 0.5) / tw.to_f32()
@@ -150,9 +166,8 @@ fn apply_identity_mark(mut texels: Vec<u8>, tw: u64, th: u64, mark: MarkLayer) {
     }
 }
 
-fn apply_warped_mark(mut texels: Vec<u8>, warped: [u8], mark: MarkLayer) {
-    let n = warped.len() / 4
-    for i in 0..n {
+fn apply_warped_slice(mut texels: Vec<u8>, warped: [u8], mark: MarkLayer, from: u64, to: u64) {
+    for i in from..to {
         let at = i * 4
         let a = warped[at + 3].to_f32() / 255.0
         if a <= 0.0 { continue }
@@ -164,54 +179,101 @@ fn apply_warped_mark(mut texels: Vec<u8>, warped: [u8], mark: MarkLayer) {
         blend_mark_pixel(mut texels, at, sr, sg, sb, sa)
     }
 }
-/// Works on the mark overlays one whole mark at a time, leaving each overlay image begun.
+
+/// Works on the mark overlays in small slices within `budget`, giving the same result for any budget.
 fn step_marks(mut b: Baking, budget: u64) -> u64 {
     if budget == 0 || b.mark_done { return 0 }
-    let pi: i64 = -1
-    for i in 0..b.mark_plans.len() {
-        if !b.mark_plans[i].done { pi = i.to_i64(); break }
-    }
-    if pi < 0 { b.mark_done = true; return 0 }
-    let p = pi.to_u64()
-    let mi = b.mark_plans[p].material.to_u64()
-    if b.mark_plans[p].image is .None {
-        let w = b.mark_plans[p].width
-        let h = b.mark_plans[p].height
-        let image = b.model.images.len().to_u32()
-        b.model.images.push(artery.model.Picture {
-            name: "marks:${mi}", width: w.to_u32(), height: h.to_u32(), texels: Vec.filled(w * h * 4, 0)
-        })
-        let use = if b.model.materials[mi].color_map is .Some(t) {
-            let x = t
-            x.image = image
-            x
-        } else { artery.model.TextureUse { image: image } }
-        b.model.materials[mi].mark_map = .Some(use)
-        b.mark_plans[p].image = .Some(image)
-    }
-    if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() {
-        b.mark_plans[p].done = true
-        return 1
-    }
-    let mark_idx = b.mark_plans[p].marks[b.mark_plans[p].mark_at]
-    let mark = b.marks[mark_idx]
-    let image = b.mark_plans[p].image ?? 0
-    let (tw, th) = (b.mark_plans[p].width, b.mark_plans[p].height)
-    let texels = std.mem.take(mut b.model.images[image.to_u64()].texels)
-    let identity = mark.place[0] == 0.0 && mark.place[1] == 0.0 && mark.size == 1.0 && mark.turn == 0.0 && !mark.mirror
-    if identity {
-        apply_identity_mark(mut texels, tw, th, mark)
-    } else {
+    let spent: u64 = 0
+    while spent < budget && !b.mark_done {
+        let pi: i64 = -1
+        for i in 0..b.mark_plans.len() {
+            if !b.mark_plans[i].done { pi = i.to_i64(); break }
+        }
+        if pi < 0 { b.mark_done = true; break }
+        let p = pi.to_u64()
+        let mi = b.mark_plans[p].material.to_u64()
+        if b.mark_plans[p].image is .None {
+            let (w, h) = (b.mark_plans[p].width, b.mark_plans[p].height)
+            let image = b.model.images.len().to_u32()
+            b.model.images.push(artery.model.Picture {
+                name: "marks:${mi}", width: w.to_u32(), height: h.to_u32(), texels: Vec.filled(w * h * 4, 0)
+            })
+            let use = if b.model.materials[mi].color_map is .Some(t) {
+                let x = t
+                x.image = image
+                x
+            } else { artery.model.TextureUse { image: image } }
+            b.model.materials[mi].mark_map = .Some(use)
+            b.mark_plans[p].image = .Some(image)
+            spent += 1
+            continue
+        }
+        if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() {
+            b.mark_plans[p].done = true
+            b.mark_plans[p].surface = .None
+            spent += 1
+            continue
+        }
+        let mark_idx = b.mark_plans[p].marks[b.mark_plans[p].mark_at]
+        let mark = b.marks[mark_idx]
+        let image = b.mark_plans[p].image ?? 0
+        let (tw, th) = (b.mark_plans[p].width, b.mark_plans[p].height)
+        let total = tw * th
+        let left = budget - spent
+        if mark_is_identity(mark) {
+            let take = std.num.min(left * 4, total - b.mark_plans[p].pixel_at)
+            let texels = std.mem.take(mut b.model.images[image.to_u64()].texels)
+            apply_identity_slice(mut texels, tw, th, mark, b.mark_plans[p].pixel_at, b.mark_plans[p].pixel_at + take)
+            b.model.images[image.to_u64()].texels = move texels
+            b.mark_plans[p].pixel_at += take
+            spent += if take == 0 { 1 } else { (take + 3) / 4 }
+            if b.mark_plans[p].pixel_at >= total {
+                b.mark_plans[p].pixel_at = 0
+                b.mark_plans[p].mark_at += 1
+                if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() { b.mark_plans[p].done = true }
+            }
+            continue
+        }
         if b.mark_plans[p].surface is .None {
             b.mark_plans[p].surface = .Some(MarkSurface.of(b.model, b.mark_plans[p].material))
+            spent += left
+            continue
         }
-        let warped = if b.mark_plans[p].surface is .Some(surf) {
-            warp_mark(surf, mark, tw.to_u32(), th.to_u32())
-        } else { Vec.filled(tw * th * 4, 0u8) }
-        apply_warped_mark(mut texels, warped.view_of(), mark)
+        if b.mark_plans[p].warped.len() == 0 {
+            if b.mark_plans[p].warp is .None {
+                b.mark_plans[p].warp = .Some(MarkWarp.begin(mark, tw.to_u32(), th.to_u32()))
+                spent += std.num.min(left, 50000)
+                continue
+            }
+            let .Some(mw0) = std.mem.replace(mut b.mark_plans[p].warp, .None) else { break }
+            let mw = mw0
+            let .Some(surf) = std.mem.replace(mut b.mark_plans[p].surface, .None) else { break }
+            let cost = mw.step(surf, mark.picture, mark, left)
+            b.mark_plans[p].surface = .Some(move surf)
+            spent += if cost == 0 { 1 } else { cost }
+            if mw.done() {
+                b.mark_plans[p].warped = (move mw).take()
+                b.mark_plans[p].pixel_at = 0
+            } else {
+                b.mark_plans[p].warp = .Some(move mw)
+            }
+            continue
+        }
+        let take = std.num.min(left * 4, total - b.mark_plans[p].pixel_at)
+        let texels = std.mem.take(mut b.model.images[image.to_u64()].texels)
+        apply_warped_slice(mut texels, b.mark_plans[p].warped.view_of(), mark, b.mark_plans[p].pixel_at, b.mark_plans[p].pixel_at + take)
+        b.model.images[image.to_u64()].texels = move texels
+        b.mark_plans[p].pixel_at += take
+        spent += if take == 0 { 1 } else { (take + 3) / 4 }
+        if b.mark_plans[p].pixel_at >= total {
+            b.mark_plans[p].warped = []
+            b.mark_plans[p].pixel_at = 0
+            b.mark_plans[p].mark_at += 1
+            if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() {
+                b.mark_plans[p].done = true
+                b.mark_plans[p].surface = .None
+            }
+        }
     }
-    b.model.images[image.to_u64()].texels = move texels
-    b.mark_plans[p].mark_at += 1
-    if b.mark_plans[p].mark_at >= b.mark_plans[p].marks.len() { b.mark_plans[p].done = true }
-    1
+    spent
 }
