@@ -24,7 +24,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - What cannot be seen behind something near is still drawn (no culling by depth).
 - Soft sprites of effects are not sorted by depth among each other.
 - See-through models cost a draw each. Detail levels switch without a fade.
-- Water: rivers and the light patterns under water are simple.
+- Underwater light uses a wave approximation and direct sunlight. It does not trace the shadows of objects between the surface and the bed.
 
 ## People
 

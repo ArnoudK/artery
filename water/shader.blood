@@ -146,8 +146,8 @@ fn w_noise(p: vec2f) -> f32 {
 // Small waves that never repeat: ridges stretched across the wind or the current, each a pair of
 // sheets crossed out of step. A size too small for a pixel, whose footprint is `foot` metres, is
 // left out before it can shimmer.
-fn w_ripples(p: vec2f, time: f32, flow: vec2f, wind: vec2f, strength: f32, foot: f32) -> vec2f {
-    let q = p - flow * time;
+fn w_ripples(p: vec2f, time: f32, wind: vec2f, strength: f32, foot: f32) -> vec2f {
+
     var turn = select(vec2f(1.0, 0.0), normalize(wind), dot(wind, wind) > 0.0001);
     var g = vec2f(0.0);
     var size = 1.9;
@@ -155,7 +155,7 @@ fn w_ripples(p: vec2f, time: f32, flow: vec2f, wind: vec2f, strength: f32, foot:
         let share = 1.0 - smoothstep(0.25, 0.7, foot / size);
         if (share > 0.0) {
             let perp = vec2f(-turn.y, turn.x);
-            let at = vec2f(dot(q, turn), dot(q, perp)) / size;
+            let at = vec2f(dot(p, turn), dot(p, perp)) / size;
             let drift = time * 0.55 / sqrt(size);
             let d = w_noise_slope(at + vec2f(drift, drift * 0.3))
                 + w_noise_slope(at * 1.13 + vec2f(37.4 - drift * 0.8, 11.7 + drift * 0.5));
@@ -166,6 +166,30 @@ fn w_ripples(p: vec2f, time: f32, flow: vec2f, wind: vec2f, strength: f32, foot:
     }
     let patches = 0.6 + 0.4 * (w_noise(p * 0.16 + vec2f(time * 0.05, -time * 0.03)) * 0.5 + 0.5);
     return g * strength * 0.034 * patches;
+}
+
+// Trace the sun back through the mean surface. Where the refracted rays of
+// crossing waves converge, the area of their footprint shrinks towards zero.
+fn w_focus(g: vec3f, depth: f32, time: f32, foot: f32) -> f32 {
+    let sun = frame.to_sun.xyz;
+    let down = refract(-sun, vec3f(0.0, 1.0, 0.0), 0.75);
+    let at = g.xz + down.xz * depth / min(down.y, -0.01);
+    let q = at + 0.22 * w_noise_slope(at * 0.73 + time * vec2f(0.18, -0.22));
+    // xx, xz, zz of the change in ray direction with position.
+    var curve = vec3f(0.0);
+    var dir = vec2f(0.8, 0.6);
+    var frequency = 2.8;
+    for (var i = 0; i < 5; i++) {
+        let phase = dot(dir, q) * frequency - time * sqrt(9.81 * frequency);
+        curve += cos(phase) * vec3f(dir.x * dir.x, dir.x * dir.y, dir.y * dir.y);
+        dir = vec2f(-0.6 * dir.x - 0.8 * dir.y, 0.8 * dir.x - 0.6 * dir.y);
+        frequency *= 1.29;
+    }
+    curve *= 0.62 * smoothstep(0.0, 2.0, depth);
+    let area = abs((1.0 + curve.x) * (1.0 + curve.z) - curve.y * curve.y);
+    let focus = 1.0 - smoothstep(0.0, 0.23 + foot, area);
+    let direct = smoothstep(0.0, 0.32, sun.y) * smoothstep(0.0, 18.0, frame.sun.g);
+    return 2.4 * focus * direct * (1.0 - smoothstep(0.06, 0.35, foot)) * exp(-depth * 0.12);
 }
 
 fn w_light_in() -> vec3f {
@@ -206,10 +230,18 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
     if (below) { n = -n; }
     if (look.spot.w > 0.5) {
         let speed = length(p.data.xy);
-        let flow = p.data.xy;
+        let bank = smoothstep(0.45, 1.0, abs(p.uv.y));
+        let flow = p.data.xy * (1.0 - 0.58 * bank);
         var wind = body.wave_a[0].xy;
         if (kind > 1.5 && kind < 2.5 && speed > 0.01) { wind = p.data.xy / speed; }
-        let g = w_ripples(p_in.uv2, time, flow, wind, look.tune.z, foot);
+        // Two short journeys keep the current from stretching forever in bends.
+        let phase = fract(time * 0.25);
+        let drift = phase * 4.0 - 2.0;
+        var g = w_ripples(p_in.uv2 - flow * drift, time, wind, look.tune.z, foot);
+        if (speed > 0.01) {
+            let other = fract(phase + 0.5) * 4.0 - 2.0;
+            g = mix(g, w_ripples(p_in.uv2 - flow * other, time, wind, look.tune.z, foot), abs(drift) * 0.5);
+        }
         n = normalize(n + vec3f(-g.x, 0.0, -g.y));
     }
     let view = normalize(eye - p.world);
@@ -247,11 +279,7 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
             refr = scene_color(sample / frame.time.zw);
             if (look.flags.w > 0.5 && look.tune.y > 0.0) {
                 let g = scene_place(sample);
-                let ph = time;
-                let c1 = sin(g.x * 1.7 + sin(g.z * 1.3 + ph * 0.7) * 1.4 + ph * 0.9);
-                let c2 = sin(g.z * 2.1 + sin(g.x * 1.1 - ph * 0.5) * 1.2 - ph * 0.6);
-                let caust = pow(max(1.0 - abs(c1 * c2), 0.0), 7.0) * 1.7;
-                refr *= 1.0 + caust * look.tune.y * saturate(1.0 - vert_depth / 9.0);
+                refr *= 1.0 + w_focus(g, vert_depth, time, foot) * look.tune.y;
             }
         }
     }
@@ -290,14 +318,17 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
         foam = max(foam, smoothstep(0.25, 0.68, crest * (0.55 + 0.45 * fleck)) * look.spot.y);
         let speed = length(p.data.xy);
         if (speed > 0.05) {
-            let dir = p.data.xy / speed;
-            let side = vec2f(-dir.y, dir.x);
-            let along = dot(p_in.uv2, dir) - speed * time;
-            let across = dot(p_in.uv2, side);
-            let long = w_noise(vec2f(along * 0.24, across * 4.5 + 9.0));
-            let small = w_noise(vec2f((along - time * 0.35) * 0.9, across * 11.0));
-            let streak = smoothstep(0.55, 0.9, long * 0.7 + small * 0.4 + 0.12);
-            foam = max(foam, streak * saturate((speed - 0.5) * 0.35) * look.spot.z);
+            // Follow distance along the channel, so the lines turn with the banks.
+            let across = p.uv.y;
+            let eddy = w_noise(vec2f(p.uv.x * 0.43, across * 4.0) + vec2f(-time * 0.3, 0.0));
+            let lane = across * 14.0 + eddy * (0.25 + 1.4 * abs(across));
+            let along = p.uv.x - speed * time;
+            let trail = w_noise(vec2f(along * 0.44, lane));
+            let flecks = w_noise(vec2f(along * 2.3, lane * 3.2));
+            let shallow = 1.0 - smoothstep(0.08, 0.65, vert_depth);
+            let broken = smoothstep(0.22, 0.82, trail + flecks * 0.42 + shallow * 0.25);
+            let rapids = broken * saturate(speed * 0.44) * look.spot.z;
+            foam = max(foam * (0.24 + 0.36 * broken), rapids * (0.45 + shallow));
         }
         foam = saturate(foam * look.tune.w);
     }
@@ -350,11 +381,8 @@ fn w_under(p: Placed) -> Surface {
     let thick = min(sd, 60.0);
     if (look.flags.w > 0.5 && look.tune.y > 0.0 && sd < 100000.0) {
         let g = scene_place(p.at);
-        let ph = time;
-        let c1 = sin(g.x * 2.5 + sin(g.z * 1.9 + ph * 0.7) * 1.5 + ph * 0.9);
-        let c2 = sin(g.z * 3.1 + sin(g.x * 2.3 - ph * 0.5) * 1.3 - ph * 0.6);
-        let caust = pow(max(1.0 - abs(c1 * c2), 0.0), 8.0) * 1.9;
-        let glow = caust * look.tune.y * saturate(1.0 - thick / 14.0);
+        let foot = sd * 2.0 * length(frame.up.xyz) / frame.time.w;
+        let glow = w_focus(g, max(top - g.y, 0.0), time, foot) * look.tune.y;
         col = col * (1.0 + glow) + look.shallow.rgb * w_light_in() * glow * 0.55;
     }
     let absorb = exp(-look.murk.rgb * thick);
