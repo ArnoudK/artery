@@ -13,7 +13,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Light
 
-- Eyes shine white in the dark, with no lamp near.
 - A clear noon looks dull: the sunlit ground is grey and hardly brighter than a cloudy day.
 - A probe inside a model or a figure is not known to be in a solid, by the picture or by Add Light Grid; those inside plain shapes are.
 - Fog fades the sky into its light only where the fog volume is drawn; with no fog cells the horizon sky stays clear.
