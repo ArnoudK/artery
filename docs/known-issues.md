@@ -16,6 +16,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - A probe inside a model or a figure is not known to be in a solid, by the picture or by Add Light Grid; those inside plain shapes are.
 - Fog fades the sky into its light only where the fog volume is drawn; with no fog cells the horizon sky stays clear.
 - Automatic room lighting fits the first camera. Furniture can shorten its six rays, and a doorway can extend the grid into the next room. A changed fit needs fresh light. Use a fixed `light_grid` for large or connected rooms.
+- Bounced light in a small dim room can end in a hard line across a face, beside the nose and mouth.
 - Contact shadows see a margin 75% wider than the picture; a caster further past the edge still fades.
 - Fog shafts are carried on the fog volume, so very narrow openings still blur through its cells, and low quality draws no fog volume.
 
@@ -24,7 +25,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - What cannot be seen behind something near is still drawn (no culling by depth).
 - Soft sprites sort within their batch when given the camera. Ribbons and separate batches still sort as whole draws.
 - See-through models cost a draw each. Widely different detail models can show a stipple in the transition before temporal smoothing settles or with it off.
-- In low, fast views, ground detail softens at grazing angles. Clouds use five samples through a shallow layer and can still look flat near the horizon.
+- In low, fast views, ground detail softens at grazing angles. Bare grass and sand look smooth close by, with little small relief. Clouds use five samples through a shallow layer and can still look flat near the horizon.
 - Underwater light uses a wave approximation and direct sunlight. It does not trace the shadows of objects between the surface and the bed.
 
 ## People
