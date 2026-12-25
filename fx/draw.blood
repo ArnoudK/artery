@@ -144,6 +144,7 @@ pub struct Display {
     priv ribbon_buffer: artery.gpu.Buffer
     priv sprite_space: u64
     priv ribbon_space: u64
+    priv order: Vec<u64>
     priv sprite_data: Vec<f32>
     priv ribbon_data: Vec<f32>
 }
@@ -190,7 +191,7 @@ pub fn Display.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, ca
     Display {
         atlas_group: atlas_group, soft_sprite: soft_sprite, glow_sprite: glow_sprite, soft_ribbon: soft_ribbon, glow_ribbon: glow_ribbon
         sprite_quad: sprite_quad, ribbon_quad: ribbon_quad, sprite_buffer: sprite_buffer, ribbon_buffer: ribbon_buffer, sprite_space: sprite_space
-        ribbon_space: ribbon_space, sprite_data: Vec.with_capacity(sprite_space * SPRITE_FLOATS), ribbon_data: Vec.with_capacity(ribbon_space * RIBBON_FLOATS)
+        ribbon_space: ribbon_space, order: Vec.with_capacity(sprite_space), sprite_data: Vec.with_capacity(sprite_space * SPRITE_FLOATS), ribbon_data: Vec.with_capacity(ribbon_space * RIBBON_FLOATS)
     }
 }
 
@@ -204,8 +205,17 @@ fn push_ribbon(mut data: Vec<f32>, pa: math.Vec3, ta: math.Vec3, wa: f32, ua: f3
     }
 }
 
+// Floats in descending order, including centres behind the eye. Use the
+// particle index to keep equal depths in their original order.
+fn sprite_key(depth: f32, index: u64) -> u64 {
+    let bits = if depth == 0.0 { 0u32 } else { depth.to_bits() }
+    let order = if depth < 0.0 { bits ^ 0x80000000u32 } else { bits ^ 0xffffffffu32 }
+    (order.to_u64() << 32) | index
+}
+
 /// Writes the particles and trails as buffers and appends their draws to `out`, one draw per kind.
-pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails: Trails, mut out: Vec<artery.render.Draw>) {
+/// Give the picture's camera to sort soft sprites from far to near.
+pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails: Trails, mut out: Vec<artery.render.Draw>, camera: Option<artery.render.Camera> = .None) {
     let sd = std.mem.take(mut d.sprite_data)
     let rd = std.mem.take(mut d.ribbon_data)
     sd.clear()
@@ -220,9 +230,18 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
     for batch in 0..2u64 {
         firsts[batch] = (sd.len() / SPRITE_FLOATS).to_u32()
         let sb = Bounds.empty()
-        for p in sim.particles {
+        d.order.clear()
+        let forward = if camera is .Some(c) { c.target.sub(c.eye).normalize_or_zero() } else { math.Vec3.ZERO }
+        for i in 0..sim.particles.len() {
+            let p = sim.particles[i]
+            if sim.specs[p.spec.to_u64()].look.additive != (batch == 1) { continue }
+            if batch == 0 && camera is .Some(c) { d.order.push(sprite_key(p.pos.sub(c.eye).dot(forward), i)) }
+            else { d.order.push(i) }
+        }
+        if batch == 0 && camera is .Some(_) { std.slice.sort_u64(mut d.order) }
+        for key in d.order {
+            let p = sim.particles[key & 0xffffffff]
             let look = sim.specs[p.spec.to_u64()].look
-            if (if look.additive { 1u64 } else { 0u64 }) != batch { continue }
             let t = (p.age / p.life).max(0.0).min(1.0)
             let size = Curve.at(look.size, t) * p.size_jitter
             if size <= 0.0001 { continue }
