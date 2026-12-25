@@ -44,6 +44,12 @@ static struct { void *proxy; const struct wl_interface *of; } *objects;
 static uint32_t objects_len;
 static uint32_t shown;
 static Queue events;
+struct image { uint32_t width, height, hotspot_x, hotspot_y, delay; };
+// The cursors of the player's theme, and the numbers of their buffers.
+static void *theme;
+static void (*theme_destroy)(void *);
+static uint32_t theme_size;
+static struct { struct image *image; uint32_t buffer; } made[32];
 
 static const struct wl_interface *interface_named(const char *name) {
     for (int i = 0; i < interfaces_len; i++) if (!strcmp(interfaces[i].name, name)) return &interfaces[i];
@@ -266,6 +272,12 @@ bool wayland_window(void **display, void **surface) {
 
 void artery_wayland_close(void) {
     if (!wl.display) return;
+    // The theme's buffers are its own to end.
+    for (int i = 0; i < 32; i++) if (made[i].image) objects[made[i].buffer].proxy = NULL;
+    if (theme) theme_destroy(theme);
+    theme = NULL;
+    theme_size = 0;
+    memset(made, 0, sizeof made);
     for (uint32_t i = 2; i < objects_len; i++) if (objects[i].proxy) wl.destroy(objects[i].proxy);
     wl.disconnect(wl.display);
     wl.display = NULL;
@@ -273,17 +285,18 @@ void artery_wayland_close(void) {
     objects = NULL;
     objects_len = 0;
     shown = 0;
+    free(table);
+    table = NULL;
+    memset(interfaces, 0, sizeof interfaces);
+    interfaces_len = messages_len = 0;
+    events.len = 0;
 }
 
 // Cursors of the player's theme, for compositors that do not draw them themselves.
-struct image { uint32_t width, height, hotspot_x, hotspot_y, delay; };
 struct cursor { unsigned count; struct image **images; char *name; };
 
 // Finds the cursor `name` and answers its buffer, or 0. `about` gets its size and its tip.
 uint32_t artery_wayland_cursor(uint32_t shm, const uint8_t *name, size_t n, uint32_t size, uint32_t about[4]) {
-    static void *theme;
-    static uint32_t theme_size;
-    static struct { struct image *image; uint32_t buffer; } made[32];
     static struct cursor *(*get)(void *, const char *);
     static void *(*buffer_of)(struct image *);
     if (!theme || theme_size != size) {
@@ -292,6 +305,7 @@ uint32_t artery_wayland_cursor(uint32_t shm, const uint8_t *name, size_t n, uint
         void *(*open)(const char *, int, void *) = symbol(l, "wl_cursor_theme_load", &ok);
         get = symbol(l, "wl_cursor_theme_get_cursor", &ok);
         buffer_of = symbol(l, "wl_cursor_image_get_buffer", &ok);
+        theme_destroy = symbol(l, "wl_cursor_theme_destroy", &ok);
         if (!ok || !(theme = open(getenv("XCURSOR_THEME"), (int)size, objects[shm].proxy))) return 0;
         theme_size = size;
         memset(made, 0, sizeof made);

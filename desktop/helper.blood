@@ -11,6 +11,7 @@ enum Job {
     Write { id: u32, path: str, bytes: Vec<u8>, force: bool, has_expected: bool, expected: u64 }
     Move { id: u32, from: str, to: str, force: bool }
     Remove { id: u32, path: str }
+    Folders { id: u32, path: str }
 }
 
 /// A connection as the frames see it: what is still to be sent, and whether to end it.
@@ -27,6 +28,13 @@ fn arrival(id: u32, found: Option<Vec<u8>>) -> Vec<u32> {
 }
 
 fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
+
+/// A file of the project. The interface fonts are the program's own, so a project that brings none has
+/// those of the folder that the program was started with.
+fn read_asset(assets: str, fonts: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let own = read_file("$assets/$path")
+    if own is .None && path.starts_with("fonts/") && fonts != assets { read_file("$fonts/$path") } else { own }
+}
 
 /// Whether a path is a relative path of names inside the project, with no links or `..`.
 fn safe_rel(path: str, allow_empty: bool) -> bool {
@@ -87,20 +95,49 @@ fn list_walk(assets: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
-fn project_list(assets: str, path: str) -> Option<str> needs { std.sys.Fs } {
+fn project_list(assets: str, path: str, place: str = "") -> Option<str> needs { std.sys.Fs } {
     if path.len > 0 {
         if !positive_dir(assets, path) { return .None }
     }
     let parts: Vec<str> = []
     list_walk(assets, path, mut parts)
     let out = std.text.Builder.new()
-    out.push_str("{\"mode\":\"folder\",\"entries\":[")
+    out.push_str("{\"mode\":\"folder\",\"root\":${quoted(place)},\"entries\":[")
     for i in 0..parts.len() {
         if i > 0 { out.push_str(",") }
         out.push_str(parts[i])
     }
     out.push_str("]}")
     .Some(out.finish())
+}
+
+/// A path from `from` as one from the root, without `.` and `..`, or nothing when `from` is not known.
+fn whole_path(from: str, path: str) -> Option<str> {
+    let all = if path.starts_with("/") { path.clone() } else if from.starts_with("/") { "$from/$path" } else { return .None }
+    let names: Vec<str> = []
+    for name in all.split("/") {
+        if name == "" || name == "." { continue }
+        if name == ".." { let _ = names.try_pop() } else { names.push(name.clone()) }
+    }
+    let out = ""
+    for name in names { out = "$out/$name" }
+    .Some(if out == "" { "/" } else { out })
+}
+
+fn is_project(folder: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat("$folder/${artery.app.PROJECT_FILE}")?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// The folders in the folder `path`, a whole path, for finding a project.
+fn folder_list(path: str) -> Option<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return .None }
+    let (names, from): (Vec<str>, str) = ([], if path == "/" { "" } else { path.clone() })
+    for e in entries { if !e.hidden && e.kind is .Dir { names.push(e.name.clone()) } }
+    names.sort()
+    let list = ""
+    for name in names { list.push("${if list == "" { "" } else { "," }}{\"name\":${quoted(name)},\"path\":${quoted("$from/$name")},\"project\":${is_project("$from/$name")}}") }
+    let above = if path == "/" { "" } else { let up = parent_of(path); if up == "" { "/" } else { up } }
+    .Some("{\"path\":${quoted(path)},\"above\":${quoted(above)},\"project\":${is_project(path)},\"folders\":[$list]}")
 }
 
 fn positive_dir(assets: str, path: str) -> bool needs { std.sys.Fs } {
@@ -170,11 +207,11 @@ fn remove_project(assets: str, path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Does jobs until there will be no more, and puts what they bring in `done`.
-fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: str, saves: str, edit: bool) needs { std.sys.Fs } {
+fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: str, saves: str, edit: bool, place: str, fonts: str) needs { std.sys.Fs } {
     loop {
         let job = jobs.recv() ?? return
         match move job {
-            .Read { id, path } => { let _ = done.send(arrival(id, read_file("$assets/$path"))) }
+            .Read { id, path } => { let _ = done.send(arrival(id, read_asset(assets, fonts, path))) }
             .Recall { id, name } => { let _ = done.send(arrival(id, read_file("$saves/$name"))) }
             .Store { name, bytes } => {
                 let kept = try {
@@ -196,7 +233,7 @@ fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: s
             }
             .List { id, path } => {
                 if !edit { result_send(done, id, false, "start the program with --edit to list and change project files") }
-                else if project_list(assets, path) is .Some(text) { result_send(done, id, true, text) }
+                else if project_list(assets, path, place) is .Some(text) { result_send(done, id, true, text) }
                 else { result_send(done, id, false, "no such folder within the project, or a link is in the way") }
             }
             .Write { id, path, bytes, force, has_expected, expected } => {
@@ -208,6 +245,11 @@ fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Vec<u32>>, assets: s
                 if !edit { result_send(done, id, false, "start the program with --edit to list and change project files") }
                 else if move_project(assets, from, to, force) is .Some(why) { result_send(done, id, false, why) }
                 else { result_send(done, id, true, "") }
+            }
+            .Folders { id, path } => {
+                if !edit { result_send(done, id, false, "start the program with --edit to open another project") }
+                else if whole_path("/", if path == "" { parent_of(place) } else { path }) is .Some(whole) && (path != "" || place != "") && folder_list(whole) is .Some(text) { result_send(done, id, true, text) }
+                else { result_send(done, id, false, "that folder cannot be read") }
             }
             .Remove { id, path } => {
                 if !edit { result_send(done, id, false, "start the program with --edit to list and change project files") }

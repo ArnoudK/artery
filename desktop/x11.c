@@ -25,6 +25,10 @@ static struct {
 static uint32_t shown;
 // An event that a wait has found and that is still to be taken.
 static uint8_t *found;
+// The cursors of the player's theme, once looked for.
+static void *themes;
+static void (*themes_free)(void *);
+static bool themes_tried;
 
 // Connects to the X server, if there is one, and answers which of its screens is the player's, plus 1.
 uint32_t artery_x11_open(void) {
@@ -114,17 +118,16 @@ uint32_t artery_x11_wait(uint32_t microseconds) {
 
 // A cursor of the player's theme, or 0.
 uint32_t artery_x11_cursor(const uint8_t *name, size_t n) {
-    static void *themes;
     static uint32_t (*load)(void *, const char *);
-    static bool tried;
-    if (!tried) {
+    if (!themes_tried) {
         struct { void *data; int rem, index; } screens;
         bool ok = true;
         void *l = library("libxcb-cursor.so.0"), *l1 = library("libxcb.so.1");
         int (*new)(void *, void *, void **) = symbol(l, "xcb_cursor_context_new", &ok);
         load = symbol(l, "xcb_cursor_load_cursor", &ok);
         __typeof__(screens) (*roots)(const struct setup *) = symbol(l1, "xcb_setup_roots_iterator", &ok);
-        tried = true;
+        themes_free = symbol(l, "xcb_cursor_context_free", &ok);
+        themes_tried = true;
         if (ok && (screens = roots(x.get_setup(x.connection)), new(x.connection, screens.data, &themes)) < 0) themes = NULL;
     }
     char what[64];
@@ -146,6 +149,11 @@ void *x11_connection(void) { return x.connection; }
 
 void artery_x11_close(void) {
     if (!x.connection) return;
+    if (themes) themes_free(themes);
+    themes = NULL;
+    themes_tried = false;
+    free(found);
+    found = NULL;
     x.disconnect(x.connection);
     x.connection = NULL;
     shown = 0;

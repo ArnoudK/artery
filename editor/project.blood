@@ -1,0 +1,399 @@
+/// The project that is open: its name and levels from `project.json`, going from one level to another,
+/// and opening another project's folder.
+namespace artery.editor
+
+const NOT_A_LEVEL: str = "A level's path stays within the project and ends in .level.json"
+
+/// The folders of this machine as the dialog that opens a project shows them.
+struct FolderView {
+    req: u32 = 0,
+    path: str = "",
+    above: str = "",
+    /// Whether the folder itself is a project.
+    project: bool = false,
+    /// Name, whole path, and whether it is a project.
+    list: Vec<(str, str, bool)> = [],
+    why: str = "",
+}
+
+struct ProjectState {
+    now: Option<artery.level.Project> = .None,
+    /// Why `project.json` cannot be used, or empty.
+    why: str = "",
+    mark: u64 = 0,
+    read_req: u32 = 0,
+    /// The request under which the file is watched, or 0 before it is.
+    watch_req: u32 = 0,
+    write_req: u32 = 0,
+    next: Option<artery.level.Project> = .None,
+    /// Levels that were saved and are to be listed.
+    adding: Vec<str> = [],
+    /// Whether the first answer about `project.json` has come.
+    answered: bool = false,
+    /// Whether the player closed the question to make a project.
+    given_up: bool = false,
+    /// Whether a name was put forward for a project to be made.
+    named: bool = false,
+    /// Where the camera was in the levels opened so far.
+    opened: Map<str, CameraRig>,
+    folders: FolderView = FolderView {},
+}
+
+fn ProjectState.ask(mut p: ProjectState, mut out: artery.app.Output) { p.read_req = out.ask.read(artery.app.PROJECT_FILE) }
+
+/// Takes in the text of `project.json`. One that is wrong leaves the last good one in place.
+fn ProjectState.take(mut p: ProjectState, text: str) {
+    p.mark = artery.app.content_mark(bytes_of(text))
+    try {
+        p.now = .Some(artery.level.Project.read(text)?)
+        p.why = ""
+    } catch { artery.level.Bad { why } => p.why = why }
+}
+
+/// Keeps the camera of the level that is left, and gives back the one of the level that comes.
+fn Studio.switch_camera(mut s: Studio, to: str) {
+    if to == s.files.path || s.shot_cfg.active { return }
+    let here = if s.saved_camera is .Some(c) { c } else { s.core.camera }
+    if s.files.path.len > 0 { let _ = s.project.opened.insert(s.files.path.clone(), here) }
+    s.saved_camera = .None
+    s.left_level_view = false
+    s.frame_pending = false
+    s.view_pending = .None
+    s.core.camera = if s.project.opened.lookup(to) is .Some(c) { c } else { CameraRig { fly_speed: here.fly_speed } }
+}
+
+/// Lists a level that was saved, if the project does not list it yet.
+fn Studio.keep_level(mut s: Studio, path: str) {
+    if s.project.now is .Some(p) && artery.level.is_level_path(path) && !p.levels.contains(path) { s.project.adding.push(path.clone()) }
+}
+
+/// Writes `project.json`. The change holds once the host has kept it.
+fn Studio.change_project(mut s: Studio, mut out: artery.app.Output, next: artery.level.Project) {
+    if s.project.write_req != 0 { note(mut s, "${artery.app.PROJECT_FILE} is still being saved"); return }
+    if next.fault() is .Some(why) { note(mut s, "Cannot change the project: ${why}"); return }
+    let expected: Option<u64> = if s.project.now is .Some(_) { .Some(s.project.mark) } else { .None }
+    s.project.write_req = out.ask.write_file(artery.app.PROJECT_FILE, bytes_of(next.text()), expected, false)
+    s.project.next = .Some(next.clone())
+}
+
+fn Studio.take_project_arrivals(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if s.project.watch_req != 0 && s.project.read_req == 0 && input.changed.contains(s.project.watch_req) { s.project.ask(mut out) }
+    for arr in input.files {
+        if arr.request == 0 { continue }
+        if arr.request == s.project.read_req {
+            s.project.read_req = 0
+            s.take_project_file(mut out, arr)
+        } else if arr.request == s.project.write_req {
+            s.project.write_req = 0
+            let next = std.mem.take(mut s.project.next)
+            let result: (bool, str) = if arr.bytes is .Some(b) {
+                artery.app.result_read(b) ?? (false, "the host gave no answer")
+            } else { (false, "this host cannot write project files") }
+            if !result.0 {
+                note(mut s, "Could not save ${artery.app.PROJECT_FILE}: ${result.1}")
+                s.project.ask(mut out)
+            } else if next is .Some(p) {
+                let made = s.project.now is .None
+                s.project.take(p.text())
+                add_known(mut s.files, artery.app.PROJECT_FILE)
+                if made { s.project.ask(mut out) }
+                if s.files.path.len == 0 { request_open(mut s, mut out, p.start) }
+            }
+        } else if arr.request == s.project.folders.req {
+            s.project.folders.req = 0
+            let result: (bool, str) = if arr.bytes is .Some(b) {
+                artery.app.result_read(b) ?? (false, "the host gave no answer")
+            } else { (false, "this host cannot list folders") }
+            if result.0 { s.project.folders = read_folders(result.1) } else { s.project.folders.why = result.1 }
+        }
+    }
+    if s.project.write_req != 0 { return }
+    let .Some(now) = s.project.now else { return }
+    if s.project.adding.len() > 0 {
+        let next = now.clone()
+        for path in std.mem.take(mut s.project.adding) { if !next.levels.contains(path) { next.levels.push(path.clone()) } }
+        if next.levels.len() > now.levels.len() { s.change_project(mut out, next) }
+    } else if s.files.removed.len > 0 {
+        let gone = std.mem.take(mut s.files.removed)
+        if now.levels.contains(gone) && now.start != gone { s.unlist_level(mut out, gone) }
+    }
+}
+
+/// What a read of `project.json` brought, the first time or after it changed.
+fn Studio.take_project_file(mut s: Studio, mut out: artery.app.Output, arr: artery.app.Arrival) {
+    let first = !s.project.answered
+    s.project.answered = true
+    // A level that was asked for by its path needs no project.
+    let wanted = s.shot_cfg.level.len > 0
+    let .Some(bytes) = arr.bytes else {
+        if !first { note(mut s, "${artery.app.PROJECT_FILE} is gone from the project's folder"); return }
+        if wanted { return }
+        if s.shot { s.fail_shot(mut out, "the project's folder has no ${artery.app.PROJECT_FILE}: start the editor without a shot to make one"); return }
+        s.dialog_buf = ""
+        s.dialog_why = ""
+        s.dialog = .NoProject
+        return
+    }
+    if utf8(bytes) is .Some(text) { s.project.take(text) } else { s.project.why = "it is not text" }
+    if s.project.watch_req == 0 {
+        s.project.watch_req = arr.request
+        out.ask.watch(arr.request, artery.app.PROJECT_FILE)
+    }
+    if s.project.why.len > 0 {
+        let why = "${artery.app.PROJECT_FILE} cannot be used: ${s.project.why}"
+        if first && !wanted && s.shot { s.fail_shot(mut out, why) }
+        else if first && !wanted { s.dialog_why = ""; s.dialog = .NoProject }
+        else { note(mut s, why) }
+        return
+    }
+    if first && !wanted && s.project.now is .Some(p) {
+        s.files.open(mut out, p.start)
+        s.status = "Opening ${p.start}…"
+    }
+}
+
+fn read_folders(text: str) -> FolderView {
+    let f = FolderView {}
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = parsed else { f.why = "the host's list of folders cannot be read"; return f }
+    if root.get_view("path") is .Some(x) && x.as_str() is .Some(t) { f.path = t }
+    if root.get_view("above") is .Some(x) && x.as_str() is .Some(t) { f.above = t }
+    if root.get_view("project") is .Some(x) { f.project = x.as_bool() ?? false }
+    if root.get_view("folders") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            if x.get_view("name") is .Some(n) && n.as_str() is .Some(name) && x.get_view("path") is .Some(p) && p.as_str() is .Some(path) {
+                f.list.push((name, path, if x.get_view("project") is .Some(y) { y.as_bool() ?? false } else { false }))
+            }
+        }
+    }
+    f
+}
+
+/// Lets the player find another project: with the browser's own chooser, or a dialog on the desktop.
+fn Studio.choose_project(mut s: Studio, mut out: artery.app.Output) {
+    if s.host.chooser { out.ask.pick_project_folder(); s.dialog = .None; return }
+    s.dialog = .Folders
+    s.show_folder(mut out, "")
+}
+
+fn Studio.show_folder(mut s: Studio, mut out: artery.app.Output, path: str) {
+    s.project.folders.why = ""
+    s.project.folders.req = out.ask.folders(path)
+}
+
+fn Studio.confirm_new_level(mut s: Studio) {
+    let path = s.dialog_buf.trim()
+    if !artery.level.is_level_path(path) { s.dialog_why = NOT_A_LEVEL; return }
+    let listed = if s.project.now is .Some(p) { p.levels.contains(path) } else { false }
+    if listed || s.files.known.contains(path) || s.files.path == path { s.dialog_why = "${path} is already there"; return }
+    if is_dirty(s) {
+        s.pending_action = 1
+        s.pending_path = path
+        s.dialog = .Confirm
+    } else { do_new_level(mut s, path) }
+}
+
+/// Makes `project.json` for the folder, with the levels that are in it or a first one.
+fn Studio.make_project(mut s: Studio, mut out: artery.app.Output) {
+    if s.project.why.len > 0 { return }
+    if !s.files.listed {
+        s.dialog_why = if s.files.list_note.len > 0 { "The folder cannot be changed: ${s.files.list_note}" } else { "The folder is still being read" }
+        return
+    }
+    let p = artery.level.Project { name: s.dialog_buf.trim().clone(), start: "", levels: [] }
+    for path in s.files.known { if artery.level.is_level_path(path) { p.levels.push(path.clone()) } }
+    let empty = p.levels.len() == 0
+    if empty { p.levels.push("main.level.json") }
+    p.start = if p.levels.contains("level.json") { "level.json" } else { p.levels[0].clone() }
+    if p.name.len == 0 { s.dialog_why = "The project needs a name"; return }
+    if p.fault() is .Some(why) { s.dialog_why = why; return }
+    s.dialog = .None
+    s.change_project(mut out, p)
+    if empty && s.files.path.len == 0 {
+        do_new_level(mut s, p.start)
+        save_now(mut s, mut out)
+    }
+}
+
+fn Studio.unlist_level(mut s: Studio, mut out: artery.app.Output, path: str) {
+    let .Some(now) = s.project.now else { return }
+    let next = now.clone()
+    next.levels.retain({ x => x != path })
+    s.change_project(mut out, next)
+}
+
+fn dialog_path_field(mut s: Studio, id: u64, c: artery.paint.Rect, y: f32, title: str, hint: str) {
+    let t = s.theme.clone()
+    let _ = s.ui.label(id, artery.paint.Rect.new(c.x, y, c.w, 20.0), title, artery.ui.Theme.small(t, t.dim), .Start, 1, false, 1)
+    let text = s.dialog_buf.clone()
+    if s.ui.text_field(id + 1, artery.paint.Rect.new(c.x, y + 24.0, c.w, 34.0), mut text, hint).changed {
+        s.dialog_buf = text
+        s.dialog_why = ""
+    }
+    dialog_reason(mut s, id + 2, c, y + 64.0)
+}
+
+fn dialog_reason(mut s: Studio, id: u64, c: artery.paint.Rect, y: f32) {
+    if s.dialog_why.len == 0 { return }
+    let t = s.theme.clone()
+    let _ = s.ui.label(id, artery.paint.Rect.new(c.x, y, c.w, 40.0), s.dialog_why.clone(), artery.ui.Theme.body(t, t.warn), .Start, 0, true, 0)
+}
+
+/// A row's text, cut to the room it has.
+fn row_text(mut s: Studio, id: u64, r: artery.paint.Rect, text: str, style: artery.text.Style, at: artery.text.Align) {
+    let fitted = s.ui.fit(text, style, r.w)
+    let _ = s.ui.label(id, r, fitted, style, at, 1, false, 1)
+}
+
+/// The dialogs for the project: its levels, a new level, making a project, and finding another.
+fn draw_project_dialog(mut s: Studio, mut out: artery.app.Output, r: artery.paint.Rect) {
+    match s.dialog {
+        .Open => draw_levels_dialog(mut s, mut out, r)
+        .NewLevel => {
+            let d = s.ui.dialog(0xEDE001, r, "New level")
+            if d.closed { s.dialog = .None; return }
+            let c = d.content
+            dialog_path_field(mut s, 0xEDE002, c, c.y, "Path within the project", "levels/name.level.json")
+            let by = c.y + c.h - 36.0
+            if s.ui.button_at(0xEDE006, artery.paint.Rect.new(c.x, by, 84.0, 34.0), "Cancel", .Quiet).changed { s.dialog = .None }
+            if s.ui.button_at(0xEDE007, artery.paint.Rect.new(c.x + c.w - 100.0, by, 100.0, 34.0), "Create", .Primary).changed { s.confirm_new_level() }
+        }
+        .NoProject => {
+            let broken = s.project.why.len > 0
+            let d = s.ui.dialog(0xEDE011, r, if broken { "The project cannot be read" } else { "Make a project here?" })
+            if d.closed { s.dialog = .None; s.project.given_up = true; return }
+            let c = d.content
+            let t = s.theme.clone()
+            let count = 0u64
+            for path in s.files.known { if artery.level.is_level_path(path) { count += 1 } }
+            let has = if count == 0 { "A first, empty level is made with it." } else if count == 1 { "The level in it is kept as the first." } else { "The ${count} levels in it are kept." }
+            let message = if broken { "${artery.app.PROJECT_FILE}: ${s.project.why}. Mend the file and open the project again, or open another." }
+                else { "This folder has no ${artery.app.PROJECT_FILE}, which names a project and its levels. ${has}" }
+            let _ = s.ui.label(0xEDE012, artery.paint.Rect.new(c.x, c.y, c.w, 60.0), message, artery.ui.Theme.body(t, t.text), .Start, 0, true, 0)
+            let by = c.y + c.h - 36.0
+            if !broken {
+                if !s.project.named && s.files.listed {
+                    s.project.named = true
+                    if s.dialog_buf.len == 0 { s.dialog_buf = path_name(s.files.root) }
+                }
+                dialog_path_field(mut s, 0xEDE014, c, c.y + 72.0, "Name of the project", "My game")
+                if s.ui.button_at(0xEDE018, artery.paint.Rect.new(c.x + c.w - 120.0, by, 120.0, 34.0), "Make project", .Primary).changed { s.make_project(mut out) }
+            }
+            if s.ui.button_at(0xEDE019, artery.paint.Rect.new(c.x, by, 170.0, 34.0), "Open another…", .Quiet).changed { s.choose_project(mut out) }
+        }
+        .Folders => draw_folders_dialog(mut s, mut out, r)
+        _ => {}
+    }
+}
+
+fn draw_levels_dialog(mut s: Studio, mut out: artery.app.Output, r: artery.paint.Rect) {
+    let project = s.project.now.clone()
+    let title = if project is .Some(p) { s.ui.fit("Levels of ${p.name}", artery.ui.Theme.title(s.theme, s.theme.text), r.w - 90.0) } else { "Levels" }
+    let d = s.ui.dialog(0xEDB021, r, title)
+    if d.closed { s.dialog = .None; return }
+    let c = d.content
+    let t = s.theme.clone()
+    let (levels, start): (Vec<str>, str) = if project is .Some(p) { (p.levels.clone(), p.start.clone()) } else { ([], "") }
+    let others: Vec<str> = []
+    for path in s.files.known { if artery.level.is_level_path(path) && !levels.contains(path) { others.push(path.clone()) } }
+    let row_h: f32 = 32.0
+    let list = artery.paint.Rect.new(c.x, c.y, c.w, c.h - 46.0)
+    let rows = levels.len() + others.len() + if others.len() > 0 { 1u64 } else { 0 }
+    let _ = s.ui.begin_scroll(0xEDB023, list, rows.to_f32() * row_h + 4.0)
+    let (open, next): (str, Option<artery.level.Project>) = ("", .None)
+    for i in 0..levels.len() {
+        let row = s.ui.next(0.0, row_h, false)
+        let here = levels[i] == s.files.path
+        if here { s.ui.painter.round(row.inset(2.0), 4.0, t.selected) }
+        if s.ui.button_at(0xEDB100 + i, artery.paint.Rect.new(row.x, row.y, row.w - 164.0, row.h), "", .Ghost).changed { open = levels[i].clone() }
+        row_text(mut s, 0xEDB400 + i, artery.paint.Rect.new(row.x + 10.0, row.y, row.w - 184.0, row.h), levels[i], artery.ui.Theme.body(t, if here { t.accent } else { t.text }), .Start)
+        if levels[i] == start {
+            row_text(mut s, 0xEDB700 + i, artery.paint.Rect.new(row.x + row.w - 160.0, row.y, 88.0, row.h), "Opens first", artery.ui.Theme.small(t, t.dim), .Center)
+        } else if project is .Some(p) {
+            if compact_button(mut s, 0xEDBA00 + i, artery.paint.Rect.new(row.x + row.w - 160.0, row.y + 4.0, 88.0, row.h - 8.0), "Open first", .Quiet) {
+                next = .Some(artery.level.Project { name: p.name.clone(), start: levels[i].clone(), levels: levels.clone() })
+            }
+            // Only the list changes. The file stays, and shows below.
+            if compact_button(mut s, 0xEDBD00 + i, artery.paint.Rect.new(row.x + row.w - 68.0, row.y + 4.0, 64.0, row.h - 8.0), "Unlist", .Quiet) {
+                let kept = p.clone()
+                kept.levels.retain({ x => x != levels[i] })
+                next = .Some(kept)
+            }
+        }
+    }
+    if others.len() > 0 {
+        let row = s.ui.next(0.0, row_h, false)
+        row_text(mut s, 0xEDB024, artery.paint.Rect.new(row.x + 10.0, row.y + 6.0, row.w - 20.0, row.h - 6.0), "Also in the folder", artery.ui.Theme.small(t, t.dim), .Start)
+    }
+    for i in 0..others.len() {
+        let row = s.ui.next(0.0, row_h, false)
+        if s.ui.button_at(0xEDC1000 + i, artery.paint.Rect.new(row.x, row.y, row.w - 164.0, row.h), "", .Ghost).changed { open = others[i].clone() }
+        row_text(mut s, 0xEDC2000 + i, artery.paint.Rect.new(row.x + 10.0, row.y, row.w - 184.0, row.h), others[i], artery.ui.Theme.body(t, t.dim), .Start)
+        if project is .Some(p) && compact_button(mut s, 0xEDC3000 + i, artery.paint.Rect.new(row.x + row.w - 160.0, row.y + 4.0, 88.0, row.h - 8.0), "Add", .Quiet) {
+            let more = p.clone()
+            more.levels.push(others[i].clone())
+            next = .Some(more)
+        }
+    }
+    s.ui.end_scroll()
+    let by = c.y + c.h - 36.0
+    if s.ui.button_at(0xEDB025, artery.paint.Rect.new(c.x, by, 150.0, 34.0), "Open project…", .Quiet).changed { execute(mut s, .OpenProject, mut out); return }
+    if project is .None && s.ui.button_at(0xEDB026, artery.paint.Rect.new(c.x + 158.0, by, 130.0, 34.0), "Make project…", .Quiet).changed {
+        s.dialog_why = ""
+        s.dialog = .NoProject
+        return
+    }
+    if s.ui.button_at(0xEDB027, artery.paint.Rect.new(c.x + c.w - 120.0, by, 120.0, 34.0), "New level…", .Primary).changed { execute(mut s, .New, mut out); return }
+    if next is .Some(p) { s.change_project(mut out, p) }
+    if open.len > 0 {
+        s.dialog = .None
+        if open != s.files.path { request_open(mut s, mut out, open) }
+    }
+}
+
+/// The path, or as much of its end as `fits`, cut where a folder begins. The last name always stays.
+fn path_end(path: str, fits: str -> bool) -> str {
+    let (shown, from) = (path.clone(), 0u64)
+    while !fits(shown) {
+        let next = from + 1
+        while next < path.len && path.byte(next) != '/' { next += 1 }
+        if next >= path.len { break }
+        from = next
+        shown = "…${path[from..path.len]}"
+    }
+    shown
+}
+
+fn draw_folders_dialog(mut s: Studio, mut out: artery.app.Output, r: artery.paint.Rect) {
+    let d = s.ui.dialog(0xEDE021, r, "Open project")
+    if d.closed { s.dialog = .None; return }
+    let c = d.content
+    let t = s.theme.clone()
+    let f = s.project.folders.clone()
+    if f.above.len > 0 && compact_button(mut s, 0xEDE022, artery.paint.Rect.new(c.x, c.y, 44.0, 26.0), "Up", .Quiet) { s.show_folder(mut out, f.above) }
+    // The end of a long path says more than its beginning.
+    let style = artery.ui.Theme.small(t, t.dim)
+    let shown = path_end(f.path, { x => s.ui.fit(x, style, c.w - 60.0) == x })
+    row_text(mut s, 0xEDE023, artery.paint.Rect.new(c.x + 52.0, c.y, c.w - 52.0, 26.0), shown, style, .Start)
+    let list = artery.paint.Rect.new(c.x, c.y + 32.0, c.w, c.h - 78.0)
+    if f.why.len > 0 {
+        let _ = s.ui.label(0xEDE024, list, f.why.clone(), artery.ui.Theme.body(t, t.warn), .Start, 0, true, 0)
+    } else {
+        let _ = s.ui.begin_scroll(0xEDE025, list, f.list.len().to_f32() * 30.0 + 4.0)
+        for i in 0..f.list.len() {
+            let row = s.ui.next(0.0, 30.0, false)
+            let (name, path, project) = f.list[i].clone()
+            if s.ui.button_at(0xEDF1000 + i, artery.paint.Rect.new(row.x, row.y, row.w - 84.0, row.h), "", .Ghost).changed { s.show_folder(mut out, path) }
+            row_text(mut s, 0xEDF2000 + i, artery.paint.Rect.new(row.x + 10.0, row.y, row.w - 104.0, row.h), "${name}/", artery.ui.Theme.body(t, if project { t.accent } else { t.text }), .Start)
+            if project && compact_button(mut s, 0xEDF3000 + i, artery.paint.Rect.new(row.x + row.w - 80.0, row.y + 3.0, 76.0, row.h - 6.0), "Open", .Primary) { out.ask.open_project(path) }
+        }
+        s.ui.end_scroll()
+    }
+    let by = c.y + c.h - 36.0
+    if s.ui.button_at(0xEDE026, artery.paint.Rect.new(c.x, by, 84.0, 34.0), "Cancel", .Quiet).changed { s.dialog = .None }
+    if f.path.len > 0 && f.why.len == 0 {
+        let label = if f.project { "Open this project" } else { "Make a project here" }
+        if s.ui.button_at(0xEDE027, artery.paint.Rect.new(c.x + c.w - 180.0, by, 180.0, 34.0), label, .Quiet).changed { out.ask.open_project(f.path) }
+    }
+}

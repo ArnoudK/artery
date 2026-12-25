@@ -28,6 +28,11 @@ uint32_t artery_pads_changed(void) {
     return any;
 }
 
+void artery_pads_close(void) {
+    if (folder >= 0) close(folder);
+    folder = -1;
+}
+
 int32_t artery_pad_open(const uint8_t *path, size_t n) {
     char name[256];
     snprintf(name, sizeof name, "%.*s", (int)n, (const char *)path);

@@ -1067,6 +1067,8 @@ void artery_vsync(uint32_t on) {
 }
 
 void artery_close(void) {
+    // What is still on its way back from the GPU arrives before its place is freed.
+    if (device) wgpuDevicePoll(device, true, NULL);
     for (uint32_t i = 0; i < things_len; i++) let_go(&things[i]);
     free(things);
     for (Reading *r = readings, *next; r; r = next) {
@@ -1076,6 +1078,7 @@ void artery_close(void) {
         free(r);
     }
     free(told);
+    if (shown) wgpuTextureRelease(shown);
     while (checks) {
         Check *next = checks->next;
         free(checks->why);
@@ -1093,4 +1096,20 @@ void artery_close(void) {
     if (device) wgpuDeviceRelease(device);
     if (adapter) wgpuAdapterRelease(adapter);
     if (instance) wgpuInstanceRelease(instance);
+    // Nothing of this is left for the next one that opens.
+    things = NULL;
+    readings = NULL;
+    told = NULL;
+    told_len = told_room = 0;
+    things_len = held_len = screen_width = screen_height = 0;
+    memset(&timing, 0, sizeof timing);
+    memset(&now, 0, sizeof now);
+    picture = shown = NULL;
+    surface = NULL;
+    queue = NULL;
+    device = NULL;
+    adapter = NULL;
+    instance = NULL;
+    present_mode = unsynced_mode = WGPUPresentMode_Fifo;
+    error[0] = 0;
 }

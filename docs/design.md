@@ -40,7 +40,7 @@ A program that cannot go on calls `Requests.fail` with the reason, with or witho
 
 ## Levels
 
-A level is a file `.level.json` that `artery.level` reads and writes: `{"version": 1, "items": [...]}`. An item has an `id` of 16 digits that never changes, a `name`, a `parent` or `null`, `at`, `turn` and `scale` in its parent, and `parts`, an object with one member for each kind of part it has. Every part stands on a line of its own, and the same level always gives the same text, so changes read well in git. Files are named by their path within the project and items by their id, as text.
+A level is a file called `level.json` or ending in `.level.json` that `artery.level` reads and writes: `{"version": 1, "items": [...]}`. An item has an `id` of 16 digits that never changes, a `name`, a `parent` or `null`, `at`, `turn` and `scale` in its parent, and `parts`, an object with one member for each kind of part it has. Every part stands on a line of its own, and the same level always gives the same text, so changes read well in git. Files are named by their path within the project and items by their id, as text.
 
 A `Kind` says what a part holds: its fields, each with a `Form`, a line of help and what a newly added one begins with. The engine describes its kinds and a game adds its own to the same `Kinds`. `Level.faults` checks a level against them, `Level.files` lists what it needs, and an editor draws its fields from them. Every field is always written, and a file with one missing, unknown or out of its bounds is refused. A game reads a part with `Part.read<T>` into a structure that derives `std.Json` and has the same field names; lists of numbers are `Vec<f32>` there.
 
@@ -59,8 +59,15 @@ selection untouched on Stop. `Stage.reset` takes back everything a game put on a
 game can begin on it as on a new one; `Stage.new`, `gather`, `paint`, `move_all`, `sweep` and `pose_all`
 let a program drive a stage without `Engine`.
 
+A project is a folder with a `project.json`, read and written by `artery.level.Project`: a version, a
+name, the levels and the one that opens first. A folder without one is offered to be made into a
+project, and one that cannot be read is refused with its reason. `Requests.folders` lists the folders
+of the computer on the desktop, and `Requests.open_project` ends the program and begins it anew on
+another folder, so nothing of the old project is left. In the browser that request opens the
+browser's own folder chooser.
+
 Files sit behind `editor`'s own `Files` part, reading by path and storing saves, recovery copies, the
-project listing and the layout through `Requests` until hosts can list and write project files.
+project listing and the layout through `Requests`. Recovery copies are kept for each project.
 
 ## The world
 

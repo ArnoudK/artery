@@ -7,7 +7,7 @@ export class Trouble extends Error {}
 
 const ASK = { READ: 1, STORE: 2, RECALL: 3, CAPTURE: 4, FULLSCREEN: 5, QUIT: 6, RUMBLE: 7, COPY: 8, CURSOR: 9, TYPING: 10, CONNECT: 11, SEND: 12,
     HANG_UP: 13, FORGET: 14, VSYNC: 15, FRAME_LIMIT: 16, WINDOW_SIZE: 17, FAIL: 18, WATCH: 19, LIST: 20, WRITE: 21, MOVE: 22, REMOVE: 23,
-    PICK_FOLDER: 24, IMPORT_ZIP: 25, EXPORT_ZIP: 26 };
+    PICK_FOLDER: 24, IMPORT_ZIP: 25, EXPORT_ZIP: 26, FOLDERS: 27, OPEN_PROJECT: 28 };
 
 const UTF8 = new TextEncoder(), FROM_UTF8 = new TextDecoder();
 const resultBytes = (ok, text) => new Uint8Array([ok ? 0 : 1, ...UTF8.encode(text)]);
@@ -57,7 +57,8 @@ function zipWrite(entries) {
     out.set(end, pos);
     return out;
 }
-function zipRead(bytes) {
+// The files of a zip, or null when it is none that can be read.
+async function zipRead(bytes) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let eocd = bytes.length - 22;
     while (eocd >= 0 && dv.getUint32(eocd, true) !== 0x06054b50) eocd--;
@@ -71,10 +72,12 @@ function zipRead(bytes) {
         const extra = dv.getUint16(at + 30, true), comment = dv.getUint16(at + 32, true), head = dv.getUint32(at + 42, true);
         const path = FROM_UTF8.decode(bytes.slice(at + 46, at + 46 + nameLen));
         if (!path.endsWith("/")) {
-            if (method !== 0) return null;
+            if (method !== 0 && method !== 8) return null;
             const nl = dv.getUint16(head + 26, true), ex = dv.getUint16(head + 28, true);
             const start = head + 30 + nl + ex;
-            out.push({ path, bytes: bytes.slice(start, start + comp) });
+            const packed = bytes.slice(start, start + comp);
+            out.push({ path, bytes: method === 0 ? packed
+                : new Uint8Array(await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer()) });
         }
         at += 46 + nameLen + extra + comment;
     }
@@ -93,15 +96,16 @@ class Project {
         } catch {}
         if (!this.dir) {
             try {
-                if (!await this.h.saves.get("project-seeded")) {
+                // A store with nothing in it begins with the project that the page brings, all of it or nothing.
+                if (!(await this.h.saves.allKeys()).some(k => typeof k === "string" && k.startsWith("project:"))) {
                     const r = await fetch("assets/project.zip");
                     if (r.ok) {
-                        const entries = zipRead(new Uint8Array(await r.arrayBuffer()));
-                        if (entries) for (const e of entries) await this.privatePut(e.path, e.bytes, true);
+                        const entries = await zipRead(new Uint8Array(await r.arrayBuffer()));
+                        if (!entries?.length) throw new Error("it is not a zip that can be read");
+                        await this.h.saves.do("readwrite", s => entries.map(e => s.put({ bytes: e.bytes, changed: Date.now() }, "project:" + e.path)).pop());
                     }
-                    await this.h.saves.put("project-seeded", true);
                 }
-            } catch {}
+            } catch (e) { console.warn(`assets/project.zip was not taken in: ${e.message}`); }
         }
     }
     async privatePut(path, bytes, force) {
@@ -149,7 +153,7 @@ class Project {
                 };
                 await walk(start, path);
             } catch (e) { return [false, "that folder could not be listed"]; }
-            return [true, JSON.stringify({ mode: "folder", entries })];
+            return [true, JSON.stringify({ mode: "folder", root: this.dir.name, entries })];
         }
         const keys = await this.h.saves.allKeys();
         for (const k of keys) {
@@ -160,7 +164,7 @@ class Project {
             const name = p.split("/").pop();
             entries.push({ name, path: p, folder: false, size: v.bytes.length, changed: v.changed });
         }
-        return [true, JSON.stringify({ mode: "private store", entries })];
+        return [true, JSON.stringify({ mode: "private store", root: "", entries })];
     }
     async write(path, bytes, force, hasExpected, expected) {
         await this.ready;
@@ -221,13 +225,19 @@ class Project {
             return [true, ""];
         } catch { return [false, "the file could not be removed"]; }
     }
+    // Lets the player pick a project's folder. The program then starts anew on it.
     async pickFolder() {
-        try {
-            if (!window.showDirectoryPicker) return;
-            const h = await window.showDirectoryPicker({ mode: "readwrite" });
-            this.dir = h; this.mode = "folder";
-            await this.h.saves.put("project-handle", h);
-        } catch {}
+        if (!window.showDirectoryPicker) {
+            alert("This browser cannot open a folder of this machine. Chrome and Edge can. Here a project comes in as a zip, with Import in the files panel.");
+            return;
+        }
+        let h;
+        try { h = await window.showDirectoryPicker({ mode: "readwrite" }); } catch (e) {
+            if (e.name !== "AbortError") alert(`The folder could not be opened: ${e.message}`);
+            return;
+        }
+        await this.h.saves.put("project-handle", h);
+        this.h.again = this.h.quit = true;
     }
     async importZip() {
         try {
@@ -240,7 +250,7 @@ class Project {
                 for (const f of picked) {
                     const bytes = new Uint8Array(await f.arrayBuffer());
                     if (!f.name.toLowerCase().endsWith(".zip")) { files.push({ path: f.name, bytes }); continue; }
-                    const entries = zipRead(bytes);
+                    const entries = await zipRead(bytes).catch(() => null);
                     if (entries) files.push(...entries); else faults.push(`${f.name}: not a zip that can be read`);
                 }
                 const there = [];
@@ -315,7 +325,7 @@ export class Helper {
     // A program that is not `live` gets its files and nothing else. Only a program that is asked to
     // watch gets its files looked at again.
     constructor(events, live, watch = false) {
-        Object.assign(this, { events, live, canWatch: watch, waiting: 0, quit: false, limit: 0, own: new Set(), files: new Map(), saves: new Saves(), lines: new Map(), wanted: {},
+        Object.assign(this, { events, live, canWatch: watch, waiting: 0, quit: false, again: false, limit: 0, own: new Set(), files: new Map(), saves: new Saves(), lines: new Map(), wanted: {},
             watched: new Map(), poll: 0, polling: false });
         // What browsers grant only on a click or a key is asked for again with the next.
         this.project = new Project(this);
@@ -355,9 +365,11 @@ export class Helper {
                     this.projectAsk(first, "move", [text(w + 2), text(at2), words[w + 1] !== 0]); continue;
                 }
                 case ASK.REMOVE: this.projectAsk(first, "remove", [text(w + 1)]); continue;
-                case ASK.PICK_FOLDER: this.project.pickFolder(); continue;
+                case ASK.PICK_FOLDER: this.project.pickFolder().catch(e => console.warn(e)); continue;
                 case ASK.IMPORT_ZIP: this.project.importZip(); continue;
                 case ASK.EXPORT_ZIP: this.project.exportZip(); continue;
+                case ASK.FOLDERS: this.projectAsk(first, "folders", [text(w + 1)]); continue;
+                case ASK.OPEN_PROJECT: console.warn("a browser opens a project only through its own chooser"); continue;
             }
             if (!this.live) continue;
             switch (words[at]) {
@@ -450,6 +462,7 @@ export class Helper {
                 let r;
                 if (op === "list") r = await this.project.list(...args);
                 else if (op === "write") r = await this.project.write(...args);
+                else if (op === "folders") r = [false, "the browser lets a page see only the folder that you pick"];
                 else if (op === "move") r = await this.project.move(...args);
                 else r = await this.project.remove(...args);
                 this.bring(request, resultBytes(r[0], r[1]));
@@ -467,7 +480,8 @@ export class Helper {
             if (this.live) {
                 try { bytes = await this.project.read(path); } catch {}
             }
-            if (!bytes) {
+            // What a picked folder lacks is not there, but for the interface fonts, which are the program's own.
+            if (!bytes && !(this.live && this.project.dir && !path.startsWith("fonts/"))) {
                 const answer = await fetch(this.url(path), { cache: this.watched.has(request) ? "no-store" : "default" });
                 const it = this.watched.get(request);
                 if (it && it.mark === undefined) it.mark = this.markOf(answer);

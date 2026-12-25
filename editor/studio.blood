@@ -1,7 +1,10 @@
 /// What the editor holds between frames, and what a frame does before it draws.
 namespace artery.editor
 
-@derive(Copy, Eq) enum DialogKind { None, Confirm, SaveAs, Open, Recover, Overwrite, Disk, RealSize, PlaceKind, RenameFile, MoveFile, RemoveFile, FileOverwrite, ImportOverwrite, SaveLook, LoadLook, FileUsed }
+@derive(Copy, Eq) enum DialogKind { None, Confirm, SaveAs, Open, Recover, Overwrite, Disk, RealSize, PlaceKind, RenameFile, MoveFile, RemoveFile, FileOverwrite, ImportOverwrite, SaveLook, LoadLook, FileUsed, NoProject, NewLevel, Folders }
+
+/// What a held button does to the view until it is let go.
+@derive(Copy, Eq) enum Nav { None, Look, Orbit }
 
 @derive(Copy)
 struct Layout {
@@ -175,7 +178,7 @@ struct Studio {
     font_missing: bool = false,
     disk_change: Option<Opened> = .None,
     write_why: str = "",
-    save_target: str = "level.json",
+    save_target: str = "",
     list_retry: u32 = 0,
     nums: Vec<NumEdit> = [],
     color_pick: ColorPick = ColorPick {},
@@ -202,6 +205,15 @@ struct Studio {
     save_kind: u8 = 0,
     file_scan: FileScan = FileScan {},
     ref_updates: Vec<(u32, str, str)> = [],
+    nav: Nav = .None,
+    nav_button: artery.app.Button = .Right,
+    /// Whether the pointer is held for looking round.
+    nav_captured: bool = false,
+    /// Whether the player moved on from the camera that Level light shows.
+    left_level_view: bool = false,
+    project: ProjectState,
+    /// Why a dialog cannot do what it was asked.
+    dialog_why: str = "",
 }
 
 fn studio_theme(a: artery.text.FontId, b: artery.text.FontId, d: artery.text.FontId) -> artery.ui.Theme {
@@ -245,6 +257,8 @@ fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
     let core = Core.new(artery.level.Level.new(), move kinds)
     let files = Files.new()
     files.start(mut out)
+    let project = ProjectState { opened: Map.new() }
+    project.ask(mut out)
     let theme = studio_theme(artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 })
     Studio {
         core: core, ui: ui, stage: move stage, play_stage: move play_stage, view_set: artery.play.Set.new(), play_set: artery.play.Set.new()
@@ -255,11 +269,11 @@ fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
         notes: [], status: "", pending_all: true, pending_sync: [], never_saved: false, autosave_wait: 0.0, view_rect: artery.paint.Rect.empty()
         playing: 0, play_request: false, play_step: false, play_problems: [], problems_open: false, file_drag: "", file_dragging: false
         tour: host.shot, tour_time: 0.0, shot_cfg: Shot {}, host: host, shot: host.shot, left_down: false, history_show_all: false, tour_seg: 999,
-        gizmo: Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false }, gizmo_hover: 0, pick: PickRequest {}, layout_save: false, font_missing: false, disk_change: .None, write_why: "", save_target: "level.json", list_retry: 0, nums: [], color_pick: ColorPick {}
+        gizmo: Gizmo { pivot: math.Vec3.ZERO, axes: [math.Vec3.X, math.Vec3.Y, math.Vec3.Z], len: 1.0, valid: false }, gizmo_hover: 0, pick: PickRequest {}, layout_save: false, font_missing: false, disk_change: .None, write_why: "", save_target: "", list_retry: 0, nums: [], color_pick: ColorPick {}
         figure: FigureView {}, assets_watch: false, place_req: 0, place_path: "", place_at: math.Vec3.ZERO, frame_pending: false, view_pending: .None, creator: artery.creator.State {}, creator_item: 0,
         level_light: false, saved_camera: .None, import_wait: 0,
         look_clipboard: .None, look_read_req: 0, look_read_path: "", look_read_item: 0, look_write_req: 0,
-        look_write_path: "", look_write_text: "", save_kind: 0, file_scan: FileScan {}, ref_updates: []
+        look_write_path: "", look_write_text: "", save_kind: 0, file_scan: FileScan {}, ref_updates: [], project: project
     }
 }
 
@@ -289,16 +303,19 @@ fn request_open(mut s: Studio, mut out: artery.app.Output, path: str) {
     }
 }
 
-fn do_new_level(mut s: Studio) {
+/// Begins an empty level that is to be kept at `path`.
+fn do_new_level(mut s: Studio, path: str) {
+    s.switch_camera(path)
     s.core.load(artery.level.Level.new())
-    s.files.path = "level.json"
+    s.files.path = path.clone()
     s.files.has_mark = false
     s.files.mark = 0
+    s.files.watched = false
     s.never_saved = true
     s.pending_all = true
     s.tree.dirty = true
     s.dialog = .None
-    s.status = "New level"
+    s.status = "New level ${path}: save it to keep it"
 }
 
 fn save_now(mut s: Studio, mut out: artery.app.Output) { request_save_to(mut s, mut out, s.files.path.clone(), false) }
@@ -306,6 +323,13 @@ fn save_now(mut s: Studio, mut out: artery.app.Output) { request_save_to(mut s, 
 fn request_save(mut s: Studio, mut out: artery.app.Output, force: bool) { request_save_to(mut s, mut out, s.files.path.clone(), force) }
 
 fn request_save_to(mut s: Studio, mut out: artery.app.Output, path: str, force: bool) {
+    if path.len == 0 {
+        // A level that has no file yet asks for one first.
+        s.dialog_buf = "main.level.json"
+        s.dialog_why = ""
+        s.dialog = .SaveAs
+        return
+    }
     let text = s.core.editing.look().text()
     s.save_target = path.clone()
     s.save_kind = 0
@@ -317,8 +341,14 @@ fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
     let action = s.pending_action
     s.pending_action = 0
     s.dialog = .None
+    // What was unsaved is saved by now, or was given up.
+    s.files.forget_autosave(mut out)
     match action {
-        1 => do_new_level(mut s)
+        1 => {
+            let p = s.pending_path.clone()
+            s.pending_path = ""
+            do_new_level(mut s, p)
+        }
         2 => {
             let p = s.pending_path.clone()
             s.pending_path = ""
@@ -326,6 +356,7 @@ fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
             s.status = "Opening ${p}…"
         }
         3 => out.ask.quit()
+        4 => s.choose_project(mut out)
         _ => {}
     }
 }
@@ -373,6 +404,10 @@ fn execute_palette(mut s: Studio, mut out: artery.app.Output) {
     } else if kind == 1 {
         s.core.select_only(id)
         frame_selection(mut s)
+    } else if kind == 2 && !artery.level.is_level_path(path) {
+        s.files.chosen = path
+        s.layout.files_fold = false
+        s.layout.left_fold = false
     } else if kind == 2 {
         request_open(mut s, mut out, path)
     }
@@ -514,8 +549,15 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
             else { s.core.clear_selection() }
         }
         .Save => save_now(mut s, mut out)
-        .SaveAs => { s.dialog = .SaveAs; s.dialog_buf = s.files.path.clone() }
-        .New => { if is_dirty(s) { s.pending_action = 1; s.dialog = .Confirm } else { do_new_level(mut s) } }
+        .SaveAs => { s.dialog = .SaveAs; s.dialog_why = ""; s.dialog_buf = s.files.path.clone() }
+        .New => {
+            s.dialog = .NewLevel
+            s.dialog_why = ""
+            s.dialog_buf = "levels/new.level.json"
+        }
+        .OpenProject => {
+            if is_dirty(s) { s.pending_action = 4; s.dialog = .Confirm } else { s.choose_project(mut out) }
+        }
         .Open => { s.files.refresh_list(mut out); s.dialog = .Open }
         .Quit => { if is_dirty(s) { s.pending_action = 3; s.dialog = .Confirm } else { out.ask.quit() } }
         .Play => {
@@ -525,11 +567,11 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
         .Pause => { if s.playing == 2 { s.playing = 3; s.status = "Paused" } }
         .Step => { if s.playing == 2 { s.playing = 3 }; if s.playing == 3 { s.play_step = true } }
         .Stop => { stop_play(mut s); note(mut s, "Stopped") }
-        .Frame => frame_selection(mut s)
-        .ViewTop => { s.frame_pending = false; s.view_pending = .None; s.core.camera.look_axis(.Top) }
-        .ViewFront => { s.frame_pending = false; s.view_pending = .None; s.core.camera.look_axis(.Front) }
-        .ViewSide => { s.frame_pending = false; s.view_pending = .None; s.core.camera.look_axis(.Side) }
-        .ViewPerspective => { s.frame_pending = false; s.view_pending = .None; s.core.camera.look_axis(.Free) }
+        .Frame => { s.take_view(); frame_selection(mut s) }
+        .ViewTop => { s.take_view(); s.core.camera.look_axis(.Top) }
+        .ViewFront => { s.take_view(); s.core.camera.look_axis(.Front) }
+        .ViewSide => { s.take_view(); s.core.camera.look_axis(.Side) }
+        .ViewPerspective => { s.take_view(); s.core.camera.look_axis(.Free) }
         .ToggleGrid => s.core.toggle_grid()
         .ToggleSnap => s.core.toggle_snap()
         .ToggleLocal => s.core.toggle_local()
@@ -695,9 +737,11 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     s.ui.begin(input)
     s.typing = s.ui.typing()
     s.files.arrive(input, mut out)
+    s.take_project_arrivals(input, mut out)
     s.take_file_scan_arrivals(input)
     if s.files.take_moved() is .Some(mv) {
         if mv.2 { s.apply_reference_updates(mut out, mv.0, mv.1) }
+        if mv.0 == s.files.path { s.files.follow_move(mut out, mv.1) }
         clear_file_scan(mut s)
     }
     s.take_reference_writes(input)
@@ -711,6 +755,7 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     if s.files.take_opened() is .Some(op) {
         let opened_level = std.mem.take(mut op.level)
         if opened_level is .Some(level) {
+            s.switch_camera(op.path)
             s.core.load(level.clone())
             s.files.path = op.path.clone()
             s.files.mark = op.mark
@@ -737,7 +782,9 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     if s.files.take_external() is .Some(op) {
         let ext_level = std.mem.take(mut op.level)
         if ext_level is .Some(level) {
-            if !is_dirty(s) {
+            if op.path == s.files.path && s.files.has_mark && op.mark == s.files.mark {
+                // The editor's own save, or a file that was only touched: nothing to take, no steps to lose.
+            } else if !is_dirty(s) {
                 s.core.load(level.clone())
                 s.files.path = op.path.clone()
                 s.files.mark = op.mark
@@ -765,6 +812,7 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
             s.files.forget_autosave(mut out)
             if s.dialog == .Overwrite { s.dialog = .None }
             note(mut s, "Saved ${path}")
+            s.keep_level(path)
             if s.pending_action != 0 { perform_pending(mut s, mut out) }
         } else if why == "the file changed since it was read" || why == "the file is already there" {
             s.write_why = why.clone()
@@ -850,7 +898,8 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     if s.fonts_ready {
         s.handle_layout_mouse(input, mut out, rects)
         s.handle_keys(input, mut out)
-        if s.dialog == .None && !s.palette_open && !s.help_open { s.handle_view(input, mut out, rects) }
+        if s.dialog == .None && !s.palette_open && !s.help_open && s.playing < 2 { s.handle_view(input, mut out, rects) }
+        else { s.leave_view(input, mut out) }
         s.handle_tree_drag(input)
         s.handle_file_drop(input, mut out, rects)
     }
@@ -908,12 +957,17 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
             if s.dialog == .Disk { s.disk_change = .None }
             if s.dialog == .ImportOverwrite { s.files.pending_import = .None; s.files.drop_queue.clear() }
             if s.dialog == .FileUsed || s.dialog == .RenameFile || s.dialog == .MoveFile || s.dialog == .RemoveFile || s.dialog == .FileOverwrite { clear_file_scan(mut s) }
+            if s.dialog == .NoProject { s.project.given_up = true }
             s.dialog = .None
             s.pending_action = 0
             s.pending_path = ""
             return
         }
-        if s.dialog == .Confirm {
+        if s.dialog == .NewLevel {
+            if input.key_down(artery.app.KEY_ENTER) { s.confirm_new_level() }
+        } else if s.dialog == .NoProject {
+            if input.key_down(artery.app.KEY_ENTER) { s.make_project(mut out) }
+        } else if s.dialog == .Confirm {
             if input.key_down(artery.app.KEY_ENTER) {
                 s.dialog = .None
                 request_save(mut s, mut out, false)
@@ -953,7 +1007,14 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
         cancel_drag(mut s.core)
         return
     }
+    // The keys fly while the view is held.
+    if s.nav != .None { return }
     if s.typing || s.tree.renaming is .Some(_) { return }
+    if s.playing >= 2 {
+        // The game has the keys, but for those of Play itself.
+        if command_pressed(s.rows, input) is .Some(cmd) && command_group(s.rows, cmd) == "Play" { execute(mut s, cmd, mut out) }
+        return
+    }
     if command_pressed(s.rows, input) is .Some(cmd) {
         execute(mut s, cmd, mut out)
     }
@@ -989,12 +1050,71 @@ fn apply_real_size(mut s: Studio, height_m: f32) {
 
 fn confirm_save_as(mut s: Studio, mut out: artery.app.Output) {
     let path = s.dialog_buf.trim()
-    if !artery.level.is_path(path) {
-        s.status = "That is not a path within the project"
+    if !artery.level.is_level_path(path) {
+        s.dialog_why = NOT_A_LEVEL
         return
     }
     s.dialog = .None
     request_save_to(mut s, mut out, path, false)
+}
+
+/// The player moves the camera, so nothing else does: no framing that waits, no camera of the level's.
+fn Studio.take_view(mut s: Studio) {
+    s.frame_pending = false
+    s.view_pending = .None
+    if s.level_light { s.left_level_view = true }
+}
+
+/// Moves the camera: right drag looks round and flies with the keys, middle drag or Alt with left
+/// drag orbits, Shift with those pans, and the wheel comes closer. A drag that began in the view goes
+/// on wherever the pointer gets to, and one that began on a panel never moves the view.
+fn Studio.navigate(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, inside: bool, alt: bool, local: math.Vec2, view: math.Vec2) {
+    let began = s.nav == .None
+    if began && inside && !s.core.drag.active && input.focused {
+        if input.button_down(.Right) { s.nav = .Look; s.nav_button = .Right }
+        else if input.button_down(.Middle) { s.nav = .Orbit; s.nav_button = .Middle }
+        else if alt && input.button_down(.Left) { s.nav = .Orbit; s.nav_button = .Left }
+        if s.nav != .None { s.ui.focus[0] = 0 }
+    }
+    if s.nav != .None && (!input.button(s.nav_button) || !input.focused) { s.end_navigation(mut out) }
+    // What the pointer moved in the frame of the press may be from before it, on its way here.
+    let moved = !began && input.moved != math.Vec2.ZERO
+    let dense = input.density.max(0.1)
+    if s.nav == .Look {
+        let fwd = (if input.key(artery.app.KEY_W) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_S) { 1.0 } else { 0.0 })
+        let side = (if input.key(artery.app.KEY_D) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_A) { 1.0 } else { 0.0 })
+        let up = (if input.key(artery.app.KEY_E) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_Q) { 1.0 } else { 0.0 })
+        if (moved || fwd != 0.0 || side != 0.0 || up != 0.0) && !s.nav_captured {
+            // Held, so that a turn does not end at the edge of the screen.
+            s.nav_captured = true
+            out.ask.capture(true)
+            s.take_view()
+        }
+        if moved { s.core.camera.look(input.moved.x, input.moved.y) }
+        s.core.camera.fly(fwd, side, up, input.seconds.max(0.0), shift_down(input))
+        if input.wheel.y != 0.0 { s.core.camera.fly_speed = (s.core.camera.fly_speed * (input.wheel.y * 0.15).exp()).max(0.1).min(500.0) }
+    } else if s.nav == .Orbit && moved {
+        s.take_view()
+        let (dx, dy) = (input.moved.x / dense, input.moved.y / dense)
+        if shift_down(input) { s.core.camera.pan(dx, dy, view.y / dense) } else { s.core.camera.orbit(dx, dy) }
+    }
+    if s.nav != .Look && inside && input.wheel.y != 0.0 {
+        s.take_view()
+        s.core.camera.zoom(input.wheel.y, ray_at(s.core.camera, view.x, view.y, local))
+    }
+}
+
+fn Studio.end_navigation(mut s: Studio, mut out: artery.app.Output) {
+    if s.nav_captured { out.ask.capture(false) }
+    s.nav_captured = false
+    s.nav = .None
+}
+
+/// The view is not the player's to move or edit now: a dialog is open, or a game plays in it.
+fn Studio.leave_view(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if s.nav != .None { s.end_navigation(mut out) }
+    if s.core.drag.active { cancel_drag(mut s.core) }
+    s.left_down = input.button(.Left)
 }
 
 fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, rects: Rects) {
@@ -1005,33 +1125,9 @@ fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.ap
     let pointer_px = math.Vec2.new(s.ui.pointer.x * scale, s.ui.pointer.y * scale)
     let local = math.Vec2.new(pointer_px.x - rects.view.x * scale, pointer_px.y - rects.view.y * scale)
     let inside = rects.view.contains(s.ui.pointer) && s.ui.hover == 0
-    let right = input.button(.Right)
-    // Fly with the right button held.
-    if right {
-        s.frame_pending = false
-        s.view_pending = .None
-        let fwd = (if input.key(artery.app.KEY_W) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_S) { 1.0 } else { 0.0 })
-        let side = (if input.key(artery.app.KEY_D) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_A) { 1.0 } else { 0.0 })
-        let up = (if input.key(artery.app.KEY_E) { 1.0f32 } else { 0.0 }) - (if input.key(artery.app.KEY_Q) { 1.0 } else { 0.0 })
-        let fast = input.key(artery.app.KEY_LEFT_SHIFT) || input.key(artery.app.KEY_RIGHT_SHIFT)
-        s.core.camera.fly(fwd, side, up, input.seconds.max(0.0), fast)
-        if input.wheel.y != 0.0 {
-            s.core.camera.fly_speed = (s.core.camera.fly_speed * (1.0 + input.wheel.y * 0.15)).max(0.1).min(500.0)
-        }
-    }
     let alt = input.key(artery.app.KEY_LEFT_ALT) || input.key(artery.app.KEY_RIGHT_ALT)
-    let orbit_btn = input.button(.Middle) || (input.button(.Left) && alt)
-    if orbit_btn && (input.moved.x != 0.0 || input.moved.y != 0.0) {
-        s.frame_pending = false
-        s.view_pending = .None
-        if shift_down(input) { s.core.camera.pan(input.moved.x, input.moved.y) }
-        else { s.core.camera.orbit(input.moved.x, input.moved.y) }
-    }
-    if !right && inside && input.wheel.y != 0.0 {
-        s.frame_pending = false
-        s.view_pending = .None
-        s.core.camera.zoom(input.wheel.y)
-    }
+    s.navigate(input, mut out, inside, alt, local, math.Vec2.new(vw, vh))
+    let right = s.nav != .None
     // Handles under the pointer.
     let boxes = selected_boxes(s)
     s.gizmo = gizmo_of(s.core, boxes)
@@ -1043,6 +1139,8 @@ fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.ap
     let pressed = down && !s.left_down
     let released = !down && s.left_down
     s.left_down = down
+    // A click in the view takes the keys away from the field that had them.
+    if pressed && inside { s.ui.focus[0] = 0 }
     if pressed && inside && !right && !alt && s.pick.active {
         let dir = ray_at(s.core.camera, vw, vh, local)
         let hit = s.view_set.pick(s.stage, s.core.camera.eye, dir)

@@ -20,7 +20,8 @@ struct FileScan {
 }
 
 struct Files {
-    path: str = "level.json",
+    /// The open level, or empty before there is one.
+    path: str = "",
     known: Vec<str> = [],
     folders: Vec<str> = [],
     folded: Vec<str> = [],
@@ -47,11 +48,17 @@ struct Files {
     layout: str = "",
     layout_ready: bool = false,
     open_req: u32 = 0,
-    open_path: str = "level.json",
+    open_path: str = "",
     open_external: bool = false,
     list_req: u32 = 0,
     layout_req: u32 = 0,
     autosave_req: u32 = 0,
+    /// Where the recovery copy of this project is kept, once it is known which project it is.
+    autosave_name: str = "",
+    /// Which folder this is, as the host names it.
+    root: str = "",
+    listed: bool = false,
+    removed: str = "",
     watch_req: u32 = 0,
     watch_path: str = "",
     watched_req: u32 = 0,
@@ -80,14 +87,15 @@ fn add_known(mut f: Files, path: str) {
     if !f.known.contains(path) { f.known.push(path.clone()) }
 }
 
-/// The files and folders a listing brought, sorted by path.
-fn read_listing(text: str) -> (Vec<str>, Vec<str>, str) {
+/// The files and folders a listing brought, sorted by path, how they are kept, and which folder it is.
+fn read_listing(text: str) -> (Vec<str>, Vec<str>, str, str) {
     let out: Vec<str> = []
     let dirs: Vec<str> = []
-    let mode = ""
+    let (mode, place) = ("", "")
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
     if parsed is .Some(root) {
         if root.get_view("mode") is .Some(m) && m.as_str() is .Some(s) { mode = s.clone() }
+        if root.get_view("root") is .Some(m) && m.as_str() is .Some(s) { place = s.clone() }
         let list: std.json.Value = if root.get_view("entries") is .Some(e) { e.to_owned() } else { root }
         if list.is_array() {
             for i in 0..list.len() {
@@ -104,17 +112,32 @@ fn read_listing(text: str) -> (Vec<str>, Vec<str>, str) {
     }
     out.sort()
     dirs.sort()
-    (out, dirs, mode)
+    (out, dirs, mode, place)
 }
 
-/// Starts the editor's file requests: the project's files, the layout, a recovery copy and the level.
+/// Starts the editor's file requests: the project's files and the layout. `project.json` names the level.
 fn Files.start(mut f: Files, mut out: artery.app.Output) {
     if f.started { return }
     f.started = true
     f.list_req = out.ask.list("")
     f.layout_req = out.ask.recall("studio.layout")
-    f.autosave_req = out.ask.recall("studio.autosave")
-    f.open(mut out, f.path.clone())
+}
+
+/// Asks for the recovery copy of the project at `place`, each of which has its own.
+fn Files.find_autosave(mut f: Files, mut out: artery.app.Output, place: str) {
+    if f.autosave_name.len > 0 { return }
+    f.root = place.clone()
+    f.autosave_name = if place.len == 0 { "studio.autosave" } else { "studio.autosave.${artery.level.id_text(artery.app.content_mark(bytes_of(place)))}" }
+    f.autosave_req = out.ask.recall(f.autosave_name)
+}
+
+/// The open level has moved to `to`, which is read again only to be watched there.
+fn Files.follow_move(mut f: Files, mut out: artery.app.Output, to: str) {
+    f.path = to.clone()
+    f.watch_path = to.clone()
+    f.watch_req = out.ask.read(to)
+    f.watched_req = f.watch_req
+    out.ask.watch(f.watch_req, to)
 }
 
 fn Files.refresh_list(mut f: Files, mut out: artery.app.Output) {
@@ -140,13 +163,13 @@ fn Files.save(mut f: Files, mut out: artery.app.Output, path: str, text: str, fo
 
 /// Keeps a recovery copy under one name, offered after a crash.
 fn Files.autosave(f: Files, mut out: artery.app.Output, path: str, text: str) {
+    if f.autosave_name.len == 0 { return }
     let v = artery.store.object([("path", artery.store.text(path)), ("text", artery.store.text(text))])
-    out.ask.store("studio.autosave", bytes_of(v.encode()))
+    out.ask.store(f.autosave_name, bytes_of(v.encode()))
 }
 
 fn Files.forget_autosave(f: Files, mut out: artery.app.Output) {
-    let _ = f
-    out.ask.forget("studio.autosave")
+    if f.autosave_name.len > 0 { out.ask.forget(f.autosave_name) }
 }
 
 fn Files.save_layout(f: Files, mut out: artery.app.Output, text: str) {
@@ -260,11 +283,13 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
                         f.known = listed.0
                         f.folders = listed.1
                         f.mode = listed.2
+                        f.listed = true
+                        f.find_autosave(mut out, listed.3)
                         f.list_note = ""
                         if f.chosen.len > 0 && !f.known.contains(f.chosen) { f.chosen.clear() }
                         f.thumbs.retain({ t => f.known.contains(t.path) })
                     }
-                    .Some((false, why)) => { f.known.clear(); f.folders.clear(); f.list_note = why }
+                    .Some((false, why)) => { f.known.clear(); f.folders.clear(); f.list_note = why; f.find_autosave(mut out, "") }
                     .None => { f.list_note = "the host gave no answer for the file list" }
                 }
             } else {
@@ -379,6 +404,7 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
             } else { (false, "this host cannot remove project files") }
             if result.0 {
                 if f.chosen == path { f.chosen.clear() }
+                f.removed = path.clone()
                 f.notes.push("Removed ${path}")
                 f.refresh_list(mut out)
             } else {
@@ -421,6 +447,18 @@ fn json_quote_path(path: str) -> str { std.json.Value.Str { value: path.clone() 
 fn Studio.begin_file_scan(mut s: Studio, mut out: artery.app.Output, action: u8) {
     let target = s.files.chosen.clone()
     if target.len == 0 { return }
+    if target == artery.app.PROJECT_FILE {
+        note(mut s, "${target} says what the project is, so it stays where it is")
+        return
+    }
+    if action == 3 && target == s.files.path {
+        note(mut s, "${target} is open: open another level before removing it")
+        return
+    }
+    if action == 3 && s.project.now is .Some(p) && p.start == target {
+        note(mut s, "${target} is the start level: choose another in File, Levels before removing it")
+        return
+    }
     s.file_scan = FileScan { target: target.clone(), action: action, update: false, active: true, pending: [], texts: [], usages: [] }
     for path in s.files.known {
         if path == target || !path.ends_with(".json") { continue }
@@ -457,9 +495,9 @@ fn finish_file_scan(mut s: Studio) {
     if !s.file_scan.active { return }
     let q = json_quote_path(s.file_scan.target.clone())
     // The level being edited in memory may have unsaved references.
-    let here = if s.files.path.len > 0 { s.files.path.clone() } else { "level.json" }
+    let here = s.files.path.clone()
     let memory = s.core.editing.look().text()
-    if memory.contains(q) && !s.file_scan.usages.contains(here) { s.file_scan.usages.push(here.clone()) }
+    if here.len > 0 && memory.contains(q) && !s.file_scan.usages.contains(here) { s.file_scan.usages.push(here.clone()) }
     for pair in s.file_scan.texts {
         if pair.1.contains(q) && !s.file_scan.usages.contains(pair.0) { s.file_scan.usages.push(pair.0.clone()) }
     }
@@ -505,6 +543,7 @@ fn Studio.take_reference_writes(mut s: Studio, input: artery.app.Input) {
         } else { (false, "this host cannot write project files") }
         if result.0 {
             note(mut s, "Updated references in ${path}")
+            if path == artery.app.PROJECT_FILE { s.project.take(next_text) }
             if path == s.files.path {
                 s.files.mark = artery.app.content_mark(bytes_of(next_text))
                 s.files.has_mark = true

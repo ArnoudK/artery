@@ -173,7 +173,8 @@ const NO_GPU = "This browser cannot draw it yet.\n\nIt needs WebGPU, which curre
 // `progress` gets the share of the module that has come, or null when that is not known, and `shown`
 // is called after the first picture. `shot` plays that many seconds, 60 steps each, waiting for each
 // frame's files and shader checks before the next, and stops; nothing is recalled or stored. `replay`
-// is the address of a recording to play instead of what the player does. With `record`,
+// is the address of a recording to play instead of what the player does. The answer is whether the
+// program is to start anew, as it is once another project was opened. With `record`,
 // `run.recording()` gives what has been played so far, for a file.
 export async function run(url, canvas, { shown = () => {}, progress = () => {}, shot = null, replay = null, record = false, option = "" } = {}) {
     if (!navigator.gpu) throw new Trouble(isSecureContext ? NO_GPU : "Browsers let pages draw only when they come over https, or from this machine as localhost.");
@@ -290,4 +291,6 @@ export async function run(url, canvas, { shown = () => {}, progress = () => {}, 
         helper.close();
         events.close();
     }
+    if (helper.again) device.destroy();
+    return helper.again;
 }

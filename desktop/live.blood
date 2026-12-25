@@ -29,13 +29,16 @@ struct Session {
     may_watch: bool = false
     /// Whether the inotify reader is open.
     watching: bool = false
+    /// The project to start anew on once this run has ended, or empty.
+    next: str = ""
 }
 
-fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: str, move replay: Option<Recording>) -> u8
+/// Answers the exit code, and the folder of the project to start anew on, if the program asked for one.
+fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: str, move replay: Option<Recording>) -> (u8, str)
     needs { Player, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     let first = w.state()
-    if Screen.open(first.width, first.height, 1) == 0 { return failed() }
+    if Screen.open(first.width, first.height, 1) == 0 { return (failed(), "") }
     let features = if replay is .Some(r) { r.words[2] } else { Screen.features() }
     let may_watch = o.record == "" && replay is .None
     let start_events: Vec<u32> = if replay is .None { artery.app.option_event(option_text(o)) } else { [] }
@@ -58,8 +61,8 @@ fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: st
         // Saves have a thread to themselves, so that they happen in their order.
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         let edit = o.edit && s.replay is .None
-        workers.push_linear(fork { work(keeps, done, o.assets, saves, edit) })
-        for _ in 0..3u32 { workers.push_linear(fork { work(reads, done, o.assets, saves, false) }) }
+        workers.push_linear(fork { work(keeps, done, o.assets, saves, edit, o.place, o.fonts) })
+        for _ in 0..3u32 { workers.push_linear(fork { work(reads, done, o.assets, saves, false, o.place, o.fonts) }) }
         let talks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         while s.begin(mut program, mut w, done) {
             if !s.frame(mut program, mut w) {
@@ -79,6 +82,11 @@ fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: st
                         talks.push_linear(fork { converse(id, lines, done) })
                     }
                     artery.app.ASK_QUIT => { s.quit = true }
+                    artery.app.ASK_OPEN_PROJECT => {
+                        // A recording holds one run on one project.
+                        if o.edit && s.may_watch { s.next = text_at(a); s.quit = true }
+                        else { std.sys.Stdio.eprintln("another project opens only with --edit, and not in a recording") }
+                    }
                     artery.app.ASK_FAIL => {
                         s.quit = true
                         code = complain(text_at(a))
@@ -94,6 +102,7 @@ fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: st
         }
         if s.watching { Native.changes_close() }
         Native.sound_close()
+        s.pads.close()
         reads.close()
         keeps.close()
         std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
@@ -108,7 +117,7 @@ fn live<P: artery.app.Program>(move w: Window, title: str, o: Options, saves: st
     Screen.close()
     w.close()
     let why = window_error()
-    if why != "" { complain(why) } else { code }
+    if why != "" { (complain(why), "") } else { (code, s.next.clone()) }
 }
 
 /// Ends all connections. Answers whether every one did in a short while.
@@ -127,6 +136,7 @@ fn hang_up(lines: std.sync.Mutex<Vec<Line>>, done: std.sync.Channel<Vec<u32>>) -
 /// The worker job for a project file request, if it is one.
 fn project_job(kind: u32, a: [u32]) -> Option<Job> {
     if kind == artery.app.ASK_LIST { return .Some(.List { id: a[0], path: text_at(a[1..a.len()]) }) }
+    if kind == artery.app.ASK_FOLDERS { return .Some(.Folders { id: a[0], path: text_at(a[1..a.len()]) }) }
     if kind == artery.app.ASK_REMOVE { return .Some(.Remove { id: a[0], path: text_at(a[1..a.len()]) }) }
     if kind == artery.app.ASK_WRITE {
         let force = a[1] != 0

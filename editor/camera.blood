@@ -1,4 +1,4 @@
-/// The view camera: orbit, pan, fly, zoom and frame a box.
+/// The view camera: look, orbit, pan, fly, zoom and frame a box.
 namespace artery.editor
 
 fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
@@ -30,49 +30,66 @@ fn CameraRig.shift(mut c: CameraRig, by: math.Vec3) {
     c.target = c.target.add(by)
 }
 
-fn CameraRig.orbit(mut c: CameraRig, dx: f32, dy: f32) {
-    let offset = c.eye.sub(c.target)
-    let dist = offset.length().max(0.05)
-    let forward = offset.scale(-1.0 / dist)
-    let right = right_of(forward, c.up)
-    let yaw = (-dx * 0.006)
-    let pitch = (-dy * 0.006)
-    let q_yaw = math.Quat.from_axis_angle(math.Vec3.Y, yaw)
-    let q_pitch = math.Quat.from_axis_angle(right, pitch)
-    let turn = q_pitch.mul(q_yaw)
-    let new_offset = turn.mul_vec3(offset).normalize_or_zero()
-    if new_offset.length_sq() < 0.5 { return }
-    c.eye = c.target.add(new_offset.scale(dist))
+/// How far the camera turns for each unit the pointer moves, in radians.
+const LOOK_TURN: f32 = 0.0032
+const ORBIT_TURN: f32 = 0.006
+/// The steepest look up or down, just short of straight, so that the view never tips over.
+const STEEPEST: f32 = 1.55
+
+/// Where the camera looks after a turn: right and down are positive, as a pointer moves.
+fn CameraRig.turned(c: CameraRig, dx: f32, dy: f32) -> math.Vec3 {
+    let f = c.forward()
+    // Straight down or up has no heading of its own, but the top of the picture has.
+    let flat = if f.y.abs() < 0.9999 { f } else if f.y < 0.0 { c.up } else { c.up.scale(-1.0) }
+    let yaw = std.f32.atan2(flat.x, flat.z) - dx
+    let pitch = (f.y.max(-1.0).min(1.0).asin() - dy).max(-STEEPEST).min(STEEPEST)
+    v3(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos())
+}
+
+/// Turns the view where the eye stands.
+fn CameraRig.look(mut c: CameraRig, dx: f32, dy: f32) {
+    let dist = c.eye.distance(c.target).max(0.05)
+    c.target = c.eye.add(c.turned(dx * LOOK_TURN, dy * LOOK_TURN).scale(dist))
     c.up = math.Vec3.Y
     c.axis = .Free
 }
 
-fn CameraRig.pan(mut c: CameraRig, dx: f32, dy: f32) {
+/// Moves the eye round the target.
+fn CameraRig.orbit(mut c: CameraRig, dx: f32, dy: f32) {
+    let dist = c.eye.distance(c.target).max(0.05)
+    c.eye = c.target.sub(c.turned(dx * ORBIT_TURN, dy * ORBIT_TURN).scale(dist))
+    c.up = math.Vec3.Y
+    c.axis = .Free
+}
+
+/// Slides the view so that what is at the target's distance stays under the pointer. `height` is
+/// that of the view, in the units of `dx` and `dy`.
+fn CameraRig.pan(mut c: CameraRig, dx: f32, dy: f32, height: f32) {
     let forward = c.forward()
     let right = right_of(forward, c.up)
     let up = right.cross(forward).normalize_or_zero()
     let dist = c.eye.distance(c.target).max(0.1)
-    let scale = dist * (c.fov * 0.5).tan() * 2.0 / 720.0
+    let scale = dist * (c.fov * 0.5).tan() * 2.0 / height.max(1.0)
     c.shift(right.scale(-dx * scale).add(up.scale(dy * scale)))
 }
 
-fn CameraRig.zoom(mut c: CameraRig, notches: f32) {
-    let d = c.target.sub(c.eye)
-    let dist = d.length().max(0.05)
-    let want = if d.length_sq() > 1e-8 { d.scale(1.0 / dist) } else { v3(0.0, 0.0, 1.0) }
-    let next = (dist * (1.0 - notches * 0.12).max(0.2).min(5.0)).max(0.15).min(800.0)
-    c.eye = c.target.sub(want.scale(next))
+/// Comes closer or goes back, keeping what lies in direction `through` at the same place of the picture.
+fn CameraRig.zoom(mut c: CameraRig, notches: f32, through: math.Vec3) {
+    let forward = c.forward()
+    let dist = c.eye.distance(c.target).max(0.05)
+    let next = (dist * (notches * -0.13).exp()).max(0.15).min(2000.0)
+    let held = c.eye.add(through.scale(dist / through.dot(forward).max(0.1)))
+    let k = next / dist
+    c.eye = held.add(c.eye.sub(held).scale(k))
+    c.target = held.add(c.target.sub(held).scale(k))
 }
 
+/// Flies ahead and aside as the camera looks, and straight up or down.
 fn CameraRig.fly(mut c: CameraRig, forward: f32, right: f32, up: f32, seconds: f32, fast: bool) {
-    if forward == 0.0 && right == 0.0 && up == 0.0 { return }
     let f = c.forward()
-    let r = right_of(f, c.up)
-    let u = r.cross(f).normalize_or_zero()
-    let speed = c.fly_speed * if fast { 4.0 } else { 1.0 }
-    let by = f.scale(forward * speed * seconds).add(r.scale(right * speed * seconds)).add(u.scale(up * speed * seconds))
-    c.shift(by)
-    c.axis = .Free
+    let way = f.scale(forward).add(right_of(f, c.up).scale(right)).add(math.Vec3.Y.scale(up)).normalize_or_zero()
+    if way == math.Vec3.ZERO { return }
+    c.shift(way.scale(c.fly_speed * (if fast { 4.0 } else { 1.0 }) * seconds))
 }
 
 /// Frames a box in a view of the given width/height ratio, keeping all of it inside with a margin.
