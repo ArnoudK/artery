@@ -405,6 +405,8 @@ rest, whatever `shape_transform` did to the joints above it, and is turned the s
 - `on` names a joint on which it lies: it keeps its place and turn on that one, not in the model.
 - `slide` is a way, in the same axes as `by`, along which the joint gives when the limb is too short for its
   place, only as far as it must: hands of short arms lie farther back on the thigh.
+- `tip` is the far end of the joint, in its own axes. If sliding leaves the limb short of its goal, the
+  joint turns up to 0.9 radians to bring the tip closer. This lets fingers reach the lap when palms cannot.
 - `by` moves its place for a shape key, in metres, in the axes of the model or of the joint `on`. Moves
   of several keys add softly, as soft stacks do.
 
