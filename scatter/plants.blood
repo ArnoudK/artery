@@ -16,6 +16,7 @@ pub struct Plants {
     pub instances: u64 = 0
     priv surface: artery.render.SurfaceId,
     priv impostor: artery.render.SurfaceId,
+    priv fades: Vec<artery.gpu.BindGroup>
     priv group_leaf: artery.gpu.BindGroup,
     priv group_imp: artery.gpu.BindGroup,
     priv leaf_tex: artery.gpu.Texture,
@@ -39,8 +40,11 @@ struct Vertex {
 
 @group(1) @binding(0) var leaf_atlas: texture_2d<f32>;
 
+@group(2) @binding(0) var<uniform> plant_cover: vec4f;
+
 fn place(v: Vertex, instance: u32) -> Placed {
     var p = new_placed();
+    p.coverage = plant_cover.xy;
     let yaw = v.params.x;
     let scale = v.params.y;
     let phase = v.params.w;
@@ -121,8 +125,11 @@ struct Vertex {
 @group(1) @binding(0) var impostors: texture_2d_array<f32>;
 @group(1) @binding(1) var<uniform> species_dims: array<vec4f, 16>;
 
+@group(2) @binding(0) var<uniform> plant_cover: vec4f;
+
 fn place(v: Vertex, instance: u32) -> Placed {
     var p = new_placed();
+    p.coverage = plant_cover.xy;
     let at = v.at;
     let scale = v.params.y;
     let variant = i32(v.params.z + 0.5);
@@ -263,21 +270,31 @@ pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> 
     let imp_tex = make_impostor_texture(mut gpu, imp_layers)
     let group_leaf = gpu.bind_group(leaf_layout, [.Texture { it: leaf_tex }])
     let group_imp = gpu.bind_group(imp_layout, [.Texture { it: imp_tex }, .Buffer { it: sizes }])
+    // One small table of complementary intervals shared by every chunk.
+    let fade_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }])
+    let ranges = gpu.buffer(artery.gpu.UNIFORM, 129 * 256)
+    let fades: Vec<artery.gpu.BindGroup> = []
+    for i in 0..129u32 {
+        let low = if i > 64 { (i - 64).to_f32() / 64.0 } else { 0.0 }
+        let high = if i > 64 { 1.0 } else { i.to_f32() / 64.0 }
+        gpu.write_floats(ranges, i.to_u64() * 256, [low, high, 0.0, 0.0])
+        fades.push(gpu.bind_group(fade_layout, [.Part { it: ranges, at: i * 256, bytes: 16 }]))
+    }
     let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: PLANT_WGSL, layouts: [leaf_layout], vertices: [
+        code: PLANT_WGSL, layouts: [leaf_layout, fade_layout], vertices: [
             artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float2, .Float4] },
             artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
         ], see: .Holes, cull: .None, lit: .Standard, shadow_bias: 2, shadow_slope: 2.0
     })
     let impostor = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: IMPOSTOR_WGSL, layouts: [imp_layout], vertices: [
+        code: IMPOSTOR_WGSL, layouts: [imp_layout, fade_layout], vertices: [
             artery.gpu.VertexBuffer { parts: [.Float3] },
             artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
         ], see: .Holes, cull: .None, lit: .Own, shadow_bias: 2, shadow_slope: 2.0
     })
     let quad = make_quad(mut gpu)
     Plants {
-        surface: surface, impostor: impostor, group_leaf: group_leaf, group_imp: group_imp, leaf_tex: leaf_tex, imp_tex: imp_tex
+        surface: surface, impostor: impostor, fades: move fades, group_leaf: group_leaf, group_imp: group_imp, leaf_tex: leaf_tex, imp_tex: imp_tex
         quad: quad, species: species, chunks: [], sizes: sizes
     }
 }
@@ -387,25 +404,25 @@ pub fn Plants.draws(pl: Plants, eye: math.Vec3, mut out: Vec<artery.render.Draw>
             let small = grp.species >= 3 && grp.species <= 4 || grp.species == 9 || grp.species == 10
             let near_at: f32 = if rock { 55.0 } else if small { 46.0 } else { 78.0 }
             let mid_at: f32 = if rock { 165.0 } else if small { 115.0 } else { 235.0 }
-            if dist < near_at {
+            let near = plant_share(dist, near_at)
+            let mid = plant_share(dist, mid_at)
+            for level in 0..3u64 {
+                let (low, high) = match level { 0 => (0u64, near), 1 => (near, mid), _ => (mid, 64u64) }
+                if low == high { continue }
+                let fade = if low == 0 { high } else { 64 + low }
+                let part = match level { 0 => mesh.near, 1 => mesh.mid, _ => pl.quad }
                 out.push(artery.render.Draw {
-                    surface: pl.surface, groups: [.Some(pl.group_leaf), .None, .None],
-                    vertices: [.Some(mesh.near.vertices), .Some(grp.buffer)], indices: .Some(mesh.near.indices), first: 0, count: mesh.near.count
-                    first_instance: 0, instances: grp.count, center: center, radius: c.radius, shadows: true
-                })
-            } else if dist < mid_at {
-                out.push(artery.render.Draw {
-                    surface: pl.surface, groups: [.Some(pl.group_leaf), .None, .None],
-                    vertices: [.Some(mesh.mid.vertices), .Some(grp.buffer)], indices: .Some(mesh.mid.indices), first: 0, count: mesh.mid.count
-                    first_instance: 0, instances: grp.count, center: center, radius: c.radius, shadows: true
-                })
-            } else {
-                out.push(artery.render.Draw {
-                    surface: pl.impostor, groups: [.Some(pl.group_imp), .None, .None],
-                    vertices: [.Some(pl.quad.vertices), .Some(grp.buffer)], indices: .Some(pl.quad.indices), first: 0, count: pl.quad.count
+                    surface: if level == 2 { pl.impostor } else { pl.surface }
+                    groups: [.Some(if level == 2 { pl.group_imp } else { pl.group_leaf }), .Some(pl.fades[fade]), .None]
+                    vertices: [.Some(part.vertices), .Some(grp.buffer)], indices: .Some(part.indices), first: 0, count: part.count
                     first_instance: 0, instances: grp.count, center: center, radius: c.radius, shadows: true
                 })
             }
         }
     }
+}
+
+
+fn plant_share(distance: f32, edge: f32) -> u64 {
+    ((1.1 - distance / edge) * 320.0).max(0.0).min(64.0).round().to_u64()
 }
