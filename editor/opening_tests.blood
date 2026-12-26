@@ -1,0 +1,211 @@
+/// Whole runs of the program `Editor`: its files in pieces, and scripts without a window.
+namespace artery.editor
+
+/// A game that only shows the level.
+@derive(Copy) struct Still { steps: u64 }
+impl artery.engine.Game for Still {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) {}
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } { Still { steps: 0 } }
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) { g.steps += 1 }
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {}
+}
+
+/// Who does the pieces of a frame.
+@derive(Copy, Eq) enum Hands { One, AnyOrder, AllCores }
+
+fn hash_of(sum: u64, words: [u32]) -> u64 {
+    let h = (sum ^ words.len).wrapping_mul(0x100000001b3)
+    for w in words { h = (h ^ w.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+fn run_pieces(mut p: Editor<Still>, input: artery.app.Input, mut lanes: Vec<artery.app.Lane>, mut out: artery.app.Output, hands: Hands, mut d: artery.world.Dice, mut most: u64) needs { std.tasks.Tasks } {
+    artery.app.Program.frame<Editor<Still>>(mut p, input, mut out)
+    loop {
+        let n = artery.app.Program.pieces<Editor<Still>>(p)
+        if n == 0 { return }
+        most = std.num.max(most, n)
+        artery.app.lay_lanes(mut lanes, n)
+        match hands {
+            .One => { for i in 0..n { artery.app.Program.piece<Editor<Still>>(p, i, mut lanes[i]) } }
+            .AnyOrder => {
+                let left: Vec<u64> = [i for i in 0..n]
+                while left.len() > 0 {
+                    let at = d.below(left.len().to_u32()).to_u64()
+                    let i = left[at]
+                    left[at] = left[left.len() - 1]
+                    let _ = left.try_pop()
+                    artery.app.Program.piece<Editor<Still>>(p, i, mut lanes[i])
+                }
+            }
+            .AllCores => std.tasks.par_for_chunks_mut(mut lanes[0..n], 1, { at, mut run => for k in 0..run.len { artery.app.Program.piece<Editor<Still>>(p, at + k, mut run[k]) } })
+        }
+        artery.app.Program.join<Editor<Still>>(mut p, lanes[0..n], input, mut out)
+    }
+}
+
+const STUDIO_FILES: str = "demos/studio/assets"
+/// The studio's project as it would be when it starts with its level of models.
+const MODELS_PROJECT: str = "{\"version\":1,\"name\":\"Models\",\"start\":\"shaders.level.json\",\"levels\":[\"shaders.level.json\"]}"
+
+/// What a run of the editor over the studio's project draws, frame by frame, with Play begun and ended at times that `seed`
+/// tells, and files that come late and in any order. Also the most pieces there were in a frame.
+fn opened(seed: u64, hands: Hands) -> (Vec<u64>, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let (d, other) = (artery.world.Dice { state: seed }, artery.world.Dice { state: seed + 99 })
+    let (input, out) = (artery.app.Input.new(), artery.app.Output.new())
+    let p: Editor<Still> = artery.app.Program.start<Editor<Still>>(artery.app.Host.read(0, 48000), mut out)
+    let lanes: Vec<artery.app.Lane> = []
+    let (late, seen, most): (Vec<(u32, str)>, Vec<u64>, u64) = ([], [], 0)
+    let (play, stop) = (d.below(12).to_u64() + 3, d.below(25).to_u64() + 5)
+    let (played, settled) = (false, 0u32)
+    for frame in 0..400u64 {
+        input.read(frame_event())
+        let i = 0u64
+        while i < late.len() {
+            if frame < 300 && d.below(3) != 0 { i += 1; continue }
+            let (id, path) = (late[i].0, late[i].1.clone())
+            let last = late.len() - 1
+            late[i] = (late[last].0, late[last].1.clone())
+            let _ = late.try_pop()
+            let bytes: Option<Vec<u8>> = if path == "" { .None } else if path == "project.json" { .Some(bytes_of(MODELS_PROJECT)) } else { try { .Some(std.sys.Fs.read("$STUDIO_FILES/$path")?) } catch { std.sys.IoError { .. } => .None } }
+            input.files.push(artery.app.Arrival { request: id, bytes: move bytes })
+        }
+        // Play begins, ends in the midst of its files or later, and begins again.
+        if frame == play || frame == play + stop + 2 { p.s.play_request = true }
+        if frame == play + stop { stop_play(mut p.s) }
+        run_pieces(mut p, input, mut lanes, mut out, hands, mut other, mut most)
+        played = played || p.s.playing == 2
+        seen.push(hash_of(hash_of(hash_of(7, out.gpu.making), out.gpu.drawing), out.gpu.freeing))
+        let at = 0u64
+        while at < out.ask.words.len() {
+            let (kind, end) = (out.ask.words[at], at + 2 + out.ask.words[at + 1].to_u64())
+            if kind == artery.app.ASK_READ {
+                let len = out.ask.words[at + 3].to_u64()
+                late.push((out.ask.words[at + 2], std.text.from_utf8_lossy(artery.app.unpack_bytes(out.ask.words[at + 4..end], len))))
+            }
+            if kind == artery.app.ASK_RECALL { late.push((out.ask.words[at + 2], "")) }
+            assert kind != artery.app.ASK_FAIL
+            at = end
+        }
+        out.begin()
+        let still = late.is_empty() && p.s.stage.assets.waiting() == 0 && p.s.play_stage.assets.waiting() == 0
+        settled = if still && frame > play + stop + 3 { settled + 1 } else { 0 }
+        if settled == 5 { break }
+    }
+    assert settled == 5 && played && p.s.playing == 2 && !p.s.opening && p.s.files.path == "shaders.level.json"
+    (seen, most)
+}
+
+test "the editor and its Play draw the same whoever makes the pieces of their files"(seed: u64) {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let (one, most) = opened(seed, .One)
+        assert most > 1
+        assert opened(seed, .AnyOrder).0 == one && opened(seed, .AllCores).0 == one
+    }
+}
+
+// Scripts without a window.
+
+/// How a script ended: the report, the reason of a failure, and what was saved.
+struct Ended { quit: bool = false, told: str = "", why: str = "", saved: Option<str> = .None, asked: Vec<str> = [] }
+
+/// Runs the program with these options over files by name. `refuse` is why the host does not save.
+fn scripted(option: str, files: [(str, str)], refuse: str) -> Ended {
+    let (input, out, done) = (artery.app.Input.new(), artery.app.Output.new(), Ended {})
+    let lanes: Vec<artery.app.Lane> = []
+    let p: Editor<Still> = artery.app.Program.start<Editor<Still>>(artery.app.Host.read(artery.app.HAS_SHOT, 48000), mut out)
+    out.begin()
+    let coming: Vec<artery.app.Arrival> = []
+    for frame in 0..8u32 {
+        let ev = frame_event()
+        if frame == 0 { for w in artery.app.option_event(option) { ev.push(w) } }
+        input.read(ev)
+        input.files = std.mem.take(mut coming)
+        artery.app.run_frame<Editor<Still>>(mut p, input, mut lanes, mut out)
+        assert out.gpu.drawing.is_empty()
+        let words = out.ask.words.clone()
+        let at = 0u64
+        while at < words.len() {
+            let (kind, w) = (words[at], words[at + 2..at + 2 + words[at + 1].to_u64()])
+            at += 2 + w.len
+            // After the end there is nothing more.
+            assert !done.quit && done.why == ""
+            if kind == artery.app.ASK_READ {
+                let path = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[2..w.len], w[1].to_u64()))
+                done.asked.push(path.clone())
+                let found: Option<Vec<u8>> = .None
+                for f in files { if f.0 == path { found = .Some(bytes_of(f.1)) } }
+                coming.push(artery.app.Arrival { request: w[0], bytes: move found })
+            }
+            if kind == artery.app.ASK_WRITE {
+                let text_at = 6 + (w[5].to_u64() + 3) / 4
+                // It saves over the very file it read, and never by force.
+                let path = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[6..text_at], w[5].to_u64()))
+                let known = false
+                for f in files { if f.0 == path { known = artery.app.content_mark(bytes_of(f.1)) == w[3].to_u64() | w[4].to_u64() << 32 } }
+                assert known && w[1] == 0 && w[2] == 1
+                if refuse == "" { done.saved = .Some(std.text.from_utf8_lossy(artery.app.unpack_bytes(w[text_at + 1..w.len], w[text_at].to_u64()))) }
+                coming.push(artery.app.Arrival { request: w[0], bytes: .Some(if refuse == "" { artery.app.result_ok("") } else { artery.app.result_bad(refuse) }) })
+            }
+            if kind == artery.app.ASK_COPY { done.told = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[1..w.len], w[0].to_u64())) }
+            if kind == artery.app.ASK_FAIL { done.why = std.text.from_utf8_lossy(artery.app.unpack_bytes(w[1..w.len], w[0].to_u64())) }
+            if kind == artery.app.ASK_QUIT { done.quit = true }
+        }
+        out.begin()
+    }
+    assert done.quit != (done.why != "")
+    done
+}
+
+fn script_option(script: str, rest: str) -> str { "{\"script\":${std.json.Value.Str { value: script.clone() }.encode()}$rest}" }
+
+const ONE_PROJECT: str = "{\"version\":1,\"name\":\"One\",\"start\":\"a.level.json\",\"levels\":[\"a.level.json\"]}"
+const MOVE_CRATE: str = "{\"name\":\"Lift\",\"actions\":[{\"do\":\"move\",\"target\":\"Crate\",\"to\":[0,3,0]}]}"
+
+test "a script without a window saves the level, tells only in a dry run, and gives the reason when it fails" {
+    let files = [("project.json", ONE_PROJECT.clone()), ("a.level.json", good_level()), ("bad.level.json", "{"), ("other.level.json", good_level())]
+    let done = scripted(script_option(MOVE_CRATE, ""), files, "")
+    assert done.quit && done.told.contains("\"ok\": true") && done.told.contains("Lift")
+    let saved = done.saved ?? ""
+    let level = artery.level.Level.read(saved)?
+    let was = artery.level.Level.read(good_level())?
+    assert level.text() != was.text() && done.asked == ["project.json", "a.level.json"]
+    // The very text that the script gives through the Blood API.
+    let e = artery.level.Editing.new(move was, 1)
+    assert artery.level.run_script(mut e, test_kinds(), MOVE_CRATE, false).ok && e.look().text() == saved
+    // A level that is named is taken without the project.
+    let named = scripted(script_option(MOVE_CRATE, ",\"level\":\"other.level.json\""), files, "")
+    assert named.quit && named.asked == ["other.level.json"] && named.saved is .Some(_)
+    let dry = scripted(script_option(MOVE_CRATE, ",\"dry_run\":true"), files, "")
+    assert dry.quit && dry.saved is .None && dry.told.contains("\"dry_run\": true") && dry.told.contains("Lift")
+    // What changes nothing saves nothing.
+    let same = scripted(script_option("{\"actions\":[]}", ""), files, "")
+    assert same.saved is .None
+    let wrong = scripted(script_option(MOVE_CRATE.replace("Crate", "Krate"), ""), files, "")
+    assert wrong.saved is .None && wrong.told.contains("\"ok\": false") && wrong.why.contains("Krate") && wrong.why.contains("a.level.json is as it was")
+    assert scripted(script_option("no JSON", ""), files, "").why.contains("the script failed")
+    let refused = scripted(script_option(MOVE_CRATE, ""), files, "the file changed since it was read")
+    assert refused.told == "" && refused.why == "the level a.level.json could not be saved: the file changed since it was read"
+    assert scripted(script_option(MOVE_CRATE, ",\"level\":\"none.json\""), files, "").why == "there is no level none.json in the project's folder"
+    assert scripted(script_option(MOVE_CRATE, ",\"level\":\"bad.level.json\""), files, "").why.starts_with("the level bad.level.json could not be opened: ")
+    assert scripted(script_option(MOVE_CRATE, ""), [], "").why.contains("name one with --level")
+    assert scripted(script_option(MOVE_CRATE, ""), [("project.json", "{}")], "").why.starts_with("project.json cannot be used: ")
+    assert scripted("{\"script\":7}", files, "").why == "script must be the text of a script"
+    assert scripted(script_option(MOVE_CRATE, ",\"dry_run\":1"), files, "").why == "dry_run must be true or false"
+    assert scripted(script_option(MOVE_CRATE, ",\"level\":\"\""), files, "").why == "level must be the path of a level file"
+}
+
+test "a script of any words ends with a report or a reason, and saves only what can be read again"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let bits = ["{", "}", "[", "]", ":", ",", "\"actions\"", "\"do\"", "\"move\"", "\"add\"", "\"Crate\"", "\"target\"", "7", "null", "∞", " ", "\\"]
+    for _ in 0..20u32 {
+        let script = MOVE_CRATE.clone()
+        if d.below(2) == 0 {
+            script = ""
+            for _ in 0..d.below(20) { script.push(bits[d.below(bits.len.to_u32()).to_u64()]) }
+        } else if d.below(2) == 0 { script = script.replace("3", ["-1e9", "1e999", "0", "\"x\"", "null"][d.below(5).to_u64()]) }
+        let done = scripted(script_option(script, ""), [("project.json", ONE_PROJECT.clone()), ("a.level.json", good_level())], "")
+        if done.saved is .Some(text) { assert done.quit && artery.level.Level.read(text)?.text() == text }
+        assert done.told.contains("\"ok\": ${done.quit}")
+    }
+}

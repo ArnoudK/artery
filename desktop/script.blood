@@ -1,0 +1,69 @@
+/// Has a program run a script on a level of its project, without a window or a graphics card.
+namespace artery.desktop
+
+/// How many frames without anything asked or answered tell that a program does not know of scripts.
+const SCRIPT_IDLE: u32 = 3
+
+/// The most frames that a script takes, for a program that asks for files for ever.
+const SCRIPT_FRAMES: u32 = 600
+
+/// What came of a script: what goes to the standard output, and why it failed, or empty text.
+struct Scripted { told: str = "", why: str = "" }
+
+/// The text of the script `path`, seen from the working folder or else from the project's.
+fn script_text(assets: str, path: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    let own = read_file(path)
+    if own is .None && !path.starts_with("/") { own = read_file("$assets/$path") }
+    let .Some(bytes) = own else {
+        return .Err(if path.starts_with("/") { "the script $path could not be read" } else { "the script $path could not be read, neither from the working folder nor from $assets" })
+    }
+    try { .Ok(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => .Err("the script $path is not text") }
+}
+
+/// Runs the script `text` in `P`, whose project is the folder `o.assets`. The program is told of it in the options `script`
+/// and `dry_run`. It answers by what it would copy to the clipboard, and then quits, or fails with a reason. Nothing is
+/// written but the files it saves, and none at all in a dry run.
+fn run_script<P: artery.app.Program>(o: Options, text: str) -> Scripted needs { std.sys.Fs } {
+    let (input, out, done) = (artery.app.Input.new(), artery.app.Output.new(), Scripted {})
+    let program: P = artery.app.Program.start<P>(artery.app.Host.read(artery.app.HAS_SHOT, SOUND_RATE), mut out)
+    let lanes: Vec<artery.app.Lane> = []
+    let events: Vec<u32> = []
+    let idle = 0u32
+    for frame in 0..SCRIPT_FRAMES {
+        put(mut events, artery.app.EVENT_FRAME, [o.width, o.height, (if frame == 0 { 0.0f32 } else { 1.0f32 / 60.0 }).to_bits(), 1.0f32.to_bits()])
+        if frame == 0 { for w in artery.app.option_event(option_text(o, .Some(text.clone()))) { events.push(w) } }
+        input.read(events)
+        events.clear()
+        artery.app.run_frame<P>(mut program, input, mut lanes, mut out)
+        let quit = false
+        for (kind, w) in asked(out.ask.words) {
+            if kind == artery.app.ASK_READ { for word in arrival(w[0], read_file("${o.assets}/${text_at(w[1..w.len()])}")) { events.push(word) } }
+            if kind == artery.app.ASK_RECALL { for word in arrival(w[0], .None) { events.push(word) } }
+            if kind == artery.app.ASK_COPY { done.told = text_at(w) }
+            if kind == artery.app.ASK_WRITE {
+                let refused: Option<str> = if o.dry_run { .Some("a dry run saves nothing") } else if !o.edit { .Some("the project is open for reading only") } else { write_asked(o.assets, w) }
+                for word in arrival(w[0], .Some(match refused { .Some(why) => artery.app.result_bad(why), .None => artery.app.result_ok("") })) { events.push(word) }
+            }
+            if kind == artery.app.ASK_FAIL { done.why = text_at(w); return done }
+            if kind == artery.app.ASK_QUIT { quit = true }
+        }
+        out.begin()
+        if quit && done.told != "" { return done }
+        idle = if events.is_empty() { idle + 1 } else { 0 }
+        if quit || idle == SCRIPT_IDLE { break }
+    }
+    done.why = "this program does not run scripts"
+    done
+}
+
+/// Runs the script that the command line names, and prints its report.
+fn script<P: artery.app.Program>(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = match script_text(o.assets, o.script) { .Ok(t) => t, .Err(why) => { return complain(why) } }
+    let done = run_script<P>(o, text)
+    if done.told != "" {
+        let line = "${done.told.trim_end()}\n"
+        let told = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !told { return complain("the report could not be printed: ${if done.why == "" { "the script succeeded" } else { done.why }}") }
+    }
+    if done.why == "" { 0 } else { complain(done.why) }
+}

@@ -72,7 +72,9 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - Something new stands on what the middle of the view shows, so it may stand in another item.
 - Rows of a scroll area that are out of sight still take clicks in `artery.ui`; the editor draws what lies round them later, so that it wins.
 - `Check Project` checks levels against the kinds and whether their files are there. It does not read the models and pictures themselves.
-- Scripts run only in the editor or through the Blood API (no headless CLI flag yet). The script box has no search/highlighting, doesn't save edits back to the `.script.json` file, and doesn't auto-reload the file if it changes on disk.
+- While a level opens, a frame may take 0.15 s, or 0.35 s on one core, and the browser has only one: whole images and parts of models are made at once so that it is ready sooner.
+- The editor and its Play do not hand out a game's own `Game.pieces`.
+- The script box has no search/highlighting, doesn't save edits back to the `.script.json` file, and doesn't auto-reload the file if it changes on disk.
 
 ## World and walkers
 
@@ -88,7 +90,8 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 
 ## Browser and network
 
-- Single-step loading spikes that remain on one core (outside `play`/`figure`/`character`/`terrain`/`scatter`): shader/pipeline compilation (20–260 ms), first step of a large glTF / `add_tangents` (up to 93 ms), one large PNG inflate (~90 ms for 8.4M texels), effects atlas build (~39 ms once), `animate.Clip.new` (17–39 ms per clip), and terrain collision `physics.Field.of` (~31 ms per tile).
+- Single steps of loading that remain on one core: shader and pipeline compilation (20–260 ms), one large PNG inflate (~90 ms for 8.4M texels), opening a model file (6.5 ms for 2 MB of glTF JSON, 52 ms when four bodies arrive at once), and reading a character file (~17 ms).
+- `gltf/tangents.blood` cuts the work of `Part.add_tangents` in `model/` into steps, so the same algorithm is there twice; a test holds them equal.
 - A browser's memory ends at 4 GB. Six different people take 1.7 GB, sixteen 1.9 GB, and every model and shapes file read stays, so a level with very many models may stop the page.
 - A game in the browser always joins `127.0.0.1:8765`.
 - Desktop and browser may differ by a few steps of 255 with water and effects.

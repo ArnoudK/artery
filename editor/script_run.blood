@@ -1,0 +1,106 @@
+/// Runs a script of actions on a level without a window, for hosts that are given `--script`.
+///
+/// Such a host sends the options `script`, the text itself, and `dry_run` with the first frame, and `level` or nothing for
+/// the level that `project.json` starts with. The answer is the report of `artery.level.run_script`, as JSON on the
+/// clipboard, which that host prints. After it the program quits once the level is saved, or fails with the reason.
+namespace artery.editor
+
+struct ScriptRun {
+    text: str
+    dry_run: bool
+    level: str
+    /// What it waits for: a read of the project, of the level, or the answer to the save. 0 where it does not.
+    project_req: u32 = 0
+    level_req: u32 = 0
+    write_req: u32 = 0
+    begun: bool = false
+    /// Whether it has ended the program.
+    over: bool = false
+    /// The report of a script that was run.
+    report: str = ""
+}
+
+/// The script that the options hold, if they hold one.
+fn asked_script(option: str, mut out: artery.app.Output) -> Option<ScriptRun> {
+    // What is no JSON is told by whoever reads the other options.
+    let root = try { std.json.Value.parse(option)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(script) = root.get_view("script") else { return .None }
+    let run = ScriptRun { text: "", dry_run: false, level: "" }
+    if script.as_str() is .Some(text) { run.text = text.clone() } else { run.stop(mut out, "script must be the text of a script") }
+    if root.get_view("dry_run") is .Some(v) {
+        if v.as_bool() is .Some(on) { run.dry_run = on } else { run.stop(mut out, "dry_run must be true or false") }
+    }
+    if root.get_view("level") is .Some(v) {
+        if v.as_str() is .Some(path) && path.len > 0 { run.level = path.clone() } else { run.stop(mut out, "level must be the path of a level file") }
+    }
+    .Some(run)
+}
+
+/// Ends the program with the first reason there is.
+fn ScriptRun.stop(mut r: ScriptRun, mut out: artery.app.Output, why: str) {
+    if !r.over { out.ask.fail(why) }
+    r.over = true
+}
+
+fn ScriptRun.go_on(mut r: ScriptRun, kinds: artery.level.Kinds, input: artery.app.Input, mut out: artery.app.Output) {
+    if r.over { return }
+    if !r.begun {
+        r.begun = true
+        if r.level == "" { r.project_req = out.ask.read(artery.app.PROJECT_FILE) } else { r.level_req = out.ask.read(r.level) }
+        return
+    }
+    for f in input.files {
+        if f.request == 0 { continue }
+        if f.request == r.project_req {
+            r.project_req = 0
+            r.take_project(f, mut out)
+        } else if f.request == r.level_req {
+            r.level_req = 0
+            r.take_level(kinds, f, mut out)
+        } else if f.request == r.write_req {
+            let (kept, why) = if f.bytes is .Some(b) { artery.app.result_read(b) ?? (false, "the host gave no answer") } else { (false, "this host cannot write project files") }
+            r.write_req = 0
+            if !kept { r.stop(mut out, "the level ${r.level} could not be saved: $why"); return }
+            r.tell(mut out)
+        }
+    }
+}
+
+fn ScriptRun.take_project(mut r: ScriptRun, f: artery.app.Arrival, mut out: artery.app.Output) {
+    let why = "the project's folder has no ${artery.app.PROJECT_FILE} that says which level it starts with: name one with --level"
+    if f.bytes is .Some(bytes) {
+        why = "${artery.app.PROJECT_FILE} cannot be used: it is not text"
+        if utf8(bytes) is .Some(text) {
+            try {
+                r.level = artery.level.Project.read(text)?.start
+                r.level_req = out.ask.read(r.level)
+                return
+            } catch { artery.level.Bad { why: wrong } => why = "${artery.app.PROJECT_FILE} cannot be used: $wrong" }
+        }
+    }
+    r.stop(mut out, why)
+}
+
+/// Runs the script on the level that came, and saves what it made of it.
+fn ScriptRun.take_level(mut r: ScriptRun, kinds: artery.level.Kinds, f: artery.app.Arrival, mut out: artery.app.Output) {
+    let .Some(bytes) = f.bytes else { r.stop(mut out, "there is no level ${r.level} in the project's folder"); return }
+    let .Some(text) = utf8(bytes) else { r.stop(mut out, "the level ${r.level} could not be opened: it is not text"); return }
+    let level = try { artery.level.Level.read(text)? } catch { artery.level.Bad { why } => { r.stop(mut out, "the level ${r.level} could not be opened: $why"); return } }
+    let editing = artery.level.Editing.new(move level, 1)
+    let report = artery.level.run_script(mut editing, kinds, r.text, r.dry_run)
+    r.report = report.json()
+    if !report.ok {
+        out.ask.copy_text(r.report)
+        r.stop(mut out, "the script failed, and ${r.level} is as it was: ${report.why}")
+        return
+    }
+    // A script that changes nothing leaves the file as it is written.
+    if r.dry_run || report.step == "" { r.tell(mut out); return }
+    r.write_req = out.ask.write_file(r.level, bytes_of(editing.look().text()), .Some(artery.app.content_mark(bytes)), false)
+}
+
+fn ScriptRun.tell(mut r: ScriptRun, mut out: artery.app.Output) {
+    r.over = true
+    out.ask.copy_text(r.report)
+    out.ask.quit()
+}

@@ -426,3 +426,86 @@ test "a command line in any order gives the same, or a reason"(seed: u64) {
     if got.why == "" && some.len() > 0 && !some[0].starts_with("-") { assert got.options.assets == some[0] }
     if some.contains("-") && some[0] == "-" { assert got.why == "unknown option -" }
 }
+
+/// A program that gives no heed to scripts, and one that asks for files for ever.
+@derive(Copy) struct Deaf {}
+impl artery.app.Program for Deaf {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self { Deaf {} }
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) {}
+    fn sound(mut p: Self, mut samples: [f32]) {}
+}
+@derive(Copy) struct Asking {}
+impl artery.app.Program for Asking {
+    fn start(host: artery.app.Host, mut out: artery.app.Output) -> Self { Asking {} }
+    fn frame(mut p: Self, input: artery.app.Input, mut out: artery.app.Output) { let _ = out.ask.read("more") }
+    fn sound(mut p: Self, mut samples: [f32]) {}
+}
+
+/// A game for the editor that does nothing.
+@derive(Copy) struct Nothing {}
+impl artery.engine.Game for Nothing {
+    fn want(mut s: artery.engine.Stage, mut out: artery.app.Output) {}
+    fn begin(mut s: artery.engine.Stage, mut out: artery.app.Output) -> Self fails { artery.engine.Broken } { Nothing {} }
+    fn step(mut g: Self, mut s: artery.engine.Stage, mut out: artery.app.Output) {}
+    fn draw(mut g: Self, mut s: artery.engine.Stage, input: artery.app.Input, mut out: artery.app.Output) {}
+}
+
+fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(to, std.sys.Fs.read(from)?)? }
+
+const LIFT_PILLAR: str = "{\"name\":\"Lift\",\"actions\":[{\"do\":\"move\",\"target\":\"Pillar\",\"to\":[0,3,0]}]}"
+
+test "a script from the command line saves the level, a dry run and a failing one leave every byte" {
+    provide { std.sys.SystemFs } {
+        let root = test_folder("scripts")?
+        for name in ["project.json", "level.json", "portrait.level.json"] { copy_file("demos/studio/assets/$name", "$root/$name")? }
+        let (first, other) = (std.sys.Fs.read("$root/level.json")?, std.sys.Fs.read("$root/portrait.level.json")?)
+        let edit = Options { assets: root.clone(), edit: true }
+        // A dry run, also of a project that is only read.
+        for o in [Options { dry_run: true, ..edit.clone() }, Options { dry_run: true, edit: false, ..edit.clone() }] {
+            let dry = run_script<artery.editor.Editor<Nothing>>(o, LIFT_PILLAR)
+            assert dry.why == "" && dry.told.contains("\"ok\": true") && dry.told.contains("\"dry_run\": true") && std.sys.Fs.read("$root/level.json")? == first
+        }
+        let bad = run_script<artery.editor.Editor<Nothing>>(edit, LIFT_PILLAR.replace("Pillar", "Piller"))
+        assert bad.why.contains("Piller") && bad.told.contains("\"ok\": false") && std.sys.Fs.read("$root/level.json")? == first
+        // `read_args` refuses this already; the files are safe without it.
+        let kept = run_script<artery.editor.Editor<Nothing>>(Options { edit: false, ..edit.clone() }, LIFT_PILLAR)
+        assert kept.why.contains("reading only") && kept.told == "" && std.sys.Fs.read("$root/level.json")? == first
+        let done = run_script<artery.editor.Editor<Nothing>>(edit, LIFT_PILLAR)
+        let now = std.sys.Fs.read("$root/level.json")?
+        assert done.why == "" && done.told.contains("\"ok\": true") && now != first && std.sys.Fs.read("$root/portrait.level.json")? == other
+        // Once more there is nothing to change, and the file stays.
+        assert run_script<artery.editor.Editor<Nothing>>(edit, LIFT_PILLAR).why == "" && std.sys.Fs.read("$root/level.json")? == now
+        let named = run_script<artery.editor.Editor<Nothing>>(Options { level: "none.json", ..edit.clone() }, LIFT_PILLAR)
+        assert named.why == "there is no level none.json in the project's folder"
+        std.sys.Fs.remove(("$root/project.json"))?
+        assert run_script<artery.editor.Editor<Nothing>>(edit, LIFT_PILLAR).why.contains("name one with --level")
+        // Nothing is left behind beside the files.
+        assert std.sys.Fs.list(root)?.len() == 2
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a script needs a file that is text and a program that runs scripts" {
+    provide { std.sys.SystemFs } {
+        let root = test_folder("script-files")?
+        std.sys.Fs.write("$root/a.json", [255u8, 254])?
+        std.sys.Fs.write("$root/b.json", [123u8, 125])?
+        assert script_text(root, "a.json") is .Err(why) && why == "the script a.json is not text"
+        assert script_text(root, "b.json") is .Ok(text) && text == "{}"
+        assert script_text(root, "c.json") is .Err(gone) && gone.contains("neither from the working folder nor from $root")
+        for told in [run_script<Deaf>(Options { assets: root.clone(), edit: true }, "{}"), run_script<Asking>(Options { assets: root.clone(), edit: true }, "{}")] {
+            assert told.why == "this program does not run scripts" && told.told == ""
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the command line of a script names its file, and refuses what does not go with it" {
+    let o = read_args(["game", "--script", "s.json", "--dry-run", "--level", "l.json"], true)
+    assert o.why == "" && o.options.script == "s.json" && o.options.dry_run && o.options.level == "l.json" && o.options.assets == "game"
+    assert read_args(["--script", "s.json"], false).why.contains("--dry-run") && read_args(["--read-only", "--script", "s.json"], true).why.contains("--dry-run")
+    assert read_args(["--read-only", "--script", "s.json", "--dry-run"], true).why == "" && read_args(["--script", "s.json"], true).why == ""
+    assert read_args(["--dry-run"], true).why.contains("goes with --script") && read_args(["--script"], true).why == "missing the value of --script" && read_args(["--script", ""], true).why.contains("needs the file")
+    let others: Vec<Vec<str>> = [["--shot", "a.png"], ["--record", "a"], ["--replay", "a"], ["--sound", "a.wav"]]
+    for other in others { assert read_args(["--script", "s.json", other[0].clone(), other[1].clone()], true).why == "--script and ${other[0]} exclude each other" }
+}

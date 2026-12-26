@@ -67,6 +67,7 @@
 
 - `target` accepts a unique name, 16-hex id, `$handle` from `as`, or a list of them. `where` filters by `name` (with `*`), `part`, `under`. `turn` accepts `[x, y, z]` degrees or `[x, y, z, w]` quaternion.
 - `Report.json()` returns `ok`, `dry_run`, `actions`, `created`, `touched`, `queries`, `faults`, plus `step`/`summary` or `failed` (0-based index)/`error`. Any failure rolls back completely.
+- From a shell, without a window: `build/studio FOLDER --level PATH --script FILE [--dry-run]` ([the editor](editor.md#scripts-without-a-window)).
 
 ## What the tables leave out
 
@@ -238,6 +239,7 @@ A `.ground` tile is `AGT1`, then zlib data for 272 × 272 samples with a border 
 
 - `Set.follow` with the touched ids touches only those items. Among 10,000 items, moving one costs about 1.4 µs, a picture 62 ns, a changed paint 35 to 100 µs, and removing 5,000 at once 4 ms.
 - `OnLevel` takes in `LOAD_CHUNK` (256) items a step, so 10,000 open over 40 steps, with `OPEN_WORK` (1,000,000) a frame until the game steps, then `Stage.work`. Work is bounded by counts, not time.
+- Clips, tangents and the pictures of particles are made in steps of the same work, so none makes a frame long. In a game, effects wait for their pictures; a shot makes those at once.
 - `Set.loading` goes from 0 to 1. A `LevelGame` can show it in `draw`; its `step` begins at 1.
 - Removed or changed figures, water and terrain give back their GPU memory.
 

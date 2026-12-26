@@ -20,7 +20,7 @@
 - **Top bar**: menus (`File`, `Edit`, `Add`, `View`, `Tools`, `Play`, `Help`), the file's name with a `*` when unsaved (at every width), snapping, local axes, grid, `Level light`, the four tools, and Play, Pause, Step and Stop.
 - **`Level light`** (`Light` on a narrow window) is off by default: a calm neutral light for work. On, the level has its own `surroundings`, `sun` and `camera` or `follow` view, as in play. Off returns to the same working camera.
 - **Left**: the tree over the project files. **Right**: `Parts`, `History` and `Creator`. Drag dividers to resize, fold panels with their arrows; the layout is remembered.
-- **Status bar**: selection count, camera, last message and faults. Click the fault count for a list that jumps to the item. `Ready` means that nothing is still loading.
+- **Status bar**: selection count, camera, last message and faults. Click the fault count for a list that jumps to the item. `Ready` means that nothing is still loading. While a level or Play opens, images and models are made on all cores, and single frames may take long; after that, new files come in bit by bit.
 
 ## The view
 
@@ -100,6 +100,24 @@ index.html?shot=3&width=1280&height=720&level=level.json&frame=Pillar&camera=6,4
 - `--frame ITEM` selects and fits an item, by name or id. Without `--camera` it keeps the direction of the view.
 - `--level-light`, or `level_light=1`, draws with the level's own light and film, and its own camera unless `--camera` is given.
 - A missing or faulty level, an unknown `--frame` item (the error lists available item names), or a wrong camera ends the shot with a reason: a nonzero code on the desktop, words in the page in the browser.
+
+## Scripts without a window
+
+`--script` runs a [script of actions](levels.md#scripts-of-actions) on a level and saves it, without a window or a graphics card:
+
+```sh
+build/studio my_project --level level.json --script changes.script.json --dry-run
+build/studio my_project --level level.json --script changes.script.json
+```
+
+- `--level PATH` is below the project folder. Without it the script runs on the level that `start` names in `project.json`.
+- `FILE` is looked for from the working folder and then in the project folder.
+- The report goes to the standard output as JSON, also that of a script that fails. Reasons go to the standard error.
+- The code is 0 when the script did all it says, and 1 otherwise. A script that fails changes no file.
+- `--dry-run` tells what would happen and saves nothing. With `--read-only` a script runs only so.
+- The save is a whole new file renamed into place. It is refused when the level changed since it was read. A script that changes nothing leaves the file alone.
+- An open editor on the same level sees the save as an edit from outside.
+- It does not go with `--shot`, `--record`, `--replay` or `--sound`. The browser has no command line; `Ctrl+E` runs scripts there.
 
 ## Your own game
 
