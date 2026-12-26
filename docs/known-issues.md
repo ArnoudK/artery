@@ -67,10 +67,10 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 
 ## Editor
 
-- Taking in a level that another program wrote begins the undo history anew.
 - Something new stands on what the middle of the view shows, so it may stand in another item.
 - Rows of a scroll area that are out of sight still take clicks in `artery.ui`; the editor draws what lies round them later, so that it wins.
 - `Check Project` checks levels against the kinds and whether their files are there. It does not read the models and pictures themselves.
+- Scripts run only in the editor or through the Blood API (no headless CLI flag yet). The script box has no search/highlighting, doesn't save edits back to the `.script.json` file, and doesn't auto-reload the file if it changes on disk.
 
 ## World and walkers
 

@@ -3,6 +3,7 @@
 `artery.level` reads and writes levels: files called `level.json` or ending in `.level.json`. `artery.play` puts them on a stage.
 
 - [The file](#the-file): format, units, faults
+- [Scripts of actions](#scripts-of-actions): atomic JSON scripts and undo transactions
 - [What the tables leave out](#what-the-tables-leave-out): behaviour of each kind
 - [Own shaders](#own-shaders), [Rig files](#rig-files), [Other files](#other-files)
 - [Large levels](#large-levels), [From game2](#from-game2)
@@ -44,6 +45,28 @@
 - An empty file field means none chosen. `Set.problems` gives the reason, such as `no model chosen`, and the item shows a marker. So does a file that is missing or broken.
 - A game adds its own kinds to the same `artery.level.Kinds`.
 - **Faults & schema:** every fault names item name + id, part, field, value found and allowed range/choices, with `"did you mean '…'?"` for near-matches. `Kinds.schema_json()` dumps all kinds, fields, types, units, bounds, choices and defaults as deterministic JSON (`Tools › Copy Part Schema` in the editor).
+
+## Scripts of actions
+
+`artery.level.run_script(mut editing, kinds, text, dry_run)` runs a deterministic JSON script (`{"name"?, "note"?, "seed"?, "actions": [...]}`) atomically and returns a `Report` (`Report.json()`). `Editing.begin(name)`, `commit()` and `abort()` group edits into one logical undo step (nested transactions flatten; any inner `abort` rolls back to the outermost `begin`).
+
+| `do` | Members (`?` optional) |
+| --- | --- |
+| `add` | `name`, `parent?`, `at?`, `turn?`, `scale?`, `parts?`, `id?`, `as?` |
+| `remove` | `target` (removes subtree) |
+| `rename` | `target`, `to` |
+| `move`, `turn`, `scale` | `target`, `to` or `by`; `move` takes `space?`: `parent` or `world` |
+| `set_transform` | `target`, `to` or `by` (`at`, `turn`, `scale`) |
+| `reparent` | `target`, `parent` (`null` for root), `keep?`: `world`, `local`, `nothing` |
+| `set_part`, `remove_part` | `target`, `part`, (`value` on `set_part`; missing optional fields use kind defaults) |
+| `set_field` | `target`, `part`, `field` (e.g. `layers[0].count`), `value` |
+| `duplicate` | `target`, `by?`, `name?`, `as?` (preserves internal refs in subtree) |
+| `group` | `target`, `name`, `parent?`, `at?`, `as?` |
+| `assert` | `target` or `where`; `exists?`, `part?`, `field?`, `equals?`, `count?` |
+| `query` | `target` or `where`; `part?`, `field?`, `as?` |
+
+- `target` accepts a unique name, 16-hex id, `$handle` from `as`, or a list of them. `where` filters by `name` (with `*`), `part`, `under`. `turn` accepts `[x, y, z]` degrees or `[x, y, z, w]` quaternion.
+- `Report.json()` returns `ok`, `dry_run`, `actions`, `created`, `touched`, `queries`, `faults`, plus `step`/`summary` or `failed` (0-based index)/`error`. Any failure rolls back completely.
 
 ## What the tables leave out
 

@@ -41,7 +41,7 @@
 - The pose comes first: `Place`, `Turn` in degrees and `Scale`, each with a `Reset` button. Drag a number to scrub it, or type one and press `Enter`.
 - Each part header collapses/expands on click, has `Copy` and `×` to remove it, and turns red with inline fault text when invalid. `Add part…` searches the game's kinds.
 - A value that is not in a list shows as it is, with `(missing)`. Colour channels go above 1 for HDR light. Edits reach every selected item.
-- `History` lists every step and marks the saved one.
+- `History` lists every step by name, summary (`Move Pillar (+0.5, 0, 0)`), and action/item counts; hover shows the full line. Click any row to jump to that step; undone steps stay dim until new edits happen; a green dot marks the saved step.
 
 ## Creator
 
@@ -74,8 +74,9 @@ Select one item with an `appearance` part. The panel is [`artery.creator`](chara
 
 - A save writes a whole new file and renames it into place. Undoing every step gives back the first text bit for bit.
 - Unsaved changes are copied to the host's store every ten seconds. The next start offers `Recover unsaved edits`, with `Restore` or `Discard`.
-- The editor watches the open level and its models and rigs. **To change a level from a script or agent, write the file atomically.** Without unsaved edits it reloads at once keeping camera and surviving selection (`Reloaded <path>`); with unsaved edits it asks `Keep mine` or `Take theirs`. A faulty file leaves the last good level in place and lists its faults until mended (and a broken first level opens once fixed). A save over a file that changed since it was read is refused, with an offer to overwrite. Ids are 16 hex digits and never 0; see [levels.md](levels.md#the-file).
+- The editor watches the open level and its models and rigs. **To change a level from a script or agent, write the file atomically.** Without unsaved edits it reloads at once as one undoable step (`External edit: <path>`) keeping camera and surviving selection; with unsaved edits it asks `Keep mine` or `Take theirs`. A faulty file leaves the last good level in place and lists its faults until mended (and a broken first level opens once fixed). A save over a file that changed since it was read is refused, with an offer to overwrite. Ids are 16 hex digits and never 0; see [levels.md](levels.md#the-file).
 - **For agents and scripts**: `Tools › Copy Camera` copies `EX EY EZ TX TY TZ FOV` for `--camera` (`Copy Camera for Browser` copies `camera=...`); `Copy Scene Summary` copies path, camera, item tree and faults; `Edit › Copy ID` and `Copy Item JSON` copy the selection; `Tools › Copy Part Schema` copies `Kinds.schema_json()`; `Tools › Check Project` checks every level in the project and lists faults in Problems.
+- **Scripts (`Ctrl+E`)**: `Tools › Run Script…` (also double-click/right-click a `.script.json` in Files, or `Tools › Copy Script Example`) lets you preview (`Dry Run`) or atomically apply (`Apply` / `Ctrl+Enter`) a JSON action script as one undoable step, with a copyable JSON report (`Copy Report`). Locked items are refused. See [levels.md](levels.md#scripts-of-actions).
 - A changed model reloads in place and keeps the preview's clip, time, morphs, bones and camera.
 
 ## Pictures without a window
