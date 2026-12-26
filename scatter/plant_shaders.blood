@@ -1,0 +1,401 @@
+/// How plants and stones look: wind, leaves that let light through, bark, stone and the far pictures of them all.
+namespace artery.scatter
+
+/// What near meshes and far pictures share: the plant's place and turn, wind, and which distance draws it.
+const PLANT_SHARED_WGSL: str = r"
+struct Detail {
+    // How many times its own size away a plant goes over from the level before to this, and from this to the next.
+    // Below zero there is no such level.
+    since: f32,
+    until: f32,
+    // Metres at which it is gone.
+    reach: f32,
+    // How far away in its own sizes it is too small to matter.
+    small: f32,
+}
+@group(2) @binding(0) var<uniform> detail: Detail;
+
+fn share_at(far: f32, edge: f32) -> f32 { return saturate((1.1 - far / edge) * 5.0); }
+
+// The share of screen samples that this level has at a distance. Neighbouring levels have what is left.
+fn level_cover(at: vec3f, size: f32) -> vec2f {
+    let away = distance(at, frame.eye.xyz);
+    let far = away / max(size, 0.01);
+    let low = select(0.0, share_at(far, detail.since), detail.since > 0.0);
+    let gone = min(share_at(away, detail.reach / 1.1), share_at(far, detail.small));
+    return vec2f(low, select(gone, share_at(far, detail.until), detail.until > 0.0));
+}
+
+// What the wind does to a place on a plant: the whole plant bends, its limbs swing and its leaves flutter. `local` is
+// in shares of its size, and what comes back is too.
+fn plant_wind(at: vec3f, local: vec3f, size: f32, sway: f32, phase: f32, leaf: f32, time: f32) -> vec3f {
+    let front = dot(at.xz, vec2f(0.052, 0.031));
+    let gust = 0.55 + 0.45 * sin(time * 0.62 - front) * sin(time * 0.23 - front * 0.4 + 1.0);
+    let slow = 1.0 / sqrt(max(size * 0.12, 0.35));
+    let bend = gust * (0.6 + 0.4 * sin(time * 1.25 * slow + phase - front)) * 0.020 * local.y * local.y;
+    let swing = sway * sway * gust * 0.0085 * vec3f(sin(time * 1.9 * slow + phase + dot(local, vec3f(7.0, 3.0, 5.0))),
+        0.7 * sin(time * 2.3 * slow + phase * 1.7 + dot(local, vec3f(5.0, 2.0, 8.0))), cos(time * 1.7 * slow + phase + dot(local, vec3f(4.0, 6.0, 7.0))));
+    let quick = dot(local, vec3f(61.0, 47.0, 53.0)) + phase * 5.0;
+    let flutter = leaf * gust * (0.012 / max(size, 1.0)) * vec3f(sin(time * 5.3 + quick), sin(time * 6.1 + quick * 1.3), cos(time * 4.7 + quick * 0.8));
+    return vec3f(0.86 * bend, -0.35 * bend * abs(local.y), 0.50 * bend) + swing + flutter;
+}
+
+fn plant_hash(p: vec3f) -> f32 {
+    var q = fract(p * 0.1031);
+    q += dot(q, q.zyx + 31.32);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn plant_noise(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let low = mix(mix(plant_hash(i), plant_hash(i + vec3f(1.0, 0.0, 0.0)), u.x), mix(plant_hash(i + vec3f(0.0, 1.0, 0.0)), plant_hash(i + vec3f(1.0, 1.0, 0.0)), u.x), u.y);
+    let high = mix(mix(plant_hash(i + vec3f(0.0, 0.0, 1.0)), plant_hash(i + vec3f(1.0, 0.0, 1.0)), u.x), mix(plant_hash(i + vec3f(0.0, 1.0, 1.0)), plant_hash(i + vec3f(1.0, 1.0, 1.0)), u.x), u.y);
+    return mix(low, high, u.z);
+}
+
+// Light through leaves: it comes out warmer and yellower than it went in.
+fn leaf_look(s: ptr<function, Surface>, color: vec3f, open: f32) {
+    (*s).color = color;
+    (*s).roughness = 0.62;
+    (*s).gleam = 0.018;
+    (*s).occlusion = 0.30 + 0.70 * open;
+    (*s).thin = color * vec3f(1.20, 1.05, 0.42) * (0.35 + 0.65 * open);
+    (*s).soft = vec3f(0.35);
+}
+
+// The sun behind a crown makes its rim glow towards the eye, less so where more leaves lie between.
+fn leaf_light(s: Surface, p: Placed, b: Beam, open: f32) -> vec3f {
+    let toward = saturate(dot(normalize(p.world - frame.eye.xyz), b.to));
+    let glow = pow(toward, 5.0) * 0.55 * open * open;
+    return standard_light(s, p, b) * mix(0.42, 1.0, open) + s.thin * b.color * b.open * glow / R_PI;
+}
+
+// Under a crown the sky's blue comes through other leaves first.
+fn leaf_ambient(s: Surface, p: Placed, a: Around, open: f32) -> vec3f {
+    return standard_ambient(s, p, a) * mix(vec3f(1.02, 0.98, 0.52), vec3f(1.0, 1.0, 0.80), open);
+}
+
+// Moss and lichen where stone faces the sky, and dark damp where it meets the ground.
+fn stone_cover(color: vec3f, n: vec3f, q: vec3f, size: f32) -> vec3f {
+    let broad = plant_noise(q * 1.1 + 5.0);
+    let mid = plant_noise(q * 4.3 + 11.0);
+    let moss = smoothstep(0.50, 0.92, n.y * 0.62 + broad * 0.42 + mid * 0.16) * smoothstep(0.30, 0.62, broad * 0.6 + mid * 0.4);
+    let lichen = smoothstep(0.66, 0.74, plant_noise(q * 6.1 + 31.0) * 0.72 + 0.20 * n.y + 0.08 * mid) * (1.0 - moss);
+    let foot = 1.0 - smoothstep(0.02, 0.30 + 0.12 * size, q.y - 20.0 + 0.12 * (mid - 0.5));
+    var c = mix(color, color * vec3f(0.55, 0.57, 0.50), foot);
+    c = mix(c, vec3f(0.215, 0.220, 0.165), lichen * 0.62);
+    return mix(c, mix(vec3f(0.030, 0.052, 0.012), vec3f(0.082, 0.112, 0.026), mid), moss * 0.86);
+}
+"
+
+const PLANT_WGSL: str = r"
+struct Vertex {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    // Colour, and how much it swings in the wind.
+    @location(3) color: vec4f,
+    // How open it lies to the sky, and what it is made of.
+    @location(4) more: vec2f,
+    @location(5) at: vec3f,
+    // Turn, size, species and a phase of its own.
+    @location(6) params: vec4f,
+    // The X and Z of the ground's normal, as far as it leans with it.
+    @location(7) lean: vec2f,
+    @location(8) tint: vec4f,
+}
+
+@group(1) @binding(0) var leaf_atlas: texture_2d<f32>;
+
+fn place(v: Vertex, instance: u32) -> Placed {
+    var p = new_placed();
+    let size = v.params.y;
+    p.coverage = level_cover(v.at, size);
+    if (p.coverage.x >= p.coverage.y) {
+        // Another level draws this one: all its corners meet and nothing is left.
+        p.world = v.at;
+        p.before = v.at;
+        return p;
+    }
+    let c = cos(v.params.x);
+    let s = sin(v.params.x);
+    let up = vec3f(v.lean.x, sqrt(max(1.0 - dot(v.lean, v.lean), 0.04)), v.lean.y);
+    let right = normalize(vec3f(1.0, 0.0, 0.0) - up * up.x);
+    let axes = mat3x3f(right, up, cross(right, up));
+    let turned = vec3f(v.position.x * c - v.position.z * s, v.position.y, v.position.x * s + v.position.z * c);
+    let stands = axes * turned;
+    let kind = floor(v.more.y);
+    let leaf = select(0.0, 1.0, kind < 0.5);
+    let time = frame.time.x;
+    let base = v.at + stands * size;
+    p.world = base;
+    p.before = base;
+    if (kind < 4.0 || kind > 5.5) {
+        p.world += plant_wind(v.at, turned, size, v.color.a, v.params.w, leaf, time) * size;
+        p.before += plant_wind(v.at, turned, size, v.color.a, v.params.w, leaf, time - frame.time.y) * size;
+    }
+    let n = v.normal;
+    p.normal = axes * vec3f(n.x * c - n.z * s, n.y, n.x * s + n.z * c);
+    // Round the wood, so that bark's furrows run along it.
+    let around = cross(select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.9), n);
+    p.tangent = vec4f(axes * vec3f(around.x * c - around.z * s, around.y, around.x * s + around.z * c), 1.0);
+    p.uv = v.uv;
+    p.color = vec4f(v.color.rgb * v.tint.rgb, v.more.x);
+    p.data = vec4f(v.more.y, turned * size);
+    p.data2 = vec4f(size, v.params.z, 0.0, 0.0);
+    return p;
+}
+
+// Noise over bark: X runs round the wood and comes back to its beginning after `round` steps.
+fn bark_noise(at: vec2f, round: f32) -> f32 {
+    let i = floor(at);
+    let f = at - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let x0 = i.x - round * floor(i.x / round);
+    let x1 = (i.x + 1.0) - round * floor((i.x + 1.0) / round);
+    return mix(mix(plant_hash(vec3f(x0, i.y, round)), plant_hash(vec3f(x1, i.y, round)), u.x),
+        mix(plant_hash(vec3f(x0, i.y + 1.0, round)), plant_hash(vec3f(x1, i.y + 1.0, round)), u.x), u.y);
+}
+
+// How far bark stands out, from 0 in a furrow to 1 on a plate. Plates are long, uneven and cracked across.
+fn bark_height(at: vec2f, round: f32) -> f32 {
+    let warp = (bark_noise(at * vec2f(1.0, 0.7), round) - 0.5) * 0.9;
+    let furrow = abs(bark_noise(vec2f(at.x + warp, at.y * 0.42 + 7.0), round) * 2.0 - 1.0);
+    let split = abs(bark_noise(vec2f(at.x * 2.0 + warp, at.y * 1.3 + 31.0), round * 2.0) * 2.0 - 1.0);
+    let fine = bark_noise(at * vec2f(5.0, 2.6), round * 5.0);
+    return smoothstep(0.02, 0.50, furrow) * (0.62 + 0.38 * smoothstep(0.0, 0.34, split)) * (0.78 + 0.22 * fine);
+}
+
+fn bark(s: ptr<function, Surface>, p: Placed, kind: f32) {
+    let round = max(floor(fract(p.data.x) * 256.0 + 0.5), 3.0);
+    let q = p.data.yzw + vec3f(20.0);
+    let away = distance(p.world, frame.eye.xyz);
+    let near = 1.0 - smoothstep(14.0, 55.0, away);
+    let base = p.color.rgb;
+    (*s).occlusion = p.color.a;
+    (*s).roughness = 0.88;
+    if (kind > 1.5 && kind < 2.5) {
+        // Birch: pale skin with dark bars across it, and rough black plates at the foot.
+        let bar = smoothstep(0.56, 0.66, bark_noise(vec2f(p.uv.x * 0.5, p.uv.y * 3.6), max(floor(round * 0.5), 2.0)) * 0.66 + bark_noise(vec2f(p.uv.x, p.uv.y * 9.0), round) * 0.34);
+        let foot = smoothstep(0.9, 0.1, p.data.z + 0.9 * (bark_noise(p.uv * vec2f(2.0, 1.5), round * 2.0) - 0.3));
+        let peel = 0.86 + 0.24 * bark_noise(p.uv * vec2f(1.0, 14.0), round);
+        (*s).color = mix(base * 1.35 * peel, vec3f(0.026, 0.022, 0.019), max(bar * 0.90, foot * 0.88));
+        (*s).roughness = mix(0.58, 0.92, max(bar, foot));
+        return;
+    }
+    if (near <= 0.0) { (*s).color = base * 0.82; return; }
+    let h = bark_height(p.uv, round);
+    let e = 0.05;
+    let slope = vec2f(bark_height(p.uv + vec2f(e, 0.0), round) - h, bark_height(p.uv + vec2f(0.0, e), round) - h) / e;
+    let n = (*s).shape_normal;
+    let across = normalize(p.tangent.xyz - n * dot(p.tangent.xyz, n));
+    let along = cross(n, across);
+    (*s).normal = normalize(n - (across * slope.x * 0.85 + along * slope.y * 0.40) * near);
+    let dead = kind > 2.5;
+    let deep = select(base * 0.34, base * 0.42, dead);
+    let plate = base * mix(0.95, 1.70, bark_noise(p.uv * vec2f(2.0, 1.0) + 3.0, round * 2.0));
+    var wood = mix(deep, plate, h);
+    if (!dead) {
+        // Moss climbs from the foot, and grey-green lichen sits on the plates.
+        let damp = plant_noise(q * 1.7);
+        let moss = smoothstep(0.52, 0.80, damp * 0.72 + 0.46 * exp(-max(p.data.z, 0.0) * 1.1)) * (0.30 + 0.70 * h);
+        let lichen = smoothstep(0.66, 0.78, plant_noise(q * 3.9 + 9.0)) * h;
+        wood = mix(mix(wood, vec3f(0.120, 0.128, 0.092), lichen * 0.42), vec3f(0.050, 0.078, 0.017), moss * 0.74);
+    }
+    (*s).color = mix(base * 0.82, wood, near);
+    (*s).occlusion *= mix(1.0, mix(0.42, 1.0, h), near);
+}
+
+// How far stone stands out: grit and pits, cracks, and here and there the edges of beds.
+fn stone_height(q: vec3f) -> f32 {
+    let warp = plant_noise(q * 1.9) * 2.0;
+    let bed = q.y * 5.0 + q.x * 1.7 - q.z * 1.2 + warp + 0.6 * plant_noise(q * 6.0);
+    let step = floor(bed);
+    let laid = smoothstep(0.50, 0.62, plant_hash(vec3f(step, 3.0, 7.0)) * 0.5 + 0.6 * plant_noise(q * 1.4 + 40.0));
+    let pit = plant_noise(q * 11.0) * 0.50 + plant_noise(q * 27.0) * 0.34;
+    let break_at = abs(plant_noise(q * vec3f(2.6, 1.3, 2.6) + 17.0) - 0.5);
+    let crack = smoothstep(0.0, 0.07, break_at);
+    return pit * 0.52 + smoothstep(0.0, 0.30, fract(bed)) * 0.26 * laid + crack * 0.16;
+}
+
+// Which way the broken face at a place leans. Neighbouring faces meet in crisp edges.
+fn stone_face(q: vec3f) -> vec3f {
+    let i = floor(q - 0.5);
+    var least = 9.0;
+    var face = vec3f(0.0);
+    for (var k = 0u; k < 8u; k++) {
+        let c = i + vec3f(f32(k & 1u), f32((k >> 1u) & 1u), f32(k >> 2u));
+        let r = vec3f(plant_hash(c), plant_hash(c + 17.0), plant_hash(c + 41.0));
+        let d = q - c - 0.25 - 0.5 * r;
+        let away = dot(d, d);
+        if (away < least) { least = away; face = fract(r * 7.13) - 0.5; }
+    }
+    return face;
+}
+
+fn stone(s: ptr<function, Surface>, p: Placed) {
+    let q = p.data.yzw + vec3f(20.0);
+    let near = 1.0 - smoothstep(12.0, 60.0, distance(p.world, frame.eye.xyz));
+    let n = normalize(p.normal);
+    var color = p.color.rgb * mix(0.78, 1.26, plant_noise(q * 0.8 + 3.0));
+    (*s).roughness = 0.86;
+    (*s).occlusion = p.color.a;
+    if (near > 0.0) {
+        let h = stone_height(q);
+        let e = 0.012;
+        let slope = (vec3f(stone_height(q + vec3f(e, 0.0, 0.0)), stone_height(q + vec3f(0.0, e, 0.0)), stone_height(q + vec3f(0.0, 0.0, e))) - h) / e;
+        let flat = slope - n * dot(slope, n);
+        let broken = stone_face(q * 2.3 + plant_noise(q * 3.0) * 0.5) * 0.62 + stone_face(q * 6.1 + 9.0) * 0.34;
+        (*s).normal = normalize(n + broken * near - flat * 0.055 * near / sqrt(1.0 + 0.004 * dot(flat, flat)));
+        color *= mix(1.0, 0.52 + 0.62 * h, near);
+        (*s).occlusion *= mix(1.0, saturate(0.45 + 0.70 * h), near);
+    }
+    (*s).color = stone_cover(color, normalize(mix(n, (*s).normal, 0.4)), q, p.data2.x);
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let kind = floor(p.data.x);
+    let n = normalize(p.normal);
+    // Leaves are lit by their crown and not by which side of their card shows.
+    let leafy = kind < 0.5 || kind == 6.0;
+    let tex = textureSample(leaf_atlas, texels_clamped, p.uv);
+    s.normal = n;
+    s.shape_normal = n;
+    s.metal = 0.0;
+    if (kind < 0.5) {
+        s.alpha = tex.a;
+        // Petals are bluer than leaves and keep their own colour.
+        let petal = saturate((tex.b - tex.g) * 9.0);
+        leaf_look(&s, mix(tex.rgb * p.color.rgb, tex.rgb * vec3f(0.92, 0.94, 0.90), petal), p.color.a);
+    } else if (kind == 6.0) {
+        s.alpha = tex.a;
+        s.color = p.color.rgb;
+        s.roughness = 0.55;
+        s.soft = vec3f(0.4);
+    } else {
+        s.alpha = 1.0;
+        if (kind < 3.5) { bark(&s, p, kind); }
+        else if (kind < 4.5) { stone(&s, p); }
+        else if (kind < 5.5) {
+            s.color = p.color.rgb;
+            s.roughness = 0.20;
+            s.thin = s.color * 0.28;
+        } else {
+            // Rings of sawn or broken wood.
+            let r = length(p.uv);
+            let ring = 0.5 + 0.5 * sin(r * 46.0 + 5.0 * plant_noise(vec3f(p.uv * 2.4, 3.0)));
+            let split = smoothstep(0.03, 0.10, abs(plant_noise(vec3f(normalize(p.uv + 0.0001) * 5.0, 9.0)) - 0.5));
+            s.color = p.color.rgb * mix(0.62, 1.12, ring) * mix(0.45, 1.0, split) * (1.05 - 0.45 * smoothstep(0.75, 1.0, r));
+            s.roughness = 0.90;
+        }
+    }
+    return s;
+}
+
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    if (p.data.x < 0.5) { return leaf_light(s, p, b, p.color.a); }
+    return standard_light(s, p, b);
+}
+
+fn ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    if (p.data.x < 0.5) { return leaf_ambient(s, p, a, p.color.a); }
+    return standard_ambient(s, p, a);
+}
+"
+
+const IMPOSTOR_WGSL: str = r"
+struct Vertex {
+    // Across from -0.5 to 0.5, and up from 0 to 1.
+    @location(0) corner: vec3f,
+    @location(1) at: vec3f,
+    @location(2) params: vec4f,
+    @location(3) lean: vec2f,
+    @location(4) tint: vec4f,
+}
+
+@group(1) @binding(0) var pictures: texture_2d_array<f32>;
+// Normals of the plant as it was made, and in alpha how open it lies.
+@group(1) @binding(1) var normals: texture_2d_array<f32>;
+// Width and height by species, how much it is stone, and its leaves' share of light let through.
+@group(1) @binding(2) var<uniform> species_dims: array<vec4f, 32>;
+
+fn place(v: Vertex, instance: u32) -> Placed {
+    var p = new_placed();
+    let at = v.at;
+    let size = v.params.y;
+    p.coverage = level_cover(at, size);
+    if (p.coverage.x >= p.coverage.y) {
+        p.world = at;
+        p.before = at;
+        return p;
+    }
+    let species = i32(v.params.z + 0.5);
+    let dims = species_dims[clamp(species, 0, 31)];
+    // Boxes of shadow see along the sun, whose view has no vanishing point.
+    let sees_along = abs(frame.view_proj[0].w) + abs(frame.view_proj[1].w) + abs(frame.view_proj[2].w) < 0.00001;
+    let way = normalize(select(frame.eye.xyz - (at + vec3f(0.0, dims.y * size * 0.5, 0.0)), frame.to_sun.xyz, sees_along));
+    let flat = normalize(vec2f(way.x, way.z) + vec2f(0.00001, 0.0));
+    let c = cos(v.params.x);
+    let s = sin(v.params.x);
+    // The nearest of four sides, as the plant was made, and whether it is seen from above. Neighbours go over at
+    // different heights of the eye, so that no forest does at once.
+    let side = i32(floor(atan2(-flat.x * s + flat.y * c, flat.x * c + flat.y * s) / 1.5707963 + 4.5)) % 4;
+    let above = way.y > 0.42 + 0.10 * sin(v.params.w);
+    let right = vec3f(flat.y, 0.0, -flat.x);
+    let wide = dims.x * size;
+    let tall = dims.y * size;
+    var world = at + right * v.corner.x * wide;
+    if (above) {
+        // Seen from half way up the sky.
+        let out = vec3f(flat.x, 1.0, flat.y) * 0.70710678;
+        let up = vec3f(-flat.x, 1.0, -flat.y) * 0.70710678;
+        let low = -0.35355339 * wide;
+        let high = 0.70710678 * tall + 0.35355339 * wide;
+        world += up * mix(low, high, v.corner.y) + out * wide * 0.35355339;
+    } else {
+        world.y += v.corner.y * tall;
+    }
+    let shares = vec3f(0.0, v.corner.y, 0.0);
+    p.world = world + plant_wind(at, shares, size, 0.0, v.params.w, 0.0, frame.time.x) * size;
+    p.before = world + plant_wind(at, shares, size, 0.0, v.params.w, 0.0, frame.time.x - frame.time.y) * size;
+    p.normal = vec3f(flat.x, 0.4, flat.y);
+    p.uv = vec2f(v.corner.x + 0.5, 1.0 - v.corner.y);
+    p.color = v.tint;
+    p.data = vec4f(f32(species * 8 + side + select(0, 4, above)), c, s, dims.z);
+    p.data2 = vec4f(world - at, size);
+    return p;
+}
+
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, true);
+    let layer = i32(p.data.x + 0.5);
+    let t = textureSample(pictures, texels_clamped, p.uv, layer);
+    let g = textureSample(normals, texels_clamped, p.uv, layer);
+    let m = normalize(g.xyz * 2.0 - 1.0 + vec3f(0.0, 0.0001, 0.0));
+    let n = normalize(vec3f(m.x * p.data.y - m.z * p.data.z, m.y, m.x * p.data.z + m.z * p.data.y));
+    s.alpha = t.a;
+    s.normal = n;
+    s.shape_normal = n;
+    if (p.data.w > 0.5) {
+        s.roughness = 0.86;
+        s.occlusion = g.a;
+        s.color = stone_cover(t.rgb * p.color.rgb, n, p.data2.xyz + vec3f(20.0), p.data2.w);
+    } else {
+        leaf_look(&s, t.rgb * p.color.rgb, g.a);
+    }
+    return s;
+}
+
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    if (p.data.w > 0.5) { return standard_light(s, p, b); }
+    return leaf_light(s, p, b, saturate((s.occlusion - 0.30) / 0.70));
+}
+
+fn ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    if (p.data.w > 0.5) { return standard_ambient(s, p, a); }
+    return leaf_ambient(s, p, a, saturate((s.occlusion - 0.30) / 0.70));
+}
+"

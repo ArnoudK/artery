@@ -1,12 +1,23 @@
-/// Trees, bushes and rocks drawn as instanced meshes with levels of detail, billboard impostors far
-/// off, and wind sway on the branches and leaves.
+/// Trees, bushes and stones drawn as instanced meshes. Each plant picks its own level of detail by how large it looks:
+/// a close mesh, a middle one, then a flat picture from the nearest of eight sides.
 namespace artery.scatter
 
-@derive(Copy) struct SpeciesMesh { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32, radius: f32 }
-@derive(Copy) struct PlantSpecies { near: SpeciesMesh, mid: SpeciesMesh }
+@derive(Copy) struct SpeciesMesh { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32 }
+@derive(Copy) struct PlantSpecies { near: SpeciesMesh, mid: SpeciesMesh, wide: f32, tall: f32 }
 
-@derive(Copy) struct PlantGroup { species: u32, buffer: artery.gpu.Buffer, count: u32 }
-struct PlantChunk { cx: i64, cz: i64, center_y: f32, radius: f32, groups: Vec<PlantGroup> }
+/// The plants of one species in one square of a chunk, and a ball round them all.
+@derive(Copy) struct PlantCell { first: u32, count: u32, center: math.Vec3, radius: f32, least: f32, most: f32 }
+struct PlantGroup { species: u32, buffer: artery.gpu.Buffer, count: u32, cells: Vec<PlantCell> }
+struct PlantChunk { cx: i64, cz: i64, groups: Vec<PlantGroup> }
+
+/// Squares along each side of a chunk that are drawn apart while they are near.
+const CELLS: u64 = 4
+/// Words of one plant for the GPU.
+const PLANT_WORDS: u64 = 10
+
+/// How many times its own size away a plant goes over to the next level: trees, stones and small growth, each with the
+/// change to the middle mesh, to the picture, and the size at which it is too small to see.
+const EDGES: [[f32; 3]; 3] = [[7.0, 20.0, 2000.0], [22.0, 70.0, 420.0], [20.0, 52.0, 300.0]]
 
 pub struct Plants {
     pub reach: f32 = 620.0
@@ -16,339 +27,92 @@ pub struct Plants {
     pub instances: u64 = 0
     priv surface: artery.render.SurfaceId,
     priv impostor: artery.render.SurfaceId,
-    priv fades: Vec<artery.gpu.BindGroup>
+    /// The three levels of each class of species, in one buffer that follows `reach`.
+    priv details: Vec<artery.gpu.BindGroup>
+    priv detail_buffer: artery.gpu.Buffer
+    priv detail_reach: f32
     priv group_leaf: artery.gpu.BindGroup,
     priv group_imp: artery.gpu.BindGroup,
-    priv leaf_tex: artery.gpu.Texture,
-    priv imp_tex: artery.gpu.Texture,
-    priv sizes: artery.gpu.Buffer,
     priv quad: SpeciesMesh,
     priv species: Vec<PlantSpecies>,
     priv chunks: Vec<PlantChunk>,
 }
-
-const PLANT_WGSL: str = r"
-struct Vertex {
-    @location(0) position: vec3f,
-    @location(1) normal: vec3f,
-    @location(2) uv: vec2f,
-    @location(3) color: vec4f,
-    @location(4) at: vec3f,
-    @location(5) params: vec4f,
-    @location(6) tint: vec4f,
-}
-
-@group(1) @binding(0) var leaf_atlas: texture_2d<f32>;
-
-@group(2) @binding(0) var<uniform> plant_cover: vec4f;
-
-fn place(v: Vertex, instance: u32) -> Placed {
-    var p = new_placed();
-    p.coverage = plant_cover.xy;
-    let yaw = v.params.x;
-    let scale = v.params.y;
-    let phase = v.params.w;
-    let c = cos(yaw);
-    let s = sin(yaw);
-    let local = v.position;
-    let rotated = vec3f(local.x * c - local.z * s, local.y, local.x * s + local.z * c);
-    var world = v.at + rotated * scale;
-    let sway = max(v.color.a, 0.0);
-    let time = frame.time.x;
-    let h = max(local.y, 0.0);
-    let gust = sin(time * 0.95 + v.at.x * 0.055 + v.at.z * 0.045 + phase) * 0.60
-        + 0.40 * sin(time *2.15 + local.y * 2.8 + phase * 1.7);
-    let gust_before = sin((time - frame.time.y) * 0.95 + v.at.x * 0.055 + v.at.z * 0.045 + phase) * 0.60
-        + 0.40 * sin((time - frame.time.y) * 2.15 + local.y * 2.8 + phase * 1.7);
-    let bend = gust * (0.30 + 0.70 * sway) * (0.22 + 0.78 * h * h);
-    let bend_before = gust_before * (0.30 + 0.70 * sway) * (0.22 + 0.78 * h * h);
-    let flutter = sin(time * 4.6 + v.at.x * 1.1 + h * 8.0 + phase * 3.1) * sway * sway * sway;
-    let flutter_before = sin((time - frame.time.y) * 4.6 + v.at.x * 1.1 + h * 8.0 + phase * 3.1) * sway * sway * sway;
-    let shift = vec3f(0.070 * bend + 0.020 * flutter, -(0.012 * abs(bend) + 0.005 * abs(flutter)) * h, 0.048 * bend + 0.014 * flutter) * scale;
-    let shift_before = vec3f(0.070 * bend_before + 0.020 * flutter_before, -(0.012 * abs(bend_before) + 0.005 * abs(flutter_before)) * h, 0.048 * bend_before + 0.014 * flutter_before) * scale;
-    p.world = world + shift;
-    p.before = world + shift_before;
-    let n = v.normal;
-    p.normal = normalize(vec3f(n.x * c - n.z * s, n.y, n.x * s + n.z * c));
-    p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
-    p.uv = v.uv;
-    p.color = vec4f(v.color.rgb * v.tint.rgb, 1.0);
-    // Where on the plant it is in metres, for the bark, whose birches are marked by a 2.
-    let birch = abs(v.params.z - 2.0) < 0.5 || abs(v.params.z - 9.0) < 0.5;
-    p.data = vec4f(select(v.color.a, 2.0, birch && v.uv.y < 0.06), rotated * scale);
-    return p;
-}
-
-fn bark_hash(p: vec3f) -> f32 {
-    var q = fract(p * 0.1031);
-    q += dot(q, q.zyx + 31.32);
-    return fract((q.x + q.y) * q.z);
-}
-
-fn bark_noise(p: vec3f) -> f32 {
-    let i = floor(p);
-    let f = p - i;
-    let u = f * f * (3.0 - 2.0 * f);
-    let low = mix(mix(bark_hash(i), bark_hash(i + vec3f(1.0, 0.0, 0.0)), u.x), mix(bark_hash(i + vec3f(0.0, 1.0, 0.0)), bark_hash(i + vec3f(1.0, 1.0, 0.0)), u.x), u.y);
-    let high = mix(mix(bark_hash(i + vec3f(0.0, 0.0, 1.0)), bark_hash(i + vec3f(1.0, 0.0, 1.0)), u.x), mix(bark_hash(i + vec3f(0.0, 1.0, 1.0)), bark_hash(i + vec3f(1.0, 1.0, 1.0)), u.x), u.y);
-    return mix(low, high, u.z);
-}
-
-// How far bark stands out, from 0 in a furrow to 1. Furrows run up what grows upright.
-fn bark_height(q: vec3f, upright: f32) -> f32 {
-    let along = mix(vec3f(15.0), vec3f(24.0, 3.4, 24.0), upright);
-    let wide = bark_noise(q * along + 1.1 * bark_noise(q * 4.0));
-    let fine = bark_noise(q * along * vec3f(2.6, 4.5, 2.6) + 9.0);
-    return smoothstep(0.0, 0.62, abs(wide * 2.0 - 1.0)) * (0.62 + 0.38 * fine);
-}
-
-// Bark up close: relief, dark furrows, and moss about the foot. Far off its colour alone.
-fn bark(s: ptr<function, Surface>, p: Placed) {
-    let q = p.data.yzw + vec3f(20.0);
-    let near = 1.0 - smoothstep(12.0, 40.0, distance(p.world, frame.eye.xyz));
-    let upright = saturate((p.uv.x - 0.02) * 5.0);
-    let base = (*s).color;
-    if (p.data.x > 1.5) {
-        // Birch: smooth pale skin with dark bars across, and rough dark plates at the foot.
-        let bar = smoothstep(0.55, 0.66, bark_noise(q * vec3f(3.2, 19.0, 3.2)) * 0.62 + bark_noise(q * vec3f(9.0, 44.0, 9.0)) * 0.38);
-        let foot = smoothstep(0.55, 0.15, p.data.z + 0.35 * bark_noise(q * 6.0));
-        (*s).color = mix(base * 1.25, vec3f(0.028, 0.024, 0.021), max(bar * 0.88, foot * 0.8));
-        (*s).roughness = mix(0.62, 0.9, max(bar, foot));
-        return;
-    }
-    if (near <= 0.0) { return; }
-    let h = bark_height(q, upright);
-    let e = 0.007;
-    let slope = (vec3f(bark_height(q + vec3f(e, 0.0, 0.0), upright), bark_height(q + vec3f(0.0, e, 0.0), upright), bark_height(q + vec3f(0.0, 0.0, e), upright)) - h) / e;
-    let n = (*s).shape_normal;
-    (*s).normal = normalize(n - (slope - n * dot(slope, n)) * 0.013 * near);
-    let moss = smoothstep(0.50, 0.78, bark_noise(q * 2.3) * 0.7 + 0.42 * exp(-max(p.data.z, 0.0) * 0.8)) * (0.35 + 0.65 * h);
-    let wood = mix(base * 0.50, base * mix(1.15, 1.75, bark_noise(q * 5.0)), h);
-    (*s).color = mix(base, mix(wood, vec3f(0.045, 0.075, 0.018), moss * 0.62), near);
-    (*s).occlusion = mix(0.94, mix(0.55, 1.0, h), near);
-    (*s).roughness = 0.88;
-}
-
-fn surface(p: Placed, front: bool) -> Surface {
-    var s = new_surface(p, front);
-    let solid = p.uv.x < 0.24 && p.uv.y < 0.24;
-    let tex = textureSample(leaf_atlas, texels_clamped, p.uv);
-    var color = vec3f(1.0);
-    var alpha = 1.0;
-    if (!solid) {
-        color = tex.rgb;
-        alpha = tex.a;
-    }
-    s.color = color * p.color.rgb;
-    s.alpha = alpha;
-    let n = normalize(p.normal);
-    s.normal = n;
-    s.shape_normal = n;
-    s.metal = 0.0;
-    if (solid) {
-        let crystal = p.data.x < -0.5;
-        s.roughness = select(0.84, 0.22, crystal);
-        s.occlusion = 0.94;
-        s.thin = select(vec3f(0.0), s.color * 0.28, crystal);
-        s.sheen = select(vec3f(0.0), s.color * 0.08, crystal);
-        s.sheen_roughness = 0.40;
-        if (p.uv.y < 0.06) { bark(&s, p); }
-    } else {
-        // Leaves are thin: sunlight and sky shine through the far side and the card edges glow.
-        s.roughness = 0.76;
-        s.occlusion = 0.90;
-        s.thin = s.color * 0.88;
-        s.sheen = s.color * 0.16;
-        s.sheen_roughness = 0.55;
-        s.soft = vec3f(0.34);
-    }
-    return s;
-}
-"
-
-const IMPOSTOR_WGSL: str = r"
-struct Vertex {
-    // The billboard quad: x across from -0.5 to 0.5, y up from 0 to 1.
-    @location(0) corner: vec3f,
-    @location(1) at: vec3f,
-    @location(2) params: vec4f,
-    @location(3) tint: vec4f,
-}
-
-@group(1) @binding(0) var impostors: texture_2d_array<f32>;
-@group(1) @binding(1) var<uniform> species_dims: array<vec4f, 16>;
-
-@group(2) @binding(0) var<uniform> plant_cover: vec4f;
-
-fn place(v: Vertex, instance: u32) -> Placed {
-    var p = new_placed();
-    p.coverage = plant_cover.xy;
-    let at = v.at;
-    let scale = v.params.y;
-    let variant = i32(v.params.z + 0.5);
-    let eye = frame.eye.xyz;
-    let flat = vec3f(eye.x - at.x, 0.0, eye.z - at.z);
-    let flen = length(flat);
-    let toward = select(vec3f(0.0, 0.0, 1.0), flat / max(flen, 0.001), flen > 0.001);
-    let right = normalize(cross(vec3f(0.0, 1.0, 0.0), toward));
-    let dims = species_dims[u32(clamp(variant, 0, 15))];
-    let wide = scale * dims.x;
-    let tall = scale * dims.y;
-    let world = at + right * v.corner.x * wide + vec3f(0.0, v.corner.y * tall, 0.0);
-    p.world = world;
-    p.before = world;
-    p.normal = normalize(toward * 0.45 + vec3f(0.0, 0.8, 0.0));
-    p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
-    p.uv = vec2f(v.corner.x + 0.5, 1.0 - v.corner.y);
-    p.color = vec4f(v.tint.rgb, 1.0);
-    p.data = vec4f(v.params.z, 0.0, 0.0, 0.0);
-    return p;
-}
-
-fn imp_hash2(p: vec2f) -> f32 {
-    return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
-}
-
-fn imp_noise2(p: vec2f) -> f32 {
-    let i = floor(p);
-    let f = p - i;
-    let u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(imp_hash2(i), imp_hash2(i + vec2f(1.0, 0.0)), u.x),
-        mix(imp_hash2(i + vec2f(0.0, 1.0)), imp_hash2(i + vec2f(1.0, 1.0)), u.x), u.y);
-}
-
-fn imp_stone(layer: i32) -> bool { return layer == 5 || layer == 6 || layer == 11 || (layer >= 12 && layer <= 14); }
-
-fn surface(p: Placed, front: bool) -> Surface {
-    var s = new_surface(p, front);
-    let layer = i32(p.data.x + 0.5);
-    let t = textureSample(impostors, texels_clamped, p.uv, layer);
-    let stone = imp_stone(layer);
-    s.color = t.rgb * p.color.rgb * select(1.0, 0.96, stone);
-    s.alpha = t.a;
-    s.normal = normalize(p.normal);
-    s.shape_normal = s.normal;
-    s.metal = 0.0;
-    if (stone) {
-        s.roughness = 0.82;
-        s.occlusion = 0.94;
-        s.thin = s.color * 0.06;
-        s.sheen = s.color * 0.02;
-        s.sheen_roughness = 0.55;
-    } else {
-        // Tall crowns catch more sky and sun at the top; pockets between crowns are darker.
-        let h = 1.0 - p.uv.y;
-        let gap = imp_noise2(p.world.xz * 0.16 + vec2f(3.0, 7.0));
-        let mott = imp_noise2(p.uv * vec2f(6.0, 4.0) + p.color.rg * 11.0 + vec2f(p.world.x * 0.07, p.world.z * 0.07));
-        let clump = imp_noise2(p.uv * vec2f(2.2, 1.8) + vec2f(f32(layer) * 3.1, p.world.x * 0.13));
-        let lift = mix(0.46, 1.10, smoothstep(0.02, 0.82, h));
-        let shade = lift * (0.86 + 0.22 * mott) * (0.86 + 0.22 * clump) * (0.80 + 0.30 * gap);
-        s.occlusion = shade;
-        s.roughness = 0.86;
-        s.thin = s.color * 0.52;
-        s.sheen = s.color * 0.10;
-        s.sheen_roughness = 0.55;
-    }
-    return s;
-}
-
-fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
-    let layer = i32(p.data.x + 0.5);
-    if (imp_stone(layer)) { return standard_light(s, p, b); }
-    let n = normalize(s.shape_normal);
-    let sun = normalize(b.to);
-    let facing = saturate(dot(n, sun) * 0.5 + 0.5);
-    let back = saturate(1.0 - max(dot(n, sun), 0.0));
-    let direct = 0.15 * mix(0.45, 1.0, facing) + 0.075 * back;
-    return s.color * b.color * b.open * direct * s.occlusion;
-}
-
-fn ambient(s: Surface, p: Placed, a: Around) -> vec3f {
-    let layer = i32(p.data.x + 0.5);
-    if (imp_stone(layer)) { return standard_ambient(s, p, a); }
-    return s.color * (a.diffuse * 0.80 + a.mirror * 0.02) * s.occlusion;
-}
-"
 
 fn upload_mesh(mut gpu: artery.gpu.Stream, built: Built) -> SpeciesMesh {
     let vertices = gpu.buffer(artery.gpu.VERTICES, built.verts.len() * 4)
     gpu.write_floats(vertices, 0, built.verts)
     let indices = gpu.buffer(artery.gpu.INDICES, built.indices.len() * 4)
     gpu.write(indices, 0, built.indices)
-    let radius = 0.0f32
-    for i in 0..built.verts.len() / 12 {
-        let (x, y, z) = (built.verts[i * 12], built.verts[i * 12 + 1], built.verts[i * 12 + 2])
-        radius = radius.max((x * x + y * y + z * z).sqrt())
-    }
-    SpeciesMesh { vertices: vertices, indices: indices, count: built.indices.len().to_u32(), radius: radius + 0.1 }
+    SpeciesMesh { vertices: vertices, indices: indices, count: built.indices.len().to_u32() }
 }
 
 fn make_quad(mut gpu: artery.gpu.Stream) -> SpeciesMesh {
-    let verts: Vec<f32> = [
-        -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, -0.5, 1.0, 0.0
-    ]
-    let indices: Vec<u32> = [0, 1, 2, 0, 2, 3]
-    let vertices = gpu.buffer(artery.gpu.VERTICES, verts.len() * 4)
-    gpu.write_floats(vertices, 0, verts)
-    let ibuf = gpu.buffer(artery.gpu.INDICES, indices.len() * 4)
-    gpu.write(ibuf, 0, indices)
-    SpeciesMesh { vertices: vertices, indices: ibuf, count: 6, radius: 1.0 }
+    let vertices = gpu.buffer(artery.gpu.VERTICES, 48)
+    gpu.write_floats(vertices, 0, [-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, -0.5, 1.0, 0.0])
+    let indices = gpu.buffer(artery.gpu.INDICES, 24)
+    gpu.write(indices, 0, [0, 1, 2, 0, 2, 3])
+    SpeciesMesh { vertices: vertices, indices: indices, count: 6 }
 }
 
-/// Builds the species meshes, leaf atlas and billboard atlas, and the surfaces that draw them.
+/// Which row of `EDGES` a species goes by.
+fn class_of(species: u32) -> u64 { if is_tree(species) { 0 } else if is_stone(species) { 1 } else { 2 } }
+
+/// Builds the species meshes, leaf atlas and far pictures, and the surfaces that draw them. Do this while loading.
 pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Plants {
     let leaf_layout = gpu.layout([artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }])
     let imp_layout = gpu.layout([
+        artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT },
         artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT },
         artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }
     ])
     let atlas = leaf_pixels()
     let leaf_tex = make_leaf_texture(mut gpu, atlas)
-    let imp_layers: Vec<Vec<u8>> = []
+    let pictures: Vec<Baked> = []
     let species: Vec<PlantSpecies> = []
-    let dims: Vec<f32> = []
+    let dims: Vec<f32> = Vec.filled(32 * 4, 0.0)
     for s in 0..SPECIES {
-        let near_built = make_species(s.to_u32(), 0)
-        let mid_built = make_species(s.to_u32(), 1)
-        let (wide, tall) = species_size(near_built)
-        for f in [wide, tall, 0.0, 0.0] { dims.push(f) }
-        // Bake the close model before it moves onto the GPU.
-        let baked = bake_impostor(near_built, atlas)
-        imp_layers.push(move baked)
-        species.push(PlantSpecies { near: upload_mesh(mut gpu, near_built), mid: upload_mesh(mut gpu, mid_built) })
+        let built = make_species(s.to_u32(), 0)
+        let (wide, tall) = species_size(built)
+        dims[s * 4] = wide
+        dims[s * 4 + 1] = tall
+        dims[s * 4 + 2] = if is_stone(s.to_u32()) { 1.0 } else { 0.0 }
+        for view in 0..IMPOSTOR_VIEWS { pictures.push(bake_impostor(built, atlas, view)) }
+        species.push(PlantSpecies { near: upload_mesh(mut gpu, built), mid: upload_mesh(mut gpu, make_species(s.to_u32(), 1)), wide: wide, tall: tall })
     }
-    while dims.len() < 16 * 4 { for f in [0.0f32, 0.0, 0.0, 0.0] { dims.push(f) } }
-    let sizes = gpu.buffer(artery.gpu.UNIFORM, 16 * 4 * 4)
+    let sizes = gpu.buffer(artery.gpu.UNIFORM, 32 * 4 * 4)
     gpu.write_floats(sizes, 0, dims)
-    let imp_tex = make_impostor_texture(mut gpu, imp_layers)
+    let (color, normal) = make_impostor_textures(mut gpu, pictures)
     let group_leaf = gpu.bind_group(leaf_layout, [.Texture { it: leaf_tex }])
-    let group_imp = gpu.bind_group(imp_layout, [.Texture { it: imp_tex }, .Buffer { it: sizes }])
-    // One small table of complementary intervals shared by every chunk.
-    let fade_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }])
-    let ranges = gpu.buffer(artery.gpu.UNIFORM, 129 * 256)
-    let fades: Vec<artery.gpu.BindGroup> = []
-    for i in 0..129u32 {
-        let low = if i > 64 { (i - 64).to_f32() / 64.0 } else { 0.0 }
-        let high = if i > 64 { 1.0 } else { i.to_f32() / 64.0 }
-        gpu.write_floats(ranges, i.to_u64() * 256, [low, high, 0.0, 0.0])
-        fades.push(gpu.bind_group(fade_layout, [.Part { it: ranges, at: i * 256, bytes: 16 }]))
-    }
+    let group_imp = gpu.bind_group(imp_layout, [.Texture { it: color }, .Texture { it: normal }, .Buffer { it: sizes }])
+    let detail_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }])
+    let detail_buffer = gpu.buffer(artery.gpu.UNIFORM, 9 * 256)
+    let details: Vec<artery.gpu.BindGroup> = []
+    for i in 0..9u32 { details.push(gpu.bind_group(detail_layout, [.Part { it: detail_buffer, at: i * 256, bytes: 16 }])) }
+    let each = artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Float2, .Unorm8x4], per_instance: true }
     let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: PLANT_WGSL, layouts: [leaf_layout, fade_layout], vertices: [
-            artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float2, .Float4] },
-            artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
-        ], see: .Holes, cull: .None, lit: .Standard, shadow_bias: 2, shadow_slope: 2.0
-    })
-    let impostor = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: IMPOSTOR_WGSL, layouts: [imp_layout, fade_layout], vertices: [
-            artery.gpu.VertexBuffer { parts: [.Float3] },
-            artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
+        code: "$PLANT_SHARED_WGSL$PLANT_WGSL", layouts: [leaf_layout, detail_layout], vertices: [
+            artery.gpu.VertexBuffer { parts: [.Float3, .Float3, .Float2, .Float4, .Float2] }, each.clone()
         ], see: .Holes, cull: .None, lit: .Own, shadow_bias: 2, shadow_slope: 2.0
     })
-    let quad = make_quad(mut gpu)
+    let impostor = r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: "$PLANT_SHARED_WGSL$IMPOSTOR_WGSL", layouts: [imp_layout, detail_layout], vertices: [
+            artery.gpu.VertexBuffer { parts: [.Float3] }, move each
+        ], see: .Holes, cull: .None, lit: .Own, shadow_bias: 2, shadow_slope: 2.0
+    })
     Plants {
-        surface: surface, impostor: impostor, fades: move fades, group_leaf: group_leaf, group_imp: group_imp, leaf_tex: leaf_tex, imp_tex: imp_tex
-        quad: quad, species: species, chunks: [], sizes: sizes
+        surface: surface, impostor: impostor, details: move details, detail_buffer: detail_buffer, detail_reach: 0.0, group_leaf: group_leaf, group_imp: group_imp
+        quad: make_quad(mut gpu), species: species, chunks: []
+    }
+}
+
+/// Tells the shaders where levels go over into one another.
+fn Plants.write_details(mut pl: Plants, mut gpu: artery.gpu.Stream) {
+    if pl.detail_reach == pl.reach { return }
+    pl.detail_reach = pl.reach
+    for class in 0..3u64 {
+        let (mid, far, small) = (EDGES[class][0], EDGES[class][1], EDGES[class][2])
+        let ends: [f32; 4] = [-1.0, mid, far, -1.0]
+        for level in 0..3u64 { gpu.write_floats(pl.detail_buffer, (class * 3 + level) * 256, [ends[level], ends[level + 1], pl.reach, small]) }
     }
 }
 
@@ -356,28 +120,55 @@ fn plant_chunk_offset(eye: math.Vec3, x0: f32, z0: f32, size: f32) -> f32 {
     (x0 - eye.x).max(eye.x - x0 - size).max((z0 - eye.z).max(eye.z - z0 - size)).max(0.0)
 }
 
-fn instance_words(mut words: Vec<u32>, p: Plant) -> bool {
-    if p.kind != BUSH && p.kind != TREE && p.kind != ROCK { return false }
-    if p.variant.to_u64() >= SPECIES { return false }
-    let tint = 0.76 + 0.24 * p.tone
-    let shade = math.Vec3.new(tint, tint, tint * (0.96 + 0.06 * p.tone))
-    let sink: f32 = if p.kind == ROCK {
-        if p.variant == 11 { p.size * 0.10 } else { p.size * 0.16 }
-    } else { p.size * 0.02 }
-    words.push(p.at.x.to_bits())
-    words.push((p.at.y - sink).to_bits())
-    words.push(p.at.z.to_bits())
-    words.push(p.yaw.to_bits())
-    words.push(p.size.to_bits())
-    words.push(p.variant.to_f32().to_bits())
-    words.push((p.tone * std.f32.TAU).to_bits())
-    words.push(pack_color(shade))
-    true
+fn instance_words(mut words: Vec<u32>, p: Plant) {
+    // Neighbours differ in warmth and shade, and now and then one turns early.
+    let warm: f32 = (p.tone * 7.31).fract()
+    let shade: f32 = 0.74 + 0.26 * p.tone
+    let tint = if is_stone(p.variant) { v3(shade, shade * 0.985, shade * (0.94 + 0.06 * warm)) } else { v3(shade * (0.86 + 0.14 * warm + if warm > 0.93 { 0.12 } else { 0.0 }), shade, shade * (1.0 - 0.18 * warm)) }
+    let sink: f32 = p.size * if is_stone(p.variant) { 0.03 } else { 0.0 }
+    let lean: f32 = leans(p.variant)
+    for f in [p.at.x, p.at.y - sink, p.at.z, p.yaw, p.size, p.variant.to_f32(), p.tone * std.f32.TAU, p.normal.x * lean, p.normal.z * lean] { words.push(f.to_bits()) }
+    words.push(pack_color(tint))
+}
+
+/// Which square of a chunk a plant stands in.
+fn square_of(p: Plant, low_x: f32, low_z: f32, size: f32) -> u64 {
+    let last: f32 = (CELLS - 1).to_f32()
+    let (x, z) = (((p.at.x - low_x) / size * CELLS.to_f32()).max(0.0).min(last).to_u64(), ((p.at.z - low_z) / size * CELLS.to_f32()).max(0.0).min(last).to_u64())
+    z * CELLS + x
+}
+
+/// Puts one species' plants of a chunk on the GPU, square by square.
+fn make_group(mut gpu: artery.gpu.Stream, species: u32, mesh: PlantSpecies, plants: [Plant], low_x: f32, low_z: f32, size: f32) -> PlantGroup {
+    let words: Vec<u32> = Vec.with_capacity(plants.len * PLANT_WORDS)
+    let cells: Vec<PlantCell> = []
+    for square in 0..CELLS * CELLS {
+        let first = words.len() / PLANT_WORDS
+        let (low, high) = (math.Vec3.splat(1e30), math.Vec3.splat(-1e30))
+        let (least, most): (f32, f32) = (1e30, 0.0)
+        for p in plants {
+            if square_of(p, low_x, low_z, size) != square { continue }
+            instance_words(mut words, p)
+            let far = v3(mesh.wide * 0.5, 0.0, mesh.wide * 0.5).scale(p.size)
+            low = low.min(p.at.sub(far))
+            high = high.max(p.at.add(far).add(v3(0.0, mesh.tall * p.size, 0.0)))
+            least = least.min(p.size)
+            most = most.max(p.size)
+        }
+        let count = words.len() / PLANT_WORDS - first
+        if count == 0 { continue }
+        // Wind, and the lean of what lies on a slope, carry a plant a little out of its box.
+        cells.push(PlantCell { first: first.to_u32(), count: count.to_u32(), center: low.add(high).scale(0.5), radius: high.distance(low) * 0.5 + most * 0.25, least: least, most: most })
+    }
+    let buffer = gpu.buffer(artery.gpu.VERTICES, words.len() * 4)
+    gpu.write(buffer, 0, words)
+    PlantGroup { species: species, buffer: buffer, count: plants.len.to_u32(), cells: cells }
 }
 
 /// Grows the chunks of bushes, trees and stones near the eye, and lets go of far ones.
 pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terrain.Ground, rules: [Rule],
     maps: [DensityMap], seed: u32, eye: math.Vec3) -> u64 {
+    pl.write_details(mut gpu)
     let i = pl.chunks.len()
     while i > 0 {
         i -= 1
@@ -409,34 +200,17 @@ pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terra
         if made >= pl.budget { break }
         let (cx, cz) = (t.1, t.2)
         let (x0, z0) = (cx.to_f32() * pl.chunk, cz.to_f32() * pl.chunk)
+        // A chunk whose ground is not loaded waits for it rather than staying bare.
+        if g.spot(x0 + pl.chunk * 0.5, z0 + pl.chunk * 0.5) is .None { continue }
         let plants: Vec<Plant> = []
         gather(g, rules, maps, seed, x0, z0, x0 + pl.chunk, z0 + pl.chunk, mut plants)
-        let words: Vec<Vec<u32>> = []
-        let counts: Vec<u32> = Vec.filled(SPECIES, 0)
-        for _ in 0..SPECIES { words.push([]) }
-        let sum_y = 0.0f32
-        let used = 0u64
-        let most = 1.0f32
-        for p in plants {
-            let si = p.variant.to_u64()
-            if si < SPECIES && instance_words(mut words[si], p) {
-                counts[si] += 1
-                sum_y += p.at.y
-                used += 1
-                most = most.max(p.size)
-            }
-        }
-        let center_y: f32 = if used > 0 { sum_y / used.to_f32() } else { 0.0 }
         let groups: Vec<PlantGroup> = []
-        for si in 0..SPECIES {
-            if counts[si] == 0 { continue }
-            let buf = gpu.buffer(artery.gpu.VERTICES, words[si].len() * 4)
-            gpu.write(buf, 0, words[si])
-            groups.push(PlantGroup { species: si.to_u32(), buffer: buf, count: counts[si] })
+        for species in 0..SPECIES.to_u32() {
+            let own: Vec<Plant> = []
+            for p in plants { if p.variant == species && (p.kind == BUSH || p.kind == TREE || p.kind == ROCK) { own.push(p) } }
+            if own.len() > 0 { groups.push(make_group(mut gpu, species, pl.species[species.to_u64()], own, x0, z0, pl.chunk)) }
         }
-        pl.chunks.push(PlantChunk {
-            cx: cx, cz: cz, center_y: center_y, radius: pl.chunk * 0.70711 + most * 1.05 + 1.0, groups: groups
-        })
+        pl.chunks.push(PlantChunk { cx: cx, cz: cz, groups: groups })
         made += 1
     }
     pl.instances = 0
@@ -444,38 +218,49 @@ pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terra
     pl.instances
 }
 
-/// Adds draws for the visible chunks, choosing close meshes, middle meshes and far impostors.
+/// The share of screen samples that the level before an edge still has; the shader's `share_at`.
+fn plant_share(far: f32, edge: f32) -> f32 { ((1.1 - far / edge) * 5.0).max(0.0).min(1.0) }
+
+/// Adds draws for the plants on the GPU: a square at a time for the close and middle meshes, and a chunk at a time for
+/// the pictures. The shader leaves out what a level does not own.
 pub fn Plants.draws(pl: Plants, eye: math.Vec3, mut out: Vec<artery.render.Draw>) {
     for c in pl.chunks {
-        let (cx, cz) = ((c.cx.to_f32() + 0.5) * pl.chunk, (c.cz.to_f32() + 0.5) * pl.chunk)
-        let dist = math.Vec3.new(cx, c.center_y, cz).sub(eye).length()
-        let center = math.Vec3.new(cx, c.center_y + 3.0, cz)
         for grp in c.groups {
-            let si = grp.species.to_u64()
-            let mesh = pl.species[si]
-            let rock = grp.species == 5 || grp.species == 6 || grp.species == 11 || (grp.species >= 12 && grp.species <= 14)
-            let small = grp.species >= 3 && grp.species <= 4 || grp.species == 9 || grp.species == 10
-            let near_at: f32 = if rock { 55.0 } else if small { 46.0 } else { 78.0 }
-            let mid_at: f32 = if rock { 165.0 } else if small { 115.0 } else { 235.0 }
-            let near = plant_share(dist, near_at)
-            let mid = plant_share(dist, mid_at)
-            for level in 0..3u64 {
-                let (low, high) = match level { 0 => (0u64, near), 1 => (near, mid), _ => (mid, 64u64) }
-                if low == high { continue }
-                let fade = if low == 0 { high } else { 64 + low }
-                let part = match level { 0 => mesh.near, 1 => mesh.mid, _ => pl.quad }
-                out.push(artery.render.Draw {
-                    fading: fade != 64, surface: if level == 2 { pl.impostor } else { pl.surface }
-                    groups: [.Some(if level == 2 { pl.group_imp } else { pl.group_leaf }), .Some(pl.fades[fade]), .None]
-                    vertices: [.Some(part.vertices), .Some(grp.buffer)], indices: .Some(part.indices), first: 0, count: part.count
-                    first_instance: 0, instances: grp.count, center: center, radius: c.radius, shadows: true
-                })
+            let mesh = pl.species[grp.species.to_u64()]
+            let class = class_of(grp.species)
+            let edges = EDGES[class]
+            let (pictured, largest) = (false, 0.0f32)
+            let (low, high) = (math.Vec3.splat(1e30), math.Vec3.splat(-1e30))
+            for cell in grp.cells {
+                let away: f32 = cell.center.distance(eye)
+                // The nearest and farthest that one of its plants may be, in its own sizes.
+                let (near, far): (f32, f32) = ((away - cell.radius).max(0.0) / cell.most, (away + cell.radius) / cell.least)
+                let reach = math.Vec3.splat(cell.radius)
+                largest = largest.max(cell.most)
+                low = low.min(cell.center.sub(reach))
+                high = high.max(cell.center.add(reach))
+                if plant_share(far, edges[1]) < 1.0 { pictured = true }
+                for level in 0..2u64 {
+                    if plant_share(near, edges[level]) <= 0.0 { continue }
+                    if level == 1 && plant_share(far, edges[0]) >= 1.0 { continue }
+                    let part = if level == 0 { mesh.near } else { mesh.mid }
+                    let whole = plant_share(far, edges[level]) >= 1.0 && (level == 0 || plant_share(near, edges[0]) <= 0.0)
+                    out.push(artery.render.Draw {
+                        fading: !whole, surface: pl.surface, groups: [.Some(pl.group_leaf), .Some(pl.details[class * 3 + level]), .None]
+                        vertices: [.Some(part.vertices), .Some(grp.buffer)], indices: .Some(part.indices), first: 0, count: part.count
+                        first_instance: cell.first, instances: cell.count, center: cell.center, radius: cell.radius, shadows: true
+                    })
+                }
             }
+            if !pictured { continue }
+            let radius: f32 = high.distance(low) * 0.5
+            let center = low.add(high).scale(0.5)
+            if center.distance(eye) - radius > pl.reach.min(edges[2] * largest * 1.1) { continue }
+            out.push(artery.render.Draw {
+                fading: true, surface: pl.impostor, groups: [.Some(pl.group_imp), .Some(pl.details[class * 3 + 2]), .None]
+                vertices: [.Some(pl.quad.vertices), .Some(grp.buffer)], indices: .Some(pl.quad.indices), first: 0, count: pl.quad.count
+                first_instance: 0, instances: grp.count, center: center, radius: radius, shadows: true
+            })
         }
     }
-}
-
-
-fn plant_share(distance: f32, edge: f32) -> u64 {
-    ((1.1 - distance / edge) * 320.0).max(0.0).min(64.0).round().to_u64()
 }

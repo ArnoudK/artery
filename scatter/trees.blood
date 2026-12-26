@@ -1,0 +1,381 @@
+/// Trees that grow: a trunk with roots, limbs that fork and bend towards the light, and twigs of leaves at their ends.
+namespace artery.scatter
+
+/// How far under its foot a trunk begins, in shares of the tree's height, so that no end shows on a slope.
+const UNDER: f32 = -0.07
+
+/// How a broad-leaved tree or shrub grows. Lengths are shares of its height.
+struct Habit {
+    /// The leaves' colours, and the first cell of the atlas they use and how many.
+    variant: u32
+    cell: u32
+    cells: u32
+    wood: Wood
+    trunk: f32
+    radius: f32
+    /// The crown: its middle and its reach sideways and up.
+    crown: math.Vec3
+    reach: math.Vec3
+    /// Limbs off the trunk, the share of it where they begin, and how steeply they rise from first to last.
+    limbs: u64
+    from: f32
+    rise_low: f32
+    rise_high: f32
+    /// Branches off each limb, and cards of leaves on each branch.
+    forks: u64
+    leaves: u64
+    card: f32
+    /// How far twigs hang: 0 not, 1 straight down.
+    hang: f32
+    wander: f32
+    seed: u32
+    /// 0 is the closest and finest, 1 the middle distance.
+    detail: u32
+}
+
+/// How much of the sky a place in a crown sees, from its heart to its rim, with more above than below.
+fn crown_open(at: math.Vec3, h: Habit) -> f32 {
+    let d = at.sub(h.crown)
+    let q = v3(d.x / h.reach.x, d.y / h.reach.y, d.z / h.reach.z)
+    (artery.terrain.ease(0.25, 1.05, q.length()) * 0.72 + 0.28 * (q.y * 0.5 + 0.5).max(0.0)).max(0.12).min(1.0)
+}
+
+/// The light of a crown falls on it as on one round thing, not on each leaf by itself.
+fn crown_normal(at: math.Vec3, h: Habit, own: math.Vec3) -> math.Vec3 {
+    let d = at.sub(h.crown)
+    let out = v3(d.x / (h.reach.x * h.reach.x), d.y / (h.reach.y * h.reach.y), d.z / (h.reach.z * h.reach.z)).normalize_or_zero()
+    out.scale(0.72).add(own.scale(0.34)).add(v3(0.0, 0.16, 0.0)).normalize_or_zero()
+}
+
+/// One twig of leaves from `foot` along `way`.
+fn twig_card(mut m: Built, h: Habit, foot: math.Vec3, way: math.Vec3, size: f32, sway: f32, seed: u32) {
+    let along = way.add(v3(0.0, -h.hang, 0.0)).normalize_or_zero()
+    let (u, v) = across_of(along, hdir(seed, 3))
+    let middle = foot.add(along.scale(size * 0.5))
+    let face = if u.cross(along).dot(middle.sub(h.crown)) < 0.0 { v.scale(-1.0) } else { v }
+    let open = crown_open(middle, h)
+    let tone: f32 = (h1(seed, 11) * 0.7 + open * 0.3).min(1.0)
+    let color = leaf_tone(h.variant, tone).scale(0.62 + 0.42 * open + 0.12 * hs(seed, 13))
+    let cell = h.cell + artery.terrain.scramble(seed, 17, 0x9E3779B1) % h.cells
+    let droop = v3(0.0, -size * (0.06 + 0.12 * h1(seed, 19)), 0.0)
+    let bends: u64 = if h.detail == 0 { 2 } else { 1 }
+    card(mut m, foot.sub(along.scale(size * 0.08)), along.scale(size), u.scale(size * 0.5), droop, bends, cell,
+        [crown_normal(foot, h, face), crown_normal(foot.add(along.scale(size)), h, face)], sway, Paint { color: color, open: open, kind: LEAF })
+}
+
+/// Bends a way of growing: it wanders, turns up to the light by `up`, and stays inside the crown.
+fn grow_on(way: math.Vec3, up: f32, wander: f32, seed: u32, i: u32) -> math.Vec3 {
+    way.add(hdir(seed, i * 5 + 100).scale(wander)).add(v3(0.0, up, 0.0)).normalize_or_zero()
+}
+
+/// How long something may grow from `at` along `way` before it leaves the crown.
+fn room(h: Habit, at: math.Vec3, way: math.Vec3) -> f32 {
+    let d = at.sub(h.crown)
+    let (p, q) = (v3(d.x / h.reach.x, d.y / h.reach.y, d.z / h.reach.z), v3(way.x / h.reach.x, way.y / h.reach.y, way.z / h.reach.z))
+    let (a, b, c) = (q.dot(q), p.dot(q), p.dot(p) - 1.0)
+    let inside: f32 = b * b - a * c
+    if inside <= 0.0 { return 0.08 }
+    ((-b + inside.sqrt()) / a).max(0.08)
+}
+
+/// A branch of `rows` parts from `at`, with twigs of leaves along its outer end. Gives its knots.
+fn branch(mut m: Built, h: Habit, at: math.Vec3, way: math.Vec3, length: f32, radius: f32, rows: u64, sides: u64, up: f32, sway: f32, seed: u32) -> Vec<Knot> {
+    let knots: Vec<Knot> = [Knot { at: at, radius: radius, sway: sway }]
+    let (p, d) = (at, way)
+    for r in 1..rows + 1 {
+        let t: f32 = r.to_f32() / rows.to_f32()
+        d = grow_on(d, up / rows.to_f32(), h.wander, seed, r.to_u32())
+        p = p.add(d.scale(length / rows.to_f32()))
+        knots.push(Knot { at: p, radius: radius * (1.0 - 0.80 * t), sway: (sway + 0.45 * t).min(0.92) })
+    }
+    if sides > 0 { tube(mut m, knots, sides, h.wood, 0.0, crown_open(p, h) * 0.6 + 0.3, seed) }
+    knots
+}
+
+/// A place a share `t` along knots, and the way they go there.
+fn along_knots(knots: [Knot], t: f32) -> (Knot, math.Vec3) {
+    let last = knots.len - 1
+    let k: f32 = t.max(0.0).min(1.0) * last.to_f32()
+    let i = k.floor().min((last - 1).to_f32()).to_u64()
+    let f: f32 = k - i.to_f32()
+    let (a, b) = (knots[i], knots[i + 1])
+    (Knot { at: a.at.lerp(b.at, f), radius: artery.terrain.mix(a.radius, b.radius, f), sway: artery.terrain.mix(a.sway, b.sway, f) }, b.at.sub(a.at).normalize_or_zero())
+}
+
+/// Roots that leave the trunk, crawl a little way over the ground and go into it.
+fn roots(mut m: Built, count: u64, radius: f32, wood: Wood, seed: u32) {
+    for r in 0..count {
+        let i = r.to_u32()
+        let ang: f32 = std.f32.TAU * (r.to_f32() + 0.35 * hs(seed, i + 500)) / count.to_f32()
+        let far: f32 = radius * (2.3 + 1.5 * h1(seed, i + 520))
+        let bend: f32 = ang + 0.5 * hs(seed, i + 540)
+        let thick: f32 = radius * (0.34 + 0.16 * h1(seed, i + 560))
+        tube(mut m, [
+            Knot { at: v3(ang.cos() * radius * 0.35, radius * 1.5, ang.sin() * radius * 0.35), radius: thick * 1.1, sway: 0.0 },
+            Knot { at: v3(ang.cos() * radius * 1.15, radius * 0.42, ang.sin() * radius * 1.15), radius: thick, sway: 0.0 },
+            Knot { at: v3(bend.cos() * far * 0.72, -radius * 0.05, bend.sin() * far * 0.72), radius: thick * 0.72, sway: 0.0 },
+            Knot { at: v3(bend.cos() * far, -radius * 1.1, bend.sin() * far), radius: thick * 0.36, sway: 0.0 }
+        ], 6, wood, 0.0, 0.7, seed + i * 7)
+    }
+}
+
+/// A trunk from under the ground to `h.trunk`, bent a little one way and back.
+fn trunk_knots(top: f32, radius: f32, thin: f32, bend: f32, rows: u64, sway: f32, seed: u32) -> Vec<Knot> {
+    let out: Vec<Knot> = []
+    let (a, b): (f32, f32) = (h1(seed, 301) * std.f32.TAU, h1(seed, 303) * std.f32.TAU)
+    for r in 0..rows + 1 {
+        // Rows lie closer near the foot, where the trunk spreads.
+        let t: f32 = (r.to_f32() / rows.to_f32()).pow(1.5)
+        let y: f32 = UNDER + (top - UNDER) * t
+        let s: f32 = (y / top).max(0.0)
+        let (w1, w2): (f32, f32) = ((s * 3.0).sin() * bend, (s * 6.5).sin() * bend * 0.45)
+        out.push(Knot { at: v3(a.cos() * w1 + b.cos() * w2, y, a.sin() * w1 + b.sin() * w2), radius: radius * (1.0 - (1.0 - thin) * s.pow(0.85)), sway: sway * s })
+    }
+    out
+}
+
+/// Where along a trunk's knots a share of its height above the ground lies.
+fn trunk_share(top: f32, height: f32) -> f32 { ((height * top - UNDER) / (top - UNDER)).max(0.0).min(1.0).pow(1.0 / 1.5) }
+
+/// Grows a tree of one trunk by its habit.
+fn grow_tree(h: Habit) -> Built {
+    let m = Built { verts: [], indices: [] }
+    let near = h.detail == 0
+    let trunk = trunk_knots(h.trunk, h.radius, 0.34, 0.022 + h.wander * 0.03, if near { 11 } else { 4 }, 0.34, h.seed)
+    tube(mut m, trunk, if near { 14 } else { 6 }, h.wood, 0.75, 0.8, h.seed)
+    if near { roots(mut m, 5, h.radius, h.wood, h.seed) }
+    for l in 0..h.limbs + 1 {
+        // The last limb carries the trunk on.
+        let leader = l == h.limbs
+        let share: f32 = l.to_f32() / h.limbs.to_f32()
+        let (k, on) = along_knots(trunk, trunk_share(h.trunk, if leader { 1.0 } else { h.from + (1.0 - h.from) * (0.04 + 0.94 * share) }))
+        let seed = h.seed + l.to_u32() * 131 + 7
+        let ang: f32 = l.to_f32() * 2.39996 + 0.5 * hs(seed, 1)
+        let rise: f32 = artery.terrain.mix(h.rise_low, h.rise_high, share) + 0.16 * hs(seed, 2)
+        let way = if leader { on } else { v3(ang.cos() * rise.cos(), rise.sin(), ang.sin() * rise.cos()) }
+        let length: f32 = room(h, k.at, way) * (0.80 + 0.16 * h1(seed, 3))
+        limb(mut m, h, k, way, length, (k.radius * if leader { 0.95 } else { 0.62 }).min(h.radius * 0.5), l, seed)
+    }
+    m
+}
+
+/// A limb, the branches off it, and their twigs.
+fn limb(mut m: Built, h: Habit, from: Knot, way: math.Vec3, length: f32, radius: f32, l: u64, seed: u32) {
+    let near = h.detail == 0
+    let knots = branch(mut m, h, from.at, way, length, radius, if near { 5 } else { 2 }, if near { 7 } else { 3 }, 0.28, from.sway, seed)
+    for f in 0..h.forks + 1 {
+        let i = f.to_u32()
+        let tip = f == h.forks
+        let t: f32 = if tip { 0.92 } else { 0.30 + 0.62 * f.to_f32() / h.forks.to_f32() }
+        let (k, on) = along_knots(knots, t)
+        let (u, v) = across_of(on, math.Vec3.Y)
+        // Branches leave to either side in turn, and some up or down.
+        let side: f32 = (if f % 2 == 0 { 1.0 } else { -1.0 }) * (0.75 + 0.25 * h1(seed, i + 30))
+        let out = if tip { on } else { on.scale(0.62).add(v.scale(side)).add(u.scale(0.55 * hs(seed, i + 40) + 0.12)).normalize_or_zero() }
+        let far: f32 = (length * (0.52 - 0.22 * t)).min(room(h, k.at, out) * 0.95).max(0.05)
+        let own = seed + i * 37 + 11
+        let twigs = branch(mut m, h, k.at, out, far, k.radius * 0.60, if near { 3 } else { 1 }, if near { 4 } else { 0 }, 0.20, k.sway, own)
+        leaves_on(mut m, h, twigs, own)
+    }
+}
+
+/// Twigs of leaves round the outer two thirds of a branch and at its tip.
+fn leaves_on(mut m: Built, h: Habit, twigs: [Knot], seed: u32) {
+    for c in 0..h.leaves {
+        let i = c.to_u32()
+        let t: f32 = 0.18 + 0.82 * (c.to_f32() + 0.5 * h1(seed, i + 200)) / h.leaves.to_f32()
+        let (k, on) = along_knots(twigs, t)
+        let d = hdir(seed, i * 3 + 210)
+        let away = k.at.sub(h.crown).normalize_or_zero()
+        let way = on.scale(0.55).add(d.scale(0.85)).add(away.scale(0.35)).normalize_or_zero()
+        let size: f32 = h.card * (0.78 + 0.44 * h1(seed, i + 260))
+        twig_card(mut m, h, k.at, way, size, (k.sway + 0.12).min(1.0), seed * 3 + i * 101)
+    }
+}
+
+fn bark(variant: u32, kind: f32, furrows: f32, length: f32) -> Wood { Wood { color: bark_tone(variant, 0.5), kind: kind, furrows: furrows, length: length } }
+
+fn make_oak(detail: u32, seed: u32) -> Built {
+    let near = detail == 0
+    grow_tree(Habit {
+        variant: 0, cell: 1, cells: 4, wood: bark(0, BARK, 26.0, 0.022), trunk: 0.52, radius: 0.036, crown: v3(0.0, 0.63, 0.0), reach: v3(0.42, 0.36, 0.42)
+        limbs: if near { 10 } else { 8 }, from: 0.54, rise_low: 0.10, rise_high: 1.1, forks: if near { 7 } else { 4 }, leaves: if near { 8 } else { 6 }
+        card: if near { 0.135 } else { 0.205 }, hang: -0.12, wander: 0.22, seed: seed, detail: detail
+    })
+}
+
+fn make_birch(detail: u32, seed: u32) -> Built {
+    let near = detail == 0
+    grow_tree(Habit {
+        variant: 2, cell: 13, cells: 3, wood: bark(2, PALE_BARK, 6.0, 0.050), trunk: 0.84, radius: 0.0165, crown: v3(0.0, 0.65, 0.0), reach: v3(0.235, 0.36, 0.235)
+        limbs: if near { 16 } else { 10 }, from: 0.36, rise_low: 0.55, rise_high: 1.1, forks: if near { 3 } else { 2 }, leaves: if near { 7 } else { 4 }
+        card: if near { 0.105 } else { 0.160 }, hang: 0.75, wander: 0.13, seed: seed, detail: detail
+    })
+}
+
+/// Several stems from one foot, with leaves down to the ground: a dwarf birch, a bush or a low tundra shrub.
+fn make_shrub(species: u32, detail: u32, seed: u32) -> Built {
+    let near = detail == 0
+    let (cell, cells): (u32, u32) = match species { 3 => (1, 5), _ => (13, 3) }
+    let (wide, tall): (f32, f32) = match species { 3 => (0.52, 0.46), 4 => (0.62, 0.34), _ => (0.36, 0.48) }
+    let h = Habit {
+        variant: species, cell: cell, cells: cells, wood: bark(species, if species == 9 { PALE_BARK } else { BARK }, 5.0, 0.10), trunk: tall, radius: 0.016
+        crown: v3(0.0, tall * 0.94, 0.0), reach: v3(wide, tall, wide), limbs: 0, from: 0.0, rise_low: 0.0, rise_high: 0.0, forks: if near { 6 } else { 3 }
+        leaves: if near { 7 } else { 5 }, card: if near { 0.23 } else { 0.34 }, hang: -0.10, wander: 0.24, seed: seed, detail: detail
+    }
+    let m = Built { verts: [], indices: [] }
+    let stems: u64 = if near { 10 } else { 7 }
+    for s in 0..stems {
+        let own = seed + s.to_u32() * 211 + 5
+        let ang: f32 = s.to_f32() * 2.39996 + 0.4 * hs(own, 1)
+        let rise: f32 = 0.42 + 1.05 * (s.to_f32() / stems.to_f32())
+        let way = v3(ang.cos() * rise.cos(), rise.sin(), ang.sin() * rise.cos())
+        let foot = Knot { at: v3(ang.cos() * 0.03, -0.05, ang.sin() * 0.03), radius: h.radius, sway: 0.05 }
+        limb(mut m, h, foot, way, room(h, v3(0.0, 0.04, 0.0), way) * (0.80 + 0.18 * h1(own, 2)), h.radius, s, own)
+    }
+    m
+}
+
+/// A straight conifer: whorls of boughs that are long and hang below, and short and rise above, each a flat spray of
+/// needles with two more leaning over it.
+fn make_conifer(detail: u32, seed: u32, snowy: bool) -> Built {
+    let m = Built { verts: [], indices: [] }
+    let near = detail == 0
+    let variant: u32 = if snowy { 7 } else { 1 }
+    let wood = bark(variant, BARK, 13.0, 0.036)
+    let trunk = trunk_knots(0.985, 0.0245, 0.05, 0.008, if near { 12 } else { 4 }, 0.62, seed)
+    tube(mut m, trunk, if near { 12 } else { 5 }, wood, 0.6, 0.7, seed)
+    if near { roots(mut m, 5, 0.0245, wood, seed) }
+    let whorls: u64 = if near { 19 } else { 17 }
+    for w in 0..whorls {
+        let t: f32 = w.to_f32() / (whorls - 1).to_f32()
+        let y: f32 = 0.13 + 0.85 * t.pow(0.92)
+        let arms: u64 = if near { if t > 0.85 { 4 } else { 6 } } else { if t > 0.85 { 4 } else { 6 } }
+        for a in 0..arms {
+            let own = seed + w.to_u32() * 53 + a.to_u32() * 7 + 900
+            let ang: f32 = std.f32.TAU * (a.to_f32() + 0.35 * hs(own, 1)) / arms.to_f32() + w.to_f32() * 1.1
+            let high: f32 = y + 0.020 * hs(own, 2)
+            let reach: f32 = (0.235 * (1.0 - t).pow(0.82) + 0.030) * (0.76 + 0.44 * h1(own, 3))
+            // Low boughs sag under their own weight, and all turn up again at the tip.
+            let rise: f32 = -0.30 + 0.85 * t + 0.10 * hs(own, 4)
+            bough(mut m, high, ang, reach, rise, near, variant, wood, (0.30 + 0.55 * t).min(0.9), own)
+        }
+    }
+    // The leader.
+    for s in 0..2u32 {
+        let across = v3((s.to_f32() * 1.57).cos(), 0.0, (s.to_f32() * 1.57).sin())
+        card(mut m, v3(0.0, 0.90, 0.0), v3(0.0, 0.115, 0.0), across.scale(0.030), math.Vec3.ZERO, 1, 6 + s, [across.cross(math.Vec3.Y), math.Vec3.Y], 0.9,
+            Paint { color: leaf_tone(variant, 0.7), open: 1.0, kind: LEAF })
+    }
+    m
+}
+
+fn bough(mut m: Built, y: f32, ang: f32, reach: f32, rise: f32, near: bool, variant: u32, wood: Wood, sway: f32, seed: u32) {
+    let out = v3(ang.cos(), 0.0, ang.sin())
+    let side = v3(-ang.sin(), 0.0, ang.cos())
+    let foot = v3(0.0, y, 0.0).add(out.scale(0.006))
+    let along = out.scale(reach * rise.cos()).add(v3(0.0, reach * rise.sin(), 0.0))
+    let turn = v3(0.0, reach * 0.16, 0.0)
+    if near && reach > 0.06 {
+        tube(mut m, [Knot { at: foot, radius: 0.0050 * (0.4 + reach * 3.0), sway: sway * 0.6 }, Knot { at: foot.add(along.scale(0.7)).add(turn.scale(0.49)), radius: 0.0012, sway: sway }], 3, wood, 0.0, 0.4, seed)
+    }
+    let tone: f32 = 0.25 + 0.5 * h1(seed, 6)
+    // Outer sprays are lit, and what lies near the trunk is dark.
+    let shade: f32 = 0.74 + 0.34 * h1(seed, 8)
+    let paint = Paint { color: leaf_tone(variant, tone).scale(shade), open: 0.66 + 0.26 * h1(seed, 9), kind: LEAF }
+    let up = out.scale(0.42).add(v3(0.0, 0.82, 0.0))
+    let bends: u64 = if near { 3 } else { 1 }
+    let wide: f32 = (reach * if near { 0.44 } else { 0.52 }).max(0.030)
+    let cell: u32 = 6 + artery.terrain.scramble(seed, 21, 0x85EBCA77) % 4
+    let ways: u64 = if near { 3 } else { 2 }
+    for k in 0..ways {
+        // One lies flat and two lean, so that a bough has a body from below and from its side.
+        let lean: f32 = if ways == 3 { (k.to_f32() - 1.0) * 0.78 } else { k.to_f32() * 1.5 - 0.75 }
+        let across = side.scale(lean.cos()).add(v3(0.0, lean.sin(), 0.0))
+        let n = up.add(side.scale(-lean * 0.55)).normalize_or_zero()
+        let size: f32 = if lean == 0.0 { 1.0 } else { 0.86 }
+        card(mut m, foot, along.scale(size), across.scale(wide * size), turn.scale(size), bends, 6 + (cell - 6 + k.to_u32()) % 4, [n.lerp(math.Vec3.Y, 0.35), n.add(out.scale(0.4)).normalize_or_zero()], (sway + 0.2).min(1.0), paint)
+    }
+    if variant == 7 {
+        // Snow lies on the upper side of the spray.
+        let lift = v3(0.0, 0.0055, 0.0)
+        card(mut m, foot.add(along.scale(0.16)).add(lift), along.scale(0.78), side.scale(wide * 0.74), turn.scale(0.72), bends, cell, [math.Vec3.Y, up.normalize_or_zero()], (sway + 0.2).min(1.0),
+            Paint { color: v3(0.78, 0.84, 0.92), open: 0.95, kind: SNOW })
+    }
+}
+
+/// A tree that died standing: silver wood, crooked limbs and a broken top.
+fn make_dead_tree(detail: u32, seed: u32) -> Built {
+    let near = detail == 0
+    let wood = bark(8, DEAD_WOOD, 24.0, 0.036)
+    let h = Habit {
+        variant: 8, cell: 1, cells: 1, wood: wood, trunk: 0.80, radius: 0.036, crown: v3(0.0, 0.62, 0.0), reach: v3(0.36, 0.40, 0.36), limbs: if near { 8 } else { 5 }, from: 0.36, rise_low: 0.25, rise_high: 0.95
+        forks: 0, leaves: 0, card: 0.0, hang: 0.0, wander: 0.42, seed: seed, detail: detail
+    }
+    let m = Built { verts: [], indices: [] }
+    let trunk = trunk_knots(h.trunk, h.radius, 0.30, 0.040, if near { 12 } else { 5 }, 0.30, seed)
+    tube(mut m, trunk, if near { 12 } else { 6 }, wood, 0.85, 0.9, seed)
+    if near { roots(mut m, 6, h.radius, wood, seed) }
+    let (top, on) = along_knots(trunk, 1.0)
+    cap(mut m, top.at, on, top.radius * 0.96, if near { 9 } else { 5 }, v3(0.20, 0.165, 0.115), top.sway, seed)
+    for l in 0..h.limbs {
+        let own = seed + l.to_u32() * 97 + 3
+        let share: f32 = l.to_f32() / h.limbs.to_f32()
+        let (k, _) = along_knots(trunk, trunk_share(h.trunk, h.from + (0.97 - h.from) * share))
+        let ang: f32 = l.to_f32() * 2.39996 + 0.7 * hs(own, 1)
+        let rise: f32 = artery.terrain.mix(h.rise_low, h.rise_high, share)
+        let way = v3(ang.cos() * rise.cos(), rise.sin(), ang.sin() * rise.cos())
+        let length: f32 = room(h, k.at, way) * (0.35 + 0.65 * h1(own, 2))
+        let limb = branch(mut m, h, k.at, way, length, k.radius * 0.50, if near { 5 } else { 3 }, if near { 6 } else { 3 }, 0.30, k.sway, own)
+        for f in 0..(if near { 4u64 } else { 1u64 }) {
+            let (b, go) = along_knots(limb, 0.38 + 0.16 * f.to_f32())
+            let (_, v) = across_of(go, math.Vec3.Y)
+            let out = go.scale(0.6).add(v.scale(if f % 2 == 0 { 0.9 } else { -0.9 })).add(v3(0.0, 0.25 * hs(own, f.to_u32() + 20), 0.0)).normalize_or_zero()
+            let _ = branch(mut m, h, b.at, out, length * (0.42 - 0.07 * f.to_f32()), b.radius * 0.6, if near { 3 } else { 1 }, if near { 4 } else { 3 }, 0.2, b.sway, own + f.to_u32() * 13 + 40)
+        }
+    }
+    m
+}
+
+/// What a felled or fallen tree leaves: a stump with its roots, broken unevenly.
+fn make_stump(detail: u32, seed: u32) -> Built {
+    let near = detail == 0
+    let m = Built { verts: [], indices: [] }
+    let wood = bark(0, BARK, 26.0, 0.22)
+    let sides: u64 = if near { 16 } else { 8 }
+    tube(mut m, [
+        Knot { at: v3(0.0, -0.45, 0.0), radius: 0.44, sway: 0.0 }, Knot { at: v3(0.0, 0.0, 0.0), radius: 0.42, sway: 0.0 }, Knot { at: v3(0.01, 0.16, 0.0), radius: 0.39, sway: 0.0 }
+        Knot { at: v3(0.02, 0.45, 0.01), radius: 0.36, sway: 0.0 }, Knot { at: v3(0.03, 0.78, 0.02), radius: 0.35, sway: 0.0 }
+    ], sides, wood, 0.55, 0.85, seed)
+    cap(mut m, v3(0.03, 0.77, 0.02), v3(0.10, 1.0, 0.04).normalize_or_zero(), 0.35, sides, v3(0.165, 0.115, 0.066), 0.0, seed)
+    roots(mut m, if near { 7 } else { 4 }, 0.42, wood, seed)
+    m
+}
+
+/// A trunk that fell long ago. Its size is its length; it lies sunk a little into the ground along X.
+fn make_log(detail: u32, seed: u32) -> Built {
+    let near = detail == 0
+    let m = Built { verts: [], indices: [] }
+    let wood = bark(0, BARK, 14.0, 0.050)
+    let knots: Vec<Knot> = []
+    let rows: u64 = if near { 9 } else { 4 }
+    for r in 0..rows + 1 {
+        let t: f32 = r.to_f32() / rows.to_f32()
+        knots.push(Knot { at: v3(t - 0.5, 0.045 + 0.010 * (t * 5.0).sin(), 0.022 * (t * 4.0 + 1.0).sin()), radius: 0.070 - 0.024 * t, sway: 0.0 })
+    }
+    let sides: u64 = if near { 14 } else { 7 }
+    tube(mut m, knots, sides, wood, 0.0, 0.8, seed)
+    let light = v3(0.165, 0.115, 0.066)
+    cap(mut m, knots[0].at, v3(-1.0, 0.0, 0.0), 0.069, sides, light, 0.0, seed)
+    cap(mut m, knots[rows].at, v3(1.0, 0.05, 0.0), 0.045, sides, light, 0.0, seed + 9)
+    for s in 0..(if near { 4u64 } else { 2u64 }) {
+        let own = seed + s.to_u32() * 19 + 50
+        let (k, _) = along_knots(knots, 0.28 + 0.19 * s.to_f32())
+        let ang: f32 = 0.2 + 2.7 * h1(own, 1)
+        let way = v3(0.9, ang.sin(), ang.cos()).normalize_or_zero()
+        let end = k.at.add(way.scale(0.062 + 0.045 * h1(own, 2)))
+        tube(mut m, [Knot { at: k.at, radius: 0.016, sway: 0.0 }, Knot { at: end, radius: 0.010, sway: 0.0 }], if near { 7 } else { 4 }, wood, 0.0, 0.8, own)
+        cap(mut m, end, way, 0.010, 6, light, 0.0, own)
+    }
+    m
+}

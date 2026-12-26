@@ -1,102 +1,114 @@
-/// Bakes a species' model into a small billboard atlas, on the processor while loading.
+/// Pictures of a species from eight sides for far off, made on the processor while loading.
 namespace artery.scatter
 
 pub const IMPOSTOR_SIDE: u64 = 128
+/// Four sides on the level and the same four from half way up the sky.
+pub const IMPOSTOR_VIEWS: u64 = 8
+
+/// One picture: colour with alpha, and normals as the plant was made with how open it lies in alpha.
+pub struct Baked { pub color: Vec<u8>, pub normal: Vec<u8> }
 
 fn dec_srgb(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
 
-fn tri_area(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 { (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) }
+/// Where a place on a plant lies in a picture of it, in texels, and how near it is.
+fn seen_at(p: math.Vec3, view: u64, wide: f32, tall: f32) -> math.Vec3 {
+    let turn: f32 = (view % 4).to_f32() * std.f32.PI * 0.5
+    let flat = v3(turn.cos(), 0.0, turn.sin())
+    let right = v3(flat.z, 0.0, -flat.x)
+    let x: f32 = p.dot(right) / wide + 0.5
+    let (y, near): (f32, f32) = if view < 4 { (p.y / tall, p.dot(flat)) } else {
+        let (out, up) = (v3(flat.x, 1.0, flat.z).scale(0.70710678), v3(-flat.x, 1.0, -flat.z).scale(0.70710678))
+        let (low, high): (f32, f32) = (-0.35355339 * wide, 0.70710678 * tall + 0.35355339 * wide)
+        ((p.dot(up) - low) / (high - low), p.dot(out))
+    }
+    v3(x * IMPOSTOR_SIDE.to_f32(), (1.0 - y) * IMPOSTOR_SIDE.to_f32(), near)
+}
 
-fn rasterize(mut pixels: Vec<u8>, m: Built, leaf: [u8], solids: bool, radius: f32, tall: f32) {
+/// Draws one of a species' eight pictures with a buffer of depths.
+pub fn bake_impostor(m: Built, leaf: [u8], view: u64) -> Baked requires view < IMPOSTOR_VIEWS {
     let side = IMPOSTOR_SIDE
-    let verts = m.verts.view_of()
-    let at: u64 = 0
-    while at + 3 <= m.indices.len() {
-        let (ia, ib, ic) = (m.indices[at].to_u64(), m.indices[at + 1].to_u64(), m.indices[at + 2].to_u64())
-        at += 3
-        let pa = ia * 12
-        let pb = ib * 12
-        let pc = ic * 12
-        let (ua, va) = (verts[pa + 6], verts[pa + 7])
-        let is_solid = ua < 0.24 && va < 0.24
-        if is_solid != solids { continue }
-        let tx = 0.82
-        let tz = 0.57
-        let ax: f32 = (verts[pa] * tx + verts[pa + 2] * tz) / radius
-        let ay: f32 = verts[pa + 1] / tall
-        let bx: f32 = (verts[pb] * tx + verts[pb + 2] * tz) / radius
-        let by: f32 = verts[pb + 1] / tall
-        let cx: f32 = (verts[pc] * tx + verts[pc + 2] * tz) / radius
-        let cy: f32 = verts[pc + 1] / tall
-        let margin: f32 = 0.96
-        let (pax, pay) = ((ax * margin * 0.5 + 0.5) * (side - 1).to_f32(), (1.0 - ay * margin) * (side - 1).to_f32())
-        let (pbx, pby) = ((bx * margin * 0.5 + 0.5) * (side - 1).to_f32(), (1.0 - by * margin) * (side - 1).to_f32())
-        let (pcx, pcy) = ((cx * margin * 0.5 + 0.5) * (side - 1).to_f32(), (1.0 - cy * margin) * (side - 1).to_f32())
-        let area = tri_area(pax, pay, pbx, pby, pcx, pcy)
+    let color: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let normal: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let depth: Vec<f32> = Vec.filled(side * side, -1000.0)
+    let (wide, tall) = species_size(m)
+    let at: Vec<math.Vec3> = Vec.with_capacity(m.count().to_u64())
+    for i in 0..m.count().to_u64() { at.push(seen_at(m.point(i), view, wide, tall)) }
+    let last: f32 = (side - 1).to_f32()
+    let k = 0u64
+    while k + 3 <= m.indices.len() {
+        let (ia, ib, ic) = (m.indices[k].to_u64(), m.indices[k + 1].to_u64(), m.indices[k + 2].to_u64())
+        k += 3
+        let (a, b, c) = (at[ia], at[ib], at[ic])
+        let area: f32 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
         if area.abs() < 0.0001 { continue }
-        let minx = pax.min(pbx).min(pcx).floor().max(0.0).to_u64()
-        let maxx = pax.max(pbx).max(pcx).ceil().min((side - 1).to_f32()).to_u64()
-        let miny = pay.min(pby).min(pcy).floor().max(0.0).to_u64()
-        let maxy = pay.max(pby).max(pcy).ceil().min((side - 1).to_f32()).to_u64()
-        for py in miny..maxy + 1 {
-            for px in minx..maxx + 1 {
-                let x: f32 = px.to_f32() + 0.5
-                let y: f32 = py.to_f32() + 0.5
-                let w0 = tri_area(pbx, pby, pcx, pcy, x, y) / area
-                let w1 = tri_area(pcx, pcy, pax, pay, x, y) / area
-                let w2 = 1.0 - w0 - w1
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 { continue }
-                let u = verts[pa + 6] * w0 + verts[pb + 6] * w1 + verts[pc + 6] * w2
-                let v = verts[pa + 7] * w0 + verts[pb + 7] * w1 + verts[pc + 7] * w2
-                let texel = 1.0
-                if !solids {
-                    let (lx, ly) = ((u.max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64(),
-                        (v.max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64())
-                    let li = (ly * LEAF_SIDE + lx) * 4
-                    if leaf[li + 3] < 100 { continue }
-                    texel = dec_srgb(leaf[li].to_f32() / 255.0)
+        let (low_x, high_x) = (a.x.min(b.x).min(c.x).floor().max(0.0).min(last).to_u64(), a.x.max(b.x).max(c.x).max(0.0).min(last).to_u64())
+        let (low_y, high_y) = (a.y.min(b.y).min(c.y).floor().max(0.0).min(last).to_u64(), a.y.max(b.y).max(c.y).max(0.0).min(last).to_u64())
+        let (va, vb, vc) = (ia * STRIDE, ib * STRIDE, ic * STRIDE)
+        let cut = m.verts[va + 13] < 0.5 || m.verts[va + 13] == SNOW
+        for y in low_y..high_y + 1 {
+            for x in low_x..high_x + 1 {
+                let (px, py): (f32, f32) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+                let wb: f32 = ((px - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) / area
+                let wc: f32 = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / area
+                let wa: f32 = 1.0 - wb - wc
+                if wa < 0.0 || wb < 0.0 || wc < 0.0 { continue }
+                let near: f32 = a.z * wa + b.z * wb + c.z * wc
+                let o = y * side + x
+                if near <= depth[o] { continue }
+                let mixed: [f32; 11] = [0.0; 11]
+                for q in 0..10u64 { mixed[q] = m.verts[va + 3 + q] * wa + m.verts[vb + 3 + q] * wb + m.verts[vc + 3 + q] * wc }
+                let c = v3(mixed[5], mixed[6], mixed[7])
+                if cut {
+                    let (lx, ly) = ((mixed[3].max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64(), (mixed[4].max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64())
+                    let t = (ly * LEAF_SIDE + lx) * 4
+                    if leaf[t + 3] < 128 { continue }
+                    if m.verts[va + 13] < 0.5 {
+                        let texel = v3(dec_srgb(leaf[t].to_f32() / 255.0), dec_srgb(leaf[t + 1].to_f32() / 255.0), dec_srgb(leaf[t + 2].to_f32() / 255.0))
+                        c = if texel.z > texel.y * 1.05 { texel.scale(0.92) } else { v3(c.x * texel.x, c.y * texel.y, c.z * texel.z) }
+                    }
                 }
-                let r = (verts[pa + 8] * w0 + verts[pb + 8] * w1 + verts[pc + 8] * w2) * texel
-                let g = (verts[pa + 9] * w0 + verts[pb + 9] * w1 + verts[pc + 9] * w2) * texel
-                let b = (verts[pa + 10] * w0 + verts[pb + 10] * w1 + verts[pc + 10] * w2) * texel
-                let oi = (py * side + px) * 4
-                pixels[oi] = srgb_byte(r)
-                pixels[oi + 1] = srgb_byte(g)
-                pixels[oi + 2] = srgb_byte(b)
-                pixels[oi + 3] = 255
+                depth[o] = near
+                let n = v3(mixed[0], mixed[1], mixed[2]).normalize_or_zero()
+                let (seen, facing): ([f32; 4], [f32; 4]) = ([srgb(c.x.min(1.0)), srgb(c.y.min(1.0)), srgb(c.z.min(1.0)), 1.0], [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, mixed[9]])
+                for i in 0..4u64 {
+                    color[o * 4 + i] = to_byte(seen[i])
+                    normal[o * 4 + i] = to_byte(facing[i])
+                }
             }
         }
     }
+    fill_clear(mut color, mut normal)
+    Baked { color: color, normal: normal }
 }
 
-/// Renders one species' model into RGBA8 pixels seen from the side, trunks first then leaves.
-pub fn bake_impostor(m: Built, leaf: [u8]) -> Vec<u8> {
-    let pixels: Vec<u8> = Vec.filled(IMPOSTOR_SIDE * IMPOSTOR_SIDE * 4, 0)
-    let (wide, tall) = species_size(m)
-    rasterize(mut pixels, m, leaf, true, wide * 0.5, tall)
-    rasterize(mut pixels, m, leaf, false, wide * 0.5, tall)
-    pixels
-}
-
-/// Builds the billboard atlas from one pixel image for each species.
-pub fn make_impostor_texture(mut gpu: artery.gpu.Stream, layers: [Vec<u8>]) -> artery.gpu.Texture {
-    let levels = artery.texture.level_count(IMPOSTOR_SIDE, IMPOSTOR_SIDE)
-    let texture = gpu.texture(artery.gpu.TextureSpec {
-        format: .Rgba8Srgb, width: IMPOSTOR_SIDE.to_u32(), height: IMPOSTOR_SIDE.to_u32(), layers: layers.len().to_u32(),
-        mips: levels, shape: .Array
-    })
-    for layer in 0..layers.len() {
-        let chain: Vec<u8> = Vec.filled(artery.texture.plain_bytes(IMPOSTOR_SIDE, IMPOSTOR_SIDE, levels), 0)
-        artery.texture.build_mips(layers[layer], IMPOSTOR_SIDE, IMPOSTOR_SIDE, true, .Cutout { cutoff: 0.35 }, mut chain)
-        let at = 0u64
-        let (w, h) = (IMPOSTOR_SIDE, IMPOSTOR_SIDE)
-        for mip in 0..levels {
-            let bytes = w * h * 4
-            gpu.write_texture(texture, .Rgba8Srgb, mip, layer.to_u32(), w.to_u32(), h.to_u32(), chain[at..at + bytes])
-            at += bytes
-            w = artery.texture.half(w)
-            h = artery.texture.half(h)
-        }
+/// Gives clear texels the mean of the others, so that no edge blends towards black.
+fn fill_clear(mut color: [u8], mut normal: [u8]) {
+    let (sums, count): ([u64; 7], u64) = ([0; 7], 0)
+    for o in 0..color.len / 4 {
+        if color[o * 4 + 3] == 0 { continue }
+        count += 1
+        for i in 0..3u64 { sums[i] += color[o * 4 + i].to_u64() }
+        for i in 0..4u64 { sums[3 + i] += normal[o * 4 + i].to_u64() }
     }
-    texture
+    if count == 0 { return }
+    for o in 0..color.len / 4 {
+        if color[o * 4 + 3] != 0 { continue }
+        for i in 0..3u64 { color[o * 4 + i] = (sums[i] / count).to_u8() }
+        for i in 0..4u64 { normal[o * 4 + i] = (sums[3 + i] / count).to_u8() }
+    }
+}
+
+/// Arrays of pictures and of normals, eight layers for each species.
+fn make_impostor_textures(mut gpu: artery.gpu.Stream, pictures: [Baked]) -> (artery.gpu.Texture, artery.gpu.Texture) {
+    let spec = artery.gpu.TextureSpec {
+        format: .Rgba8Srgb, width: IMPOSTOR_SIDE.to_u32(), height: IMPOSTOR_SIDE.to_u32(), layers: pictures.len.to_u32()
+        mips: artery.texture.level_count(IMPOSTOR_SIDE, IMPOSTOR_SIDE), shape: .Array
+    }
+    let color = gpu.texture(spec)
+    let normal = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, ..spec })
+    for i in 0..pictures.len {
+        write_mips(mut gpu, color, .Rgba8Srgb, i.to_u32(), pictures[i].color, IMPOSTOR_SIDE, true, .Cutout { cutoff: 0.5 })
+        write_mips(mut gpu, normal, .Rgba8, i.to_u32(), pictures[i].normal, IMPOSTOR_SIDE, false, .Color)
+    }
+    (color, normal)
 }
