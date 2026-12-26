@@ -459,6 +459,27 @@ fn keep_bright_chroma(v: vec3f, c: vec3f) -> vec3f {
     return mix(v, vivid, keep);
 }
 
+// Exposed light through the film, the grade and the table, as display values.
+fn develop(c: vec3f) -> vec3f {
+    var v: vec3f;
+    if (look.film.y == 0.0) { v = agx(c); }
+    else if (look.film.y == 1.0) { v = encode(aces(c)); }
+    else if (look.film.y == 2.0) { v = encode(saturate(neutral(c))); }
+    else { v = encode(saturate(c)); }
+    v = pow(max(v, vec3f(0.0)), vec3f(look.more.x));
+    let grey = dot(v, vec3f(0.2126, 0.7152, 0.0722));
+    v = grey + look.more.y * (v - grey);
+    if (look.film.y == 0.0) { v = from_agx(v); }
+    if (look.film.y <= 1.0) { v = keep_bright_chroma(v, c); }
+    v = max(look.gain.rgb * (v + look.lift.rgb * (1.0 - v)), vec3f(0.0));
+    v = saturate(pow(v, look.gamma.rgb));
+    if (look.film.z > 0.0) {
+        let side = f32(textureDimensions(colors).x);
+        v = mix(v, textureSampleLevel(colors, smooth_clamped, (v * (side - 1.0) + 0.5) / side, 0.0).rgb, look.film.z);
+    }
+    return v;
+}
+
 @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
     let at = pixel.xy - vec2f(look.lift.w, look.gamma.w);
     let size = vec2f(textureDimensions(light));
@@ -478,22 +499,7 @@ fn keep_bright_chroma(v: vec3f, c: vec3f) -> vec3f {
         let on = (uv - 0.5) * vec2f(size.x / size.y, 1.0) * look.more.w;
         c /= pow(1.0 + dot(on, on), 2.0);
     }
-    var v: vec3f;
-    if (look.film.y == 0.0) { v = agx(c); }
-    else if (look.film.y == 1.0) { v = encode(aces(c)); }
-    else if (look.film.y == 2.0) { v = encode(saturate(neutral(c))); }
-    else { v = encode(saturate(c)); }
-    v = pow(max(v, vec3f(0.0)), vec3f(look.more.x));
-    let grey = dot(v, vec3f(0.2126, 0.7152, 0.0722));
-    v = grey + look.more.y * (v - grey);
-    if (look.film.y == 0.0) { v = from_agx(v); }
-    if (look.film.y <= 1.0) { v = keep_bright_chroma(v, c); }
-    v = max(look.gain.rgb * (v + look.lift.rgb * (1.0 - v)), vec3f(0.0));
-    v = saturate(pow(v, look.gamma.rgb));
-    if (look.film.z > 0.0) {
-        let side = f32(textureDimensions(colors).x);
-        v = mix(v, textureSampleLevel(colors, smooth_clamped, (v * (side - 1.0) + 0.5) / side, 0.0).rgb, look.film.z);
-    }
+    var v = develop(c);
     if (look.film.x > 0.0) {
         let n = fract(sin(dot(floor(at) + fract(look.film.w * 7.13) * 517.0, vec2f(12.9898, 78.233))) * 43758.5453);
         let m = fract(sin(dot(floor(at) + fract(look.film.w * 3.71) * 731.0, vec2f(39.346, 11.135))) * 24634.6345);
@@ -505,7 +511,16 @@ fn keep_bright_chroma(v: vec3f, c: vec3f) -> vec3f {
     var rgb = mix(flat, saturate(v), covered);
     if (veil.a > 0.0) {
         let linear = select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045));
-        rgb = encode(saturate(veil.rgb + linear * (1.0 - veil.a)));
+        let over = encode(saturate(veil.rgb + linear * (1.0 - veil.a)));
+        // A fire is still too bright for the film behind smoke that hides half of it. Developing it
+        // first and dimming what is left of it would make it grey, so there the smoke joins the light.
+        // White light has no color to lose, and a veil dims it as it dims everything else.
+        let through = c * (1.0 - veil.a);
+        let most = max(through.r, max(through.g, through.b));
+        let colored = (most - min(through.r, min(through.g, through.b))) / max(most, 1e-4);
+        let strong = smoothstep(0.4, 2.0, most) * smoothstep(0.15, 0.5, colored) * covered;
+        rgb = over;
+        if (strong > 0.0) { rgb = mix(over, saturate(develop(through + veil.rgb)), strong); }
     }
     return vec4f(rgb + (grain - 0.5) / 255.0, 1.0);
 }
