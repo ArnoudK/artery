@@ -20,7 +20,7 @@ What the packages owe each other. Read it before adding one. The [README](../REA
 3. draws through `artery.render.Renderer`, then any interface over it, in a pass that keeps `SCREEN`.
 
 - **Sound**: `sound` is called apart from frames and fills interleaved stereo with `artery.sound.Mixer.fill`, which allocates nothing. Games read `Mixer.events` in their steps and clear them after. `Mixer.loudness` and `Mixer.level` are meters. Sounds come from `artery.sound_files` or `artery.synth`.
-- **Cores**: large work is cut with `pieces`, `piece` and `join`, of `Program` or `artery.engine.Game`. The desktop runs pieces on all cores, the browser one after another. A piece reads the program and writes to its `Lane` alone, so any number of cores gives the same; `--cores 1` proves it. Cut by a count of work, never by time. Engine code starts no threads. Example: `artery.terrain.Maker`.
+- **Cores**: large work is cut with `pieces`, `piece` and `join`, of `Program` or `artery.engine.Game`. The desktop runs pieces on all cores, the browser one after another. A piece reads the program and writes to its `Lane` alone, so any number of cores gives the same; `--cores 1` proves it. Cut by a count of work, never by time. Engine code starts no threads. Examples: `artery.terrain.Maker` and opening-time asset decoding (`Stage.asset_*`, which runs before `Game.pieces`).
 - **Files, saves and messages** are asked for through `Output.ask` and arrive in a later `Input`. Code that loads is a state machine that is given arrivals.
 
 ## A game on a stage
@@ -117,7 +117,7 @@ What is not a plain textured mesh is a surface: WGSL with `place` and `surface`,
 
 ## Models and figures
 
-`artery.assets.Assets` turns paths into models, pictures and texts, each loaded once. Ask with `model(ask, path)` and keep the id. Give `Assets.step` the arrivals and a budget in every frame. `model_state` is waiting, ready, or failed with a reason; nothing stands in for what failed.
+`artery.assets.Assets` turns paths into models, pictures and texts, each loaded once. Ask with `model(ask, path)` and keep the id. Give `Assets.step` the arrivals and a budget in every frame. While a stage opens (before `Game.begin`, or when `Stage.work >= artery.engine.OPENING_WORK`), whole images, packed views and large glTF parts decode ahead across cores through `Program.pieces` while `Import.step` still assembles everything in file order; below `OPENING_WORK` decoding stays incremental on one core. `model_state` is waiting, ready, or failed with a reason; nothing stands in for what failed.
 
 `artery.figure.Figures.add` gives a figure at once. Its instances can be made, moved and posed from then on, and are drawn once `load`, called in every frame with a budget, has it on the GPU. In a frame:
 
