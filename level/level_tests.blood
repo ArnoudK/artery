@@ -100,11 +100,12 @@ test "faults tell of what is not there, does not fit and goes round" {
     assert all.len() == 4
     assert all[0].why == "its parents make a ring" && all[1].why == "its parents make a ring"
     assert all[2].item == 3 && all[2].why.contains("0000000000000009") && all[3].part == "ghost"
+    assert all[3].why == "is of no known kind; the kinds are lamp, model"
     let wrong = [
-        ("lumens", artery.store.number_f(-1.0), ".lumens must be from 0.0 to 1000000.0, not -1.0"), ("lumens", artery.store.text("9"), ".lumens must be a number")
-        ("kind", artery.store.text("star"), ".kind must be one of ball, spot, not star"), ("shadows", std.json.Value.Null, ".shadows must be true or false")
-        ("color", artery.store.list([artery.store.number_i(1)]), ".color must be 3 numbers"), ("extra", artery.store.flag(true), ".extra is not known")
-        ("looks_at", artery.store.text(id_text(77)), "names the item 000000000000004d, which is not there")
+        ("lumens", artery.store.number_f(-1.0), ".lumens must be a number from 0 to 1000000 lm, not -1.0"), ("lumens", artery.store.text("9"), ".lumens must be a number from 0 to 1000000 lm, not \"9\"")
+        ("kind", artery.store.text("star"), ".kind must be one of ball, spot, not \"star\""), ("shadows", std.json.Value.Null, ".shadows must be true or false, not null")
+        ("color", artery.store.list([artery.store.number_i(1)]), ".color must be 3 numbers, not [1]"), ("extra", artery.store.flag(true), ".extra is not known; its fields are color, lumens, shadows, kind, looks_at")
+        ("looks_at", artery.store.text(id_text(77)), ".looks_at names the item 000000000000004d, which is not there; did you mean item 'x' (0000000000000005)?")
     ]
     for w in wrong {
         let one = Level.new()
@@ -248,4 +249,173 @@ test "a project comes back from its file, and one that is wrong is refused with 
         let why = try { let _ = Project.read(bad)?; "read" } catch { Bad { why } => why }
         assert why != "read" && why.contains(word)
     }
+}
+
+test "the word that was meant is found, and none for a word far from all" {
+    let kinds = ["shape", "paint", "lamp", "sun", "light_grid", "camera", "model", "level"]
+    for (word, meant) in [("Lamp", "lamp"), ("lmap", "lamp"), ("lampp", "lamp"), ("light-grid", "light_grid"), ("lightgrid", "light_grid"), ("camra", "camera"), ("modle", "model"), ("snu", "sun"), ("shapes", "shape")] {
+        assert (nearest(word, kinds) ?? "") == meant
+    }
+    for word in ["", "x", "xy", "teapot", "狐狸", "zzzzzzzz"] { assert nearest(word, kinds) is .None }
+    assert nearest("lamp", []) is .None
+}
+
+test "any one slip in a name is mended, and any word at all is taken" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let known = ["lumens", "looks_at", "shadows", "surroundings", "environment_volume"]
+    for _ in 0..40 {
+        let meant = known[d.below(5).to_u64()].clone()
+        let bytes = bytes_of(meant)
+        let at = d.below(bytes.len().to_u32()).to_u64()
+        match d.below(4) {
+            0 => { bytes[at] = 'x' }
+            1 => { let _ = try { bytes.remove(at)? } catch { std.NotFound { .. } => 0 } }
+            2 => { try { bytes.insert(at, 'q')? } catch { std.NotFound { .. } => assert false } }
+            _ => { let next = std.num.min(at + 1, bytes.len() - 1); let kept = bytes[at]; bytes[at] = bytes[next]; bytes[next] = kept }
+        }
+        assert (nearest(std.text.from_utf8_lossy(bytes), known) ?? "") == meant
+        let junk: Vec<u8> = []
+        for _ in 0..d.below(90) { junk.push(d.below(256).to_u8()) }
+        let _ = nearest(std.text.from_utf8_lossy(junk), known)
+    }
+}
+
+test "every fault of a part is told at once, with the slip before what it left missing" {
+    let k = kinds_for_tests()
+    let part = k.list[0].fresh()
+    part.value = artery.store.remove(part.value, "lumens")
+    part.value = artery.store.put(part.value, "lumen", artery.store.number_i(3))
+    part.value = artery.store.put(part.value, "kind", artery.store.text("spto"))
+    let l = Level.new()
+    l.put(Item { id: 5, name: "Desk", parts: [part, Part { kind: "modl", value: artery.store.empty_object() }] }, 0)
+    let told = [l.tell(f) for f in l.faults(k)]
+    assert told.len() == 4
+    assert told[0] == "item 'Desk' (0000000000000005), part 'lamp': lumen is not known; did you mean 'lumens'?"
+    assert told[1] == "item 'Desk' (0000000000000005), part 'lamp': lumens is missing: it must be a number from 0 to 1000000 lm"
+    assert told[2] == "item 'Desk' (0000000000000005), part 'lamp': kind must be one of ball, spot, not \"spto\"; did you mean 'spot'?"
+    assert told[3] == "item 'Desk' (0000000000000005), part 'modl': is of no known kind; did you mean 'model'?"
+    // The way into a list and a group is told too.
+    let model = k.list[1].fresh()
+    model.value = artery.store.put(model.value, "layers", artery.store.list([artery.store.object([
+        ("count", artery.store.number_i(12)), ("size", artery.store.list([artery.store.number_i(1), artery.store.number_i(1)])), ("word", artery.store.text(""))
+    ])]))
+    l.put(Item { id: 5, name: "", parts: [model] }, 0)
+    let deep = l.faults(k)
+    assert deep.len() == 1 && l.tell(deep[0]) == "item 0000000000000005, part 'model': layers[0].count must be a whole number from -3 to 9, not 12"
+}
+
+test "a file that cannot be read names the item, the member, what it holds and what it should" {
+    let good = "{\"id\":\"0000000000000001\",\"name\":\"A\",\"parent\":null,\"at\":[0,0,0],\"turn\":[0,0,0,1],\"scale\":[1,1,1],\"parts\":{}}"
+    assert Level.read("{\"version\":1,\"items\":[$good]}")?.items().len == 1
+    let a = "item 1 'B' (0000000000000002)"
+    for (from, to, want) in [
+        ("\"scale\"", "\"scael\"", "$a: \"scael\" is not known; did you mean 'scale'?")
+        ("\"parts\":{}", "\"parts\":{},\"zebra\":1", "$a: \"zebra\" is not known; it holds id, name, parent, at, turn, scale, parts")
+        ("\"parts\":{}", "\"parts\":{},\"at\":1", "$a: \"at\" is there twice")
+        (",\"scale\":[1,1,1]", "", "$a has no \"scale\"")
+        ("\"at\":[0,0,0]", "\"at\":[0,\"1\",0]", "$a: \"at\" must be 3 numbers, not [0,\"1\",0]")
+        ("[0,0,0,1]", "[0,0,0,2]", "$a: \"turn\" must be a quaternion x, y, z, w of length 1, such as [0, 0, 0, 1], not one of length 2.0")
+        ("\"parent\":null", "\"parent\":\"A\"", "$a: \"parent\" must be null or the id of an item, which is 16 digits of 0-9 and a-f, not \"A\"")
+        ("0000000000000002", "2", "item 1 'B': \"id\" must be 16 digits of 0-9 and a-f, not all 0, not \"2\"")
+        ("0000000000000002", "0000000000000001", "item 1 'B' (0000000000000001) is there twice: item 0 'A' has the same id")
+        ("\"name\":\"B\"", "\"name\":7", "item 1 (0000000000000002): \"name\" must be text, not 7")
+    ] {
+        let bad = good.replace("0000000000000001", "0000000000000002").replace("\"A\"", "\"B\"").replace(from, to)
+        let why = try { let _ = Level.read("{\"version\":1,\"items\":[$good,$bad]}")?; "read" } catch { Bad { why } => why }
+        assert why == want
+    }
+    for (t, want) in [
+        ("[]", "the level must be an object with version, items, not []"), ("{\"version\":1}", "the level has no \"items\"")
+        ("{\"version\":2,\"items\":[]}", "the level: \"version\" must be 1, not 2"), ("{\"version\":1,\"item\":[]}", "the level: \"item\" is not known; did you mean 'items'?")
+    ] { assert (try { let _ = Level.read(t)?; "read" } catch { Bad { why } => why }) == want }
+    let why = try { let _ = Project.read("{\"version\":1,\"name\":\"a\",\"start\":\"citty.level.json\",\"levels\":[\"city.level.json\"]}")?; "read" } catch { Bad { why } => why }
+    assert why == "the start level \"citty.level.json\" is not among the levels; did you mean 'city.level.json'?"
+}
+
+fn at_name(list: std.json.Value, name: str) -> std.json.Value {
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.get_view("name") is .Some(n) && (n.as_str() ?? "") == name { return x.to_owned() } }
+    .Null
+}
+
+fn number_in(s: std.json.Value, key: str) -> f64 { (artery.store.get(s, key) ?? .Null).as_f64() ?? 0.0 }
+
+fn word_of(list: std.json.Value, mut d: artery.world.Dice) -> str {
+    if list.at_view(d.below(list.len().to_u32()).to_u64()) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// A value for a field, made from nothing but what the schema says of it.
+fn made_from(s: std.json.Value, mut d: artery.world.Dice, depth: u32) -> std.json.Value {
+    let kind = artery.store.get(s, "type") ?? .Null
+    match kind.as_str() ?? "" {
+        "flag" => artery.store.flag(d.below(2) == 0)
+        "number" => {
+            let (low, high) = (number_in(s, "min"), number_in(s, "max"))
+            artery.store.number_f((low + (high - low) * d.between(0.0, 1.0).to_f64()).max(low).min(high))
+        }
+        "whole" => {
+            let (low, high) = ((artery.store.get(s, "min") ?? .Null).as_i64() ?? 0, (artery.store.get(s, "max") ?? .Null).as_i64() ?? 0)
+            artery.store.number_i([low, high, std.num.min(low + 1, high)][d.below(3).to_u64()])
+        }
+        "text" => artery.store.text(odd_name(mut d))
+        "choice" => artery.store.text(word_of(artery.store.get(s, "choices") ?? .Null, mut d))
+        "numbers" | "color" => artery.store.list([artery.store.number_f(d.between(0.0, 9.0).to_f64()) for _ in 0..number_in(s, "count").to_u64()])
+        "file" => {
+            let end = word_of(artery.store.get(s, "ends") ?? .Null, mut d)
+            artery.store.text(if d.below(3) == 0 { "" } else { "a b/狐$end" })
+        }
+        "item" => artery.store.text(if d.below(2) == 0 { "" } else { id_text(5) })
+        "maybe" => if d.below(2) == 0 { .Null } else { made_from(artery.store.get(s, "of") ?? .Null, mut d, depth + 1) }
+        "list" => {
+            let out: Vec<std.json.Value> = []
+            for _ in 0..d.below(4) { out.push(made_from(artery.store.get(s, "of") ?? .Null, mut d, depth + 1)) }
+            artery.store.list(out)
+        }
+        "group" => fields_from(artery.store.get(s, "fields") ?? .Null, mut d, depth)
+        _ => { assert false; .Null }
+    }
+}
+
+fn fields_from(fields: std.json.Value, mut d: artery.world.Dice, depth: u32) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..fields.len() {
+        let .Some(f) = fields.at_view(i) else { break }
+        let required = (artery.store.get(f, "required") ?? .Null).as_bool() ?? true
+        if !required && d.below(2) == 0 { continue }
+        pairs.push(((artery.store.get(f, "name") ?? .Null).as_str() ?? "", made_from(f, mut d, depth + 1)))
+    }
+    artery.store.object(pairs)
+}
+
+test "the schema tells every kind and field, and parts made from it alone fit" (seed: u64) {
+    let k = kinds_for_tests()
+    k.list[0].fields[1].later = true
+    let t = k.schema_json()
+    assert t == k.schema_json()
+    let v = std.json.Value.parse(t)?
+    let kinds = artery.store.get(v, "kinds") ?? .Null
+    assert kinds.len() == k.list.len()
+    for kind in k.list {
+        let s = at_name(kinds, kind.name)
+        assert artery.store.get(s, "help") == .Some(artery.store.text(kind.help)) && artery.store.get(s, "group") == .Some(artery.store.text(kind.group))
+        let fields = artery.store.get(s, "fields") ?? .Null
+        assert fields.len() == kind.fields.len()
+        for f in kind.fields {
+            let said = at_name(fields, f.name)
+            assert (artery.store.get(said, "default") ?? .Null).encode() == f.first.encode()
+            assert artery.store.get(said, "required") == .Some(artery.store.flag(!f.later))
+            let word = (artery.store.get(said, "type") ?? .Null).as_str() ?? ""
+            assert artery.store.has(artery.store.get(v, "types") ?? .Null, word)
+        }
+    }
+    let lumens = at_name(artery.store.get(at_name(kinds, "lamp"), "fields") ?? .Null, "lumens")
+    assert artery.store.get(lumens, "unit") == .Some(artery.store.text("lm")) && (artery.store.get(lumens, "max") ?? .Null).as_f64() == .Some(1000000.0)
+    let d = artery.world.Dice { state: seed }
+    let l = Level.new()
+    for i in 0..20u64 {
+        let parts: Vec<Part> = []
+        for kind in k.list { parts.push(Part { kind: kind.name.clone(), value: fields_from(artery.store.get(at_name(kinds, kind.name), "fields") ?? .Null, mut d, 0) }) }
+        l.put(Item { id: 1 + i, name: "x", parts: parts }, i)
+    }
+    assert l.faults(k).is_empty()
+    assert Level.read(l.text())?.text() == l.text()
 }

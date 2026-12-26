@@ -75,87 +75,101 @@ pub fn Kind.fresh(k: Kind) -> Part {
     Part { kind: k.name.clone(), value: artery.store.object(pairs) }
 }
 
-fn at_field(name: str, why: str) -> Option<str> { .Some(if why.starts_with(".") || why.starts_with("[") { ".$name$why" } else { ".$name $why" }) }
+fn at_field(name: str, why: str) -> str { if why.starts_with(".") || why.starts_with("[") { ".$name$why" } else { ".$name $why" } }
 
 /// Why a part's value is not of this kind, or nothing when it is.
 pub fn Kind.misfit(k: Kind, v: std.json.Value) -> Option<str> { misfit_fields(k.fields, v) }
 
 fn misfit_fields(fields: [Field], v: std.json.Value) -> Option<str> {
-    let .Object { keys, .. } = v else { return .Some("must be an object") }
-    for f in fields {
-        let .Some(inner) = v.get_view(f.name) else {
-            if f.later { continue }
-            return at_field(f.name, "is missing")
-        }
-        if misfit(f.form, inner) is .Some(why) { return at_field(f.name, why) }
-    }
+    let all = misfits(fields, v)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Everything that keeps a value from having these fields, each beginning with the way to the culprit:
+/// members that are not known first, since a slip in a name also makes its field missing.
+fn misfits(fields: [Field], v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Object { keys, .. } = v else { out.push("must be an object, not ${shown(v)}"); return out }
     for i in 0..keys.len() {
         let known = false
         for f in fields { if f.name == keys[i] { known = true } }
-        if !known { return at_field(keys[i], "is not known") }
-        for j in 0..i { if keys[i] == keys[j] { return at_field(keys[i], "is there twice") } }
+        if !known {
+            // Those it already has were not meant.
+            let missing: Vec<str> = []
+            for f in fields { if v.get_view(f.name) is .None { missing.push(f.name.clone()) } }
+            let names: Vec<str> = []
+            for f in fields { names.push(f.name.clone()) }
+            let hint = if nearest(keys[i], missing) is .Some(x) { "; did you mean '$x'?" } else { instead(keys[i], names, "its fields are") }
+            out.push(at_field(keys[i], "is not known$hint"))
+        }
+        for j in 0..i { if keys[i] == keys[j] { out.push(at_field(keys[i], "is there twice")); break } }
     }
-    .None
+    for f in fields {
+        let .Some(inner) = v.get_view(f.name) else {
+            if !f.later { out.push(at_field(f.name, "is missing: it must be ${wanted(f.form)}")) }
+            continue
+        }
+        if misfit(f.form, inner) is .Some(why) { out.push(at_field(f.name, why)) }
+    }
+    out
 }
 
 fn numbers_misfit(v: std.json.Value, count: u64) -> Option<str> {
-    if !v.is_array() || v.len() != count { return .Some("must be $count numbers") }
+    if !v.is_array() || v.len() != count { return .Some("must be $count numbers, not ${shown(v)}") }
     for i in 0..count {
         let n: Option<f64> = if v.at_view(i) is .Some(x) { x.as_f64() } else { .None }
         if n is .Some(x) && x.is_finite() && x.abs() <= 3.0e38 { continue }
-        return .Some("must be $count numbers")
+        return .Some("must be $count numbers, not ${shown(v)}")
     }
     .None
 }
 
 /// Why a value is not of a form, beginning with the way to the culprit, or nothing when it is.
 pub fn misfit(form: Form, v: std.json.Value) -> Option<str> {
+    let wrong = false
     match form {
-        .Flag => if v.is_bool() { .None } else { .Some("must be true or false") }
+        .Flag => { wrong = !v.is_bool() }
         .Number { low, high, .. } => {
-            let .Some(x) = v.as_f64() else { return .Some("must be a number") }
-            if x >= low && x <= high { .None } else { .Some("must be from $low to $high, not $x") }
+            let .Some(x) = v.as_f64() else { return .Some("must be ${wanted(form)}, not ${shown(v)}") }
+            wrong = !(x >= low && x <= high)
         }
         .Whole { low, high } => {
-            let .Some(x) = v.as_i64() else { return .Some("must be a whole number") }
-            if x >= low && x <= high { .None } else { .Some("must be from $low to $high, not $x") }
+            let .Some(x) = v.as_i64() else { return .Some("must be ${wanted(form)}, not ${shown(v)}") }
+            wrong = x < low || x > high
         }
-        .Text => if v.is_str() { .None } else { .Some("must be text") }
+        .Text => { wrong = !v.is_str() }
         .Choice { of } => {
-            let .Some(x) = v.as_str() else { return .Some("must be text") }
+            let .Some(x) = v.as_str() else { return .Some("must be ${wanted(form)}, not ${shown(v)}") }
             for word in of { if word == x { return .None } }
-            let all = ""
-            for word in of { all = if all == "" { word.clone() } else { "$all, $word" } }
-            .Some("must be one of $all, not $x")
+            let hint = if nearest(x, of) is .Some(near) { "; did you mean '$near'?" } else { "" }
+            return .Some("must be ${wanted(form)}, not ${shown(v)}$hint")
         }
-        .Numbers { count, .. } => numbers_misfit(v, count)
+        .Numbers { count, .. } => return numbers_misfit(v, count)
         .Color => {
             if numbers_misfit(v, 3) is .Some(why) { return .Some(why) }
-            for i in 0..3u64 { if v.at_view(i) is .Some(x) && (x.as_f64() ?? -1.0) < 0.0 { return .Some("must not be below 0") } }
-            .None
+            for i in 0..3u64 { if v.at_view(i) is .Some(x) && (x.as_f64() ?? -1.0) < 0.0 { return .Some("must not be below 0, as in ${shown(v)}") } }
         }
         .File { ends } => {
-            let .Some(x) = v.as_str() else { return .Some("must be the path of a file") }
+            let .Some(x) = v.as_str() else { return .Some("must be ${wanted(form)}, not ${shown(v)}") }
             if x == "" { return .None }
-            if !is_path(x) { return .Some("must be a path within the project, not $x") }
+            if !is_path(x) { return .Some("must be a path within the project, with / between names and no .., not ${shown(v)}") }
             for end in ends { if x.ends_with(end) { return .None } }
-            .Some("cannot be $x, by the end of its name")
+            return .Some("must end in ${listed(ends)}, not ${shown(v)}")
         }
         .Item => {
-            let .Some(x) = v.as_str() else { return .Some("must be the id of an item") }
-            if x == "" { return .None }
-            if read_id(x) is .Some(_) { .None } else { .Some("must be the id of an item, not $x") }
+            let .Some(x) = v.as_str() else { return .Some("must be ${wanted(form)}, not ${shown(v)}") }
+            wrong = x != "" && read_id(x) is .None
         }
-        .Maybe { of } => if v.is_null() { .None } else { misfit(of[0], v) }
+        .Maybe { of } => return if v.is_null() { .None } else { misfit(of[0], v) }
         .List { of } => {
-            if !v.is_array() { return .Some("must be a list") }
+            if !v.is_array() { return .Some("must be a list, not ${shown(v)}") }
             for i in 0..v.len() {
                 if v.at_view(i) is .Some(x) && misfit(of[0], x) is .Some(why) { return .Some(if why.starts_with(".") || why.starts_with("[") { "[$i]$why" } else { "[$i] $why" }) }
             }
-            .None
         }
-        .Group { fields } => misfit_fields(fields, v)
+        .Group { fields } => return misfit_fields(fields, v)
     }
+    if wrong { .Some("must be ${wanted(form)}, not ${shown(v)}") } else { .None }
 }
 
 /// Whether a path stays within the project: names with single `/` between them, none of them `..`.

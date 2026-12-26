@@ -9,33 +9,54 @@ fn bytes_of(t: str) -> Vec<u8> {
     out
 }
 
+/// An item as it stands in a level's file.
+pub fn Item.text(x: Item) -> str {
+    let out = std.text.Builder.new()
+    let p = x.pose
+    out.push_str("{\"id\": \"${id_text(x.id)}\", \"name\": ${quoted(x.name)}, \"parent\": ${if x.parent == NOTHING { "null" } else { quoted(id_text(x.parent)) }},\n")
+    out.push_str(" \"at\": [${p.at.x}, ${p.at.y}, ${p.at.z}], \"turn\": [${p.turn.x}, ${p.turn.y}, ${p.turn.z}, ${p.turn.w}], \"scale\": [${p.scale.x}, ${p.scale.y}, ${p.scale.z}],\n")
+    out.push_str(" \"parts\": {")
+    for k in 0..x.parts.len() {
+        out.push_str(if k > 0 { ",\n  " } else { "\n  " })
+        out.push_str(quoted(x.parts[k].kind))
+        out.push_str(": ")
+        out.push_str(x.parts[k].value.encode())
+    }
+    out.push_str("}}")
+    out.finish()
+}
+
 /// The file of a level. The same level always gives the same text.
 pub fn Level.text(l: Level) -> str {
     let out = std.text.Builder.new()
     out.push_str("{\n\"version\": $VERSION,\n\"items\": [")
     for i in 0..l.items.len() {
-        let x = l.items[i]
-        let p = x.pose
-        out.push_str(if i > 0 { ",\n{" } else { "\n{" })
-        out.push_str("\"id\": \"${id_text(x.id)}\", \"name\": ${quoted(x.name)}, \"parent\": ${if x.parent == NOTHING { "null" } else { quoted(id_text(x.parent)) }},\n")
-        out.push_str(" \"at\": [${p.at.x}, ${p.at.y}, ${p.at.z}], \"turn\": [${p.turn.x}, ${p.turn.y}, ${p.turn.z}, ${p.turn.w}], \"scale\": [${p.scale.x}, ${p.scale.y}, ${p.scale.z}],\n")
-        out.push_str(" \"parts\": {")
-        for k in 0..x.parts.len() {
-            out.push_str(if k > 0 { ",\n  " } else { "\n  " })
-            out.push_str(quoted(x.parts[k].kind))
-            out.push_str(": ")
-            out.push_str(x.parts[k].value.encode())
-        }
-        out.push_str("}}")
+        out.push_str(if i > 0 { ",\n" } else { "\n" })
+        out.push_str(l.items[i].text())
     }
     out.push_str("\n]\n}\n")
     out.finish()
 }
 
 fn only(v: std.json.Value, names: [str], what: str) fails { Bad } {
-    let .Object { keys, .. } = v else { fail Bad { why: "$what is not an object" } }
+    let .Object { keys, .. } = v else { fail Bad { why: "$what must be an object with ${listed(names)}, not ${shown(v)}" } }
+    // A slip in a name also makes it missing, and the slip is what tells.
+    for i in 0..keys.len() {
+        let known = false
+        for n in names { if n == keys[i] { known = true } }
+        if !known {
+            let missing = [n.clone() for n in names if v.get_view(n) is .None]
+            let hint = if nearest(keys[i], missing) is .Some(x) { "; did you mean '$x'?" } else { instead(keys[i], names, "it holds") }
+            fail Bad { why: "$what: \"${keys[i]}\" is not known$hint" }
+        }
+        for j in 0..i { if keys[j] == keys[i] { fail Bad { why: "$what: \"${keys[i]}\" is there twice" } } }
+    }
     for n in names { if v.get_view(n) is .None { fail Bad { why: "$what has no \"$n\"" } } }
-    if keys.len() != names.len { fail Bad { why: "$what has something in it that is not known" } }
+}
+
+fn read_version(v: std.json.Value, what: str) fails { Bad } {
+    let .Some(x) = v.get_view("version") else { fail Bad { why: "$what has no \"version\"" } }
+    if x.as_u64() != .Some(VERSION) { fail Bad { why: "$what: \"version\" must be $VERSION, not ${shown(x)}" } }
 }
 
 fn numbers(v: std.json.Value, name: str, count: u64, what: str) -> [f32; 4] fails { Bad } {
@@ -47,33 +68,44 @@ fn numbers(v: std.json.Value, name: str, count: u64, what: str) -> [f32; 4] fail
 }
 
 fn words(v: std.json.Value, name: str, what: str) -> str fails { Bad } {
-    if v.get_view(name) is .Some(x) && x.as_str() is .Some(t) { return t }
-    fail Bad { why: "$what: \"$name\" is not text" }
+    let .Some(x) = v.get_view(name) else { fail Bad { why: "$what has no \"$name\"" } }
+    x.as_str() ?? fail Bad { why: "$what: \"$name\" must be text, not ${shown(x)}" }
+}
+
+/// How messages call the item at a place of the file, by whatever it has of a name and an id.
+fn item_at(x: std.json.Value, i: u64) -> str {
+    let name: Option<str> = if x.get_view("name") is .Some(n) { n.as_str() } else { .None }
+    let id: Option<str> = if x.get_view("id") is .Some(n) { n.as_str() } else { .None }
+    let out = "item $i"
+    if name is .Some(t) && t != "" { out = "$out '$t'" }
+    if id is .Some(t) && read_id(t) is .Some(_) { out = "$out ($t)" }
+    out
 }
 
 /// Reads the file of a level. What its parts hold is for `faults` to judge.
 pub fn Level.read(t: str) -> Level fails { Bad } {
     let v = try { std.json.Value.parse(t)? } catch { b => fail Bad { why: b.format_in(bytes_of(t)) } }
     only(v, ["version", "items"], "the level")?
-    let version: Option<u64> = if v.get_view("version") is .Some(x) { x.as_u64() } else { .None }
-    if version != .Some(VERSION) { fail Bad { why: "the level is not of version $VERSION" } }
-    let .Some(list) = v.get_view("items") else { fail Bad { why: "the level has no items" } }
-    if !list.is_array() { fail Bad { why: "the items are not a list" } }
+    read_version(v, "the level")?
+    let .Some(list) = v.get_view("items") else { fail Bad { why: "the level has no \"items\"" } }
+    if !list.is_array() { fail Bad { why: "the level: \"items\" must be a list, not ${shown(list)}" } }
     let l = Level.new()
     for i in 0..list.len() {
         let .Some(x) = list.at_view(i) else { break }
-        only(x, ["id", "name", "parent", "at", "turn", "scale", "parts"], "item $i")?
-        let .Some(id) = read_id(words(x, "id", "item $i")?) else { fail Bad { why: "item $i has no proper id" } }
-        let what = "item ${id_text(id)}"
-        if l.has(id) { fail Bad { why: "$what is there twice" } }
+        let what = item_at(x, i)
+        only(x, ["id", "name", "parent", "at", "turn", "scale", "parts"], what)?
+        let given = words(x, "id", what)?
+        let .Some(id) = read_id(given) else { fail Bad { why: "$what: \"id\" must be 16 digits of 0-9 and a-f, not all 0, not ${shown(artery.store.text(given))}" } }
+        if l.row(id) is .Some(row) { fail Bad { why: "$what is there twice: item $row '${l.items[row].name}' has the same id" } }
         let parent = if x.get_view("parent") is .Some(p) && p.is_null() { NOTHING } else {
-            read_id(words(x, "parent", what)?) ?? fail Bad { why: "$what has no proper parent" }
+            let up = words(x, "parent", what)?
+            read_id(up) ?? fail Bad { why: "$what: \"parent\" must be null or the id of an item, which is 16 digits of 0-9 and a-f, not ${shown(artery.store.text(up))}" }
         }
         let (at, turn, scale) = (numbers(x, "at", 3, what)?, numbers(x, "turn", 4, what)?, numbers(x, "scale", 3, what)?)
         let q = math.Quat { x: turn[0], y: turn[1], z: turn[2], w: turn[3] }
-        if (q.dot(q) - 1.0).abs() > 0.001 { fail Bad { why: "$what: \"turn\" is not a turn, which has length 1" } }
+        if (q.dot(q) - 1.0).abs() > 0.001 { fail Bad { why: "$what: \"turn\" must be a quaternion x, y, z, w of length 1, such as [0, 0, 0, 1], not one of length ${q.dot(q).sqrt()}" } }
         let parts: Vec<Part> = []
-        let .Some(.Object { keys, values }) = x.get_view("parts") else { fail Bad { why: "$what: \"parts\" is not an object" } }
+        let .Some(.Object { keys, values }) = x.get_view("parts") else { fail Bad { why: "$what: \"parts\" must be an object with a member for each part" } }
         for k in 0..keys.len() { parts.push(Part { kind: keys[k].clone(), value: values[k].clone() }) }
         l.put(Item {
             id: id, name: words(x, "name", what)?, parent: parent, parts: parts
