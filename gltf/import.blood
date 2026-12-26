@@ -7,6 +7,8 @@
 /// let model = (move i).finish()
 /// ```
 ///
+/// `cut`, `work_ahead` and `take` let many cores do what is slow before `step` comes to it.
+///
 /// All of glTF 2.0 is read but points and lines. So are the extensions in `KNOWN`. Missing normals
 /// become flat ones, as glTF asks, and missing tangents are worked out where there is a normal map.
 /// Of more than four joints a vertex keeps the four strongest. Matrices of nodes become poses.
@@ -33,6 +35,9 @@ pub struct Import {
     priv files: Vec<Vec<u8>>
     priv here: Vec<bool>
     priv skip_images: bool
+    /// Values read so far.
+    priv spent: u64
+    priv ahead: Ahead
 }
 
 const GLB: u32 = 0x46546C67
@@ -68,10 +73,11 @@ fn Import.open_impl(move bytes: Vec<u8>, skip_images: bool) -> Import fails { Fa
             chunks[0] = Chunk { bytes: move bytes, at: b.0, here: true }
         }
     }
+    let ahead = Ahead.new(d)
     let i = Import {
         model: artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] }
-        stage: .Views, at: 0, part: 0, read: .Shape, sources: [], picture: .None, files: [], here: [], skip_images: skip_images
-        source: Source { document: move d, chunks: move chunks, unpacked: [], spent: 0 }
+        stage: .Views, at: 0, part: 0, read: .Shape, sources: [], picture: .None, files: [], here: [], skip_images: skip_images, spent: 0, ahead: move ahead
+        source: Source { document: move d, chunks: move chunks, unpacked: [] }
     }
     for k in 0..i.source.document.files.len() {
         i.files.push([])
@@ -159,8 +165,8 @@ fn Import.piece(mut i: Import, work: u64) -> u64 fails { Fault } {
         .Views => {
             if i.at == i.source.document.views.len() { return i.next_stage(.Meshes) }
             let bytes: Vec<u8> = if i.source.document.views[i.at].packed is .Some(p) {
-                i.source.spend(p.count * p.stride / 4)?
-                try { unpack(i.source.buffer(p.buffer, p.at, p.bytes)?, p)? } catch { e => fail wrong("bufferViews ${i.at}: ${e.what}") }
+                spend(mut i.spent, p.count * p.stride / 4)?
+                if std.mem.replace(mut i.ahead.views[i.at], .Passed) is .Here { it } { move it } else { try { unpack(i.source.buffer(p.buffer, p.at, p.bytes)?, p)? } catch { e => fail wrong("bufferViews ${i.at}: ${e.what}") } }
             } else { [] }
             let size = bytes.len() / 4
             i.source.unpacked.push(move bytes)
@@ -193,7 +199,7 @@ fn Import.piece(mut i: Import, work: u64) -> u64 fails { Fault } {
                 i.connect()?
                 return i.next_stage(.Images)
             }
-            let clip = try { i.source.clip(i.at)? } catch { e => fail wrong("animations ${i.at}: ${e.what}") }
+            let clip = try { i.source.clip(i.at, mut i.spent)? } catch { e => fail wrong("animations ${i.at}: ${e.what}") }
             let size: u64 = 1
             for t in clip.tracks { size += t.values.len() }
             i.model.clips.push(move clip)
@@ -210,10 +216,16 @@ fn Import.piece(mut i: Import, work: u64) -> u64 fails { Fault } {
 
 /// Reads the next portion of a part, and gives how many vertices' worth of work that was.
 fn Import.portion(mut i: Import) -> u64 fails { Fault } {
-    if i.read is .Morphs { return i.source.add_morph(i.at, i.part, i.sources, mut i.model.meshes[i.at].parts[i.part])? }
+    if i.read is .Morphs { return i.source.add_morph(i.at, i.part, i.sources, mut i.model.meshes[i.at].parts[i.part], mut i.spent)? }
     let of = i.source.document.meshes[i.at].parts[i.part].clone()
     if i.read is .Shape {
-        let part = i.source.part(of)?
+        if i.early_part() is .Some(early) {
+            i.model.meshes[i.at].parts.push(move early.part)
+            i.sources = move early.sources
+            i.read = .Morphs
+            return 1
+        }
+        let part = i.source.part(of, mut i.spent)?
         let size = part.positions.len() + part.indices.len()
         i.model.meshes[i.at].parts.push(move part)
         i.read = .Joints
@@ -222,21 +234,18 @@ fn Import.portion(mut i: Import) -> u64 fails { Fault } {
     let vertices = i.model.meshes[i.at].parts[i.part].positions.len()
     match i.read {
         .Joints => {
-            if of.joints.len() > 0 { i.source.bind(of, mut i.model.meshes[i.at].parts[i.part])? }
+            if of.joints.len() > 0 { i.source.bind(of, mut i.model.meshes[i.at].parts[i.part], mut i.spent)? }
             i.read = .Normals
             of.joints.len() * vertices * 4 + 1
         }
         .Normals => {
-            i.sources = i.source.normals(of, mut i.model.meshes[i.at].parts[i.part])?
+            i.sources = i.source.normals(of, mut i.model.meshes[i.at].parts[i.part], mut i.spent)?
             i.read = .Tangents
             vertices * 2
         }
         _ => {
             i.source.tangents(of, mut i.model.meshes[i.at].parts[i.part], mut i.sources)?
-            // Remember which file vertex each split vertex came from, for shape files.
-            let same = true
-            for k in 0..i.sources.len() { if i.sources[k] != k.to_u32() { same = false } }
-            if !same { i.model.meshes[i.at].parts[i.part].source_vertices = i.sources.clone() }
+            remember_sources(mut i.model.meshes[i.at].parts[i.part], i.sources)
             i.read = .Morphs
             if of.tangents.is_some() || i.model.meshes[i.at].parts[i.part].tangents.len() == 0 { 1 } else { vertices * 6 }
         }
@@ -244,11 +253,14 @@ fn Import.portion(mut i: Import) -> u64 fails { Fault } {
 }
 
 fn Import.image(mut i: Import, work: u64) -> u64 fails { Fault, artery.model.Unreadable } {
+    if i.early_image() is .Some(early) {
+        i.model.images.push(move early)
+        i.at += 1
+        return 1
+    }
     let d = if std.mem.take(mut i.picture) is .Some(begun) { move begun } else {
-        let it = i.source.document.images[i.at]
-        let bytes: Vec<u8> = if it.view is .Some(v) { i.source.view(v)?.to_vec() } else { i.files[(it.file ?? 0).to_u64()].clone() }
-        let opened = artery.model.Decoding.open(move bytes)?
-        i.source.spend(opened.size() / 4)?
+        let opened = artery.model.Decoding.open(i.image_bytes(i.at)?.to_vec())?
+        spend(mut i.spent, opened.size() / 4)?
         move opened
     }
     let done = d.step(work)?
@@ -263,7 +275,7 @@ fn Import.image(mut i: Import, work: u64) -> u64 fails { Fault, artery.model.Unr
 
 /// Puts in what binds the parts of the model together.
 fn Import.connect(mut i: Import) fails { Fault } {
-    for s in 0..i.source.document.skins.len() { i.model.skins.push(i.source.skin(s)?) }
+    for s in 0..i.source.document.skins.len() { i.model.skins.push(i.source.skin(s, mut i.spent)?) }
     let d = std.mem.take(mut i.source.document.nodes)
     for k in 0..d.len() {
         if d[k].parent is .None { i.model.roots.push(k.to_u32()) }

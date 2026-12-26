@@ -105,9 +105,9 @@ test "numbers of every type come back, packed, spread and replaced" (seed: u64) 
         if normalized { for v in mut values { v = (v / LARGEST[code]).max(-1.0) } }
         wanted.push(values)
     }
-    let i = Import.open(m.finish(""))?
+    let (i, spent) = (Import.open(m.finish(""))?, 0u64)
     for a in 0..wanted.len() {
-        let got = i.source.floats(a.to_u32())?
+        let got = i.source.floats(a.to_u32(), mut spent)?
         assert got.len() == wanted[a].len()
         for k in 0..got.len() { assert (got[k] - wanted[a][k]).abs() <= wanted[a][k].abs() * 0.000001 }
     }
@@ -190,14 +190,14 @@ test "a busy file is read whole" (seed: u64) {
 
 test "of many joints the strongest four stay" (seed: u64) {
     let dice = artery.world.Dice { state: seed }
-    let i = Import.open(busy_file(mut dice, 3))?
+    let (i, spent) = (Import.open(busy_file(mut dice, 3))?, 0u64)
     let of = i.source.document.meshes[0].parts[0].clone()
     let (joints, weights): (Vec<Vec<u32>>, Vec<Vec<f32>>) = ([], [])
-    for a in of.joints { joints.push(i.source.wholes(a)?) }
-    for a in of.weights { weights.push(i.source.floats(a)?) }
-    let part = i.source.part(of)?
-    i.source.bind(of, mut part)?
-    let sources = i.source.normals(of, mut part)?
+    for a in of.joints { joints.push(i.source.wholes(a, mut spent)?) }
+    for a in of.weights { weights.push(i.source.floats(a, mut spent)?) }
+    let part = i.source.part(of, mut spent)?
+    i.source.bind(of, mut part, mut spent)?
+    let sources = i.source.normals(of, mut part, mut spent)?
     i.source.tangents(of, mut part, mut sources)?
     for v in 0..part.positions.len() {
         let from = sources[v].to_u64()
@@ -377,11 +377,184 @@ test "a part reads its detail attribute" (seed: u64) {
     let da = m.accessor("\"bufferView\":$dv,\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC4\"")
     let file = m.finish(r#",'meshes':[{'name':'m','primitives':[{'attributes':{'POSITION':@P,'_DETAIL':@D}}]}]"#
         .replace("'", "\"").replace("@P", "$pa").replace("@D", "$da"))
-    let i = Import.open(file)?
-    let part = i.source.part(i.source.document.meshes[0].parts[0].clone())?
+    let (i, spent) = (Import.open(file)?, 0u64)
+    let part = i.source.part(i.source.document.meshes[0].parts[0].clone(), mut spent)?
     assert part.details.len() == 3
     let got = part.details[1]
     let got_v = [got.x, got.y, got.z, got.w]
     for k in 0..4u64 { assert (got_v[k] - vals[k]).abs() <= 0.5 / 255.0 }
     assert part.details[0].x == 0.0
+}
+
+/// Everything of a model that is read from data, as words.
+fn words_of(m: artery.model.Model) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in m.meshes { for p in x.parts {
+        for n in [p.positions.len(), p.normals.len(), p.tangents.len(), p.uvs.len(), p.uvs2.len(), p.colors.len(), p.joints.len(), p.weights.len(), p.details.len(), p.source_vertices.len(), p.indices.len(), p.morphs.len()] {
+            out.push(n.to_u32())
+        }
+        out.push(p.material ?? 77)
+        for v in p.positions { for f in [v.x, v.y, v.z] { out.push(f.to_bits()) } }
+        for v in p.normals { for f in [v.x, v.y, v.z] { out.push(f.to_bits()) } }
+        for v in p.tangents { for f in [v.x, v.y, v.z, v.w] { out.push(f.to_bits()) } }
+        for v in p.uvs { for f in [v.x, v.y] { out.push(f.to_bits()) } }
+        for v in p.uvs2 { for f in [v.x, v.y] { out.push(f.to_bits()) } }
+        for v in p.colors { for f in [v.x, v.y, v.z, v.w] { out.push(f.to_bits()) } }
+        for v in p.details { for f in [v.x, v.y, v.z, v.w] { out.push(f.to_bits()) } }
+        for j in p.joints { for v in j { out.push(v.to_u32()) } }
+        for w in p.weights { for f in w { out.push(f.to_bits()) } }
+        for v in p.source_vertices { out.push(v) }
+        for v in p.indices { out.push(v) }
+        for x in p.morphs {
+            for v in x.positions { for f in [v.x, v.y, v.z] { out.push(f.to_bits()) } }
+            for v in x.normals { for f in [v.x, v.y, v.z] { out.push(f.to_bits()) } }
+        }
+    } }
+    for p in m.images {
+        for n in [p.width, p.height, p.texels.len().to_u32(), p.name.len().to_u32()] { out.push(n) }
+        for t in p.texels { out.push(t.to_u32()) }
+    }
+    out.push((m.clips.len() * 1000 + m.nodes.len()).to_u32())
+    out
+}
+
+/// Several meshes large enough to be worth a piece, with any mix of attributes, some of it packed, and
+/// several pictures.
+fn large_file(mut dice: artery.world.Dice) -> Vec<u8> fails { image.Error } {
+    let (m, meshes) = (Making.new(), "")
+    let pictures = below(mut dice, 4) + 1
+    for mesh in 0..below(mut dice, 3) + 1 {
+        let parts = ""
+        for part in 0..below(mut dice, 3) + 1 {
+            let side = below(mut dice, 30) + 20
+            let count = side * side
+            let (at, uvs, joints, weights, some, corners): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [], [], [], [])
+            for i in 0..count {
+                let (x, y) = ((i % side).to_f32(), (i / side).to_f32())
+                for f in [x, y, dice.between(-1.0, 1.0)] { at.push_u32_le(f.to_bits()) }
+                // Mirrored in the middle, which splits vertices.
+                for f in [(x - side.to_f32() * 0.5).abs(), y] { uvs.push_u32_le(f.to_bits()) }
+                for _ in 0..4u64 {
+                    joints.push(below(mut dice, 200).to_u8())
+                    weights.push((below(mut dice, 200) + 1).to_u8())
+                    some.push_u32_le(dice.between(0.0, 1.0).to_bits())
+                }
+            }
+            for y in 0..side - 1 { for x in 0..side - 1 {
+                let a = y * side + x
+                for c in [a, a + 1, a + side, a + 1, a + side + 1, a + side] { corners.push_u16_le(c.to_u16()) }
+            } }
+            let vec3 = "\"componentType\":5126,\"count\":$count,\"type\":\"VEC3\""
+            let vec4 = "\"componentType\":5126,\"count\":$count,\"type\":\"VEC4\""
+            let place = if below(mut dice, 2) == 0 { m.view(at, "") } else {
+                let packed = pack_attributes(at, 12, 1, 3)
+                let raw = m.view(packed, "")
+                // The view tells of the unpacked bytes, and the extension where the packed ones are.
+                if below(mut dice, 2) == 0 { raw = m.view(packed, "") }
+                let from = m.data.len() - packed.len()
+                let _ = raw
+                while m.data.len() < from + at.len() { m.data.push(0) }
+                if m.view_count > 0 { m.views.push(",") }
+                m.views.push("{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${at.len()},\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${packed.len()},\"byteStride\":12,\"count\":$count,\"mode\":\"ATTRIBUTES\"}}}")
+                m.view_count += 1
+                m.view_count - 1
+            }
+            let position = m.accessor("\"bufferView\":$place,$vec3")
+            let told = "\"POSITION\":$position"
+            let t = m.view(uvs, "")
+            let uv = m.accessor("\"bufferView\":$t,\"componentType\":5126,\"count\":$count,\"type\":\"VEC2\"")
+            told.push(",\"TEXCOORD_0\":$uv")
+            if below(mut dice, 2) == 0 { told.push(",\"TEXCOORD_1\":$uv") }
+            if below(mut dice, 2) == 0 { told.push(",\"NORMAL\":$position") }
+            let s = m.view(some, "")
+            let any = m.accessor("\"bufferView\":$s,$vec4")
+            for key in ["COLOR_0", "TANGENT", "_DETAIL"] { if below(mut dice, 3) == 0 { told.push(",\"$key\":$any") } }
+            if below(mut dice, 2) == 0 {
+                let (j, w) = (m.view(joints, ""), m.view(weights, ""))
+                let ja = m.accessor("\"bufferView\":$j,\"componentType\":5121,\"count\":$count,\"type\":\"VEC4\"")
+                let wa = m.accessor("\"bufferView\":$w,\"componentType\":5121,\"normalized\":true,\"count\":$count,\"type\":\"VEC4\"")
+                told.push(",\"JOINTS_0\":$ja,\"WEIGHTS_0\":$wa")
+            }
+            let c = m.view(corners, "")
+            let indices = m.accessor("\"bufferView\":$c,\"componentType\":5123,\"count\":${corners.len() / 2},\"type\":\"SCALAR\"")
+            let material = if below(mut dice, 2) == 0 { ",\"material\":0" } else { "" }
+            let more = if below(mut dice, 4) == 0 { "" } else { ",\"indices\":$indices" }
+            // Without indices the count of vertices must make whole triangles, as a strip always does.
+            let mode = if more == "" { ",\"mode\":5" } else { "" }
+            if part > 0 { parts.push(",") }
+            parts.push("{\"attributes\":{$told}$more$material$mode,\"targets\":[{\"POSITION\":$position}]}")
+        }
+        if mesh > 0 { meshes.push(",") }
+        meshes.push("{\"primitives\":[$parts]}")
+    }
+    let images = ""
+    for k in 0..pictures {
+        let (w, h) = (below(mut dice, 90) + 1, below(mut dice, 90) + 1)
+        let pixels: Vec<u8> = []
+        for i in 0..w * h * 4 { pixels.push(if below(mut dice, 3) == 0 { below(mut dice, 256).to_u8() } else { (i / 7 % 256).to_u8() }) }
+        let it = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: pixels }
+        let file = if below(mut dice, 3) == 0 { image.jpeg_encode_420(it, 80)? } else { image.png_encode(it)? }
+        let v = m.view(file, "")
+        if k > 0 { images.push(",") }
+        images.push("{\"bufferView\":$v,\"mimeType\":\"image/png\",\"name\":\"p$k\"}")
+    }
+    m.finish(",\"meshes\":[$meshes],\"images\":[$images],\"textures\":[{\"source\":0}],\"materials\":[{\"normalTexture\":{\"index\":0}}],\"nodes\":[{\"mesh\":0}]")
+}
+
+/// Reads a file from a count of `spent` values on, by steps alone or with some things made ahead, in
+/// any order and in lists that are full of what was there before.
+fn outcome(file: Vec<u8>, spent: u64, mut ahead: Option<artery.world.Dice>, mut jobs: u64) -> (Vec<u32>, str) {
+    try {
+        let i = Import.open(file.clone())?
+        i.spent = spent
+        let lanes: Vec<(Vec<f32>, Vec<u32>, Vec<u8>)> = []
+        while !i.is_done() {
+            let work: u64 = 1 << 30
+            if ahead is .Some(d) {
+                let dice = d
+                work = dice.below(30000).to_u64() + 1
+                let (some, most) = (dice.below(60000).to_u64(), if dice.below(4) == 0 { dice.below(9000).to_u64() } else { 1u64 << 30 })
+                let _ = i.cut(some, most)
+                let n = i.jobs()
+                jobs += n
+                while lanes.len() < n { lanes.push(([1.5], [9, 9, 9], [7, 7])) }
+                let first = if n > 0 { below(mut dice, n) } else { 0 }
+                for k in 0..n {
+                    let at = (first + k) % n
+                    i.work_ahead(at, mut lanes[at].0, mut lanes[at].1, mut lanes[at].2)
+                }
+                for at in 0..n { if dice.below(8) > 0 { i.take(at, lanes[at].0, lanes[at].1, lanes[at].2) } }
+                i.drop_jobs()
+                assert i.jobs() == 0
+                ahead = .Some(dice)
+            }
+            let _ = i.step(work)?
+        }
+        (words_of((move i).finish()), "")
+    } catch { Fault { what } => ([], what) }
+}
+
+test "what is made ahead is what steps make, and so is what is refused" (seed: u64) {
+    let dice = artery.world.Dice { state: seed }
+    let file = large_file(mut dice)?
+    let (none, jobs, no): (Option<artery.world.Dice>, u64, u64) = (.None, 0, 0)
+    let whole = outcome(file, 0, mut none, mut no)
+    assert whole.1 == "" && whole.0.len() > 0 && no == 0
+    let some: Option<artery.world.Dice> = .Some(artery.world.Dice { state: seed + 1000 })
+    assert outcome(file, 0, mut some, mut jobs) == whole
+    let fresh = Import.open(file.clone())?
+    let _ = fresh.cut(std.u64.MAX, std.u64.MAX)
+    assert fresh.jobs() > 0
+    let text = std.bytes.load_u32_le(file, 12).to_u64()
+    for k in 0..6u64 {
+        let broken = file.clone()
+        // The data alone, as nearly all broken text ends before any piece.
+        // Pictures lie at the end of it.
+        let reach = if k % 3 == 2 { std.num.min(broken.len() / 8, 4000) } else { broken.len() - 28 - text }
+        for _ in 0..below(mut dice, 12) + 1 { broken[broken.len() - 1 - below(mut dice, reach)] = if k % 2 == 0 { 0xFF } else { below(mut dice, 256).to_u8() } }
+        // With few values left, the count refuses at one thing or another.
+        let spent = if k < 3 { 0 } else { MOST - below(mut dice, 120000) }
+        let plain = outcome(broken, spent, mut none, mut no)
+        assert outcome(broken, spent, mut some, mut jobs) == plain
+    }
 }

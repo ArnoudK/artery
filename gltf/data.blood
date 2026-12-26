@@ -1,35 +1,50 @@
 /// Turns the data of parts, skins and clips into the model's own.
 namespace artery.gltf
 
+/// Reads a part up to its morphs in one go, and gives which of the file's vertices each of its own is.
+fn Source.whole_part(s: Source, of: PartOf, mut spent: u64) -> (artery.model.Part, Vec<u32>) fails { Fault } {
+    let p = s.part(of, mut spent)?
+    if of.joints.len() > 0 { s.bind(of, mut p, mut spent)? }
+    let sources = s.normals(of, mut p, mut spent)?
+    s.tangents(of, mut p, mut sources)?
+    remember_sources(mut p, sources)
+    (move p, move sources)
+}
+
+/// Notes which file vertex each split vertex came from, for shape files.
+fn remember_sources(mut p: artery.model.Part, sources: [u32]) {
+    for k in 0..sources.len { if sources[k] != k.to_u32() { p.source_vertices = sources.to_vec(); return } }
+}
+
 /// Reads the first of a part: all but its joints, normals, tangents and morphs.
-fn Source.part(mut s: Source, of: PartOf) -> artery.model.Part fails { Fault } {
-    let positions = s.vec3s(of.positions)?
+fn Source.part(s: Source, of: PartOf, mut spent: u64) -> artery.model.Part fails { Fault } {
+    let positions = s.vec3s(of.positions, mut spent)?
     let count = positions.len()
     let p = artery.model.Part {
-        positions: move positions, normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: s.triangles(of, count)?
+        positions: move positions, normals: [], tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: s.triangles(of, count, mut spent)?
         material: of.material, morphs: []
     }
-    if of.uvs.len() > 0 { p.uvs = s.vec2s(of.uvs[0])? }
-    if of.uvs.len() > 1 { p.uvs2 = s.vec2s(of.uvs[1])? }
+    if of.uvs.len() > 0 { p.uvs = s.vec2s(of.uvs[0], mut spent)? }
+    if of.uvs.len() > 1 { p.uvs2 = s.vec2s(of.uvs[1], mut spent)? }
     if of.color is .Some(c) {
-        let (f, width) = (s.floats(c)?, s.document.accessors[c.to_u64()].width())
+        let (f, width) = (s.floats(c, mut spent)?, s.document.accessors[c.to_u64()].width())
         for k in 0..count { p.colors.push(math.Vec4.new(f[k * width], f[k * width + 1], f[k * width + 2], if width == 4 { f[k * 4 + 3] } else { 1.0 })) }
     }
-    if of.detail is .Some(d) { p.details = s.vec4s(d)? }
+    if of.detail is .Some(d) { p.details = s.vec4s(d, mut spent)? }
     p
 }
 
 /// Reads a part's normals and the tangents that go with them, or gives it flat normals. Returns
 /// which of the file's vertices each of the part's is.
-fn Source.normals(mut s: Source, of: PartOf, mut p: artery.model.Part) -> Vec<u32> fails { Fault } {
+fn Source.normals(s: Source, of: PartOf, mut p: artery.model.Part, mut spent: u64) -> Vec<u32> fails { Fault } {
     let count = p.positions.len()
     let .Some(n) = of.normals else {
-        s.spend(p.indices.len() * 4)?
+        spend(mut spent, p.indices.len() * 4)?
         return p.add_flat_normals()
     }
-    for v in s.vec3s(n)? { p.normals.push(v.normalize_or_zero()) }
+    for v in s.vec3s(n, mut spent)? { p.normals.push(v.normalize_or_zero()) }
     if of.tangents is .Some(t) {
-        let f = s.floats(t)?
+        let f = s.floats(t, mut spent)?
         // V runs down an image here and up it there, which is the other side.
         for k in 0..count {
             let along = math.Vec3.new(f[k * 4], f[k * 4 + 1], f[k * 4 + 2]).normalize_or_zero()
@@ -51,13 +66,18 @@ fn Source.tangents(s: Source, of: PartOf, mut p: artery.model.Part, mut sources:
 }
 
 /// Adds the next morph to a part, whose vertices are the file's `sources`.
-fn Source.add_morph(mut s: Source, mesh: u64, at: u64, sources: [u32], mut p: artery.model.Part) -> u64 fails { Fault } {
+fn Source.add_morph(s: Source, mesh: u64, at: u64, sources: [u32], mut p: artery.model.Part, mut spent: u64) -> u64 fails { Fault } {
     let of = s.document.meshes[mesh].parts[at].morphs[p.morphs.len()]
     let of_all = [of.positions, of.normals]
     let lists: Vec<Vec<math.Vec3>> = []
     for accessor in of_all {
         if accessor is .Some(a) {
-            let read = s.vec3s(a)?
+            let read = s.vec3s(a, mut spent)?
+            // With every vertex in its own place, the list is right as it is.
+            if p.source_vertices.len() == 0 && read.len() == sources.len {
+                lists.push(move read)
+                continue
+            }
             let list: Vec<math.Vec3> = Vec.with_capacity(sources.len)
             for v in sources { list.push(read[v.to_u64()]) }
             lists.push(move list)
@@ -65,13 +85,14 @@ fn Source.add_morph(mut s: Source, mesh: u64, at: u64, sources: [u32], mut p: ar
             lists.push(Vec.filled(sources.len, math.Vec3.ZERO))
         }
     }
-    p.morphs.push(artery.model.Morph { positions: lists[0].clone(), normals: lists[1].clone() })
+    let normals = lists.pop() ?? []
+    p.morphs.push(artery.model.Morph { positions: lists.pop() ?? [], normals: move normals })
     sources.len * 2
 }
 
 /// Indices as plain triangles, checked against the count of vertices.
-fn Source.triangles(mut s: Source, of: PartOf, vertices: u64) -> Vec<u32> fails { Fault } {
-    let read = if of.indices is .Some(i) { s.wholes(i)? } else { Vec.from_fn(vertices) { k => k.to_u32() } }
+fn Source.triangles(s: Source, of: PartOf, vertices: u64, mut spent: u64) -> Vec<u32> fails { Fault } {
+    let read = if of.indices is .Some(i) { s.wholes(i, mut spent)? } else { Vec.from_fn(vertices) { k => k.to_u32() } }
     let highest: u32 = 0
     for i in read { highest = std.num.max(highest, i) }
     if highest.to_u64() >= vertices { fail wrong("has index $highest of $vertices vertices") }
@@ -91,11 +112,11 @@ fn Source.triangles(mut s: Source, of: PartOf, vertices: u64) -> Vec<u32> fails 
 }
 
 /// Keeps the four strongest joints of each vertex.
-fn Source.bind(mut s: Source, of: PartOf, mut p: artery.model.Part) fails { Fault } {
+fn Source.bind(s: Source, of: PartOf, mut p: artery.model.Part, mut spent: u64) fails { Fault } {
     let count = p.positions.len()
     let (joints, weights): (Vec<Vec<u32>>, Vec<Vec<f32>>) = ([], [])
-    for j in of.joints { joints.push(s.wholes(j)?) }
-    for w in of.weights { weights.push(s.floats(w)?) }
+    for j in of.joints { joints.push(s.wholes(j, mut spent)?) }
+    for w in of.weights { weights.push(s.floats(w, mut spent)?) }
     for v in 0..count {
         let best: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
         let of_best: [u32; 4] = [0, 0, 0, 0]
@@ -118,11 +139,11 @@ fn Source.bind(mut s: Source, of: PartOf, mut p: artery.model.Part) fails { Faul
     }
 }
 
-fn Source.skin(mut s: Source, at: u64) -> artery.model.Skin fails { Fault } {
+fn Source.skin(s: Source, at: u64, mut spent: u64) -> artery.model.Skin fails { Fault } {
     let of = s.document.skins[at].clone()
     let out = artery.model.Skin { name: of.name, joints: of.joints, inverse_rest: [], root: of.root }
     if of.inverse_rest is .Some(a) {
-        let f = s.floats(a)?
+        let f = s.floats(a, mut spent)?
         for k in 0..out.joints.len() {
             let m = f.view_of()[k * 16..k * 16 + 16]
             out.inverse_rest.push(math.Transform.from_cols(math.Vec3.new(m[0], m[1], m[2]), math.Vec3.new(m[4], m[5], m[6]), math.Vec3.new(m[8], m[9], m[10]),
@@ -134,12 +155,12 @@ fn Source.skin(mut s: Source, at: u64) -> artery.model.Skin fails { Fault } {
     out
 }
 
-fn Source.clip(mut s: Source, at: u64) -> artery.model.Clip fails { Fault } {
+fn Source.clip(s: Source, at: u64, mut spent: u64) -> artery.model.Clip fails { Fault } {
     let of = s.document.clips[at].clone()
     let out = artery.model.Clip { name: of.name, seconds: 0.0, tracks: [], extras: of.extras }
     for k in 0..of.tracks.len() {
         let t = of.tracks[k]
-        let (times, values) = (s.floats(t.times)?, s.floats(t.values)?)
+        let (times, values) = (s.floats(t.times, mut spent)?, s.floats(t.values, mut spent)?)
         for i in 1..times.len() { if times[i] <= times[i - 1] { fail wrong("channels $k: has times that do not grow") } }
         if times[0] < 0.0 { fail wrong("channels $k: begins before its clip") }
         if t.channel is .Turn && !(t.curve is .Cubic) {

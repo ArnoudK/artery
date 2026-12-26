@@ -289,3 +289,170 @@ test "a reset stage is as a new one" {
     let b = s.block(mut out.gpu, artery.world.Pose {}, v3(1.0, 1.0, 1.0), paint, artery.physics.BodySpec {})
     assert s.entities.len() == 1 && s.body_of(b) is .Some(_) && !s.entities.has(e)
 }
+
+/// What a game that loads pictures saw, and whether its own pieces came right.
+struct Seen { sums: Vec<u32>, begun: u64, late: Vec<artery.assets.PictureId>, frames: u64, cuts: u64, own: u64 }
+
+fn Seen.begin(mut s: Stage) -> Seen {
+    let seen = Seen { sums: [], begun: 0, late: [], frames: 0, cuts: 0, own: 0 }
+    let ask = artery.app.Requests.new()
+    for k in 0..4u64 { seen.sums.push(sum_of(s.assets.look_picture(s.assets.picture(mut ask, "early$k.png")))) }
+    // To have asked again brings no new request.
+    assert ask.words.len() == 0
+    seen
+}
+
+fn sum_of(p: artery.model.Picture) -> u32 {
+    let sum: u32 = p.width
+    for t in p.texels { sum = (sum * 31 + t.to_u32()) % 1000003 }
+    sum
+}
+
+/// Opens some more in play.
+fn Seen.draw(mut g: Seen, mut s: Stage, mut out: artery.app.Output) {
+    g.frames += 1
+    if g.frames == 2 {
+        s.work = OPENING_WORK
+        for k in 0..3u64 { g.late.push(s.assets.picture(mut out.ask, "late$k.png")) }
+    }
+    if g.frames > 2 && g.sums.len() == 4 && s.assets.waiting() == 0 { for id in g.late { g.sums.push(sum_of(s.assets.look_picture(id))) } }
+}
+
+fn want_early(mut s: Stage, mut out: artery.app.Output) { for k in 0..4u64 { let _ = s.assets.picture(mut out.ask, "early$k.png") } }
+
+struct Plain { seen: Seen }
+impl Game for Plain {
+    fn want(mut s: Stage, mut out: artery.app.Output) { want_early(mut s, mut out) }
+    fn begin(mut s: Stage, mut out: artery.app.Output) -> Self fails { Broken } { Plain { seen: Seen.begin(mut s) } }
+    fn step(mut g: Self, mut s: Stage, mut out: artery.app.Output) { g.seen.cuts = 3 }
+    fn draw(mut g: Self, mut s: Stage, input: artery.app.Input, mut out: artery.app.Output) { g.seen.draw(mut s, mut out) }
+}
+
+/// The same with pieces in every frame that has a step.
+struct Cutting { seen: Seen }
+impl Game for Cutting {
+    fn want(mut s: Stage, mut out: artery.app.Output) { want_early(mut s, mut out) }
+    fn begin(mut s: Stage, mut out: artery.app.Output) -> Self fails { Broken } { Cutting { seen: Seen.begin(mut s) } }
+    fn step(mut g: Self, mut s: Stage, mut out: artery.app.Output) { g.seen.cuts = 3 }
+    fn draw(mut g: Self, mut s: Stage, input: artery.app.Input, mut out: artery.app.Output) {
+        assert g.seen.cuts == 0
+        g.seen.draw(mut s, mut out)
+    }
+    fn pieces(g: Self, s: Stage) -> u64 { g.seen.cuts }
+    fn piece(g: Self, s: Stage, at: u64, mut lane: artery.app.Lane) {
+        // Files come first, and all of them.
+        assert s.asset_pieces() == 0
+        lane.words.clear()
+        lane.words.push((at + g.seen.cuts * 10).to_u32())
+    }
+    fn join(mut g: Self, mut s: Stage, lanes: [artery.app.Lane]) {
+        assert lanes.len == g.seen.cuts
+        for i in 0..lanes.len { assert lanes[i].words[0].to_u64() == i + g.seen.cuts * 10; g.seen.own += 1 }
+        g.seen.cuts -= 1
+    }
+}
+
+/// Plays a game to its end, or for 40 frames, and gives all its drawing, its words to the host, and
+/// how many pieces there were before it began.
+fn played<G: Game + std.Storable>(files: [Vec<u8>], cores: bool, mut p: Engine<G>, mut out: artery.app.Output) -> (Vec<u32>, Vec<u32>, u64) needs { std.tasks.Tasks } {
+    let (input, lanes, early): (artery.app.Input, Vec<artery.app.Lane>, u64) = (artery.app.Input.new(), [], 0)
+    let (drawn, said): (Vec<u32>, Vec<u32>) = ([], [])
+    input.width = 64
+    input.height = 48
+    for _ in 0..40u64 {
+        input.files.clear()
+        for r in requests_of(out.ask.words) {
+            if r > files.len.to_u32() { continue }
+            let bytes = files[(r - 1).to_u64()].clone()
+            input.files.push(artery.app.Arrival { request: r, bytes: if bytes.len() == 0 { .None } else { .Some(bytes) } })
+        }
+        out.begin()
+        input.seconds = 0.017
+        artery.app.Program.frame(mut p, input, mut out)
+        while artery.app.Program.pieces(p) > 0 {
+            let n = artery.app.Program.pieces(p)
+            if p.game is .None { early += n }
+            artery.app.lay_lanes(mut lanes, n)
+            if cores { std.tasks.par_for_chunks_mut(mut lanes[0..n], 1) { at, mut run => artery.app.Program.piece(p, at, mut run[0]) } } else {
+                for i in 0..n { artery.app.Program.piece(p, i, mut lanes[i]) }
+            }
+            artery.app.Program.join(mut p, lanes[0..n], input, mut out)
+        }
+        for w in out.gpu.making { drawn.push(w) }
+        for w in out.gpu.drawing { drawn.push(w) }
+        for w in out.ask.words { said.push(w) }
+    }
+    (move drawn, move said, early)
+}
+
+fn requests_of(words: [u32]) -> Vec<u32> {
+    let (out, at): (Vec<u32>, u64) = ([], 0)
+    while at < words.len {
+        if words[at] == artery.app.ASK_READ { out.push(words[at + 2]) }
+        at += 2 + words[at + 1].to_u64()
+    }
+    out
+}
+
+test "files come in pieces before a game's own, and any cores draw the same" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let d = artery.world.Dice { state: seed }
+        let (files, sums): (Vec<Vec<u8>>, Vec<u32>) = ([], [])
+        for _ in 0..7u64 {
+            let (w, h) = (d.below(60) + 1, d.below(60) + 1)
+            let pixels: Vec<u8> = []
+            for _ in 0..(w * h * 4).to_u64() { pixels.push(d.below(256).to_u8()) }
+            sums.push(sum_of(artery.model.Picture { name: "", width: w, height: h, texels: pixels.clone() }))
+            files.push(image.png_encode(image.Image { w: w, h: h, pixels: pixels })?)
+        }
+        let host = artery.app.Host.read(0, 48000)
+        let first: Vec<(Vec<u32>, Vec<u32>, u64)> = []
+        for cores in [false, true] {
+            let out = artery.app.Output.new()
+            let p = artery.app.Program.start<Engine<Plain>>(host, mut out)
+            let ran = played(files, cores, mut p, mut out)
+            assert ran.2 == 4 && p.stage.why == "" && p.game is .Some(g) && g.seen.sums == sums && g.seen.own == 0
+            let out2 = artery.app.Output.new()
+            let q = artery.app.Program.start<Engine<Cutting>>(host, mut out2)
+            let also = played(files, cores, mut q, mut out2)
+            assert also.2 == 4 && q.stage.why == "" && q.game is .Some(g) && g.seen.sums == sums && g.seen.own > 0
+            // A game's own pieces change nothing of what is drawn here.
+            assert also.0 == ran.0 && also.1 == ran.1
+            first.push(move ran)
+        }
+        assert first[0] == first[1]
+        // One that is broken or missing ends the game with the same words.
+        let bad = d.below(4).to_u64()
+        files[bad] = if d.below(2) == 0 { [] } else { files[bad].view_of()[0..files[bad].len() - 20].to_vec() }
+        let ends: Vec<Vec<u32>> = []
+        for cores in [false, true] {
+            let out = artery.app.Output.new()
+            let p = artery.app.Program.start<Engine<Cutting>>(host, mut out)
+            let (_, said, _) = played(files, cores, mut p, mut out)
+            ends.push(move said)
+            assert p.stage.why.starts_with("early$bad.png: ") && p.game is .None && p.over
+        }
+        assert ends[0] == ends[1] && ends[0].len() > 0
+    }
+}
+
+test "a program drives the pieces of its own stage" {
+    let out = artery.app.Output.new()
+    let s = Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let (one, two) = (s.assets.picture(mut out.ask, "1.png"), s.assets.picture(mut out.ask, "2.png"))
+    let file = image.png_encode(image.Image { w: 8, h: 8, pixels: Vec.filled(256, 5u8) })?
+    let files = [artery.app.Arrival { request: 1, bytes: .Some(file.clone()) }, artery.app.Arrival { request: 2, bytes: .Some(file) }]
+    s.work = OPENING_WORK
+    s.asset_begin(files, mut out)
+    let (lanes, n): (Vec<artery.app.Lane>, u64) = ([], s.asset_pieces())
+    assert n == 2 && s.assets.waiting() == 2
+    artery.app.lay_lanes(mut lanes, n)
+    for i in 0..n { s.asset_piece(i, mut lanes[i]) }
+    s.asset_join(lanes, mut out)
+    assert s.asset_pieces() == 0 && s.assets.look_picture(one).texels == s.assets.look_picture(two).texels
+    // In play there are none, and files go on by steps.
+    s.work = 100000
+    let three = s.assets.picture(mut out.ask, "3.png")
+    s.asset_begin([artery.app.Arrival { request: 3, bytes: files[0].bytes.clone() }], mut out)
+    assert s.asset_pieces() == 0 && s.assets.picture_state(three) is .Ready
+}

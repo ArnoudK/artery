@@ -17,6 +17,7 @@ pub struct Decoding {
     priv texels: Vec<u8>
     priv rows: Option<PngRows>
     priv blocks: Option<JpegRows>
+    priv begun: bool
     priv done: bool
 }
 
@@ -50,13 +51,36 @@ const MOST_PIXELS: u64 = 1 << 26
 const PIECE: u64 = 16384
 
 pub fn Decoding.open(move bytes: Vec<u8>) -> Decoding fails { Unreadable } {
-    let caps = image.Caps { max_pixels: MOST_PIXELS }
-    let head = try { image.inspect(bytes, caps)? } catch { e => fail refused(e) }
-    let d = Decoding { bytes: [], width: head.w, height: head.h, texels: [], rows: .None, blocks: .None, done: false }
-    if head.format is .Png { d.rows = png_rows(bytes, head.w.to_u64())? }
-    if head.format is .Jpeg { d.blocks = jpeg_rows(bytes, head.w.to_u64(), head.h.to_u64())? }
+    let d = Decoding.begin(bytes)?
     d.bytes = move bytes
     d
+}
+
+/// Reads the head of a file that stays with the caller.
+fn Decoding.begin(bytes: [u8]) -> Decoding fails { Unreadable } {
+    let caps = image.Caps { max_pixels: MOST_PIXELS }
+    let head = try { image.inspect(bytes, caps)? } catch { e => fail refused(e) }
+    let d = Decoding { bytes: [], width: head.w, height: head.h, texels: [], rows: .None, blocks: .None, begun: false, done: false }
+    if head.format is .Png { d.rows = png_rows(bytes, head.w.to_u64())? }
+    if head.format is .Jpeg { d.blocks = jpeg_rows(bytes, head.w.to_u64(), head.h.to_u64())? }
+    d
+}
+
+/// How many texels a file says its picture has.
+pub fn texels_of(bytes: [u8]) -> u64 fails { Unreadable } {
+    let head = try { image.inspect(bytes, image.Caps { max_pixels: MOST_PIXELS })? } catch { e => fail refused(e) }
+    head.w.to_u64() * head.h.to_u64()
+}
+
+/// Decodes a whole file into `texels`, whose memory is used again, and gives its width and height.
+/// What comes out, and what is refused, is the same as from a `Decoding`.
+pub fn decode_whole(bytes: [u8], mut texels: Vec<u8>) -> (u32, u32) fails { Unreadable } {
+    let d = Decoding.begin(bytes)?
+    texels.clear()
+    d.texels = std.mem.take(mut texels)
+    while !d.done { d.go_on(bytes, std.u64.MAX)? }
+    texels = std.mem.take(mut d.texels)
+    (d.width, d.height)
 }
 
 fn refused(e: image.Error) -> Unreadable {
@@ -107,20 +131,34 @@ const TRNS: u32 = 0x74524E53
 
 pub fn Decoding.is_done(d: Decoding) -> bool { d.done }
 
+/// Whether a `step` was taken.
+pub fn Decoding.is_begun(d: Decoding) -> bool { d.begun }
+
+/// Decodes the whole file into `texels` as `decode_whole` does, and leaves this as it is.
+pub fn Decoding.whole_into(d: Decoding, mut texels: Vec<u8>) -> (u32, u32) fails { Unreadable } requires !d.is_begun() { decode_whole(d.bytes, mut texels)? }
+
 /// The bytes the picture takes as RGBA8, which tell how much work it is.
 pub fn Decoding.size(d: Decoding) -> u64 { d.width.to_u64() * d.height.to_u64() * 4 }
 
 /// Decodes on until `work` texels or somewhat more are done, and gives how many were.
 pub fn Decoding.step(mut d: Decoding, work: u64) -> u64 fails { Unreadable } {
+    let bytes = std.mem.take(mut d.bytes)
+    let done = d.go_on(bytes, work)?
+    if !d.done { d.bytes = move bytes }
+    done
+}
+
+fn Decoding.go_on(mut d: Decoding, bytes: [u8], work: u64) -> u64 fails { Unreadable } {
     if d.done { return 0 }
-    if d.texels.len() == 0 && !(d.rows is .None && d.blocks is .None) { d.texels = Vec.with_capacity(d.size()) }
+    d.begun = true
+    if d.texels.len() == 0 && !(d.rows is .None && d.blocks is .None) { d.texels.reserve(d.size()) }
     if std.mem.take(mut d.blocks) is .Some(j) {
-        let done = j.step(d.bytes, d.width.to_u64(), d.height.to_u64(), mut d.texels, work)?
+        let done = j.step(bytes, d.width.to_u64(), d.height.to_u64(), mut d.texels, work)?
         if j.row == d.height.to_u64() { d.finish_file() } else { d.blocks = .Some(move j) }
         return done
     }
     if d.rows is .None {
-        let it = try { image.decode(d.bytes, image.Caps { max_pixels: MOST_PIXELS })? } catch { e => fail refused(e) }
+        let it = try { image.decode(bytes, image.Caps { max_pixels: MOST_PIXELS })? } catch { e => fail refused(e) }
         d.texels = move it.pixels
         d.finish_file()
         return d.size() / 4
@@ -128,7 +166,7 @@ pub fn Decoding.step(mut d: Decoding, work: u64) -> u64 fails { Unreadable } {
     let .Some(r) = std.mem.take(mut d.rows) else { return 0 }
     let (width, started) = (d.width.to_u64(), r.row)
     while r.row < d.height && (r.row - started).to_u64() * width < work {
-        r.unpack(d.bytes)?
+        r.unpack(bytes)?
         r.take_rows(d.height, mut d.texels)?
     }
     let done = (r.row - started).to_u64() * width
@@ -139,7 +177,6 @@ pub fn Decoding.step(mut d: Decoding, work: u64) -> u64 fails { Unreadable } {
 fn Decoding.finish_file(mut d: Decoding) {
     d.done = true
     d.rows = .None
-    d.bytes = []
 }
 
 pub fn Decoding.finish(move d: Decoding, name: str) -> Picture requires d.is_done() {
@@ -191,7 +228,7 @@ fn PngRows.take_rows(mut r: PngRows, height: u32, mut out: Vec<u8>) fails { Unre
 
 /// Undoes what makes a row easier to pack: each byte is told from those left of it and above.
 @overflow(wrap)
-fn unfilter(filter: u8, mut row: [u8], above: [u8], step: u64) {
+fn unfilter(filter: u8, mut row: [u8], above: [u8], step: u64) requires above.len == row.len && step > 0 {
     let size = row.len
     if filter == 1 {
         for i in step..size { row[i] = row[i] + row[i - step] }
@@ -201,14 +238,29 @@ fn unfilter(filter: u8, mut row: [u8], above: [u8], step: u64) {
         for i in 0..step { row[i] = row[i] + above[i] / 2 }
         for i in step..size { row[i] = row[i] + ((row[i - step].to_u32() + above[i].to_u32()) / 2).to_u8() }
     } else if filter == 4 {
-        for i in 0..step { row[i] = row[i] + above[i] }
-        for i in step..size {
-            let (left, up, corner) = (row[i - step].to_i32(), above[i].to_i32(), above[i - step].to_i32())
-            let (by_left, by_up) = ((up - corner).abs(), (left - corner).abs())
-            let by_corner = (left + up - corner * 2).abs()
-            let near = if by_left <= by_up && by_left <= by_corner { left } else if by_up <= by_corner { up } else { corner }
-            row[i] = row[i] + near.to_u8()
-        }
+        // One channel after the other, so that what was just made need not be read back.
+        for channel in 0..step { unfilter_nearest(mut row, above, channel, step) }
+    }
+}
+
+/// Adds to each byte from `from` on, `step` apart, that of left, up and corner which is nearest to
+/// `left + up - corner`. This is most of the work of a PNG, so nothing in it branches.
+@overflow(wrap)
+fn unfilter_nearest(mut row: [u8], above: [u8], from: u64, step: u64) requires above.len == row.len && step > 0 {
+    let (left, corner, at): (i32, i32, u64) = (0, 0, from)
+    while at < row.len {
+        let up = above[at].to_i32()
+        let (to_up, to_left) = (up - corner, left - corner)
+        let to_both = to_up + to_left
+        let by_left = (to_up ^ (to_up >> 31)) - (to_up >> 31)
+        let by_up = (to_left ^ (to_left >> 31)) - (to_left >> 31)
+        let by_corner = (to_both ^ (to_both >> 31)) - (to_both >> 31)
+        let (other, by_other) = (if by_up <= by_corner { up } else { corner }, if by_up <= by_corner { by_up } else { by_corner })
+        let near = if by_left <= by_other { left } else { other }
+        left = (row[at].to_i32() + near) & 255
+        row[at] = left.to_u8()
+        corner = up
+        at += step
     }
 }
 

@@ -4,6 +4,10 @@
 /// there. Asking twice gives the same thing. What a file is short of or gets wrong comes back as
 /// a reason. Reading a file is spread over frames, `work` texels or vertices or so in each.
 ///
+/// Where nobody minds a long frame, call `begin_pieces` in place of `step`, and hand out its `pieces`
+/// as `artery.app.Program` does. Whole images and parts are then made at once, on all cores there are.
+/// What comes of a file is the same either way.
+///
 /// With `watch` on, the host tells when a file changes and the thing is loaded anew while the old
 /// one stays ready. The new one takes its place once it is whole, and `version` rises. Ids never
 /// change.
@@ -53,12 +57,33 @@ pub struct Assets {
     priv texts: Table<bool, str>
     priv files: Table<bool, Vec<u8>>
     priv watching: bool
+    priv round: Round
 }
+
+/// A thing for one piece: a job of a model's import, or a picture.
+@derive(Copy) enum Job { Model { at: u64, job: u64 }, Picture { at: u64 } }
+
+/// The pieces that are out, and what is left for this frame.
+struct Round {
+    jobs: Vec<Job>
+    /// Texels and vertices of these jobs, and how many more may follow them.
+    chosen: u64
+    left: u64
+    /// What `begin_pieces` was given.
+    work: u64
+    most: u64
+    /// How many lanes hold much memory, and how many are to let go of it now.
+    wide: u64
+    emptying: u64
+}
+
+/// Bytes in a lane that are not left lying there once all is loaded.
+const WIDE: u64 = 1 << 20
 
 pub fn Assets.new() -> Assets {
     Assets {
         models: Table { entries: [], ready: [] }, pictures: Table { entries: [], ready: [] }, texts: Table { entries: [], ready: [] }, files: Table { entries: [], ready: [] }
-        watching: false
+        watching: false, round: Round { jobs: [], chosen: 0, left: 0, work: 0, most: 0, wide: 0, emptying: 0 }
     }
 }
 
@@ -279,6 +304,109 @@ fn Entry.resume<W: std.Storable>(mut e: Entry<W>, mut ask: artery.app.Requests, 
 /// Takes what arrived, and works on things in the order they were asked for: about `work` texels,
 /// vertices and the like. Gives how many were done.
 pub fn Assets.step(mut a: Assets, files: [artery.app.Arrival], mut ask: artery.app.Requests, work: u64) -> u64 {
+    a.drop_round()
+    a.take_files(files, mut ask)
+    a.work_on(mut ask, work)
+}
+
+/// Takes what arrived, as `step` does, and cuts what is slow into pieces: whole images and parts of
+/// about `most` texels and vertices in all, and none that alone has more. The rest goes on as in
+/// `step`, by about `work`, once the last piece is joined, or at once when there are no `pieces`.
+pub fn Assets.begin_pieces(mut a: Assets, files: [artery.app.Arrival], mut ask: artery.app.Requests, work: u64, most: u64) {
+    a.drop_round()
+    a.take_files(files, mut ask)
+    a.round.work = work
+    a.round.most = most
+    a.round.left = most
+    a.begin_round(mut ask)
+}
+
+/// How many pieces there are. While there are any, do each and `join` them.
+pub fn Assets.pieces(a: Assets) -> u64 { if a.round.emptying > 0 { a.round.emptying } else { a.round.jobs.len() } }
+
+/// Does one piece. It leaves `words` empty when the thing cannot be made.
+pub fn Assets.piece(a: Assets, at: u64, mut lane: artery.app.Lane) requires at < a.pieces() {
+    if a.round.emptying > 0 {
+        lane = artery.app.Lane { floats: [], words: [], bytes: [] }
+        return
+    }
+    lane.words.clear()
+    match a.round.jobs[at] {
+        .Model { at: of, job } => {
+            if a.models.entries[of].load is .Work { it, .. } { it.work_ahead(job, mut lane.floats, mut lane.words, mut lane.bytes) }
+        }
+        .Picture { at: of } => {
+            if a.pictures.entries[of].load is .Work { it, .. } {
+                try {
+                    let (width, height) = it.whole_into(mut lane.bytes)?
+                    lane.words.push(width)
+                    lane.words.push(height)
+                } catch { artery.model.Unreadable { what } => {
+                    lane.bytes.clear()
+                    lane.bytes.push_str(what)
+                } }
+            }
+        }
+    }
+}
+
+/// Takes what the pieces made, in their order, and goes on. That may leave more pieces.
+pub fn Assets.join(mut a: Assets, lanes: [artery.app.Lane], mut ask: artery.app.Requests) requires lanes.len == a.pieces() {
+    if a.round.emptying > 0 {
+        a.round.emptying = 0
+        return
+    }
+    let jobs = std.mem.take(mut a.round.jobs)
+    for i in 0..jobs.len() {
+        if lanes[i].bytes.len() > WIDE { a.round.wide = std.num.max(a.round.wide, lanes.len) }
+        match jobs[i] {
+            .Model { at, job } => { give_model(mut a.models.entries[at], job, lanes[i]) }
+            .Picture { at } => { give_picture(mut a.pictures.entries[at], mut a.pictures.ready, lanes[i]) }
+        }
+    }
+    for e in mut a.models.entries { drop_jobs(mut e) }
+    a.round.left = a.round.left.saturating_sub(a.round.chosen)
+    a.begin_round(mut ask)
+}
+
+/// Cuts the next pieces, or does what is left when there is nothing to share out.
+fn Assets.begin_round(mut a: Assets, mut ask: artery.app.Requests) {
+    a.round.chosen = 0
+    for i in 0..a.models.entries.len() {
+        if a.round.chosen >= a.round.left { break }
+        let (chosen, jobs) = cut_model(mut a.models.entries[i], a.round.left - a.round.chosen, a.round.most)
+        a.round.chosen += chosen
+        for job in 0..jobs { a.round.jobs.push(.Model { at: i, job: job }) }
+    }
+    for i in 0..a.pictures.entries.len() {
+        if a.round.chosen >= a.round.left { break }
+        let .Work { it, .. } = a.pictures.entries[i].load else { continue }
+        let size = it.size() / 4
+        if it.is_begun() || size > a.round.most { continue }
+        a.round.chosen += size
+        a.round.jobs.push(.Picture { at: i })
+    }
+    if a.round.jobs.len() > 1 { return }
+    // One thing alone is made where it stays, without a way through a lane.
+    let alone = a.round.chosen
+    a.drop_round()
+    a.work_on(mut ask, a.round.work + alone)
+    if a.round.wide > 0 && a.waiting() == 0 {
+        a.round.emptying = a.round.wide
+        a.round.wide = 0
+    }
+}
+
+/// Gives back the pieces that are out.
+fn Assets.drop_round(mut a: Assets) {
+    a.round.emptying = 0
+    a.round.chosen = 0
+    if a.round.jobs.len() == 0 { return }
+    a.round.jobs.clear()
+    for e in mut a.models.entries { drop_jobs(mut e) }
+}
+
+fn Assets.take_files(mut a: Assets, files: [artery.app.Arrival], mut ask: artery.app.Requests) {
     let watching = a.watching
     for f in files {
         for e in mut a.models.entries { take_model_file(mut e, f, mut ask, watching) }
@@ -286,6 +414,11 @@ pub fn Assets.step(mut a: Assets, files: [artery.app.Arrival], mut ask: artery.a
         for e in mut a.texts.entries { if is_for(e, f) { take_text(mut e, mut a.texts.ready, f.bytes) } }
         for e in mut a.files.entries { if is_for(e, f) { take_file(mut e, mut a.files.ready, f.bytes) } }
     }
+}
+
+/// Goes on with things in the order they were asked for, and gives how many texels and the like were done.
+fn Assets.work_on(mut a: Assets, mut ask: artery.app.Requests, work: u64) -> u64 {
+    let watching = a.watching
     let done: u64 = 0
     for e in mut a.models.entries { done += work_model(mut e, mut a.models.ready, work.saturating_sub(done)) }
     for e in mut a.pictures.entries { done += work_picture(mut e, mut a.pictures.ready, work.saturating_sub(done)) }
@@ -438,4 +571,54 @@ fn work_picture(mut e: Entry<artery.model.Decoding>, mut ready: Vec<artery.model
         other => { e.load = move other }
     }
     spent
+}
+
+/// Lets a model's import choose what to make ahead. Gives how much that is, and how many jobs.
+fn cut_model(mut e: Entry<artery.gltf.Import>, work: u64, most: u64) -> (u64, u64) {
+    let (chosen, jobs) = (0u64, 0u64)
+    let was = std.mem.replace(mut e.load, .Gone)
+    match was {
+        .Work { it, short_of } => {
+            if short_of.len() == 0 {
+                chosen = it.cut(work, most)
+                jobs = it.jobs()
+            }
+            e.load = .Work { it: move it, short_of: move short_of }
+        }
+        other => { e.load = move other }
+    }
+    (chosen, jobs)
+}
+
+/// Hands a model's import what a piece made for it, unless it was let go since.
+fn give_model(mut e: Entry<artery.gltf.Import>, job: u64, lane: artery.app.Lane) {
+    let was = std.mem.replace(mut e.load, .Gone)
+    match was {
+        .Work { it, short_of } => {
+            if job < it.jobs() { it.take(job, lane.floats, lane.words, lane.bytes) }
+            e.load = .Work { it: move it, short_of: move short_of }
+        }
+        other => { e.load = move other }
+    }
+}
+
+fn drop_jobs(mut e: Entry<artery.gltf.Import>) {
+    let was = std.mem.replace(mut e.load, .Gone)
+    match was {
+        .Work { it, short_of } => {
+            it.drop_jobs()
+            e.load = .Work { it: move it, short_of: move short_of }
+        }
+        other => { e.load = move other }
+    }
+}
+
+fn give_picture(mut e: Entry<artery.model.Decoding>, mut ready: Vec<artery.model.Picture>, lane: artery.app.Lane) {
+    if !(e.load is .Work { .. }) { return }
+    if lane.words.len() == 0 {
+        e.fail(std.text.from_utf8_lossy(lane.bytes))
+        return
+    }
+    let name = e.path.clone()
+    e.done(mut ready, artery.model.Picture { name: move name, width: lane.words[0], height: lane.words[1], texels: lane.bytes.clone() })
 }

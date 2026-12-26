@@ -1,0 +1,282 @@
+/// Works ahead of `Import.step` in pieces that any number of cores can share.
+///
+/// A piece unpacks one packed view, reads one part up to its morphs, or decodes one image, and leaves
+/// what it made in three lists of plain numbers. `take` keeps that until `step` comes to the same thing,
+/// which then costs nothing. `step` alone puts the model together, in the order of the file, and does
+/// anew what a piece could not do. So a model, and the reason why there is none, are the same whether
+/// or not anyone worked ahead.
+namespace artery.gltf
+
+/// A thing that can be made apart from all others.
+@derive(Copy, Eq) enum Job { View { at: u64 }, Part { mesh: u64, part: u64 }, Image { at: u64 } }
+
+/// Whether a thing is made before its turn. `Passed` is for `step` to do.
+enum Early<T: std.Storable> { Open, Begun, Passed, Here { it: T } }
+
+/// A part up to its morphs, which of the file's vertices each of its own is, and the values read for it.
+struct EarlyPart { part: artery.model.Part, sources: Vec<u32>, spent: u64 }
+
+struct Ahead {
+    jobs: Vec<Job>
+    views: Vec<Early<Vec<u8>>>
+    /// For each mesh and part.
+    parts: Vec<Vec<Early<EarlyPart>>>
+    images: Vec<Early<artery.model.Picture>>
+    /// Values that all jobs so far may take to read, as `spend` counts them.
+    promised: u64
+}
+
+/// The work of a part that is not worth handing over.
+const LEAST_PART: u64 = 4000
+
+fn all_open<T: std.Storable>(count: u64) -> Vec<Early<T>> { Vec.from_fn(count) { _ => .Open } }
+
+fn Ahead.new(d: Document) -> Ahead {
+    let parts: Vec<Vec<Early<EarlyPart>>> = []
+    for m in d.meshes { parts.push(all_open(m.parts.len())) }
+    Ahead { jobs: [], views: all_open(d.views.len()), parts: move parts, images: all_open(d.images.len()), promised: 0 }
+}
+
+/// Chooses what to make next, in the order of the file, until about `work` vertices and texels are
+/// chosen. Gives how many were. Nothing that alone is more than `most` is chosen. There are no jobs
+/// while the import is short of a file.
+pub fn Import.cut(mut i: Import, work: u64, most: u64) -> u64 {
+    i.drop_jobs()
+    for here in i.here { if !here { return 0 } }
+    i.pass_views()
+    let chosen: u64 = 0
+    if i.stage is .Views {
+        // Parts and images may lie in any of the views, so these come first.
+        for k in i.at..i.source.document.views.len() {
+            let .Some(p) = i.source.document.views[k].packed else { continue }
+            let size = p.count * p.stride / 4
+            if chosen >= work { break }
+            if !(i.ahead.views[k] is .Open) || size > most || !i.promise(size) { continue }
+            i.ahead.views[k] = .Begun
+            i.ahead.jobs.push(.View { at: k })
+            chosen += size + 1
+        }
+        return chosen
+    }
+    if i.stage is .Meshes {
+        for m in i.at..i.ahead.parts.len() { for p in 0..i.ahead.parts[m].len() {
+            if chosen >= work { return chosen }
+            let begun = m == i.at && (p < i.part || p == i.part && !(i.read is .Shape))
+            if begun || !(i.ahead.parts[m][p] is .Open) { continue }
+            let (size, values) = i.source.document.weight(i.source.document.meshes[m].parts[p])
+            if size < LEAST_PART || size > most || !i.promise(values) { continue }
+            i.ahead.parts[m][p] = .Begun
+            i.ahead.jobs.push(.Part { mesh: m, part: p })
+            chosen += size
+        } }
+    }
+    if i.skip_images || i.stage is .Done { return chosen }
+    for k in (if i.stage is .Images { i.at } else { 0 })..i.ahead.images.len() {
+        if chosen >= work { break }
+        if !(i.ahead.images[k] is .Open) || k == i.at && i.picture is .Some(_) { continue }
+        let size = try { artery.model.texels_of(i.image_bytes(k)?)? } catch { artery.model.Unreadable { .. } | Fault { .. } => {
+            // `step` comes to it in its turn, and says what is wrong.
+            i.ahead.images[k] = .Passed
+            continue
+        } }
+        if size > most || !i.promise(size) { continue }
+        i.ahead.images[k] = .Begun
+        i.ahead.jobs.push(.Image { at: k })
+        chosen += size
+    }
+    chosen
+}
+
+/// Whether so many more values may be read ahead. A small file can name the same data without end.
+fn Import.promise(mut i: Import, values: u64) -> bool {
+    if i.ahead.promised + values > MOST { return false }
+    i.ahead.promised += values
+    true
+}
+
+/// What a part costs in vertices, and how many values are read for it at most.
+fn Document.weight(d: Document, of: PartOf) -> (u64, u64) {
+    let vertices = d.accessors[of.positions.to_u64()].count
+    let corners = if of.indices is .Some(i) { d.accessors[i.to_u64()].count } else { vertices }
+    let normal_map = if of.material is .Some(m) { d.materials[m.to_u64()].normal_map is .Some(_) } else { false }
+    let size = vertices * (3 + of.joints.len() * 4) + corners + (if normal_map && of.tangents is .None { vertices * 6 } else { 0 })
+    // A strip becomes three times as many indices, and flat normals count four values for each.
+    (size, vertices * (22 + of.joints.len() * 8) + corners * 13)
+}
+
+/// Goes past the views that are not packed or are unpacked already.
+fn Import.pass_views(mut i: Import) {
+    while i.stage is .Views {
+        if i.at < i.source.document.views.len() {
+            let bytes: Vec<u8> = []
+            if i.source.document.views[i.at].packed is .Some(p) {
+                if !(i.ahead.views[i.at] is .Here { .. }) || i.spent + p.count * p.stride / 4 > MOST { return }
+                i.spent += p.count * p.stride / 4
+                if std.mem.replace(mut i.ahead.views[i.at], .Passed) is .Here { it } { bytes = move it }
+            }
+            i.source.unpacked.push(move bytes)
+            i.at += 1
+        } else { let _ = i.next_stage(.Meshes) }
+    }
+}
+
+pub fn Import.jobs(i: Import) -> u64 { i.ahead.jobs.len() }
+
+/// Gives back the jobs that were chosen and not taken.
+pub fn Import.drop_jobs(mut i: Import) {
+    let jobs = std.mem.take(mut i.ahead.jobs)
+    for job in jobs { match job {
+        .View { at } => { if i.ahead.views[at] is .Begun { i.ahead.views[at] = .Open } }
+        .Part { mesh, part } => { if i.ahead.parts[mesh][part] is .Begun { i.ahead.parts[mesh][part] = .Open } }
+        .Image { at } => { if i.ahead.images[at] is .Begun { i.ahead.images[at] = .Open } }
+    } }
+}
+
+/// Does the job `at` of those that `cut` chose. What the lists held is lost, and their memory used again.
+pub fn Import.work_ahead(i: Import, at: u64, mut floats: Vec<f32>, mut words: Vec<u32>, mut bytes: Vec<u8>) requires at < i.jobs() {
+    floats.clear()
+    words.clear()
+    bytes.clear()
+    let done = try { i.do_job(i.ahead.jobs[at], mut floats, mut words, mut bytes)?; true } catch { artery.model.Unreadable { .. } | Fault { .. } => false }
+    // `step` will come to it, and say what is wrong.
+    if !done { words.clear() }
+}
+
+/// Leaves at least one word.
+fn Import.do_job(i: Import, job: Job, mut floats: Vec<f32>, mut words: Vec<u32>, mut bytes: Vec<u8>) fails { Fault, artery.model.Unreadable } {
+    match job {
+        .View { at } => {
+            let .Some(p) = i.source.document.views[at].packed else { return }
+            unpack_into(i.source.buffer(p.buffer, p.at, p.bytes)?, p, mut bytes)?
+            words.push(1)
+        }
+        .Part { mesh, part } => {
+            let spent: u64 = 0
+            let (made, sources) = i.source.whole_part(i.source.document.meshes[mesh].parts[part], mut spent)?
+            lay_part(made, sources, spent, mut floats, mut words)
+        }
+        .Image { at } => {
+            let (width, height) = artery.model.decode_whole(i.image_bytes(at)?, mut bytes)?
+            words.push(width)
+            words.push(height)
+        }
+    }
+}
+
+/// Keeps what `work_ahead` left for the job `at`.
+pub fn Import.take(mut i: Import, at: u64, floats: [f32], words: [u32], bytes: [u8]) requires at < i.jobs() {
+    match i.ahead.jobs[at] {
+        .View { at: view } => { i.ahead.views[view] = if words.len == 0 { .Passed } else { .Here { it: bytes.to_vec() } } }
+        .Part { mesh, part } => {
+            let of = i.source.document.meshes[mesh].parts[part].material
+            i.ahead.parts[mesh][part] = if words.len == 0 { .Passed } else { .Here { it: lifted_part(of, floats, words) } }
+        }
+        .Image { at: image } => {
+            i.ahead.images[image] = if words.len == 0 { .Passed } else {
+                .Here { it: artery.model.Picture { name: i.source.document.images[image].name.clone(), width: words[0], height: words[1], texels: bytes.to_vec() } }
+            }
+        }
+    }
+}
+
+/// The file an image is in.
+fn Import.image_bytes(i: Import, at: u64) -> [u8] from { i } fails { Fault } {
+    let it = i.source.document.images[at]
+    if it.view is .Some(v) { return i.source.view(v)? }
+    i.files[(it.file ?? 0).to_u64()]
+}
+
+/// The next part, if it was made ahead and counts no more values than may be read.
+fn Import.early_part(mut i: Import) -> Option<EarlyPart> {
+    let .Here { it } = std.mem.replace(mut i.ahead.parts[i.at][i.part], .Passed) else { return .None }
+    if i.spent + it.spent > MOST { return .None }
+    i.spent += it.spent
+    .Some(move it)
+}
+
+fn Import.early_image(mut i: Import) -> Option<artery.model.Picture> {
+    let .Here { it } = std.mem.replace(mut i.ahead.images[i.at], .Passed) else { return .None }
+    let texels = it.texels.len() / 4
+    if i.spent + texels > MOST { return .None }
+    i.spent += texels
+    .Some(move it)
+}
+
+/// Words before the lists: values read, vertices, indices, whether vertices were split, and which lists there are.
+const PART_HEAD: u64 = 5
+
+fn lay_part(p: artery.model.Part, sources: [u32], spent: u64, mut floats: Vec<f32>, mut words: Vec<u32>) {
+    let n = p.positions.len()
+    let has: u32 = 0
+    for (bit, there) in [(1u32, p.normals.len()), (2u32, p.tangents.len()), (4u32, p.uvs.len()), (8u32, p.uvs2.len()), (16u32, p.colors.len()), (32u32, p.joints.len()), (64u32, p.details.len())] {
+        if there > 0 { has = has | bit }
+    }
+    floats.reserve(n * 27)
+    words.reserve(PART_HEAD + p.indices.len() + n * 3)
+    for w in [spent.to_u32(), n.to_u32(), p.indices.len().to_u32(), (if p.source_vertices.len() > 0 { 1 } else { 0 }), has] { words.push(w) }
+    for w in p.indices { words.push(w) }
+    for w in sources { words.push(w) }
+    for j in p.joints {
+        words.push(j[0].to_u32() | j[1].to_u32() << 16)
+        words.push(j[2].to_u32() | j[3].to_u32() << 16)
+    }
+    lay_vec3s(p.positions, mut floats)
+    lay_vec3s(p.normals, mut floats)
+    lay_vec2s(p.uvs, mut floats)
+    lay_vec2s(p.uvs2, mut floats)
+    lay_vec4s(p.tangents, mut floats)
+    lay_vec4s(p.colors, mut floats)
+    lay_vec4s(p.details, mut floats)
+    for v in p.weights { for w in v { floats.push(w) } }
+}
+
+fn lay_vec2s(list: [math.Vec2], mut floats: Vec<f32>) { for v in list { for f in [v.x, v.y] { floats.push(f) } } }
+fn lay_vec3s(list: [math.Vec3], mut floats: Vec<f32>) { for v in list { for f in [v.x, v.y, v.z] { floats.push(f) } } }
+fn lay_vec4s(list: [math.Vec4], mut floats: Vec<f32>) { for v in list { for f in [v.x, v.y, v.z, v.w] { floats.push(f) } } }
+
+/// Lists of `count` things, one after the other. Taking one that is not there gives an empty one.
+struct Laid { floats: [f32], at: u64, count: u64 }
+
+/// Where the next list begins, and how many it has.
+fn Laid.next(mut l: Laid, there: bool, width: u64) -> (u64, u64) {
+    let (from, count) = (l.at, if there { l.count } else { 0 })
+    l.at += count * width
+    (from, count)
+}
+
+fn Laid.vec2s(mut l: Laid, there: bool) -> Vec<math.Vec2> {
+    let (from, count) = l.next(there, 2)
+    let f = l.floats[from..l.at]
+    Vec.from_fn(count) { k => math.Vec2.new(f[k * 2], f[k * 2 + 1]) }
+}
+
+fn Laid.vec3s(mut l: Laid, there: bool) -> Vec<math.Vec3> {
+    let (from, count) = l.next(there, 3)
+    let f = l.floats[from..l.at]
+    Vec.from_fn(count) { k => math.Vec3.new(f[k * 3], f[k * 3 + 1], f[k * 3 + 2]) }
+}
+
+fn Laid.vec4s(mut l: Laid, there: bool) -> Vec<math.Vec4> {
+    let (from, count) = l.next(there, 4)
+    let f = l.floats[from..l.at]
+    Vec.from_fn(count) { k => math.Vec4.new(f[k * 4], f[k * 4 + 1], f[k * 4 + 2], f[k * 4 + 3]) }
+}
+
+fn lifted_part(material: Option<u32>, floats: [f32], words: [u32]) -> EarlyPart {
+    let (n, corners, has) = (words[1].to_u64(), words[2].to_u64(), words[4])
+    let indices = words[PART_HEAD..PART_HEAD + corners].to_vec()
+    let sources = words[PART_HEAD + corners..PART_HEAD + corners + n].to_vec()
+    let joints = words[PART_HEAD + corners + n..words.len]
+    let l = Laid { floats: floats, at: 0, count: n }
+    let (positions, normals) = (l.vec3s(true), l.vec3s(has & 1 != 0))
+    let (uvs, uvs2) = (l.vec2s(has & 4 != 0), l.vec2s(has & 8 != 0))
+    let (tangents, colors, details) = (l.vec4s(has & 2 != 0), l.vec4s(has & 16 != 0), l.vec4s(has & 64 != 0))
+    let weights = floats[l.at..floats.len]
+    let part = artery.model.Part {
+        positions: move positions, normals: move normals, tangents: move tangents, uvs: move uvs, uvs2: move uvs2, colors: move colors
+        joints: Vec.from_fn(joints.len / 2) { k => [(joints[k * 2] & 0xFFFF).to_u16(), (joints[k * 2] >> 16).to_u16(), (joints[k * 2 + 1] & 0xFFFF).to_u16(), (joints[k * 2 + 1] >> 16).to_u16()] }
+        weights: Vec.from_fn(weights.len / 4) { k => [weights[k * 4], weights[k * 4 + 1], weights[k * 4 + 2], weights[k * 4 + 3]] }
+        indices: move indices, material: material, morphs: [], details: move details, source_vertices: if words[3] == 1 { sources.clone() } else { [] }
+    }
+    EarlyPart { part: move part, sources: move sources, spent: words[0].to_u64() }
+}
