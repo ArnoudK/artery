@@ -5,7 +5,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## Shaders and materials
 
 - The lower lid rim and inner eye corner of the V5 heads other than the lean woman have one fixed pink. On dark skin they glow like a painted line until the models take the skin colour there.
-- The `under_eyes` mark has one violet pink, which looks painted on dark skin.
 - Hair cards are cut at half their alpha, so their edges are hard. Lashes and brows cast no shadow; the shade on the eyeball comes from the eye shader.
 - Cloth weave uses the model’s UV scale. Coarse silhouettes still show through silk highlights.
 - Unlit veils use display colour for alpha-over blending. Additive effects and canvases that store raw light stay in scene units.
@@ -34,8 +33,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## People
 
 - Faces close up, on all but the lean woman: the corners of a closed mouth run on as a thin line with a small hook, those of a wide open one look jagged, and the line of the lower lid is hard. In shade faint dots show at the root of the nose.
-- The lean woman close up: curly hair pieces are still angular/coarse (with a bit of ear poking through curly sides), curtain/framing fronts read as bands, combed-back hair has small temple tufts and grey streaks on very dark hair, and there are no loose flyaways. The pores of the ears hardly show, and at extreme slider mixes brow hairs still dip into the skin because her brow model does not set `"sink": -0.004` yet (with it, her ~7 MB of brow correction shapes can likely go). Her files are larger (hair grew 37→68 MB), and people with them take longer to appear in a level.
-- The lean woman's eyes: the background shows through small gaps at the outer corners, and at extreme brow and eye sliders the ball or a dark slit shows through the upper lid.
+- The lean woman close up: curly hair pieces are still angular/coarse (with a bit of ear poking through curly sides), curtain/framing fronts read as bands, combed-back hair has small temple tufts and grey streaks on very dark hair, and there are no loose flyaways. Lashes look pale and sparse from the front, and the pores of the ears hardly show. Her files are larger (body `.shapes` 14.3 MB, hair 68 MB), and people with them take longer to appear in a level.
 - Long locks can still part at the shoulder blades with stoop, rounded back and forward shoulders all at their limits.
 - The buzz cut goes with high ties only, not with low ones, sides or backs. The crossing locks of the crew cut look woven up close.
 - When seated with very short arms and a large belly, fingers can reach the lap while palms still hover or sink into the thighs. Seats of the most changed people are up to 25 mm too low or too high. The forearms of the very heaviest men still sink partly into the side of the belly, nearly half of their skin, the hands of the very heaviest women lie a little off the thighs, and on the cart these people hold their hands wide apart.
