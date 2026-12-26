@@ -1,0 +1,117 @@
+# The editor
+
+`artery.editor` is a studio editor for any `artery.engine.Game` that is `std.Storable`. `demos/studio` runs it over a small valley game; the [README](../README.md#the-editor) says how to build it and lists the keys.
+
+## Projects
+
+`--assets FOLDER` names the project folder: `project.json`, levels, models, pictures and sounds, and the interface fonts `AlegreyaSans-Regular.ttf`, `AlegreyaSans-Bold.ttf` and `BarlowCondensed-SemiBold.ttf` under `fonts/`. A project opened later may leave the fonts out; those of the first folder are then used. Without `--edit` the editor can only read.
+
+```json
+{"version": 1, "name": "Valley", "start": "level.json", "levels": ["level.json", "portrait.level.json"]}
+```
+
+- **Levels** are files called `level.json`, in any folder, or ending in `.level.json`. `File › Levels…`, or a click on the level's name in the top bar, lists them: click one to open it, `Open first` chooses the project's start, and `Unlist` takes one off the list but keeps its file. Levels that are not listed show below, with `Add`. A double click in the Files panel opens one too.
+- `File › New Level…` asks for a path, writes an empty level and lists it. Each level keeps its own view while the editor runs, and unsaved changes are asked about first.
+- **`File › Open Project…`** shows the computer's folders on the desktop, and needs `--edit`. A folder without a `project.json` can be made into a project. One that cannot be read is reported and never replaced unasked.
+- **In the browser** a project lives in the page's private store, first filled from `assets/project.zip`. The Files panel shows the mode and can export a zip. With the File System Access API, `Open Project…` and the panel's `Folder` button open a real folder, and the editor starts anew on it.
+
+## The window
+
+- **Top bar**: menus, the file's name with an `Unsaved` mark, snapping, local axes, grid, `Level light`, the four tools, and Play, Pause, Step and Stop.
+- **`Level light`** (`Light` on a narrow window) is off by default: a calm neutral light for work. On, the level has its own `surroundings`, `sun` and `camera` or `follow` view, as in play. Off returns to the same working camera.
+- **Left**: the tree over the project files. **Right**: `Parts`, `History` and `Creator`. Drag dividers to resize, fold panels with their arrows; the layout is remembered.
+- **Status bar**: selection count, camera, last message and faults. Click the fault count for a list that jumps to the item. `Ready` means that nothing is still loading.
+
+## The view
+
+- **Select** (`Q`): click, drag a box round several, or click empty space to clear. `Shift` adds and `Ctrl` toggles.
+- **Fly**: hold the right mouse button and move; `W` `A` `S` `D` fly, `Q` and `E` go down and up, `Shift` goes faster, the wheel changes the speed.
+- **Orbit**: drag with the middle button, or `Alt` and the left one; with `Shift` it pans. The wheel zooms toward the pointer.
+- **Handles**: drag an axis, a ring or the centre. `Ctrl` ignores snapping for that drag, and `Esc` puts everything back. A drag is one undo step.
+
+## Tree
+
+- Drag a row onto another item to make it a child; it keeps its place in the world. `Shift` and `Ctrl` clicks extend and toggle the selection.
+- The eye hides an item from view and picking. The lock keeps it from being moved or edited.
+- Search finds by name, kind or id. `+` adds a default item.
+
+## Parts and history
+
+- The pose comes first: `Place`, `Turn` in degrees and `Scale`. Drag a number to scrub it, or type one and press `Enter`.
+- `Add part…` adds one of the game's kinds. A header has `Copy`, and `×` to remove the part.
+- A value that is not in a list shows as it is, with `(missing)`. Colour channels go above 1 for HDR light. Edits reach every selected item.
+- `History` lists every step and marks the saved one.
+
+## Creator
+
+Select one item with an `appearance` part. The panel is [`artery.creator`](characters.md#the-creator), which any game can draw.
+
+- Search covers every group, or choose one. A group shows presets, then slots as preview cards, controls as sliders, colours as swatches and marks as switches. Hair lists the base, then front, top, sides, back and tied pieces; only sliders that act on the worn pieces show.
+- A pinned choice has a dot, and a `×` to release it. `Dice` rolls one group and pins everything outside it, `Dice all` rolls what is unpinned, and `Reset` clears pins, body, height and seed.
+- `Save look` and `Load look` use a project file; `Copy look` and `Paste look` carry a look to another character.
+- `Face`, `Body`, `Hands` and `Feet` frame those parts. Every change is one undo step.
+
+## Models, figures and lights
+
+- Drag a `.glb` or `.gltf` from the files into the view. A rigged one offers `Model` or `Figure`. `Real size` asks for a height in metres and sets an even scale.
+- A figure has a clip list, morph sliders with a search field, and a bar to preview clips: `Play` or `Pause`, a time slider, and `Bones`. A preview never changes the level.
+- A selected lamp or sun shows its shape, reach or direction as lines. A sun follows its hour, day and latitude while `by_time` is on; editing those turns it on, and editing its direction or light turns it off.
+- `Tools › Add Light Grid` fits light probes round the selection, or solid things near the view.
+- `demos/studio/assets/portrait.level.json` is a portrait set to place in a level: backdrop, floor, key, fill and rim lamps, and a camera.
+
+## Files
+
+- Search filters by name or path, and pictures and models have thumbnails. Drag a model, picture, sound or `.level.json` into the view to place it; a level becomes a nested one.
+- `Rename` and `Move` ask before replacing, and offer to update the levels and character files that use the file. `Remove` asks, and warns which of them would miss it. `project.json`, the open level and the one that opens first cannot be removed.
+- Drop files onto the desktop window, or use `Import` in the browser: a zip is unpacked, whole files go to the project root.
+
+## Play
+
+`Play` starts your `Game` from the level as it is being edited, on its own stage with its own camera and sound. `Stop` gives back level, selection and camera untouched. A `Problems` panel lists what is wrong with the level or its files.
+
+## Saving, and working with another program
+
+- A save writes a whole new file and renames it into place. Undoing every step gives back the first text bit for bit.
+- Unsaved changes are copied to the host's store every ten seconds. The next start offers `Recover unsaved edits`, with `Restore` or `Discard`.
+- The editor watches the open level and its models and rigs. **To change a level from a script or agent, write the file atomically.** Without unsaved edits the editor reloads it at once; with them it asks `Keep mine` or `Take theirs`. A save over a file that changed since it was read is refused, with an offer to overwrite. Ids are 16 hex digits and never 0; see [levels.md](levels.md#the-file).
+- A changed model reloads in place and keeps the preview's clip, time, morphs, bones and camera.
+
+## Pictures without a window
+
+`--shot` alone runs the demo's scripted tour. With a level, camera or item it saves the editor's picture of that:
+
+```sh
+build/studio --assets demos/studio/assets --edit \
+  --shot build/level.png 3 1280 720 \
+  --level level.json --camera 6 4.4 8 0 0.5 0 0.75 --frame Pillar
+```
+
+The same picture in the browser:
+
+```text
+index.html?shot=3&width=1280&height=720&level=level.json&frame=Pillar&camera=6,4.4,8,0,0.5,0,0.75
+```
+
+- `--level PATH` is below the assets folder.
+- `--camera EX EY EZ TX TY TZ [FOV]` is eye, target and field of view in radians, between 0 and pi, 0.75 if left out.
+- `--frame ITEM` selects and fits an item, by name or id. Without `--camera` it keeps the direction of the view.
+- `--level-light`, or `level_light=1`, draws with the level's own light and film, and its own camera unless `--camera` is given.
+- A missing level or item, or a wrong camera, ends the shot with a reason: a nonzero code on the desktop, words in the page in the browser.
+
+## Your own game
+
+Write a `Game` and make the program `Editor<YourGame>`:
+
+```blood
+namespace my_studio
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+} {
+    provide { artery.desktop.Player } { artery.desktop.run<artery.editor.Editor<my_game.Game>>("My Studio") }
+}
+```
+
+- The web exports are the four calls in `demos/studio/web/exports.blood`.
+- The editor opens the level that `start` names in your `project.json`.
+- Return an `artery.level.Kinds` with your part kinds added, and the inspector builds their fields. See [Levels](design.md#levels).
