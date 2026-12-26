@@ -1,0 +1,197 @@
+/// Tangents for a part, worked out a little at a time.
+namespace artery.gltf
+
+/// What is worked out next: which vertices are alike, the sum of the triangles at each, which split in two, the lists of
+/// the split part, and the tangents.
+@derive(Copy, Eq) enum Laying { Alike, Sums, Twins, Lists, Tangents, Done }
+
+/// Gives a part the tangents that `artery.model.Part.add_tangents` gives it, to the bit, however the work is cut.
+/// The part must not change between steps.
+struct TangentMaker {
+    second_uvs: bool
+    stage: Laying
+    at: u64
+    /// The words that tell vertices apart, eight for each, and by their mix the first vertex that has them.
+    keys: Vec<u32>
+    table: Vec<u32>
+    /// For each vertex the first that is like it, and twice as many sums: on the plain side and on the mirrored one.
+    shared: Vec<u32>
+    sums: Vec<math.Vec3>
+    /// The side of each triangle and of each vertex, 0, 1 or 2 for none.
+    sides: Vec<u8>
+    side_of: Vec<u8>
+    /// The copy of each vertex that lies between both sides, and which vertex each of the split part was.
+    twin: Vec<u32>
+    sources: Vec<u32>
+}
+
+const NO_VERTEX: u32 = 0xFFFFFFFF
+/// Things done between two looks at how much work is left.
+const AT_ONCE: u64 = 256
+
+fn TangentMaker.new(p: artery.model.Part, second_uvs: bool) -> TangentMaker {
+    let count = p.positions.len()
+    assert (if second_uvs { p.uvs2.len() } else { p.uvs.len() }) == count && p.normals.len() == count
+    let size: u64 = 16
+    while size < count * 2 { size = size * 2 }
+    TangentMaker {
+        second_uvs: second_uvs, stage: .Alike, at: 0, keys: Vec.with_capacity(count * 8), table: Vec.filled(size, NO_VERTEX), shared: Vec.with_capacity(count)
+        sums: Vec.filled(count * 2, math.Vec3.ZERO), sides: Vec.with_capacity(p.indices.len() / 3), side_of: Vec.filled(count, 2), twin: Vec.filled(count, NO_VERTEX)
+        sources: Vec.from_fn(count) { k => k.to_u32() }
+    }
+}
+
+fn TangentMaker.is_done(m: TangentMaker) -> bool { m.stage is .Done }
+
+/// Goes on until about `work` units of ten nanoseconds are spent, and gives how many were.
+fn TangentMaker.step(mut m: TangentMaker, mut p: artery.model.Part, work: u64) -> u64 {
+    let spent: u64 = 0
+    while spent < work && !(m.stage is .Done) {
+        let (count, triangles) = (m.side_of.len(), p.indices.len() / 3)
+        let (all, cost, next): (u64, u64, Laying) = match m.stage {
+            .Alike => (count, 4, .Sums)
+            .Sums => (triangles, 14, .Twins)
+            .Twins => (triangles, 1, .Lists)
+            .Lists => (if m.sources.len() > count { LISTS } else { 0 }, 0, .Tangents)
+            .Tangents => (m.sources.len(), 2, .Done)
+            .Done => (0, 0, .Done)
+        }
+        if m.at >= all {
+            m.stage = next
+            m.at = 0
+            continue
+        }
+        if m.stage is .Lists {
+            m.split_list(mut p, m.at)
+            m.at += 1
+            spent += m.sources.len()
+            continue
+        }
+        let to = std.num.min(all, m.at + AT_ONCE)
+        match m.stage {
+            .Alike => m.find_alike(p, m.at, to)
+            .Sums => m.add_up(p, m.at, to)
+            .Twins => m.split(mut p, m.at, to)
+            _ => m.lay(mut p, m.at, to)
+        }
+        spent += (to - m.at) * cost
+        m.at = to
+    }
+    spent
+}
+
+@overflow(wrap)
+fn mixed_words(keys: [u32]) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15
+    for k in keys {
+        h = (h ^ k.to_u64()) * 0xFF51AFD7ED558CCD
+        h = h ^ (h >> 32)
+    }
+    h
+}
+
+fn TangentMaker.find_alike(mut m: TangentMaker, p: artery.model.Part, from: u64, to: u64) {
+    let mask = m.table.len() - 1
+    let uvs: [math.Vec2] = if m.second_uvs { p.uvs2 } else { p.uvs }
+    for i in from..to {
+        let (a, n, t) = (p.positions[i], p.normals[i], uvs[i])
+        // Adding nothing leaves one zero of the two.
+        for f in [a.x, a.y, a.z, n.x, n.y, n.z, t.x, t.y] { m.keys.push((f + 0.0).to_bits()) }
+        let slot = mixed_words(m.keys[i * 8..i * 8 + 8]) & mask
+        while m.table[slot] != NO_VERTEX && !m.same_words(m.table[slot].to_u64(), i) { slot = (slot + 1) & mask }
+        if m.table[slot] == NO_VERTEX { m.table[slot] = i.to_u32() }
+        m.shared.push(m.table[slot])
+    }
+}
+
+fn TangentMaker.same_words(m: TangentMaker, a: u64, b: u64) -> bool {
+    for k in 0..8u64 { if m.keys[a * 8 + k] != m.keys[b * 8 + k] { return false } }
+    true
+}
+
+/// Adds the way each triangle's texture runs to its corners, by its angle there.
+fn TangentMaker.add_up(mut m: TangentMaker, p: artery.model.Part, from: u64, to: u64) {
+    let (corners, positions, normals): ([u32], [math.Vec3], [math.Vec3]) = (p.indices[from * 3..to * 3], p.positions, p.normals)
+    let uvs: [math.Vec2] = if m.second_uvs { p.uvs2 } else { p.uvs }
+    for t in 0..to - from {
+        let v = [corners[t * 3].to_u64(), corners[t * 3 + 1].to_u64(), corners[t * 3 + 2].to_u64()]
+        let at = [positions[v[0]], positions[v[1]], positions[v[2]]]
+        let (d1, d2) = (at[1].sub(at[0]), at[2].sub(at[0]))
+        let (t1, t2) = (uvs[v[1]].sub(uvs[v[0]]), uvs[v[2]].sub(uvs[v[0]]))
+        let area = t1.x.to_f64() * t2.y.to_f64() - t1.y.to_f64() * t2.x.to_f64()
+        let along = d1.scale(t2.y).sub(d2.scale(t1.y)).normalize_or_zero()
+        if area == 0.0 || along.length_sq() < 0.5 {
+            m.sides.push(2)
+            continue
+        }
+        let side: u64 = if area > 0.0 { 0 } else { 1 }
+        m.sides.push(side.to_u8())
+        if side == 1 { along = along.neg() }
+        for k in 0..3u64 {
+            let (n, here) = (normals[v[k]], at[k])
+            let (e1, e2) = (flattened(at[(k + 1) % 3].sub(here), n), flattened(at[(k + 2) % 3].sub(here), n))
+            let angle: f32 = e1.dot(e2).max(-1.0).min(1.0).acos()
+            let sum = m.shared[v[k]].to_u64() * 2 + side
+            m.sums[sum] = m.sums[sum].add(flattened(along, n).scale(angle))
+        }
+    }
+}
+
+/// A vertex keeps its first side; the other goes to a copy.
+fn TangentMaker.split(mut m: TangentMaker, mut p: artery.model.Part, from: u64, to: u64) {
+    for t in from..to {
+        let side = m.sides[t]
+        if side == 2 { continue }
+        for k in t * 3..t * 3 + 3 {
+            let v = p.indices[k].to_u64()
+            if m.side_of[v] == 2 { m.side_of[v] = side }
+            if m.side_of[v] == side { continue }
+            if m.twin[v] == NO_VERTEX {
+                m.twin[v] = m.sources.len().to_u32()
+                m.sources.push(v.to_u32())
+            }
+            p.indices[k] = m.twin[v]
+        }
+    }
+}
+
+const LISTS: u64 = 8
+
+/// Adds the copies to one of the part's lists.
+fn TangentMaker.split_list(m: TangentMaker, mut p: artery.model.Part, list: u64) {
+    let twins = m.sources[m.side_of.len()..m.sources.len()]
+    match list {
+        0 => add_twins(mut p.positions, twins)
+        1 => add_twins(mut p.normals, twins)
+        2 => add_twins(mut p.uvs, twins)
+        3 => add_twins(mut p.uvs2, twins)
+        4 => add_twins(mut p.colors, twins)
+        5 => add_twins(mut p.details, twins)
+        6 => add_twins(mut p.joints, twins)
+        _ => add_twins(mut p.weights, twins)
+    }
+}
+
+fn add_twins<T: std.Copy>(mut list: Vec<T>, twins: [u32]) {
+    if list.len() == 0 { return }
+    list.reserve(twins.len)
+    for v in twins { list.push(list[v.to_u64()].clone()) }
+}
+
+fn TangentMaker.lay(m: TangentMaker, mut p: artery.model.Part, from: u64, to: u64) {
+    let count = m.side_of.len()
+    if from == 0 { p.tangents.reserve(m.sources.len()) }
+    for i in from..to {
+        let v = m.sources[i].to_u64()
+        let side: u64 = if i < count { m.side_of[v].to_u64() % 2 } else { 1 - m.side_of[v].to_u64() }
+        let n = p.normals[i]
+        let along = m.sums[m.shared[v].to_u64() * 2 + side].try_normalize() ?? any_across(n)
+        p.tangents.push(along.extend(if side == 0 { 1.0 } else { -1.0 }))
+    }
+}
+
+/// The direction of `d` as seen along `n`.
+fn flattened(d: math.Vec3, n: math.Vec3) -> math.Vec3 { d.sub(n.scale(n.dot(d))).normalize_or_zero() }
+
+/// Some direction at a right angle to `n`.
+fn any_across(n: math.Vec3) -> math.Vec3 { n.cross(if n.x.abs() < 0.8 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero() }

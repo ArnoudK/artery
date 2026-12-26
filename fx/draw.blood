@@ -229,7 +229,13 @@ fn Bounds.center(b: Bounds) -> math.Vec3 { b.low.add(b.high).scale(0.5) }
 fn Bounds.radius(b: Bounds) -> f32 { b.center().sub(b.low).length().max(0.01) }
 
 /// The GPU pieces of `artery.fx`: one procedural atlas and five instanced surfaces.
+///
+/// `new` draws the atlas at once, some 40 milliseconds of work. A game that runs already takes `begin`, and calls
+/// `prepare` in each picture until `is_ready`.
 pub struct Display {
+    priv atlas: artery.gpu.Texture
+    /// What still draws the atlas.
+    priv making: Option<AtlasMaker>
     priv atlas_group: artery.gpu.BindGroup
     /// By what a batch holds: flat, glowing, and lit or burning.
     priv sprites: [artery.render.SurfaceId; 3]
@@ -260,8 +266,17 @@ fn sprite_surface(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, lay
 pub fn Display.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, capacity: u32) -> Display
     requires capacity > 0 && capacity <= 262144
 {
+    let d = Display.begin(mut r, mut gpu, capacity)
+    let _ = d.prepare(mut gpu, std.u64.MAX)
+    d
+}
+
+/// Opens a display whose atlas `prepare` still has to draw before anything shows.
+pub fn Display.begin(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, capacity: u32) -> Display
+    requires capacity > 0 && capacity <= 262144
+{
     assert capacity > 0 && capacity <= 262144
-    let atlas = atlas_make(mut gpu)
+    let atlas = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: ATLAS_SIDE, height: ATLAS_SIDE })
     let layout = gpu.layout([artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }])
     let atlas_group = gpu.bind_group(layout, [.Texture { it: atlas }])
     let plain = "$SOFT_WGSL$SPRITE_PLACE_WGSL$PLAIN_SPRITE_WGSL"
@@ -291,11 +306,33 @@ pub fn Display.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, ca
     let sprite_buffer = gpu.buffer(artery.gpu.VERTICES, sprite_space * SPRITE_FLOATS * 4)
     let ribbon_buffer = gpu.buffer(artery.gpu.VERTICES, ribbon_space * RIBBON_FLOATS * 4)
     Display {
-        atlas_group: atlas_group, sprites: sprites, soft_ribbon: soft_ribbon, glow_ribbon: glow_ribbon
+        atlas: atlas, making: .Some(AtlasMaker.new()), atlas_group: atlas_group, sprites: sprites, soft_ribbon: soft_ribbon, glow_ribbon: glow_ribbon
         sprite_quad: sprite_quad, ribbon_quad: ribbon_quad, sprite_buffer: sprite_buffer, ribbon_buffer: ribbon_buffer, sprite_space: sprite_space
         ribbon_space: ribbon_space, order: Vec.with_capacity(sprite_space), sprite_data: Vec.with_capacity(sprite_space * SPRITE_FLOATS), ribbon_data: Vec.with_capacity(ribbon_space * RIBBON_FLOATS)
     }
 }
+
+/// Draws more of the atlas, until about `work` units of ten nanoseconds are spent, and gives how many were.
+pub fn Display.prepare(mut d: Display, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let .Some(making) = std.mem.take(mut d.making) else { return 0 }
+    let maker = making
+    let spent: u64 = 0
+    while spent < work && !maker.is_done() {
+        let (took, whole) = maker.step(work - spent)
+        spent += took
+        let .Some(tile) = whole else { continue }
+        let at = tile.to_u32()
+        gpu.write_texture_region(d.atlas, .Rgba8, 0, 0, at % CELLS * ATLAS_CELL, at / CELLS * ATLAS_CELL, ATLAS_CELL, ATLAS_CELL, maker.texels)
+    }
+    if !maker.is_done() { d.making = .Some(move maker) }
+    spent
+}
+
+/// Whether the atlas is drawn, so that `show` may be called.
+pub fn Display.is_ready(d: Display) -> bool { d.making is .None }
+
+/// How much of the atlas is drawn, from 0 to 1.
+pub fn Display.share(d: Display) -> f32 { if d.making is .Some(m) { m.share() } else { 1.0 } }
 
 fn push_ribbon(mut data: Vec<f32>, pa: math.Vec3, ta: math.Vec3, wa: f32, ua: f32, ca: math.Vec4, pb: math.Vec3, tb: math.Vec3, wb: f32, ub: f32,
     cb: math.Vec4)
@@ -348,7 +385,9 @@ fn sprite_batch(kind: Kind) -> u64 { match kind { .Flat => 0, .Glow => 1, .Lit |
 
 /// Writes the particles and trails as buffers and appends their draws to `out`, one draw per batch.
 /// Give the picture's camera to sort the sprites that hide each other from far to near.
-pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails: Trails, mut out: Vec<artery.render.Draw>, camera: Option<artery.render.Camera> = .None) {
+pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails: Trails, mut out: Vec<artery.render.Draw>, camera: Option<artery.render.Camera> = .None)
+    requires d.is_ready()
+{
     let sd = std.mem.take(mut d.sprite_data)
     let rd = std.mem.take(mut d.ribbon_data)
     sd.clear()
