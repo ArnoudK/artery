@@ -27,7 +27,16 @@ pub struct Plants {
     pub chunk: f32 = 96.0
     /// How many missing chunks are grown in a frame.
     pub budget: u64 = 4
+    /// About how much an `update` may prepare of meshes and pictures at first, and later how much it may grow, in units
+    /// of some ten nanoseconds.
+    pub prepare: u64 = 2_000_000
+    pub work: u64 = 500_000
     pub instances: u64 = 0
+    /// How much the last `update` did.
+    pub spent: u64 = 0
+    priv making: Option<PlantMaker>
+    /// Chunks near the eye that are still to be grown. Before the first growth nobody knows.
+    priv missing: u64 = 1
     priv surface: artery.render.SurfaceId,
     priv impostor: artery.render.SurfaceId,
     /// The three levels of each class of species, in one buffer that follows `reach`.
@@ -60,7 +69,94 @@ fn make_quad(mut gpu: artery.gpu.Stream) -> SpeciesMesh {
 /// Which row of `EDGES` a species goes by.
 fn class_of(species: u32) -> u64 { if is_tree(species) { 0 } else if is_stone(species) { 1 } else { 2 } }
 
-/// Builds the species meshes, leaf atlas and far pictures, and the surfaces that draw them. Do this while loading.
+/// Makes the leaf atlas, the meshes of all species and their far pictures, a little at a time.
+struct PlantMaker {
+    atlas: Vec<u8>
+    /// The next cell of the atlas.
+    cell: u64 = 0
+    light: Vec<f32>
+    /// The next of a species' pictures, and the middle mesh that they show, once its meshes are there.
+    view: u64 = 0
+    mid: Option<Built> = .None
+    baking: Option<ImpostorBake> = .None
+    writing: Vec<artery.terrain.LayerWriter> = []
+    leaves: artery.gpu.Texture
+    color: artery.gpu.Texture
+    normal: artery.gpu.Texture
+    /// For each species its width and height, and whether it is stone.
+    sizes: artery.gpu.Buffer
+}
+
+/// What a card of leaves and the two meshes of a species take.
+const CARD_WORK: u64 = 200_000
+const SPECIES_WORK: u64 = 200_000
+
+/// One piece of the work, and how much it was.
+fn PlantMaker.step(mut m: PlantMaker, mut species: Vec<PlantSpecies>, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    if m.writing.len() > 0 {
+        let last = m.writing.len() - 1
+        let spent = m.writing[last].step(mut gpu, work)
+        if m.writing[last].is_done() { m.writing.truncate(last) }
+        return spent
+    }
+    if m.cell < LEAF_CELLS * LEAF_CELLS {
+        paint_card(mut m.atlas, m.cell)
+        m.cell += 1
+        if m.cell == LEAF_CELLS * LEAF_CELLS { m.writing.push(artery.terrain.LayerWriter.new(m.leaves, .Rgba8Srgb, 0, LEAF_SIDE, m.atlas.clone(), true, .Cutout { cutoff: 0.5 })) }
+        return CARD_WORK
+    }
+    let .Some(mid) = std.mem.replace(mut m.mid, .None) else {
+        let s = species.len()
+        let (near, mid) = (make_species(s.to_u32(), 0), make_species(s.to_u32(), 1))
+        let (wide, tall) = species_size(mid)
+        gpu.write_floats(m.sizes, s * 16, [wide, tall, if is_stone(s.to_u32()) { 1.0 } else { 0.0 }, 0.0])
+        species.push(PlantSpecies { near: upload_mesh(mut gpu, near), mid: upload_mesh(mut gpu, mid), wide: wide, tall: tall })
+        m.mid = .Some(move mid)
+        m.view = 0
+        return SPECIES_WORK
+    }
+    // The picture takes over from the middle mesh, so it shows that one.
+    let b = std.mem.replace(mut m.baking, .None) ?? ImpostorBake.new(mid, m.view)
+    let spent = b.step(mid, m.atlas, m.light, work)
+    if b.is_done(mid) {
+        let layer = ((species.len() - 1) * IMPOSTOR_VIEWS + m.view).to_u32()
+        let made = b.finish()
+        m.writing.push(artery.terrain.LayerWriter.new(m.color, .Rgba8Srgb, layer, IMPOSTOR_SIDE, made.color, true, .Cutout { cutoff: 0.5 }))
+        m.writing.push(artery.terrain.LayerWriter.new(m.normal, .Rgba8, layer, IMPOSTOR_SIDE, made.normal, false, .Color))
+        m.view += 1
+        spent += IMPOSTOR_SIDE * IMPOSTOR_SIDE / 8
+    } else { m.baking = .Some(move b) }
+    if m.view < IMPOSTOR_VIEWS { m.mid = .Some(move mid) }
+    spent
+}
+
+fn PlantMaker.is_done(m: PlantMaker, species: [PlantSpecies]) -> bool { species.len == SPECIES && m.mid is .None && m.writing.len() == 0 }
+
+/// Goes on with meshes and pictures for about `work`, and gives how much it did.
+fn Plants.prepare_some(mut pl: Plants, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let .Some(m) = std.mem.replace(mut pl.making, .None) else { return 0 }
+    let spent: u64 = 0
+    while spent < work && !m.is_done(pl.species) { spent += m.step(mut pl.species, mut gpu, work - spent) }
+    if !m.is_done(pl.species) { pl.making = .Some(move m) }
+    spent
+}
+
+/// Whether its meshes and pictures are there, and all chunks that the last `update` wanted and had ground for. With no
+/// `budget` it never grows any.
+pub fn Plants.is_ready(pl: Plants) -> bool { pl.budget == 0 || pl.making is .None && pl.missing == 0 }
+
+/// Lets go of all that grows, so that it grows anew by other rules. Meshes and pictures stay.
+pub fn Plants.clear(mut pl: Plants, mut gpu: artery.gpu.Stream) {
+    for c in pl.chunks { for grp in c.groups { gpu.free_buffer(grp.buffer) } }
+    pl.chunks.clear()
+    pl.missing = 1
+}
+
+/// About how much of its meshes and pictures is there, from 0 to 1.
+pub fn Plants.share(pl: Plants) -> f32 { if pl.making is .None { 1.0 } else { pl.species.len().to_f32() / (SPECIES + 1).to_f32() } }
+
+/// Begins to build the species meshes, leaf atlas and far pictures, and the surfaces that draw them. `Plants.update`
+/// goes on with it, and plants grow once all of that is there.
 pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Plants {
     let leaf_layout = gpu.layout([artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }])
     let imp_layout = gpu.layout([
@@ -68,25 +164,15 @@ pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> 
         artery.gpu.Slot { kind: .ImageArray, stages: artery.gpu.FRAGMENT },
         artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }
     ])
-    let atlas = leaf_pixels()
-    let leaf_tex = make_leaf_texture(mut gpu, atlas)
-    let pictures: Vec<Baked> = []
-    let species: Vec<PlantSpecies> = []
-    let dims: Vec<f32> = Vec.filled(32 * 4, 0.0)
-    for s in 0..SPECIES {
-        let (built, mid) = (make_species(s.to_u32(), 0), make_species(s.to_u32(), 1))
-        let (wide, tall) = species_size(mid)
-        dims[s * 4] = wide
-        dims[s * 4 + 1] = tall
-        dims[s * 4 + 2] = if is_stone(s.to_u32()) { 1.0 } else { 0.0 }
-        // The picture takes over from the middle mesh, so it shows that one.
-        for view in 0..IMPOSTOR_VIEWS { pictures.push(bake_impostor(mid, atlas, view)) }
-        species.push(PlantSpecies { near: upload_mesh(mut gpu, built), mid: upload_mesh(mut gpu, mid), wide: wide, tall: tall })
+    let leaves = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8Srgb, width: LEAF_SIDE.to_u32(), height: LEAF_SIDE.to_u32(), mips: artery.texture.level_count(LEAF_SIDE, LEAF_SIDE) })
+    // Eight layers for each species.
+    let spec = artery.gpu.TextureSpec {
+        format: .Rgba8Srgb, width: IMPOSTOR_SIDE.to_u32(), height: IMPOSTOR_SIDE.to_u32(), layers: (SPECIES * IMPOSTOR_VIEWS).to_u32()
+        mips: artery.texture.level_count(IMPOSTOR_SIDE, IMPOSTOR_SIDE), shape: .Array
     }
+    let (color, normal) = (gpu.texture(spec), gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, ..spec }))
     let sizes = gpu.buffer(artery.gpu.UNIFORM, 32 * 4 * 4)
-    gpu.write_floats(sizes, 0, dims)
-    let (color, normal) = make_impostor_textures(mut gpu, pictures)
-    let group_leaf = gpu.bind_group(leaf_layout, [.Texture { it: leaf_tex }])
+    let group_leaf = gpu.bind_group(leaf_layout, [.Texture { it: leaves }])
     let group_imp = gpu.bind_group(imp_layout, [.Texture { it: color }, .Texture { it: normal }, .Buffer { it: sizes }])
     let detail_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }])
     let detail_buffer = gpu.buffer(artery.gpu.UNIFORM, 9 * 256)
@@ -105,7 +191,8 @@ pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> 
     })
     Plants {
         surface: surface, impostor: impostor, details: move details, detail_buffer: detail_buffer, detail_reach: 0.0, group_leaf: group_leaf, group_imp: group_imp
-        quad: make_quad(mut gpu), species: species, chunks: []
+        quad: make_quad(mut gpu), species: [], chunks: []
+        making: .Some(PlantMaker { atlas: bare_atlas(), light: light_table(), leaves: leaves, color: color, normal: normal, sizes: sizes })
     }
 }
 
@@ -170,10 +257,14 @@ fn make_group(mut gpu: artery.gpu.Stream, species: u32, mesh: PlantSpecies, plan
     PlantGroup { species: species, buffer: buffer, count: plants.len.to_u32(), cells: cells }
 }
 
-/// Grows the chunks of bushes, trees and stones near the eye, and lets go of far ones.
+/// Grows the chunks of bushes, trees and stones near the eye, one at least, and lets go of far ones.
 pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terrain.Ground, rules: [Rule],
     maps: [DensityMap], seed: u32, eye: math.Vec3) -> u64 {
     pl.write_details(mut gpu)
+    if pl.making is .Some(_) {
+        pl.spent = pl.prepare_some(mut gpu, pl.prepare)
+        return 0
+    }
     let i = pl.chunks.len()
     while i > 0 {
         i -= 1
@@ -200,15 +291,16 @@ pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terra
         }
     }
     wanted.sort_by_key { t => t.0 }
-    let made = 0u64
+    let (made, spent) = (0u64, 0u64)
+    pl.missing = wanted.len()
     for t in wanted {
-        if made >= pl.budget { break }
+        if made >= pl.budget || spent >= pl.work { break }
         let (cx, cz) = (t.1, t.2)
         let (x0, z0) = (cx.to_f32() * pl.chunk, cz.to_f32() * pl.chunk)
         // A chunk whose ground is not loaded waits for it rather than staying bare.
-        if g.spot(x0 + pl.chunk * 0.5, z0 + pl.chunk * 0.5) is .None { continue }
+        if g.spot(x0 + pl.chunk * 0.5, z0 + pl.chunk * 0.5) is .None { pl.missing -= 1; continue }
         let plants: Vec<Plant> = []
-        gather(g, rules, maps, seed, x0, z0, x0 + pl.chunk, z0 + pl.chunk, mut plants)
+        spent += gather(g, rules, maps, seed, x0, z0, x0 + pl.chunk, z0 + pl.chunk, mut plants)
         let groups: Vec<PlantGroup> = []
         for species in 0..SPECIES.to_u32() {
             let own: Vec<Plant> = []
@@ -217,7 +309,9 @@ pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terra
         }
         pl.chunks.push(PlantChunk { cx: cx, cz: cz, groups: groups })
         made += 1
+        pl.missing -= 1
     }
+    pl.spent = spent
     pl.instances = 0
     for c in pl.chunks { for grp in c.groups { pl.instances += grp.count.to_u64() } }
     pl.instances

@@ -273,14 +273,35 @@ fn find_model_clip(clips: [artery.model.Clip], name: str) -> Option<u64> {
     .None
 }
 
-fn build_figure_rig(skeleton: artery.animate.Skeleton, model_clips: [artery.model.Clip], text: str, clip_name: str, what: str) -> artery.animate.Rig fails { artery.animate.Broken } {
+/// The clips of the rig that is being made. They are prepared one at a time, as each takes long.
+struct RigClips {
+    key: str = ""
+    /// A row still wants it.
+    wanted: bool = false
+    clips: Vec<artery.animate.Clip> = []
+}
+
+/// How much work a key of a clip is to prepare.
+const KEY_WORK: u64 = 220
+
+/// About how much work it is to prepare a clip.
+fn clip_work(c: artery.model.Clip) -> u64 {
+    let keys: u64 = 1
+    for t in c.tracks { keys += t.times.len() }
+    keys * KEY_WORK
+}
+
+/// Makes the rig once `ready` holds all its clips. Until then it prepares more of them, at least one, and gives nothing.
+fn build_figure_rig(
+    skeleton: artery.animate.Skeleton, model_clips: [artery.model.Clip], text: str, clip_name: str, what: str, mut ready: Vec<artery.animate.Clip>, mut budget: u64
+) -> Option<artery.animate.Rig> fails { artery.animate.Broken } {
     let params: Vec<artery.animate.Parameter> = []
-    let clips_prepared: Vec<artery.animate.Clip> = []
+    let wanted: Vec<(u64, artery.animate.ClipSpec)> = []
     let layers_spec: Vec<artery.animate.LayerSpec> = []
     if text == "" {
         if clip_name == "" { fail fig_bad("$what has no rig and no clip") }
         let .Some(ci) = find_model_clip(model_clips, clip_name) else { fail fig_bad("$what: the model has no clip $clip_name") }
-        try { clips_prepared.push(artery.animate.Clip.new(model_clips[ci], skeleton, artery.animate.ClipSpec { loops: true })?) } catch { artery.animate.Broken { reason } => fail fig_bad("$what: $reason") }
+        wanted.push((ci, artery.animate.ClipSpec { loops: true }))
         layers_spec.push(artery.animate.LayerSpec { name: "all", states: artery.animate.MachineSpec {
             first: "go", states: [artery.animate.StateSpec { name: "go", plays: .Clip { name: clip_name.clone() } }]
         } })
@@ -297,7 +318,7 @@ fn build_figure_rig(skeleton: artery.animate.Skeleton, model_clips: [artery.mode
         for c in fig_list(root, "clips", "$what clips", false)? {
             let (name, cs) = parse_clip_spec(c, "$what clip", model_clips)?
             let .Some(ci) = find_model_clip(model_clips, name) else { fail fig_bad("$what: the model has no clip $name") }
-            try { clips_prepared.push(artery.animate.Clip.new(model_clips[ci], skeleton, cs)?) } catch { artery.animate.Broken { reason } => fail fig_bad("$what: $reason") }
+            wanted.push((ci, cs))
         }
         for l in fig_list(root, "layers", "$what layers", false)? {
             let lw = "$what layer"
@@ -319,7 +340,14 @@ fn build_figure_rig(skeleton: artery.animate.Skeleton, model_clips: [artery.mode
         }
         if layers_spec.len() == 0 { fail fig_bad("$what has no layers") }
     }
-    artery.animate.Rig.new(artery.animate.RigSpec { skeleton: skeleton.clone(), clips: move clips_prepared, parameters: move params, layers: move layers_spec })?
+    let first = ready.len()
+    while ready.len() < wanted.len() {
+        if budget == 0 && ready.len() > first { return .None }
+        let (at, spec) = wanted[ready.len()]
+        try { ready.push(artery.animate.Clip.new(model_clips[at], skeleton, spec.clone())?) } catch { artery.animate.Broken { reason } => fail fig_bad("$what: $reason") }
+        budget = budget.saturating_sub(clip_work(model_clips[at]))
+    }
+    .Some(artery.animate.Rig.new(artery.animate.RigSpec { skeleton: skeleton.clone(), clips: std.mem.take(mut ready), parameters: move params, layers: move layers_spec })?)
 }
 
 fn figure_part_key(p: FigurePart) -> str {
@@ -426,13 +454,15 @@ fn collect_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
     }
 }
 
-fn make_figure_spec(s: Set, fp: FigurePart, key: str, dressed: Option<u64>) -> FigureSpec fails { artery.animate.Broken } {
+/// What rows of this figure share, or nothing while clips in `ready` are still to be prepared.
+fn make_figure_spec(
+    s: Set, fp: FigurePart, key: str, dressed: Option<u64>, mut ready: Vec<artery.animate.Clip>, mut budget: u64
+) -> Option<FigureSpec> fails { artery.animate.Broken } {
     let .Some(mi) = s.models.lookup_str(fp.file) else { fail fig_bad("figure model ${fp.file} is not there") }
     let mk = s.model_assets[mi]
     let (skeleton, main_figure, low, high) = if dressed is .Some(i) {
         let d = s.dressed[i]
-        let .Some(fig) = d.figure else { fail fig_bad("the character is still baking") }
-        (d.character.skeleton(), fig, d.low, d.high)
+        (d.character.skeleton(), d.figure, d.low, d.high)
     } else {
         let .Some(sk) = mk.skeleton else { fail fig_bad("the model ${fp.file} has no skeleton") }
         let .Some(fig) = mk.figure else { fail fig_bad("the model ${fp.file} is not on the GPU") }
@@ -453,8 +483,9 @@ fn make_figure_spec(s: Set, fp: FigurePart, key: str, dressed: Option<u64>) -> F
             s.text_assets[ti].content.clone()
         } else { "" }
         let clips = if dressed is .Some(i) { s.dressed[i].character.model.clips.clone() } else { mk.clips.clone() }
-        let built = try { build_figure_rig(skeleton, clips, text, fp.clip, "figure $key")? } catch { artery.animate.Broken { reason } => fail fig_bad(reason) }
-        rig = .Some(move built)
+        let built = try { build_figure_rig(skeleton, clips, text, fp.clip, "figure $key", mut ready, mut budget)? } catch { artery.animate.Broken { reason } => fail fig_bad(reason) }
+        if built is .None { return .None }
+        rig = move built
         if !has_rig {
             pace = try {
                 if dressed is .Some(i) { s.dressed[i].character.pace(fp.clip)? }
@@ -485,11 +516,11 @@ fn make_figure_spec(s: Set, fp: FigurePart, key: str, dressed: Option<u64>) -> F
         if fp.height > 0.0 { stride *= ((high.y - low.y - s.dressed[i].grown) / (high.y - low.y)).max(0.1) }
     }
     let (box_lo, box_hi) = (fit.transform_point3(low), fit.transform_point3(high))
-    FigureSpec {
+    .Some(FigureSpec {
         key: key.clone(), skeleton: skeleton, rig: move rig, poser: move poser, fit: fit, main_figure: main_figure
         piece_figures: move piece_figures, piece_joints: move piece_joints, piece_morphs: move piece_morphs, piece_skeletons: move piece_skeletons
         low: box_lo.min(box_hi), high: box_lo.max(box_hi), poses: [], weights: [], dressed: dressed, pace: pace, stride: stride
-    }
+    })
 }
 
 fn fail_figure(mut s: Set, row: u64, item_id: u64, part: str, why: str, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
@@ -507,8 +538,11 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
     changed_characters(mut s)
     changed_outfits(mut s, stage)
     for d in mut s.dressed { d.wanted = false }
+    if std.mem.replace(mut s.tailor, .None) is .Some(t) { t.wanted = false; s.tailor = .Some(move t) }
+    s.rig_clips.wanted = false
     if s.pending_figures.len() == 0 {
-        if s.dressed.len() > 0 || s.figures_dirty { collect_figures(mut s, mut stage, mut out); s.figures_dirty = false }
+        if s.tailor is .Some(_) || s.figures_dirty { collect_figures(mut s, mut stage, mut out); s.figures_dirty = false }
+        s.rig_clips = RigClips {}
         return
     }
     let budget = stage.work
@@ -525,7 +559,8 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
             let ap_opt: Option<AppearancePart> = read_part_checked(mut s, id, item, "appearance")
             if ap_opt is .None { continue }
             let ap = ap_opt ?? AppearancePart { character: "", body: "", seed: 0, parts: [], controls: [], colours: [], marks: [], height: 0.0 }
-            let status = refresh_appearance(mut s, mut stage, mut out, row, .Some(ap))
+            // One that waits for its body has its look already, until its part or file changes.
+            let status: u8 = if appearance_current(s, row, ap.character) { 3 } else { refresh_appearance(mut s, mut stage, mut out, row, .Some(ap)) }
             if status == 1 { waiting.push(id); continue }
             if status == 2 {
                 let why = why_at_row(s, row)
@@ -571,17 +606,21 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
                 artery.animate.Broken { reason } => { fail_figure(mut s, row, id, fault_part, reason, mut stage, mut out); continue }
             }
             let .Some(index) = dressed else { waiting.push(id); continue }
-            if s.records[row].figure is .Some(_) && s.dressed[index].figure is .Some(next) && !stage.figures.is_ready(next) {
+            if s.records[row].figure is .Some(_) && !stage.figures.is_ready(s.dressed[index].figure) {
                 s.dressed[index].wanted = true
                 waiting.push(id)
                 continue
             }
             key = "$key|dressed=${s.dressed[index].key}"
         } else {
+            let later = false
             for path in paths {
                 let .Some(mi) = s.models.lookup_str(path) else { continue }
+                if budget == 0 && s.model_assets[mi].figure is .None { later = true; break }
+                budget = budget.saturating_sub(model_work(s, stage, mi))
                 if !load_model_figure(mut s, mut stage, mut out, mi) { failed = true; why = s.model_assets[mi].why.clone(); break }
             }
+            if later { waiting.push(id); continue }
             if failed { fail_figure(mut s, row, id, fault_part, why, mut stage, mut out); continue }
         }
         // The editor can request a refresh while other instances still use the old spec.
@@ -595,7 +634,21 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         }
         let spec_at: Option<u64> = s.figure_keys.lookup_str(key)
         if spec_at is .None {
-            let built: Option<FigureSpec> = try { Option.Some(make_figure_spec(s, fp, key, dressed)?) } catch { artery.animate.Broken { reason } => { why = reason.clone(); Option.None } }
+            if s.rig_clips.key == "" { s.rig_clips.key = key.clone() }
+            // One rig at a time, and none in a picture that has had most of its share.
+            let mine = s.rig_clips.key == key
+            if mine { s.rig_clips.wanted = true }
+            let ready = std.mem.take(mut s.rig_clips.clips)
+            let built: Option<FigureSpec> = if !mine || budget < stage.work - stage.work / 2 { .None } else {
+                try { make_figure_spec(s, fp, key, dressed, mut ready, mut budget)? } catch { artery.animate.Broken { reason } => { why = reason.clone(); Option.None } }
+            }
+            if built is .None && why == "" {
+                s.rig_clips.clips = move ready
+                if dressed is .Some(index) { s.dressed[index].wanted = true }
+                waiting.push(id)
+                continue
+            }
+            s.rig_clips = RigClips {}
             if built is .None { fail_figure(mut s, row, id, fault_part, why.clone(), mut stage, mut out); continue }
             let at = for k in 0..s.figure_specs.len() { if s.figure_specs[k] is .None { break k } } else { s.figure_specs.len() }
             if at == s.figure_specs.len() { s.figure_specs.push(.None) }
@@ -652,7 +705,9 @@ fn resolve_figures(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.a
         refresh_prop(mut s, mut stage, mut out, row)
     }
     s.pending_figures = move waiting
-    if s.dressed.len() > 0 || s.figures_dirty {
+    if !s.rig_clips.wanted { s.rig_clips = RigClips {} }
+    s.budget.spend(stage.work - budget)
+    if s.dressed.len() > 0 || s.tailor is .Some(_) || s.figures_dirty {
         collect_figures(mut s, mut stage, mut out)
         s.figures_dirty = false
     }

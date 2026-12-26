@@ -1,7 +1,7 @@
 /// From a model to a figure on the GPU, a little each frame.
 namespace artery.figure
 
-@derive(Copy, Eq) enum Stage { Vertices, Morphs, Maps, Looks, Levels }
+@derive(Copy, Eq) enum Stage { Vertices, Indices, Reaches, Morphs, Maps, Looks, Levels }
 
 /// A figure on its way, with the model it is made from.
 struct Making {
@@ -12,8 +12,21 @@ struct Making {
     at: u64
     maps: Vec<Map>
     baking: Option<artery.texture.Baking>
+    /// The words that the morphs found so far take.
+    words: u64 = 0
+    /// A map that is being handed to the GPU, a few rows at a time.
+    upload: Option<Upload> = .None
     simplifier: Option<artery.model.Simplifier>
 }
+
+struct Upload { texture: artery.gpu.Texture, format: artery.gpu.Format, baked: artery.texture.Baked, level: u32, row: u64, at: u64 }
+
+/// How many bytes on their way to the GPU take as long as a vertex.
+const VERTEX_BYTES: u64 = 8
+/// How much work a vertex is to pack and to put within the boxes of its joints.
+const VERTEX_WORK: u64 = 12
+/// How much work it is to pack what a morph does to a vertex.
+const DELTA_WORK: u64 = 5
 
 fn fits(ok: bool, what: str) fails { Unfit } { if !ok { fail Unfit { what: what.clone() } } }
 
@@ -49,14 +62,16 @@ fn check(m: artery.model.Model) fails { Unfit } {
         fits(skin.to_u64() < m.skins.len(), "node ${n.name} has skin $skin of ${m.skins.len()}")?
         let joints = m.skins[skin.to_u64()].joints.len()
         for p in m.meshes[mesh.to_u64()].parts { for v in 0..p.joints.len() { for k in 0..4u64 {
-            fits(p.joints[v][k].to_u64() < joints, "mesh ${m.meshes[mesh.to_u64()].name} follows joint ${p.joints[v][k]} of $joints")?
+            // The reason is only put into words when there is one: this looks at every vertex.
+            if p.joints[v][k].to_u64() < joints { continue }
+            fits(false, "mesh ${m.meshes[mesh.to_u64()].name} follows joint ${p.joints[v][k]} of $joints")?
         } } }
     }
 }
 
 fn check_part(m: artery.model.Model, x: artery.model.Mesh, p: artery.model.Part, name: str) fails { Unfit } {
     let n = p.positions.len()
-    for i in p.indices { fits(i.to_u64() < n, "$name has index $i of $n vertices")? }
+    for i in p.indices { if i.to_u64() >= n { fits(false, "$name has index $i of $n vertices")? } }
     fits(p.indices.len() % 3 == 0, "$name has a triangle with corners missing")?
     fits(p.normals.len() == n, "$name has no normals")?
     for count in [p.tangents.len(), p.uvs.len(), p.uvs2.len(), p.colors.len(), p.details.len(), p.joints.len(), p.weights.len(), p.source_vertices.len()] {
@@ -314,17 +329,24 @@ fn Figures.go_on(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.
     let cost: u64 = 1
     match m.stage {
         .Vertices => { cost = f.figures[i].load_vertices(mut gpu, mut m, work) }
-        .Morphs => { cost = f.figures[i].load_morphs(mut gpu, mut m, f.shared.delta_layout) }
+        .Indices => { cost = f.figures[i].load_indices(mut gpu, mut m, work) }
+        .Reaches => { cost = f.figures[i].find_reaches(mut gpu, mut m, f.shared.delta_layout) }
+        .Morphs => { cost = f.figures[i].load_morphs(mut gpu, mut m) }
         .Maps => { cost = f.load_map(mut gpu, i, mut m, work) }
         .Looks => {
-            f.load_looks(mut gpu, i, m)
+            if m.at == 0 { f.load_looks(mut gpu, i, m) }
+            // A new kind of part has shaders to build, which takes long: one in each picture.
+            let known = f.kinds.len()
+            while m.at < f.figures[i].pieces.len() {
+                let kind = f.figures[i].pieces[m.at].kind
+                if f.kinds.len() > known && !f.has_kind(kind) { return (.Some(move m), std.num.max(work, 1)) }
+                f.figures[i].pieces[m.at].kinds[0] = .Some(f.kind(mut r, mut gpu, kind))
+                m.at += 1
+            }
+            if f.kinds.len() > known { cost = std.num.max(work, 1) }
             // Coarser levels need neither, and they are most of a model.
             m.model.images = []
             for mesh in mut m.model.meshes { for p in mut mesh.parts { p.morphs = [] } }
-            for p in 0..f.figures[i].pieces.len() {
-                let kind = f.figures[i].pieces[p].kind
-                f.figures[i].pieces[p].kinds[0] = .Some(f.kind(mut r, mut gpu, kind))
-            }
             f.figures[i].ready = true
             m.next(.Levels)
         }
@@ -334,6 +356,11 @@ fn Figures.go_on(mut f: Figures, mut r: artery.render.Renderer, mut gpu: artery.
         }
     }
     (.Some(move m), cost)
+}
+
+fn Figures.has_kind(f: Figures, k: Kind) -> bool {
+    for x in f.kinds { if x.0 == k { return true } }
+    false
 }
 
 /// The surface for a kind of part, by its place in `kinds`.
@@ -357,13 +384,13 @@ fn Figure.load_vertices(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making
     if m.item == 0 && m.at == 0 { f.make_buffers(mut gpu, m.model) }
     if m.item == f.shapes.len() {
         f.join_boxes()
-        m.next(.Morphs)
+        m.next(.Indices)
         return 1
     }
     let s = m.item
     let (base, extras) = (f.shapes[s].base.to_u64(), f.shapes[s].extras)
     let part = m.model.meshes[f.shapes[s].mesh.to_u64()].parts[f.shapes[s].part.to_u64()]
-    let end = std.num.min(m.at + work / 2 + 1, part.positions.len())
+    let end = std.num.min(m.at + work / VERTEX_WORK + 1, part.positions.len())
     let words: Vec<u32> = Vec.with_capacity((end - m.at) * VERTEX_WORDS)
     for i in m.at..end { push_vertex(mut words, part, i) }
     if f.vertices is .Some(b) { gpu.write(b, (base + m.at) * VERTEX_WORDS * 4, words) }
@@ -373,7 +400,7 @@ fn Figure.load_vertices(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making
         if f.extras is .Some(b) { gpu.write(b, (base + m.at) * EXTRA_WORDS * 4, words) }
     }
     f.shapes[s].bound(part, m.at, end)
-    let cost = (end - m.at) * 2
+    let cost = (end - m.at) * VERTEX_WORK
     m.at = end
     if m.at == part.positions.len() {
         m.at = 0
@@ -404,10 +431,23 @@ fn Figure.make_buffers(mut f: Figure, mut gpu: artery.gpu.Stream, m: artery.mode
     let first: u64 = 0
     for s in 0..f.shapes.len() {
         let part = m.meshes[f.shapes[s].mesh.to_u64()].parts[f.shapes[s].part.to_u64()]
-        gpu.write(all, first * 4, based(part.indices, f.shapes[s].base))
         f.shapes[s].levels.push(LevelAt { indices: all, first: first.to_u32(), count: part.indices.len().to_u32(), error: 0.0 })
         first += part.indices.len()
     }
+}
+
+/// Fills the corners of one shape after another.
+fn Figure.load_indices(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making, work: u64) -> u64 {
+    if m.item == f.shapes.len() { m.next(.Reaches); return 1 }
+    let shape = f.shapes[m.item]
+    let level = shape.levels[0]
+    let part = m.model.meshes[shape.mesh.to_u64()].parts[shape.part.to_u64()]
+    let end = std.num.min(m.at + work + 1, part.indices.len())
+    let cost = 1 + end - m.at
+    if end > m.at { gpu.write(level.indices, (level.first.to_u64() + m.at) * 4, based(part.indices[m.at..end], shape.base)) }
+    m.at = end
+    if end == part.indices.len() { m.at = 0; m.item += 1 }
+    cost
 }
 
 fn based(indices: [u32], base: u32) -> Vec<u32> {
@@ -451,34 +491,35 @@ fn Figure.join_boxes(mut f: Figure) {
     }
 }
 
-/// Finds what each morph moves at first, and then writes one morph of a shape at a time.
-fn Figure.load_morphs(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making, layout: artery.gpu.Layout) -> u64 {
-    if m.item == 0 && m.at == 0 {
-        let (words, looked) = (0u64, 1u64)
-        for s in 0..f.shapes.len() {
-            let part = m.model.meshes[f.shapes[s].mesh.to_u64()].parts[f.shapes[s].part.to_u64()]
-            for t in part.morphs {
-                let r = reach_of(t)
-                looked += t.positions.len() / 2
-                f.shapes[s].morphs.push(MorphAt { first: f.shapes[s].base + r.first.to_u32(), count: r.count.to_u32(), words: words.to_u32(), most: r.most })
-                words += r.count * DELTA_WORDS
-            }
-        }
-        for p in f.pieces { for k in 0..f.shapes[p.shape.to_u64()].morphs.len() {
-            let u = p.of_use.to_u64()
-            f.uses[u].reach[k] = f.uses[u].reach[k].max(f.shapes[p.shape.to_u64()].morphs[k].most)
-        } }
-        let any = false
-        for p in f.pieces { if p.kind.morphed { any = true } }
-        if !any {
-            m.next(.Maps)
-            return looked
-        }
-        let b = gpu.buffer(artery.gpu.STORAGE, std.num.max(words, 4) * 4)
+/// Finds what each morph moves, one morph of a shape after another, and then makes room for all.
+fn Figure.find_reaches(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making, layout: artery.gpu.Layout) -> u64 {
+    if m.item < f.shapes.len() {
+        let part = m.model.meshes[f.shapes[m.item].mesh.to_u64()].parts[f.shapes[m.item].part.to_u64()]
+        if m.at == part.morphs.len() { m.item += 1; m.at = 0; return 1 }
+        let r = reach_of(part.morphs[m.at])
+        f.shapes[m.item].morphs.push(MorphAt { first: f.shapes[m.item].base + r.first.to_u32(), count: r.count.to_u32(), words: m.words.to_u32(), most: r.most })
+        m.words += r.count * DELTA_WORDS
+        m.at += 1
+        return 1 + part.positions.len() / 2
+    }
+    let any = false
+    for p in f.pieces {
+        if p.kind.morphed { any = true }
+        let u = p.of_use.to_u64()
+        for k in 0..f.shapes[p.shape.to_u64()].morphs.len() { f.uses[u].reach[k] = f.uses[u].reach[k].max(f.shapes[p.shape.to_u64()].morphs[k].most) }
+    }
+    if any {
+        let b = gpu.buffer(artery.gpu.STORAGE, std.num.max(m.words, 4) * 4)
         f.deltas = .Some(b)
         f.buffers.push(b)
         f.delta_group = .Some(gpu.bind_group(layout, [.Buffer { it: b }]))
-    }
+        m.next(.Morphs)
+    } else { m.next(.Maps) }
+    1
+}
+
+/// Writes one morph of a shape.
+fn Figure.load_morphs(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making) -> u64 {
     if m.item == f.shapes.len() {
         m.next(.Maps)
         return 1
@@ -496,7 +537,7 @@ fn Figure.load_morphs(mut f: Figure, mut gpu: artery.gpu.Stream, mut m: Making, 
     for i in 0..it.count.to_u64() { push_delta(mut words, t, it.first.to_u64() - base + i, it.most) }
     if f.deltas is .Some(b) { gpu.write(b, it.words.to_u64() * 4, words) }
     m.at += 1
-    it.count.to_u64() + 1
+    it.count.to_u64() * DELTA_WORK + 1
 }
 
 /// Works out coarser levels of one shape after another.

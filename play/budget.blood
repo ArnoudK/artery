@@ -1,0 +1,80 @@
+/// How much a picture may load, so that a level arrives without a single long picture.
+///
+/// Work is counted in units of some ten nanoseconds, never in time measured inside a picture. So a shot takes the same
+/// steps on every machine, and only the length of whole pictures steers how fast live play loads.
+namespace artery.play
+
+/// What a picture loads while a game runs, about 5 milliseconds.
+const PLAY_WORK: u64 = 500_000
+/// What it loads while a level opens and nothing moves yet, about 10 milliseconds.
+const OPENING_WORK: u64 = 1_000_000
+/// What each picture of a shot loads.
+const SHOT_WORK: u64 = 4_000_000
+
+/// The least share of its work that a slow picture leaves to loading.
+const SLOWEST: f32 = 0.125
+
+@derive(Copy) struct Budget {
+    /// The most that a host allows, which it sets as `Stage.work`.
+    most: u64 = 0
+    /// What the stage was left with, to tell when its host sets it anew.
+    given: u64 = 0
+    /// Nothing moves yet, so more may be loaded.
+    opening: bool = false
+    units: u64 = 0
+    spent: u64 = 0
+    /// The share of the work that pictures have had time for of late.
+    pace: f32 = 1.0
+    /// About how long a picture takes that has time to spare, 0 before the first.
+    best: f32 = 0.0
+}
+
+/// Takes the pace into its own hands instead of holding to what the stage was given.
+fn Budget.lead(mut b: Budget, mut stage: artery.engine.Stage) {
+    b.most = std.u64.MAX
+    b.given = OPENING_WORK
+    b.opening = true
+    stage.work = b.given
+}
+
+/// Learns from how long the last picture took. A late one halves the pace, and good ones raise it bit by bit.
+fn Budget.learn(mut b: Budget, seconds: f32) {
+    if seconds <= 0.0 { return }
+    if b.best == 0.0 { b.best = seconds; return }
+    if seconds > b.best * 1.5 { b.pace = (b.pace * 0.5).max(SLOWEST) } else { b.pace = (b.pace + 0.03125).min(1.0) }
+    // The scene grows as it loads, so what counts as quick follows slowly.
+    b.best = seconds.min(b.best * 1.01)
+}
+
+/// Begins a picture that came `seconds` after the last. What was loaded between the two counts for this one.
+fn Budget.open(mut b: Budget, stage: artery.engine.Stage, seconds: f32) {
+    if stage.work != b.given { b.most = stage.work }
+    let shot = stage.host.shot
+    if !shot { b.learn(seconds) }
+    let full = if shot { SHOT_WORK } else { ((if b.opening { OPENING_WORK } else { PLAY_WORK }).to_f32() * b.pace).to_u64() }
+    b.units = std.num.min(b.most, full)
+    b.spent = std.num.min(b.spent, b.units / 4 * 3)
+}
+
+fn Budget.spend(mut b: Budget, work: u64) { b.spent = b.spent.saturating_add(work) }
+
+/// What is left of this picture's work.
+fn Budget.left(b: Budget) -> u64 { b.units.saturating_sub(b.spent) }
+
+/// What is left, but for a quarter that is kept back for what comes later in the picture.
+fn Budget.early(b: Budget) -> u64 { b.left().saturating_sub(b.units / 4) }
+
+/// What is left or a quarter of all, so that what comes late in a picture gets on too.
+fn Budget.late(b: Budget) -> u64 { std.num.max(b.left(), part(b.units, 4)) }
+
+/// A share of the work, which is only nothing when the work is.
+fn part(units: u64, of: u64) -> u64 { units / of + (if units % of > 0 { 1 } else { 0 }) }
+
+/// Ends the picture's own loading, and leaves the stage what it may take for files and for the GPU, which go on in each picture.
+fn Budget.close(mut b: Budget, mut stage: artery.engine.Stage) {
+    let both = stage.assets.waiting() > 0 && stage.figures.waiting() > 0
+    let left = std.num.max(b.left(), part(b.units, 8))
+    b.given = if both { part(left, 2) } else { left }
+    b.spent = 0
+    stage.work = b.given
+}

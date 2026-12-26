@@ -58,58 +58,99 @@ pub fn Shapes.size(s: Shapes) -> u64 {
 
 /// Reads a `.shapes` file, checking its counts, names, vertex numbers and numbers.
 pub fn Shapes.read(bytes: [u8]) -> Shapes fails { Broken } {
+    let r = ShapesReading.new(bytes)?
+    while !r.is_done() { let _ = r.step(bytes, std.u64.MAX)? }
+    (move r).take()
+}
+
+/// Reading a `.shapes` file a few shapes at a time. Each step must get the same bytes.
+pub struct ShapesReading {
+    priv c: Reading
+    priv out: Shapes
+    /// Meshes, and shapes of the last one, that are still to come.
+    priv meshes: u64
+    priv shapes: u64
+    /// The names in the whole file and in this mesh.
+    priv known: Set<str>
+    priv here: Set<str>
+    priv done: bool = false
+}
+
+pub fn ShapesReading.new(bytes: [u8]) -> ShapesReading fails { Broken } {
     let magic: [u8; 8] = [0x53, 0x48, 0x41, 0x50, 0x45, 0x53, 0x30, 0x32]
     if bytes.len < 8 { fail bad("a shapes file is shorter than its header") }
     for i in 0..8u64 { if bytes[i] != magic[i] { fail bad("not a shapes file") } }
     let c = Reading { at: 8 }
-    let mesh_count = read_u32(bytes, mut c, "the shape file's mesh count")?.to_u64()
-    if mesh_count > bytes.len { fail bad("the shape file claims $mesh_count meshes") }
-    let out = Shapes { meshes: [], hash: hash_bytes(bytes) }
-    let known: Set<str> = Set.new()
-    for _ in 0..mesh_count {
-        let mesh = read_u32(bytes, mut c, "a shapes mesh")?
-        let primitive = read_u32(bytes, mut c, "a shapes primitive")?
-        let vertex_count = read_u32(bytes, mut c, "a shapes vertex count")?
-        let shape_count = read_u32(bytes, mut c, "a shapes shape count")?.to_u64()
-        if shape_count > bytes.len { fail bad("mesh $mesh primitive $primitive claims $shape_count shapes") }
-        for old in out.meshes {
-            if old.mesh == mesh && old.primitive == primitive { fail bad("mesh $mesh primitive $primitive appears twice in the shapes file") }
-        }
-        let ms = ShapeMesh { mesh: mesh, primitive: primitive, vertex_count: vertex_count, shapes: [], data: [] }
-        let here: Set<str> = Set.new()
-        for _ in 0..shape_count {
-            let length = read_u32(bytes, mut c, "a shape name length")?.to_u64()
-            if length > bytes.len - c.at { fail bad("a shape name ends early") }
-            let name = try { std.text.from_utf8_slice(bytes[c.at..c.at + length])? } catch { _ => fail bad("a shape name is not UTF-8") }
-            c.at += length
-            if !here.insert(name.clone()) { fail bad("mesh $mesh primitive $primitive has two shapes named $name") }
-            let _ = known.insert(name.clone())
-            let factors: Vec<str> = []
-            let halves: Vec<str> = []
-            for half in name.split(">") { halves.push(half.clone()) }
-            if halves.len() > 2 || (halves.len() == 2 && halves[1].trim() == "") { fail bad("shape $name needs one morph after its >") }
-            let by = halves[0].clone()
-            let on = if halves.len() == 2 { halves[1].clone() } else { "" }
-            if by.contains("*") || on != "" {
-                for f in by.split("*") {
-                    if f.trim() == "" || factors.contains(f) { fail bad("the combination shape $name needs different names around each *") }
-                    factors.push(f.clone())
-                }
-            }
-            let like = read_u32(bytes, mut c, "shape $name's source")?.to_u64()
-            if like > ms.shapes.len() { fail bad("shape $name takes the moves of shape $like, which does not come before it") }
-            let moves = if like > 0 { ms.shapes[like - 1].moves } else { read_moves(bytes, mut c, name, vertex_count, mut ms.data)? }
-            ms.shapes.push(NamedShape { name: name.clone(), factors: move factors, on: move on, moves: moves })
-        }
-        out.meshes.push(move ms)
+    let count = read_u32(bytes, mut c, "the shape file's mesh count")?.to_u64()
+    if count > bytes.len { fail bad("the shape file claims $count meshes") }
+    ShapesReading { c: c, out: Shapes { meshes: [], hash: 0 }, meshes: count, shapes: 0, known: Set.new(), here: Set.new() }
+}
+
+pub fn ShapesReading.is_done(r: ShapesReading) -> bool { r.done }
+
+/// The shapes. Call only when `ShapesReading.is_done`.
+pub fn ShapesReading.take(move r: ShapesReading) -> Shapes { assert r.done; r.out }
+
+/// Reads about `work` bytes more, and at least one shape. Gives how many it read.
+pub fn ShapesReading.step(mut r: ShapesReading, bytes: [u8], work: u64) -> u64 fails { Broken } {
+    let from = r.c.at
+    while !r.done && (r.c.at == from || r.c.at - from < work) {
+        if r.shapes > 0 { r.read_shape(bytes)?; r.shapes -= 1 }
+        else if r.meshes > 0 { r.begin_mesh(bytes)?; r.meshes -= 1 }
+        else { r.finish(bytes)?; return r.c.at - from + bytes.len / 8 }
     }
-    if c.at != bytes.len { fail bad("the shapes file has bytes after its last mesh") }
-    for ms in out.meshes {
+    r.c.at - from
+}
+
+fn ShapesReading.begin_mesh(mut r: ShapesReading, bytes: [u8]) fails { Broken } {
+    let mesh = read_u32(bytes, mut r.c, "a shapes mesh")?
+    let primitive = read_u32(bytes, mut r.c, "a shapes primitive")?
+    let vertex_count = read_u32(bytes, mut r.c, "a shapes vertex count")?
+    r.shapes = read_u32(bytes, mut r.c, "a shapes shape count")?.to_u64()
+    if r.shapes > bytes.len { fail bad("mesh $mesh primitive $primitive claims ${r.shapes} shapes") }
+    for old in r.out.meshes {
+        if old.mesh == mesh && old.primitive == primitive { fail bad("mesh $mesh primitive $primitive appears twice in the shapes file") }
+    }
+    r.out.meshes.push(ShapeMesh { mesh: mesh, primitive: primitive, vertex_count: vertex_count, shapes: [], data: [] })
+    r.here = Set.new()
+}
+
+fn ShapesReading.read_shape(mut r: ShapesReading, bytes: [u8]) fails { Broken } {
+    let at = r.out.meshes.len() - 1
+    let length = read_u32(bytes, mut r.c, "a shape name length")?.to_u64()
+    if length > bytes.len - r.c.at { fail bad("a shape name ends early") }
+    let name = try { std.text.from_utf8_slice(bytes[r.c.at..r.c.at + length])? } catch { _ => fail bad("a shape name is not UTF-8") }
+    r.c.at += length
+    if !r.here.insert(name.clone()) { fail bad("mesh ${r.out.meshes[at].mesh} primitive ${r.out.meshes[at].primitive} has two shapes named $name") }
+    let _ = r.known.insert(name.clone())
+    let factors: Vec<str> = []
+    let halves: Vec<str> = []
+    for half in name.split(">") { halves.push(half.clone()) }
+    if halves.len() > 2 || (halves.len() == 2 && halves[1].trim() == "") { fail bad("shape $name needs one morph after its >") }
+    let by = halves[0].clone()
+    let on = if halves.len() == 2 { halves[1].clone() } else { "" }
+    if by.contains("*") || on != "" {
+        for f in by.split("*") {
+            if f.trim() == "" || factors.contains(f) { fail bad("the combination shape $name needs different names around each *") }
+            factors.push(f.clone())
+        }
+    }
+    let like = read_u32(bytes, mut r.c, "shape $name's source")?.to_u64()
+    if like > r.out.meshes[at].shapes.len() { fail bad("shape $name takes the moves of shape $like, which does not come before it") }
+    let count = r.out.meshes[at].vertex_count
+    let moves = if like > 0 { r.out.meshes[at].shapes[like - 1].moves } else { read_moves(bytes, mut r.c, name, count, mut r.out.meshes[at].data)? }
+    r.out.meshes[at].shapes.push(NamedShape { name: name.clone(), factors: move factors, on: move on, moves: moves })
+}
+
+fn ShapesReading.finish(mut r: ShapesReading, bytes: [u8]) fails { Broken } {
+    if r.c.at != bytes.len { fail bad("the shapes file has bytes after its last mesh") }
+    for ms in r.out.meshes {
         for sh in ms.shapes {
-            for f in sh.factors { if !known.contains(f) { fail bad("the combination shape ${sh.name} names $f, which is no shape of this file") } }
+            for f in sh.factors { if !r.known.contains(f) { fail bad("the combination shape ${sh.name} names $f, which is no shape of this file") } }
         }
     }
-    out
+    r.out.hash = hash_bytes(bytes)
+    r.done = true
 }
 
 /// Checks the packed moves of one shape and takes their bytes into `data`.
@@ -141,7 +182,7 @@ fn read_moves(bytes: [u8], mut c: Reading, name: str, vertex_count: u32, mut dat
         c.at += size
     }
     let base = data.len()
-    for b in bytes[start..c.at] { data.push(b) }
+    data.append_move(bytes[start..c.at].to_vec())
     Packed { count: count, runs: base, blocks: base + blocks - start, step: step, turn: turn }
 }
 
@@ -409,7 +450,12 @@ fn hash_mix(h: u64, v: u64) -> u64 {
 @overflow(wrap)
 fn hash_bytes(bytes: [u8]) -> u64 {
     let h: u64 = 0xCBF29CE484222325
-    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001B3 }
+    let words = bytes.len / 8
+    for i in 0..words {
+        h = (h ^ std.bytes.load_u64_le(bytes, i * 8)) * 0x9E3779B97F4A7C15
+        h ^= h >> 32
+    }
+    for i in words * 8..bytes.len { h = (h ^ bytes[i].to_u64()) * 0x100000001B3 }
     h
 }
 

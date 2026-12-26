@@ -1,46 +1,79 @@
-/// How far a level's models, figures and painted pictures have loaded.
+/// How far a level's models, figures, ground, plants and painted pictures have loaded.
 namespace artery.play
 
 fn record_loads(rec: Record) -> bool {
-    if rec.item.find("model").is_some() || rec.item.find("figure").is_some() || rec.item.find("appearance").is_some() || rec.paint_picture is .Some(_) { return true }
-    if rec.plants is .Some(ps) && ps.maps_pending { return true }
-    if rec.terrain is .Some(ts) && ts.layers_pending { return true }
-    false
+    rec.item.find("model").is_some() || rec.item.find("figure").is_some() || rec.item.find("appearance").is_some()
+        || rec.paint_picture is .Some(_) || rec.plants is .Some(_) || rec.terrain is .Some(_) || rec.nested_pending
 }
 
-fn record_loaded(s: Set, stage: artery.engine.Stage, row: u64) -> bool {
+/// How much of an item is there, from 0 to 1, and 1 only when all of it is.
+fn record_share(s: Set, stage: artery.engine.Stage, row: u64) -> f32 {
     let rec = s.records[row]
-    if s.pending.contains(rec.id) || s.pending_figures.contains(rec.id) { return false }
-    if rec.marker { return true }
-    if rec.item.find("model").is_some() {
-        if rec.model_lods.len() == 0 { return false }
-        for lod in rec.model_lods {
-            if !stage.figures.is_finished(lod.figure) { return false }
+    if rec.nested_pending || s.pending.contains(rec.id) || s.pending_figures.contains(rec.id) { return 0.0 }
+    let (sum, parts): (f32, f32) = (0.0, 0.0)
+    if !rec.marker {
+        if rec.item.find("model").is_some() {
+            parts += 1.0
+            let all: f32 = 0.0
+            for lod in rec.model_lods { all += figure_share(stage, lod.figure) }
+            if rec.model_lods.len() > 0 { sum += all / rec.model_lods.len().to_f32() }
+        }
+        if rec.item.find("figure").is_some() || rec.item.find("appearance").is_some() {
+            parts += 1.0
+            if rec.figure is .Some(fig) && s.figure_specs[fig.spec] is .Some(spec) {
+                let all: f32 = figure_share(stage, spec.main_figure)
+                for piece in spec.piece_figures { all += figure_share(stage, piece) }
+                sum += DRESSED + (1.0 - DRESSED) * all / (spec.piece_figures.len() + 1).to_f32()
+            }
+        }
+        if rec.paint_picture is .Some(_) {
+            parts += 1.0
+            if rec.paint_picture_done { sum += 1.0 }
         }
     }
-    if rec.item.find("figure").is_some() || rec.item.find("appearance").is_some() {
-        let .Some(fig) = rec.figure else { return false }
-        let .Some(spec) = s.figure_specs[fig.spec] else { return false }
-        if !stage.figures.is_finished(spec.main_figure) { return false }
-        for piece in spec.piece_figures {
-            if !stage.figures.is_finished(piece) { return false }
-        }
+    if rec.terrain is .Some(ts) {
+        parts += 1.0
+        sum += terrain_share(ts)
     }
-    if rec.paint_picture is .Some(_) && !rec.paint_picture_done { return false }
-    if rec.plants is .Some(ps) && ps.maps_pending { return false }
-    if rec.terrain is .Some(ts) && ts.layers_pending { return false }
-    true
+    if rec.plants is .Some(ps) {
+        parts += 1.0
+        sum += if ps.maps_pending { 0.0 } else if !has_ground(s, ps) || ps.grass.is_ready() && ps.plants.is_ready() { 1.0 } else { ps.plants.share() * 0.9 }
+    }
+    if sum >= parts { 1.0 } else { sum / parts }
 }
 
-/// How far the level's models, figures and painted pictures have loaded, from 0 for none
-/// ready to 1 when all are. Items with nothing to load do not count.
+/// What share of a figure's way to the screen is over once it is dressed.
+const DRESSED: f32 = 0.7
+
+fn figure_share(stage: artery.engine.Stage, id: artery.figure.FigureId) -> f32 {
+    if stage.figures.is_finished(id) { 1.0 } else { stage.figures.share(id).min(0.99) }
+}
+
+/// Plants without a terrain have nowhere to grow, so there is nothing to wait for.
+fn has_ground(s: Set, ps: PlantsState) -> bool {
+    let .Some(id) = ps.ground_item else { return s.terrain_rows.len() > 0 }
+    let .Some(row) = s.by_item.lookup(id) else { return false }
+    s.records[row].terrain is .Some(_)
+}
+
+/// How far the level's models, figures, ground, plants and painted pictures have loaded, from 0 for none ready to 1 when
+/// all are. Items with nothing to load do not count.
 pub fn Set.loading(s: Set, stage: artery.engine.Stage) -> f32 {
-    let (done, all) = (0u64, 0u64)
+    let (done, all, whole): (f32, f32, bool) = (0.0, 0.0, true)
     for row in 0..s.records.len() {
         if !record_loads(s.records[row]) { continue }
-        all += 1
-        if record_loaded(s, stage, row) { done += 1 }
+        let share = record_share(s, stage, row)
+        all += 1.0
+        done += share
+        if share < 1.0 { whole = false }
     }
-    if all == 0 || done >= all { return 1.0 }
-    done.to_f32() / all.to_f32()
+    if whole { return 1.0 }
+    // The body being dressed stands for one item that waits for it.
+    if s.tailor is .Some(t) { done += DRESSED * t.share() }
+    // So does one that is dressed and only waits for its rig.
+    for i in 0..s.dressed.len() {
+        let used = for spec in s.figure_specs { if spec is .Some(it) && it.dressed is .Some(at) && at == i { break true } } else { false }
+        if !used { done += DRESSED }
+    }
+    (done / all).min(0.99)
 }

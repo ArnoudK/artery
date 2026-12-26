@@ -22,12 +22,21 @@ pub struct Terrain {
     pub snow: f32
     pub wetness: f32
     pub sea_level: f32
+    /// About how much an `update` may prepare, in units of some ten nanoseconds.
+    pub work: u64 = 1_500_000
+    /// How much the last `update` did.
+    pub spent: u64 = 0
     priv surface: artery.render.SurfaceId
-    priv layers: artery.gpu.BindGroup
+    /// There once all pictures are, and nothing is drawn before that.
+    priv layers: Option<artery.gpu.BindGroup>
     priv weather: artery.gpu.Buffer
-    priv look_color: artery.gpu.Texture
-    priv look_surface: artery.gpu.Texture
+    priv looks: Option<Looks>
     priv grains: artery.gpu.Texture
+    priv making_grains: Option<GrainsMaker>
+    /// New looks, which take over from the old once they are whole.
+    priv making_looks: Option<LooksMaker>
+    /// Held tiles that are not on the GPU as they are now.
+    priv behind: u64
     priv layer_layout: artery.gpu.Layout
     priv tile_layout: artery.gpu.Layout
     priv mesh: MeshBuffers
@@ -83,7 +92,7 @@ fn make_mesh(mut gpu: artery.gpu.Stream) -> MeshBuffers {
     MeshBuffers { vertices: vertices, indices: indices, count: index.len().to_u32() }
 }
 
-/// Builds what draws ground. Do this while loading, before any frame draws.
+/// Begins to build what draws ground. `Terrain.update` goes on with it, and draws come once `Terrain.is_ready`.
 pub fn Terrain.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Terrain {
     let both = artery.gpu.VERTEX | artery.gpu.FRAGMENT
     let layer_layout = gpu.layout([
@@ -98,37 +107,61 @@ pub fn Terrain.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) ->
         artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT },
         artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT },
     ])
-    let looks = make_looks(mut gpu)
-    let grains = make_grains(mut gpu)
+    let grains = make_grains_texture(mut gpu)
     let weather = gpu.buffer(artery.gpu.UNIFORM, 64)
     let scales: [f32; 8] = [1.0 / LOOK_SCALE; 8]
     gpu.write_floats(weather, 0, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, scales[0], scales[1], scales[2], scales[3], scales[4], scales[5], scales[6], scales[7]])
-    let layers = gpu.bind_group(layer_layout, [
-        .Buffer { it: weather }, .Texture { it: looks.color }, .Texture { it: looks.surface }, .Texture { it: grains }
-    ])
     let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
         code: "$GROUND_NOISE_WGSL$TERRAIN_WGSL", layouts: [layer_layout, tile_layout],
         vertices: [artery.gpu.VertexBuffer { parts: [.Float3] }], see: .Holes, cull: .None, lit: .Standard, shadow_bias: 3, shadow_slope: 4.0
     })
     let mesh = make_mesh(mut gpu)
     Terrain {
-        snow: 0.0, wetness: 0.0, sea_level: 0.0, surface: surface, layers: layers, weather: weather, look_color: looks.color,
-        look_surface: looks.surface, grains: grains, layer_layout: layer_layout, tile_layout: tile_layout, mesh: mesh, tiles: [], look_scale: scales, own_layers: 0
+        snow: 0.0, wetness: 0.0, sea_level: 0.0, surface: surface, layers: .None, weather: weather, looks: .None, grains: grains,
+        making_grains: .Some(GrainsMaker.new(grains)), making_looks: .Some(LooksMaker.new(mut gpu, [])), behind: 0, layer_layout: layer_layout, tile_layout: tile_layout, mesh: mesh, tiles: [], look_scale: scales, own_layers: 0
     }
 }
 
-/// Gives a terrain its own layer looks, in place of the shared procedural ones. The layers
-/// replace colour, tint and tile together, and the caller frees them with the terrain.
+/// Gives a terrain its own layer looks, in place of the shared procedural ones; layers that it leaves out keep those.
+/// The old looks stay until the new ones are whole.
 pub fn Terrain.set_layers(mut t: Terrain, mut gpu: artery.gpu.Stream, layers: [LayerLook]) {
-    let (looks, scale) = make_custom_looks(mut gpu, layers)
-    gpu.free_bind_group(t.layers)
-    gpu.free_texture(t.look_color)
-    gpu.free_texture(t.look_surface)
-    t.look_color = looks.color
-    t.look_surface = looks.surface
-    t.look_scale = scale
-    t.own_layers = layers.len
-    t.layers = gpu.bind_group(t.layer_layout, [.Buffer { it: t.weather }, .Texture { it: t.look_color }, .Texture { it: t.look_surface }, .Texture { it: t.grains }])
+    if t.making_looks is .Some(m) { m.free(mut gpu) }
+    t.making_looks = .Some(LooksMaker.new(mut gpu, layers))
+}
+
+/// Whether all its pictures are there, and every tile that the ground held at the last `update`.
+pub fn Terrain.is_ready(t: Terrain) -> bool { t.layers is .Some(_) && t.making_looks is .None && t.behind == 0 }
+
+/// About how much of its pictures is there, from 0 to 1.
+pub fn Terrain.share(t: Terrain) -> f32 {
+    0.5 * (if t.making_grains is .Some(m) { m.share() } else { 1.0 }) + 0.5 * (if t.making_looks is .Some(m) { m.share() } else { 1.0 })
+}
+
+/// Goes on with its pictures for about `work`, and gives how much it did.
+fn Terrain.paint(mut t: Terrain, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let spent: u64 = 0
+    if std.mem.replace(mut t.making_grains, .None) is .Some(m) {
+        spent = m.step(mut gpu, work)
+        if !m.is_done() { t.making_grains = .Some(move m); return spent }
+    }
+    if spent >= work { return spent }
+    let .Some(m) = std.mem.replace(mut t.making_looks, .None) else { return spent }
+    spent += m.step(mut gpu, work - spent)
+    if !m.is_done() { t.making_looks = .Some(move m); return spent }
+    if t.layers is .Some(old) { gpu.free_bind_group(old) }
+    t.free_looks(mut gpu)
+    t.looks = .Some(m.looks)
+    t.look_scale = m.scale
+    t.own_layers = m.own.len()
+    t.layers = .Some(gpu.bind_group(t.layer_layout, [.Buffer { it: t.weather }, .Texture { it: m.looks.color }, .Texture { it: m.looks.surface }, .Texture { it: t.grains }]))
+    spent
+}
+
+fn Terrain.free_looks(mut t: Terrain, mut gpu: artery.gpu.Stream) {
+    if std.mem.replace(mut t.looks, .None) is .Some(old) {
+        gpu.free_texture(old.color)
+        gpu.free_texture(old.surface)
+    }
 }
 
 /// Frees the surface, tiles and meshes of a terrain that is no longer drawn.
@@ -141,11 +174,11 @@ pub fn Terrain.free(mut t: Terrain, mut r: artery.render.Renderer, mut gpu: arte
         gpu.free_texture(tile.paint_b)
     }
     t.tiles.clear()
-    gpu.free_bind_group(t.layers)
+    if std.mem.replace(mut t.layers, .None) is .Some(old) { gpu.free_bind_group(old) }
     gpu.free_buffer(t.weather)
     gpu.free_texture(t.grains)
-    gpu.free_texture(t.look_color)
-    gpu.free_texture(t.look_surface)
+    t.free_looks(mut gpu)
+    if std.mem.replace(mut t.making_looks, .None) is .Some(m) { m.free(mut gpu) }
     gpu.free_buffer(t.mesh.vertices)
     gpu.free_buffer(t.mesh.indices)
     r.free_surface(mut gpu, t.surface)
@@ -196,9 +229,17 @@ fn make_tile(mut gpu: artery.gpu.Stream, t: Terrain, g: Ground, key: Key, held: 
     tile
 }
 
-/// Takes in the tiles the ground changed and lets go of those it dropped. Call before drawing.
+/// What one tile takes to pack and hand over.
+const TILE_WORK: u64 = 300000
+
+/// Goes on preparing for about `work`, takes in the tiles the ground changed, one at least, and lets go of those it
+/// dropped. Call before drawing.
 pub fn Terrain.update(mut t: Terrain, mut gpu: artery.gpu.Stream, g: Ground, eye: math.Vec3, seconds: f32) {
     gpu.write_floats(t.weather, 0, [t.snow, t.wetness, t.sea_level, g.lift(eye), seconds, t.own_layers.to_f32(), 0.0, 0.0, t.look_scale[0], t.look_scale[1], t.look_scale[2], t.look_scale[3], t.look_scale[4], t.look_scale[5], t.look_scale[6], t.look_scale[7]])
+    t.spent = t.paint(mut gpu, t.work)
+    let left = t.work.saturating_sub(t.spent)
+    let first = true
+    t.behind = 0
     let kept: Vec<bool> = Vec.filled(t.tiles.len(), false)
     for h in 0..g.held.len() {
         let key = g.held[h].key
@@ -207,10 +248,18 @@ pub fn Terrain.update(mut t: Terrain, mut gpu: artery.gpu.Stream, g: Ground, eye
         if found is .Some(i) {
             kept[i] = true
             if t.tiles[i].version != held.version {
+                if !first && left < TILE_WORK { t.behind += 1; continue }
+                first = false
+                left = left.saturating_sub(TILE_WORK)
+                t.spent += TILE_WORK
                 write_tile(mut gpu, t.tiles[i], key, held, g.shape)
                 t.tiles[i].version = held.version
             }
         } else {
+            if !first && left < TILE_WORK { t.behind += 1; continue }
+            first = false
+            left = left.saturating_sub(TILE_WORK)
+            t.spent += TILE_WORK
             let tile = make_tile(mut gpu, t, g, key, held)
             t.tiles.push(TileOnGpu { key: key, version: held.version, buffer: tile.buffer, height: tile.height, paint_a: tile.paint_a,
                 paint_b: tile.paint_b, group: tile.group })
@@ -233,20 +282,40 @@ pub fn Terrain.update(mut t: Terrain, mut gpu: artery.gpu.Stream, g: Ground, eye
     }
 }
 
-fn is_leaf(g: Ground, key: Key) -> bool {
-    if key.level == 0 { return true }
-    for i in 0..4u32 {
-        let child = Key { level: key.level - 1, x: key.x * 2 + i % 2, z: key.z * 2 + i / 2 }
-        if g.place_of(child) is .Some(_) { return false }
+/// For each held tile, whether it is drawn: those with nothing finer below them. Until all four finer ones are on the
+/// GPU, the coarser one above goes on, so that ground never has a hole.
+fn Terrain.shown(t: Terrain, g: Ground) -> Vec<bool> {
+    let there: Vec<bool> = Vec.with_capacity(g.held.len())
+    for h in g.held { there.push(t.tiles.any { x => x.key == h.key }) }
+    // Tiles that finer ones cover whole.
+    let covered: Vec<bool> = Vec.with_capacity(g.held.len())
+    for h in g.held {
+        covered.push(h.key.level > 0 && (for i in 0..4u32 {
+            let below = g.place_of(Key { level: h.key.level - 1, x: h.key.x * 2 + i % 2, z: h.key.z * 2 + i / 2 })
+            if below is .Some(at) && there[at] { continue }
+            break false
+        } else { true }))
     }
-    true
+    let out: Vec<bool> = Vec.with_capacity(g.held.len())
+    for i in 0..g.held.len() {
+        let shown = there[i] && !covered[i]
+        let key = g.held[i].key
+        while shown && key.level < g.shape.levels {
+            key = key.parent()
+            if g.place_of(key) is .Some(up) && there[up] && !covered[up] { shown = false }
+        }
+        out.push(shown)
+    }
+    out
 }
 
-/// Adds one draw for each leaf tile of the ground that is on the GPU.
+/// Adds one draw for each tile that shows, once `Terrain.is_ready` was reached for the first time.
 pub fn Terrain.draws(t: Terrain, g: Ground, mut out: Vec<artery.render.Draw>) {
+    let .Some(layers) = t.layers else { return }
+    let shown = t.shown(g)
     for h in 0..g.held.len() {
+        if !shown[h] { continue }
         let key = g.held[h].key
-        if !is_leaf(g, key) { continue }
         let found = t.tiles.find_index { x => x.key == key }
         let .Some(i) = found else { continue }
         let tile = t.tiles[i]
@@ -259,7 +328,7 @@ pub fn Terrain.draws(t: Terrain, g: Ground, mut out: Vec<artery.render.Draw>) {
         let center_y = (held.low + held.high) * 0.5 - drop * 0.25
         let radius = ((size * 0.5) * (size * 0.5) * 2.0 + (half + drop * 0.75) * (half + drop * 0.75)).sqrt() + 1.0
         out.push(artery.render.Draw {
-            surface: t.surface, groups: [.Some(t.layers), .Some(tile.group), .None], vertices: [.Some(t.mesh.vertices), .None],
+            surface: t.surface, groups: [.Some(layers), .Some(tile.group), .None], vertices: [.Some(t.mesh.vertices), .None],
             indices: .Some(t.mesh.indices), first: 0, count: t.mesh.count, first_instance: 0, instances: 1,
             center: math.Vec3.new(cx, center_y, cz), radius: radius, shadows: true
         })

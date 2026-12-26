@@ -1,0 +1,193 @@
+/// Painting the pictures that ground is drawn with, a little at a time.
+namespace artery.terrain
+
+/// How many bytes on their way to the GPU take as long as one unit of work.
+const WORK_BYTES: u64 = 8
+
+/// One layer of a texture on its way to the GPU: first its coarser levels are made, then all are
+/// handed over a few rows at a time.
+pub struct LayerWriter {
+    priv texture: artery.gpu.Texture
+    priv format: artery.gpu.Format
+    priv layer: u32
+    priv side: u64
+    priv picture: Vec<u8>
+    /// Every level but the first.
+    priv below: Vec<u8>
+    priv mips: artery.texture.Mipping
+    priv level: u32 = 0
+    priv row: u64 = 0
+    priv at: u64 = 0
+}
+
+/// Begins with a square RGBA8 picture. The texture must have all its levels.
+pub fn LayerWriter.new(texture: artery.gpu.Texture, format: artery.gpu.Format, layer: u32, side: u64, move picture: Vec<u8>, srgb: bool, texels: artery.texture.Texels) -> LayerWriter
+    requires side > 0
+{
+    assert picture.len() == side * side * 4
+    let below: Vec<u8> = Vec.filled(artery.texture.plain_bytes(side, side, artery.texture.level_count(side, side)) - picture.len(), 0)
+    LayerWriter { texture: texture, format: format, layer: layer, side: side, picture: move picture, below: move below, mips: artery.texture.Mipping.new(side, side, srgb, texels) }
+}
+
+pub fn LayerWriter.is_done(w: LayerWriter) -> bool { w.level == artery.texture.level_count(w.side, w.side) }
+
+/// Does about `work` more, a unit being about a texel, and gives how much. Always gets on, however little `work` is.
+pub fn LayerWriter.step(mut w: LayerWriter, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let spent: u64 = 0
+    while !w.is_done() && (spent < work || spent == 0) {
+        if !w.mips.is_done() { spent += std.num.max(w.mips.step(w.picture, mut w.below, std.num.max(work - spent, 1)), 1); continue }
+        let side = artery.texture.level_side(w.side, w.level)
+        let row_bytes = side * 4
+        let rows = std.num.min(std.num.max(work - spent, 1) / (row_bytes / WORK_BYTES + 1) + 1, side - w.row)
+        let bytes = rows * row_bytes
+        let texels: [u8] = if w.level == 0 { w.picture[w.at..w.at + bytes] } else { w.below[w.at..w.at + bytes] }
+        if rows == side { gpu.write_texture(w.texture, w.format, w.level, w.layer, side.to_u32(), side.to_u32(), texels) }
+        else { gpu.write_texture_region(w.texture, w.format, w.level, w.layer, 0, w.row.to_u32(), side.to_u32(), rows.to_u32(), texels) }
+        w.at += bytes
+        w.row += rows
+        if w.row == side {
+            // The levels below the first lie one after another.
+            if w.level == 0 { w.at = 0 }
+            w.row = 0
+            w.level += 1
+        }
+        spent += 1 + bytes / WORK_BYTES
+    }
+    spent
+}
+
+/// Layers that wait to be written, one after another.
+fn write_layers(mut waiting: Vec<LayerWriter>, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let spent: u64 = 0
+    while waiting.len() > 0 && (spent < work || spent == 0) {
+        let last = waiting.len() - 1
+        spent += waiting[last].step(mut gpu, work - spent)
+        if waiting[last].is_done() { waiting.truncate(last) }
+    }
+    spent
+}
+
+/// What a texel of a layer takes, and one of the ground under each grain picture.
+const LOOK_WORK: u64 = 25
+const BED_WORK: [u64; 5] = [6, 6, 6, 20, 37]
+
+/// The looks of a terrain's layers on their way: shared ones, with those a terrain brings itself in front.
+struct LooksMaker {
+    looks: Looks
+    scale: [f32; 8]
+    own: Vec<LayerLook>
+    layer: u64 = 0
+    row: u64 = 0
+    albedo: Vec<u8> = []
+    rough: Vec<u8> = []
+    heights: Vec<f32> = []
+    mirror: Vec<u8> = []
+    writing: Vec<LayerWriter> = []
+}
+
+fn LooksMaker.new(mut gpu: artery.gpu.Stream, own: [LayerLook]) -> LooksMaker {
+    let side = LOOK_SIDE.to_u32()
+    let spec = artery.gpu.TextureSpec {
+        format: .Rgba8Srgb, width: side, height: side, layers: LAYERS.to_u32(), mips: artery.texture.level_count(LOOK_SIDE, LOOK_SIDE), shape: .Array
+    }
+    let scale: [f32; 8] = [1.0 / LOOK_SCALE; 8]
+    for i in 0..std.num.min(own.len, LAYERS) { if own[i].tile > 0.0001 { scale[i] = 1.0 / own[i].tile } }
+    LooksMaker { looks: Looks { color: gpu.texture(spec), surface: gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, ..spec }) }, scale: scale, own: own.to_vec() }
+}
+
+fn LooksMaker.is_done(m: LooksMaker) -> bool { m.layer == LAYERS }
+
+/// How much is done, from 0 to 1.
+fn LooksMaker.share(m: LooksMaker) -> f32 { (m.layer.to_f32() + m.row.to_f32() / (2 * LOOK_SIDE).to_f32()) / LAYERS.to_f32() }
+
+fn LooksMaker.step(mut m: LooksMaker, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let spent: u64 = 0
+    while !m.is_done() && (spent < work || spent == 0) {
+        if m.row < LOOK_SIDE {
+            m.shade_row(m.row)
+            m.row += 1
+            spent += LOOK_SIDE * LOOK_WORK
+        } else if m.row < 2 * LOOK_SIDE {
+            // Bump from how the height changes round each texel, so relief follows the layers.
+            m.lean_row(m.row - LOOK_SIDE)
+            m.row += 1
+            spent += LOOK_SIDE * 3
+            if m.row < 2 * LOOK_SIDE { continue }
+            let (albedo, mirror, at) = (std.mem.take(mut m.albedo), std.mem.take(mut m.mirror), m.layer.to_u32())
+            m.writing.push(LayerWriter.new(m.looks.color, .Rgba8Srgb, at, LOOK_SIDE, move albedo, true, .Color))
+            m.writing.push(LayerWriter.new(m.looks.surface, .Rgba8, at, LOOK_SIDE, move mirror, false, .Color))
+        } else {
+            spent += write_layers(mut m.writing, mut gpu, work - std.num.min(spent, work))
+            if m.writing.len() > 0 { continue }
+            m.layer += 1
+            m.row = 0
+            m.rough.clear()
+            m.heights.clear()
+        }
+    }
+    spent
+}
+
+fn LooksMaker.shade_row(mut m: LooksMaker, j: u64) {
+    if m.layer < m.own.len() {
+        let look: LayerLook = m.own[m.layer]
+        for i in 0..LOOK_SIDE {
+            let px = if look.width > 0 && look.height > 0 {
+                wear(layer_pixel(look, i * look.width.to_u64() / LOOK_SIDE, j * look.height.to_u64() / LOOK_SIDE), look.color)
+            } else { wear([255, 255, 255, 255], look.color) }
+            for b in px { m.albedo.push(b) }
+            m.rough.push(byte(0.86))
+            m.heights.push((px[0].to_f32() * 0.3 + px[1].to_f32() * 0.59 + px[2].to_f32() * 0.11) / 255.0)
+        }
+        return
+    }
+    let v: f32 = (j.to_f32() + 0.5) / LOOK_SIDE.to_f32()
+    for i in 0..LOOK_SIDE {
+        let u: f32 = (i.to_f32() + 0.5) / LOOK_SIDE.to_f32()
+        let s = layer_shade(m.layer, u, v)
+        for c in [to_srgb(s.color.x), to_srgb(s.color.y), to_srgb(s.color.z), 1.0] { m.albedo.push(byte(c)) }
+        m.rough.push(byte(s.rough))
+        m.heights.push(s.height)
+    }
+}
+
+fn LooksMaker.lean_row(mut m: LooksMaker, j: u64) {
+    let steep: f32 = if m.layer < m.own.len() { 3.5 } else { 7.5 }
+    let (row, above, below) = (j * LOOK_SIDE, (j + 1) % LOOK_SIDE * LOOK_SIDE, (j + LOOK_SIDE - 1) % LOOK_SIDE * LOOK_SIDE)
+    for i in 0..LOOK_SIDE {
+        let (l, r) = (m.heights[row + (i + LOOK_SIDE - 1) % LOOK_SIDE], m.heights[row + (i + 1) % LOOK_SIDE])
+        let n = v3((l - r) * steep, (m.heights[above + i] - m.heights[below + i]) * steep, 1.0).normalize_or_zero()
+        for b in [n.x, n.y] { m.mirror.push(byte(b * 0.5 + 0.5)) }
+        m.mirror.push(byte(m.heights[row + i]))
+        m.mirror.push(m.rough[row + i])
+    }
+}
+
+fn LooksMaker.free(m: LooksMaker, mut gpu: artery.gpu.Stream) {
+    gpu.free_texture(m.looks.color)
+    gpu.free_texture(m.looks.surface)
+}
+
+/// The pictures of fine detail on their way.
+struct GrainsMaker { texture: artery.gpu.Texture, which: u64 = 0, painter: GrainPainter, writing: Vec<LayerWriter> = [] }
+
+fn GrainsMaker.new(texture: artery.gpu.Texture) -> GrainsMaker { GrainsMaker { texture: texture, painter: GrainPainter.new(0) } }
+
+fn GrainsMaker.is_done(m: GrainsMaker) -> bool { m.which == GRAINS }
+
+fn GrainsMaker.share(m: GrainsMaker) -> f32 { m.which.to_f32() / GRAINS.to_f32() }
+
+fn GrainsMaker.step(mut m: GrainsMaker, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let spent: u64 = 0
+    while !m.is_done() && (spent < work || spent == 0) {
+        if m.writing.len() > 0 {
+            spent += write_layers(mut m.writing, mut gpu, work - std.num.min(spent, work))
+            if m.writing.len() > 0 { continue }
+            m.which += 1
+            if m.which < GRAINS { m.painter = GrainPainter.new(m.which) }
+        } else if m.painter.is_done() {
+            m.writing.push(LayerWriter.new(m.texture, .Rgba8, m.which.to_u32(), GRAIN_SIDE, std.mem.take(mut m.painter.pixels), false, .Color))
+        } else { spent += m.painter.step() }
+    }
+    spent
+}

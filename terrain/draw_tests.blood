@@ -45,6 +45,7 @@ test "ground drawing passes the stream checker"(seed: u64) {
             g.add_pit(Pit { x: 20.0, z: 10.0, radius: 14.0 })
             g.brush(math.Vec2.new(-10.0, 15.0), 12.0, 0.4, Brush.Raise { by: 2.0 })
         }
+        terrain.work = if f == 0 { std.u64.MAX } else { 1 }
         terrain.update(mut gpu, g, eye, f.to_f32() * 0.016)
         draws.clear()
         terrain.draws(g, mut draws)
@@ -73,7 +74,9 @@ test "procedural ground layers wrap without a seam"(seed: u64) {
 test "fine detail of ground keeps the mean tone of its layer, and its stamps wrap round"(seed: u64) {
     let dice = artery.world.Dice { state: seed }
     let which = dice.below(GRAINS.to_u32()).to_u64()
-    let texels = grain_pixels(which)
+    let painter = GrainPainter.new(which)
+    while !painter.is_done() { let _ = painter.step() }
+    let texels = painter.pixels
     assert texels.len() == GRAIN_SIDE * GRAIN_SIDE * 4
     let sum: u64 = 0
     for i in 0..GRAIN_SIDE * GRAIN_SIDE { sum += texels[i * 4 + 3].to_u64() }
@@ -98,5 +101,56 @@ test "dryness of turf is a share, and changes little over a pace"(seed: u64) {
         let dry = turf_dryness(x, z)
         assert dry >= 0.0 && dry <= 1.0
         assert (turf_dryness(x + 0.5, z) - dry).abs() < 0.12
+    }
+}
+
+@timeout(secs: 200)
+test "ground comes onto the GPU the same however little of it is done at a time, and is ready only then"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let g = draw_ground(Shape { spacing: 8.0, levels: 2 }, 12.0)
+    let all: Vec<Vec<u64>> = []
+    for whole in [true, false] {
+        let (gpu, c, u) = (artery.gpu.Stream.new(), artery.gpu.Checker.new(), Uploads.new())
+        let r = artery.render.Renderer.new(mut gpu)
+        let terrain = Terrain.new(mut r, mut gpu)
+        let last: f32 = 0.0
+        while !terrain.is_ready() {
+            // Now and then hardly anything, and that must get on too.
+            terrain.work = if whole { std.u64.MAX } else if d.below(4) == 0 { 1 } else { 1 + d.below(6000000).to_u64() }
+            terrain.update(mut gpu, g, math.Vec3.new(10.0, 30.0, 20.0), 0.0)
+            assert terrain.spent > 0 && terrain.share() >= last
+            last = terrain.share()
+            c.read(gpu)?
+            u.read(gpu.making)
+            gpu.begin()
+        }
+        assert last == 1.0
+        all.push(u.marks())
+    }
+    assert all[0].len() > 10 && all[0] == all[1]
+}
+
+test "ground that comes tile by tile covers its square exactly once in every picture"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let gpu = artery.gpu.Stream.new()
+    let r = artery.render.Renderer.new(mut gpu)
+    let terrain = Terrain.new(mut r, mut gpu)
+    let shape = Shape { spacing: 2.0, levels: 3 }
+    let g = Ground.new(shape)
+    let eye = math.Vec3.new(0.0, 20.0, 0.0)
+    for _ in 0..60 {
+        if d.below(6) == 0 { eye = math.Vec3.new(d.between(-1500.0, 1500.0), 20.0, d.between(-1500.0, 1500.0)) }
+        g.tend([eye])
+        for key in g.missing.clone() { if d.below(3) > 0 && g.can_take(key) { g.give(key, Tile.flat(3.0)) } }
+        // The pictures take what there is, so one tile a picture is left for the ground.
+        terrain.work = 1
+        terrain.update(mut gpu, g, eye, 0.0)
+        gpu.begin()
+        let root = Key { level: shape.levels, x: 0, z: 0 }
+        if !(terrain.tiles.any { x => x.key == root }) { continue }
+        let shown = terrain.shown(g)
+        let area: u64 = 0
+        for i in 0..shown.len() { if shown[i] { area += 1u64 << (2 * g.held[i].key.level).to_u64() } }
+        assert area == 1u64 << (2 * shape.levels).to_u64()
     }
 }

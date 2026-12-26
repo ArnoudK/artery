@@ -4,14 +4,13 @@ namespace artery.play
 struct Dressed {
     wanted: bool = false
     key: str
-    /// It sheds what only baking needs once that is done.
+    /// It has shed what only baking needs.
     character: artery.character.Character
     /// Its shapes files, the body's first, for a preview to read again.
     files: Vec<artery.assets.FileId>
-    baking: Option<artery.character.Baking>
     /// What swings by itself, at rest: every figure begins with a copy.
     bounce: Option<artery.character.Bounce>
-    figure: Option<artery.figure.FigureId>
+    figure: artery.figure.FigureId
     low: math.Vec3 = math.Vec3.ZERO
     high: math.Vec3 = math.Vec3.ZERO
     /// How much higher its top is than on the body as made.
@@ -40,49 +39,6 @@ fn shape_path(path: str) -> str fails { artery.animate.Broken } {
 fn piece_layout_problem(pieces: u64, keys: u64, asked: u64, slots: u64) -> str {
     if pieces == keys && pieces == asked && pieces == slots { return "".clone() }
     "the character has $pieces pieces but $keys keys, $asked asks and $slots slots"
-}
-
-fn read_dressed(mut stage: artery.engine.Stage, models: [artery.assets.ModelId], files: [artery.assets.FileId], fp: FigurePart, piece_keys: [Vec<(str, f32)>], piece_asked: [Vec<(str, f32)>], piece_slots: [str], soft_keys: [str], side_weights: [artery.appearance.LookSideWeight]) -> artery.character.Character fails { artery.character.Broken } {
-    if models.len() == 0 { fail artery.character.Broken { reason: "the dressed character has no body model" } }
-    let pieces = models.len() - 1
-    let layout_why = piece_layout_problem(pieces, piece_keys.len(), piece_asked.len(), piece_slots.len())
-    if layout_why != "" { fail artery.character.Broken { reason: layout_why } }
-    let c = artery.character.Character.new(stage.assets.look_model(models[0]).to_owned())?
-    let piece_shapes: Vec<Vec<str>> = []
-    for i in 0..models.len {
-        let base = if i == 0 { 0u32 } else { c.mesh_base() }
-        if i > 0 { c.dress_slot(stage.assets.look_model(models[i]), piece_keys[i - 1].view_of(), piece_slots[i - 1].clone())? }
-        let fid = files[i]
-        let shapes = stage.cached_shapes(stage.assets.file_number(fid), stage.assets.file_version(fid), stage.assets.look_file(fid).view_of())?
-        if i > 0 { piece_shapes.push(shapes.names()) }
-        c.shapes(base, shapes)?
-    }
-    // Every shape an active ask sets on a worn part must exist on that part's shapes.
-    for i in 0..piece_asked.len() {
-        for k in piece_asked[i] {
-            let exists = false
-            for name in piece_shapes[i] { if name == k.0 { exists = true; break } }
-            if !exists {
-                fail artery.character.Broken { reason: "slot ${piece_slots[i]}: asked shape ${k.0} does not exist on its part model" }
-            }
-        }
-        c.set_slot_asked(piece_slots[i].clone(), piece_asked[i].view_of())?
-    }
-    c.set_stacks(fp.soft_stacks)?
-    for m in fp.morphs {
-        if !c.accepts(m.name) {
-            let soft = false
-            for key in soft_keys { if key == m.name { soft = true } }
-            if soft { continue }
-            fail artery.character.Broken { reason: "no shape or morph named ${m.name}" }
-        }
-        c.set_key(m.name, m.weight)
-    }
-    for sw in side_weights {
-        if !c.accepts(sw.name) { continue }
-        c.set_side_key(sw.name, sw.left, sw.right)
-    }
-    move c
 }
 
 /// Ask only after the body has declared its rules. A failed sidecar never yields an undressed instance.
@@ -169,14 +125,14 @@ fn prepare_dressed(mut s: Set, row: u64, mut stage: artery.engine.Stage, mut out
     for m in fp.morphs { key = "$key${m.name.len()}:${m.name}=${m.weight.to_bits()}|" }
     let side_weights: Vec<artery.appearance.LookSideWeight> = if look_opt is .Some(look) { look.side_weights.clone() } else { [] }
     for sw in side_weights { key = "$key|side:${sw.name.len()}:${sw.name}=${sw.left.to_bits()},${sw.right.to_bits()}" }
-    let index = for i in 0..s.dressed.len() { if s.dressed[i].key == key { break i } } else { s.dressed.len() }
-    if index == s.dressed.len() {
-        // A body holds much memory until it is on the GPU, and a browser has little: one after another.
-        for d in s.dressed {
-            if d.baking is .Some(_) { return .None }
-            if d.figure is .Some(fig) && !stage.figures.is_ready(fig) { return .None }
-        }
-        let c = try { read_dressed(mut stage, models, files, fp, piece_keys, piece_asked, piece_slots, soft_keys.view_of(), side_weights.view_of())? } catch { artery.character.Broken { reason } => fail fig_bad("${fp.file}: $reason") }
+    for i in 0..s.dressed.len() { if s.dressed[i].key == key { return .Some(i) } }
+    if s.tailor is .Some(t) && t.key != key {
+        // One after another, whoever began first. When no row wants that one any more it goes.
+        return .None
+    }
+    if s.tailor is .None {
+        // A body holds much memory until it is on the GPU, and a browser has little.
+        for d in s.dressed { if !stage.figures.is_ready(d.figure) { return .None } }
         let layers: Vec<artery.character.MarkLayer> = []
         if look_opt is .Some(look) {
             for lm in look.marks {
@@ -189,46 +145,29 @@ fn prepare_dressed(mut s: Set, row: u64, mut stage: artery.engine.Stage, mut out
                 })
             }
         }
-        c.set_marks(move layers)
-        let b = try { c.bake()? } catch { artery.character.Broken { reason } => fail fig_bad("${fp.file}: $reason") }
-        let swings = try { c.bounce()? } catch { artery.character.Broken { reason } => fail fig_bad("${fp.file}: $reason") }
-        s.dressed.push(Dressed { key: key, character: move c, files: files.clone(), bounce: if swings.is_still() { .None } else { .Some(move swings) }, baking: .Some(move b), figure: .None })
+        s.tailor = .Some(Tailor.new(key, Outfit {
+            models: move models, files: move files, fp: fp.clone(), keys: move piece_keys, asked: move piece_asked, slots: move piece_slots
+            soft_keys: move soft_keys, side_weights: move side_weights, marks: move layers
+        }))
     }
-    if s.dressed[index].figure is .Some(_) { return .Some(index) }
-    let .Some(b) = std.mem.replace(mut s.dressed[index].baking, .None) else { fail fig_bad("could not load ${fp.file}") }
-    budget -= b.step(budget)
-    if !b.done() {
-        s.dressed[index].wanted = true
-        s.dressed[index].baking = .Some(move b)
-        return .None
-    }
-    s.dressed[index].character.settle(b)
-    s.dressed[index].character.shed()
-    let model = (move b).take()
-    let (low, high) = model_mesh_box(model_tri_mesh(model))
-    if s.dressed[index].character.stand(model) is .Some(stand) {
-        low = stand.low
-        high = stand.high
-        s.dressed[index].grown = stand.grown
-    }
-    let fig = try { stage.figures.add(move model)? } catch { artery.figure.Unfit { what } => fail fig_bad("${fp.file}: $what") }
-    let material_slots = s.dressed[index].character.material_slots()
-    try { stage.figures.set_material_slots(fig, material_slots.view_of())? } catch { artery.figure.Unfit { what } => fail fig_bad("${fp.file}: $what") }
-    s.dressed[index].low = low
-    s.dressed[index].high = high
-    s.dressed[index].figure = .Some(fig)
-    .Some(index)
+    let .Some(t) = std.mem.replace(mut s.tailor, .None) else { return .None }
+    t.wanted = true
+    let spent = try { t.step(mut stage, mut s.kept_shapes, budget)? } catch { artery.character.Broken { reason } => fail fig_bad("${fp.file}: $reason") }
+    budget = budget.saturating_sub(spent)
+    if !t.is_done() { s.tailor = .Some(move t); return .None }
+    let made = try { (move t).take()? } catch { artery.character.Broken { reason } => fail fig_bad("${fp.file}: $reason") }
+    s.dressed.push(move made)
+    .Some(s.dressed.len() - 1)
 }
 
 /// Live specs use indices into the cache. Repair the single index moved by swap_remove.
 fn collect_dressed(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output, live: Vec<artery.figure.FigureId>) {
+    if s.tailor is .Some(t) && !t.wanted { s.tailor = .None }
     let i = 0u64
     while i < s.dressed.len() {
         if s.dressed[i].wanted { i += 1; continue }
-        if s.dressed[i].figure is .Some(fig) {
-            if live.contains(fig) { i += 1; continue }
-            stage.figures.remove(mut out.gpu, fig)
-        }
+        if live.contains(s.dressed[i].figure) { i += 1; continue }
+        stage.figures.remove(mut out.gpu, s.dressed[i].figure)
         let _ = try { s.dressed.swap_remove(i)? } catch { std.NotFound => { break } }
         for k in 0..s.figure_specs.len() {
             if s.figure_specs[k] is .Some(spec) && spec.dressed is .Some(index) && index == s.dressed.len() {
@@ -282,8 +221,13 @@ fn preview_figure(mut s: Set, row: u64, fp: FigurePart, mut stage: artery.engine
         for fid in s.dressed[i].files.clone() {
             // A file that is on its way or broken has its own bake or fault to come.
             if !(stage.assets.file_state(fid) is .Ready) { return }
-            let read = try { stage.cached_shapes(stage.assets.file_number(fid), stage.assets.file_version(fid), stage.assets.look_file(fid).view_of())? } catch { artery.character.Broken { .. } => return }
-            all.push(move read)
+            let (number, version) = (stage.assets.file_number(fid), stage.assets.file_version(fid))
+            if s.kept_shapes.find(number, version) is .None {
+                let read = try { artery.character.Shapes.read(stage.assets.look_file(fid).view_of())? } catch { artery.character.Broken { .. } => return }
+                s.kept_shapes.keep(number, version, move read)
+            }
+            let .Some(found) = s.kept_shapes.find(number, version) else { return }
+            all.push(move found)
         }
         if !s.dressed[i].character.give_shapes(move all) { return }
     }

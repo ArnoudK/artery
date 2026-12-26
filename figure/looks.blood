@@ -45,9 +45,14 @@ fn Purpose.store(p: Purpose, packed: bool) -> (artery.gpu.Format, artery.texture
 /// that meet in one block show most where texels are large.
 const LEAST_PACKED: u64 = 65536
 
-/// Bakes one map after another, and puts at most one on the GPU in a call.
+/// Bakes one map after another, and hands each over a few rows at a time.
 fn Figures.load_map(mut f: Figures, mut gpu: artery.gpu.Stream, i: u64, mut m: Making, work: u64) -> u64 {
     if m.item == 0 && m.at == 0 && m.maps.len() == 0 { m.maps = maps_needed(m.model) }
+    if std.mem.replace(mut m.upload, .None) is .Some(up) {
+        let cost = up.write_rows(mut gpu, work)
+        if up.level < up.baked.levels { m.upload = .Some(move up) } else { m.item += 1 }
+        return cost
+    }
     if m.item == m.maps.len() {
         m.next(.Looks)
         return 1
@@ -70,18 +75,28 @@ fn Figures.load_map(mut f: Figures, mut gpu: artery.gpu.Stream, i: u64, mut m: M
     }
     let baked = (move baking).finish()
     let texture = gpu.texture(artery.gpu.TextureSpec { format: format, width: baked.width, height: baked.height, mips: baked.levels })
-    let at: u64 = 0
-    for level in 0..baked.levels {
-        let (lw, lh) = (artery.texture.level_side(baked.width.to_u64(), level), artery.texture.level_side(baked.height.to_u64(), level))
-        let bytes = format.level_bytes(lw.to_u32(), lh.to_u32())
-        gpu.write_texture(texture, format, level, 0, lw.to_u32(), lh.to_u32(), baked.bytes[at..at + bytes])
-        at += bytes
-    }
     f.figures[i].textures.push(texture)
     m.maps[m.item].texture = .Some(texture)
-    m.item += 1
-    // Handing it over is all this frame should do.
-    std.num.max(cost, work)
+    m.upload = .Some(Upload { texture: texture, format: format, baked: move baked, level: 0, row: 0, at: 0 })
+    cost + 1
+}
+
+/// Writes about `work` vertices' worth of the level at hand, and all of a small one.
+fn Upload.write_rows(mut u: Upload, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+    let (w, h) = (artery.texture.level_side(u.baked.width.to_u64(), u.level), artery.texture.level_side(u.baked.height.to_u64(), u.level))
+    let side = u.format.block_side()
+    let row_bytes = u.format.level_bytes(w.to_u32(), side.to_u32())
+    // Only whole blocks can be written as a part of a level.
+    let whole = w % side != 0 || h % side != 0
+    let rows = if whole { h } else { std.num.min((std.num.max(work, 1) / (row_bytes / VERTEX_BYTES + 1) + 1), (h - u.row) / side) * side }
+    let bytes = u.format.level_bytes(w.to_u32(), rows.to_u32())
+    let texels: [u8] = u.baked.bytes[u.at..u.at + bytes]
+    if rows == h { gpu.write_texture(u.texture, u.format, u.level, 0, w.to_u32(), h.to_u32(), texels) }
+    else { gpu.write_texture_region(u.texture, u.format, u.level, 0, 0, u.row.to_u32(), w.to_u32(), rows.to_u32(), texels) }
+    u.at += bytes
+    u.row += rows
+    if u.row == h { u.row = 0; u.level += 1 }
+    1 + bytes / VERTEX_BYTES
 }
 
 fn begin_baking(width: u64, height: u64, p: Purpose, store: artery.texture.Store, largest: u64) -> artery.texture.Baking {

@@ -24,61 +24,111 @@ fn seen_at(p: math.Vec3, view: u64, wide: f32, tall: f32) -> math.Vec3 {
     v3(x * IMPOSTOR_SIDE.to_f32(), (1.0 - y) * IMPOSTOR_SIDE.to_f32(), near)
 }
 
-/// Draws one of a species' eight pictures with a buffer of depths.
-pub fn bake_impostor(m: Built, leaf: [u8], view: u64) -> Baked requires view < IMPOSTOR_VIEWS {
-    let side = IMPOSTOR_SIDE
-    let color: Vec<u8> = Vec.filled(side * side * 4, 0)
-    let normal: Vec<u8> = Vec.filled(side * side * 4, 0)
-    let depth: Vec<f32> = Vec.filled(side * side, -1000.0)
+/// The light that each byte of an sRGB picture stands for.
+fn light_table() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256u32 { out.push(dec_srgb(i.to_f32() / 255.0)) }
+    out
+}
+
+/// One of a species' eight pictures on its way, drawn a triangle at a time with a buffer of depths.
+struct ImpostorBake {
+    at: Vec<math.Vec3>
+    depth: Vec<f32>
+    /// For each texel the colour as light, the normal, and how open it lies.
+    seen: Vec<f32>
+    /// The next corner.
+    next: u64 = 0
+}
+
+/// Floats of `ImpostorBake.seen` for a texel, and the depth of one where nothing was drawn.
+const SEEN: u64 = 7
+const NOTHING: f32 = -1000.0
+
+fn ImpostorBake.new(m: Built, view: u64) -> ImpostorBake {
     let (wide, tall) = species_size(m)
     let at: Vec<math.Vec3> = Vec.with_capacity(m.count().to_u64())
     for i in 0..m.count().to_u64() { at.push(seen_at(m.point(i), view, wide, tall)) }
+    ImpostorBake { at: move at, depth: Vec.filled(IMPOSTOR_SIDE * IMPOSTOR_SIDE, NOTHING), seen: Vec.filled(IMPOSTOR_SIDE * IMPOSTOR_SIDE * SEEN, 0.0) }
+}
+
+fn ImpostorBake.is_done(b: ImpostorBake, m: Built) -> bool { b.next + 3 > m.indices.len() }
+
+/// Draws triangles for about `work` texels, one at least, and gives how many it went over.
+fn ImpostorBake.step(mut b: ImpostorBake, m: Built, leaf: [u8], light: [f32], work: u64) -> u64 {
+    let spent: u64 = 0
+    while !b.is_done(m) && (spent < work || spent == 0) {
+        spent += b.triangle(m, leaf, light, b.next)
+        b.next += 3
+    }
+    spent
+}
+
+fn ImpostorBake.triangle(mut im: ImpostorBake, m: Built, leaf: [u8], light: [f32], k: u64) -> u64 {
+    let side = IMPOSTOR_SIDE
     let last: f32 = (side - 1).to_f32()
-    let k = 0u64
-    while k + 3 <= m.indices.len() {
-        let (ia, ib, ic) = (m.indices[k].to_u64(), m.indices[k + 1].to_u64(), m.indices[k + 2].to_u64())
-        k += 3
-        let (a, b, c) = (at[ia], at[ib], at[ic])
-        let area: f32 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-        if area.abs() < 0.0001 { continue }
-        let (low_x, high_x) = (a.x.min(b.x).min(c.x).floor().max(0.0).min(last).to_u64(), a.x.max(b.x).max(c.x).max(0.0).min(last).to_u64())
-        let (low_y, high_y) = (a.y.min(b.y).min(c.y).floor().max(0.0).min(last).to_u64(), a.y.max(b.y).max(c.y).max(0.0).min(last).to_u64())
-        let (va, vb, vc) = (ia * STRIDE, ib * STRIDE, ic * STRIDE)
-        let cut = m.verts[va + 13] < 0.5 || m.verts[va + 13] == SNOW
-        for y in low_y..high_y + 1 {
-            for x in low_x..high_x + 1 {
-                let (px, py): (f32, f32) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
-                let wb: f32 = ((px - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) / area
-                let wc: f32 = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / area
-                let wa: f32 = 1.0 - wb - wc
-                if wa < 0.0 || wb < 0.0 || wc < 0.0 { continue }
-                let near: f32 = a.z * wa + b.z * wb + c.z * wc
-                let o = y * side + x
-                if near <= depth[o] { continue }
-                let mixed: [f32; 11] = [0.0; 11]
-                for q in 0..10u64 { mixed[q] = m.verts[va + 3 + q] * wa + m.verts[vb + 3 + q] * wb + m.verts[vc + 3 + q] * wc }
-                let c = v3(mixed[5], mixed[6], mixed[7])
-                if cut {
-                    let (lx, ly) = ((mixed[3].max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64(), (mixed[4].max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64())
-                    let t = (ly * LEAF_SIDE + lx) * 4
-                    if leaf[t + 3] < 128 { continue }
-                    if m.verts[va + 13] < 0.5 {
-                        let texel = v3(dec_srgb(leaf[t].to_f32() / 255.0), dec_srgb(leaf[t + 1].to_f32() / 255.0), dec_srgb(leaf[t + 2].to_f32() / 255.0))
-                        c = if texel.z > texel.y * 1.05 { texel.scale(0.92) } else { v3(c.x * texel.x, c.y * texel.y, c.z * texel.z) }
-                    }
-                }
-                depth[o] = near
-                let n = v3(mixed[0], mixed[1], mixed[2]).normalize_or_zero()
-                let (seen, facing): ([f32; 4], [f32; 4]) = ([srgb(c.x.min(1.0)), srgb(c.y.min(1.0)), srgb(c.z.min(1.0)), 1.0], [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, mixed[9]])
-                for i in 0..4u64 {
-                    color[o * 4 + i] = to_byte(seen[i])
-                    normal[o * 4 + i] = to_byte(facing[i])
+    let (ia, ib, ic) = (m.indices[k].to_u64(), m.indices[k + 1].to_u64(), m.indices[k + 2].to_u64())
+    let (a, b, c) = (im.at[ia], im.at[ib], im.at[ic])
+    let area: f32 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area.abs() < 0.0001 { return 1 }
+    let (low_x, high_x) = (a.x.min(b.x).min(c.x).floor().max(0.0).min(last).to_u64(), a.x.max(b.x).max(c.x).max(0.0).min(last).to_u64())
+    let (low_y, high_y) = (a.y.min(b.y).min(c.y).floor().max(0.0).min(last).to_u64(), a.y.max(b.y).max(c.y).max(0.0).min(last).to_u64())
+    let (va, vb, vc) = (ia * STRIDE, ib * STRIDE, ic * STRIDE)
+    let cut = m.verts[va + 13] < 0.5 || m.verts[va + 13] == SNOW
+    for y in low_y..high_y + 1 {
+        for x in low_x..high_x + 1 {
+            let (px, py): (f32, f32) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let wb: f32 = ((px - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) / area
+            let wc: f32 = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / area
+            let wa: f32 = 1.0 - wb - wc
+            if wa < 0.0 || wb < 0.0 || wc < 0.0 { continue }
+            let near: f32 = a.z * wa + b.z * wb + c.z * wc
+            let o = y * side + x
+            if near <= im.depth[o] { continue }
+            let mixed: [f32; 10] = [0.0; 10]
+            for q in 0..10u64 { mixed[q] = m.verts[va + 3 + q] * wa + m.verts[vb + 3 + q] * wb + m.verts[vc + 3 + q] * wc }
+            let c = v3(mixed[5], mixed[6], mixed[7])
+            if cut {
+                let (lx, ly) = ((mixed[3].max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64(), (mixed[4].max(0.0).min(0.9999) * LEAF_SIDE.to_f32()).to_u64())
+                let t = (ly * LEAF_SIDE + lx) * 4
+                if leaf[t + 3] < 128 { continue }
+                if m.verts[va + 13] < 0.5 {
+                    let texel = v3(light[leaf[t].to_u64()], light[leaf[t + 1].to_u64()], light[leaf[t + 2].to_u64()])
+                    c = if texel.z > texel.y * 1.05 { texel.scale(0.92) } else { v3(c.x * texel.x, c.y * texel.y, c.z * texel.z) }
                 }
             }
+            im.depth[o] = near
+            let n = v3(mixed[0], mixed[1], mixed[2]).normalize_or_zero()
+            let put: [f32; 7] = [c.x, c.y, c.z, n.x, n.y, n.z, mixed[9]]
+            for i in 0..SEEN { im.seen[o * SEEN + i] = put[i] }
         }
+    }
+    1 + (high_y + 1 - low_y) * (high_x + 1 - low_x)
+}
+
+fn ImpostorBake.finish(b: ImpostorBake) -> Baked {
+    let side = IMPOSTOR_SIDE
+    let color: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let normal: Vec<u8> = Vec.filled(side * side * 4, 0)
+    for o in 0..side * side {
+        if b.depth[o] == NOTHING { continue }
+        let v = o * SEEN
+        for i in 0..3u64 {
+            color[o * 4 + i] = to_byte(srgb(b.seen[v + i].min(1.0)))
+            normal[o * 4 + i] = to_byte(b.seen[v + 3 + i] * 0.5 + 0.5)
+        }
+        color[o * 4 + 3] = 255
+        normal[o * 4 + 3] = to_byte(b.seen[v + 6])
     }
     fill_clear(mut color, mut normal)
     Baked { color: color, normal: normal }
+}
+
+/// Draws one of a species' eight pictures.
+pub fn bake_impostor(m: Built, leaf: [u8], view: u64) -> Baked requires view < IMPOSTOR_VIEWS {
+    let b = ImpostorBake.new(m, view)
+    let _ = b.step(m, leaf, light_table(), std.u64.MAX)
+    b.finish()
 }
 
 /// Gives clear texels the mean of the others, so that no edge blends towards black.
@@ -96,19 +146,4 @@ fn fill_clear(mut color: [u8], mut normal: [u8]) {
         for i in 0..3u64 { color[o * 4 + i] = (sums[i] / count).to_u8() }
         for i in 0..4u64 { normal[o * 4 + i] = (sums[3 + i] / count).to_u8() }
     }
-}
-
-/// Arrays of pictures and of normals, eight layers for each species.
-fn make_impostor_textures(mut gpu: artery.gpu.Stream, pictures: [Baked]) -> (artery.gpu.Texture, artery.gpu.Texture) {
-    let spec = artery.gpu.TextureSpec {
-        format: .Rgba8Srgb, width: IMPOSTOR_SIDE.to_u32(), height: IMPOSTOR_SIDE.to_u32(), layers: pictures.len.to_u32()
-        mips: artery.texture.level_count(IMPOSTOR_SIDE, IMPOSTOR_SIDE), shape: .Array
-    }
-    let color = gpu.texture(spec)
-    let normal = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, ..spec })
-    for i in 0..pictures.len {
-        write_mips(mut gpu, color, .Rgba8Srgb, i.to_u32(), pictures[i].color, IMPOSTOR_SIDE, true, .Cutout { cutoff: 0.5 })
-        write_mips(mut gpu, normal, .Rgba8, i.to_u32(), pictures[i].normal, IMPOSTOR_SIDE, false, .Color)
-    }
-    (color, normal)
 }

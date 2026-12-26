@@ -1,0 +1,306 @@
+/// Making one dressed body a small piece at a time, so that no picture waits for a whole person.
+namespace artery.play
+
+/// What a dressed body is made of, all of it loaded.
+struct Outfit {
+    /// The body first, then the pieces.
+    models: Vec<artery.assets.ModelId>
+    files: Vec<artery.assets.FileId>
+    fp: FigurePart
+    /// For each piece: the shape keys it sets, the shapes asked of it, and its appearance slot.
+    keys: Vec<Vec<(str, f32)>>
+    asked: Vec<Vec<(str, f32)>>
+    slots: Vec<str>
+    /// Weights that only some parts carry; a part without one leaves it be.
+    soft_keys: Vec<str>
+    side_weights: Vec<artery.appearance.LookSideWeight>
+    marks: Vec<artery.character.MarkLayer>
+}
+
+enum TailorStage {
+    /// The body is copied out of its file.
+    Copy { model: artery.model.Model }
+    /// The next model is put on, and then its shapes.
+    Wear { piece: u64 }
+    Shapes { piece: u64, base: u32 }
+    Join
+    Fit
+    Bake { it: artery.character.Baking }
+    Settle { it: artery.character.Settling, model: artery.model.Model }
+    Stand { model: artery.model.Model }
+    Figure { model: artery.model.Model }
+    Done
+}
+
+/// A dressed body on its way.
+struct Tailor {
+    /// A row still wants it.
+    wanted: bool = true
+    key: str
+    outfit: Outfit
+    stage: TailorStage
+    dressing: Option<artery.character.Dressing> = .None
+    reading: Option<artery.character.ShapesReading> = .None
+    /// The names of the shapes of each piece.
+    shape_names: Vec<Vec<str>> = []
+    /// There once everything is on.
+    character: Option<artery.character.Character> = .None
+    bounce: Option<artery.character.Bounce> = .None
+    figure: Option<artery.figure.FigureId> = .None
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+    grown: f32 = 0.0
+}
+
+/// What a stage takes that is not cut up any further, counted in vertices.
+const WEAR_WORK: u64 = 180000
+const FIT_WORK: u64 = 1000000
+const FIGURE_WORK: u64 = 700000
+/// How many copied bytes take as long as a vertex.
+const COPIED_BYTES: u64 = 8
+
+/// Shapes files that were read, so that another outfit on the same body does not read them again.
+struct KeptShapes { files: Vec<(u64, u64, artery.character.Shapes)> = [] }
+
+/// How many bytes of moves are kept. The last file always is.
+const KEPT_BYTES: u64 = 64000000
+
+/// A copy of the shapes in the file of this number and version.
+fn KeptShapes.find(k: KeptShapes, file: u64, version: u64) -> Option<artery.character.Shapes> {
+    for f in k.files { if f.0 == file && f.1 == version { return .Some(f.2.clone()) } }
+    .None
+}
+
+fn KeptShapes.keep(mut k: KeptShapes, file: u64, version: u64, move shapes: artery.character.Shapes) {
+    let size = shapes.size()
+    for f in k.files { size += f.2.size() }
+    // The oldest go first.
+    let held = std.mem.take(mut k.files)
+    for f in move held {
+        if size > KEPT_BYTES { size -= f.2.size() } else { k.files.push(move f) }
+    }
+    k.files.push((file, version, move shapes))
+}
+
+fn Tailor.new(key: str, move outfit: Outfit) -> Tailor {
+    Tailor { key: key.clone(), outfit: move outfit, stage: .Copy { model: artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] } } }
+}
+
+fn Tailor.is_done(t: Tailor) -> bool { t.stage is .Done }
+
+/// About how much of it is done, from 0 to 1.
+fn Tailor.share(t: Tailor) -> f32 {
+    match t.stage {
+        .Copy { .. } => 0.0
+        .Wear { piece } => 0.3 * piece.to_f32() / t.outfit.models.len().to_f32()
+        .Shapes { piece, base: _ } => 0.3 * (piece.to_f32() + 0.3) / t.outfit.models.len().to_f32()
+        .Join => 0.3
+        .Fit => 0.4
+        .Bake { it } => 0.45 + 0.35 * it.share()
+        .Settle { .. } => 0.8
+        .Stand { .. } => 0.9
+        .Figure { .. } => 0.95
+        .Done => 1.0
+    }
+}
+
+/// The finished body. Its figure is still to be put on the GPU.
+fn Tailor.take(move t: Tailor) -> Dressed fails { artery.character.Broken } {
+    let (.Some(c), .Some(figure)) = (t.character, t.figure) else { fail artery.character.Broken { reason: "the dressed character is not finished" } }
+    Dressed { key: t.key, character: c, files: t.outfit.files, bounce: t.bounce, figure: figure, low: t.low, high: t.high, grown: t.grown }
+}
+
+/// Does about `work` vertices' worth, and gives how much it was. Always gets on when `work` is above 0.
+fn Tailor.step(mut t: Tailor, mut stage: artery.engine.Stage, mut kept: KeptShapes, work: u64) -> u64 fails { artery.character.Broken } {
+    let spent: u64 = 0
+    while spent < work && !t.is_done() { spent += t.piece_of_work(mut stage, mut kept, work - spent)? }
+    spent
+}
+
+fn Tailor.piece_of_work(mut t: Tailor, mut stage: artery.engine.Stage, mut kept: KeptShapes, work: u64) -> u64 fails { artery.character.Broken } {
+    match std.mem.replace(mut t.stage, .Done) {
+        .Copy { model } => {
+            let from = stage.assets.look_model(t.outfit.models[0])
+            let copy = move model
+            let took = copy_some(from, mut copy, work)
+            if took > 0 { t.stage = .Copy { model: move copy }; return took }
+            copy.nodes = from.nodes.clone()
+            copy.roots = from.roots.clone()
+            copy.materials = from.materials.clone()
+            copy.skins = from.skins.clone()
+            copy.clips = from.clips.clone()
+            copy.scenes = from.scenes.clone()
+            copy.lamps = from.lamps.clone()
+            copy.cameras = from.cameras.clone()
+            t.dressing = .Some(artery.character.Dressing.new(move copy)?)
+            t.stage = .Shapes { piece: 0, base: 0 }
+            FIT_WORK
+        }
+        .Wear { piece } => {
+            let base = 0u32
+            let model = stage.assets.look_model(t.outfit.models[piece])
+            if std.mem.replace(mut t.dressing, .None) is .Some(d) {
+                base = d.mesh_base()
+                d.wear(model, t.outfit.keys[piece - 1], t.outfit.slots[piece - 1])?
+                t.dressing = .Some(move d)
+            }
+            t.stage = .Shapes { piece: piece, base: base }
+            WEAR_WORK
+        }
+        .Shapes { piece, base } => {
+            let file = t.outfit.files[piece]
+            let (number, version) = (stage.assets.file_number(file), stage.assets.file_version(file))
+            let bytes = stage.assets.look_file(file)
+            let found = kept.find(number, version)
+            if found is .None {
+                let r = std.mem.replace(mut t.reading, .None) ?? artery.character.ShapesReading.new(bytes.view_of())?
+                let spent = r.step(bytes.view_of(), work)?
+                if r.is_done() { kept.keep(number, version, (move r).take()) } else { t.reading = .Some(move r) }
+                t.stage = .Shapes { piece: piece, base: base }
+                return spent + 1
+            }
+            let .Some(shapes) = found else { return 0 }
+            let took = 1 + shapes.size() / COPIED_BYTES
+            if piece > 0 { t.shape_names.push(shapes.names()) }
+            if std.mem.replace(mut t.dressing, .None) is .Some(d) {
+                d.shapes(base, move shapes)?
+                t.dressing = .Some(move d)
+            }
+            t.stage = if piece + 1 < t.outfit.models.len() { .Wear { piece: piece + 1 } } else { .Join }
+            took
+        }
+        .Join => {
+            let .Some(d) = std.mem.replace(mut t.dressing, .None) else { return 0 }
+            let spent = d.step(work)?
+            if d.is_done() {
+                t.character = .Some((move d).take())
+                t.stage = .Fit
+            } else {
+                t.dressing = .Some(move d)
+                t.stage = .Join
+            }
+            std.num.max(spent, 1)
+        }
+        .Fit => {
+            let .Some(c) = std.mem.replace(mut t.character, .None) else { return 0 }
+            fit_outfit(mut c, t.outfit, t.shape_names)?
+            let swings = c.bounce()?
+            t.stage = .Bake { it: c.bake_away()? }
+            if !swings.is_still() { t.bounce = .Some(move swings) }
+            t.character = .Some(move c)
+            FIT_WORK
+        }
+        .Bake { it } => {
+            let b = move it
+            let spent = b.step(work)
+            if !b.done() { t.stage = .Bake { it: move b }; return std.num.max(spent, 1) }
+            if t.character is .Some(c) { t.stage = .Settle { it: c.settling(b), model: (move b).take() } }
+            spent + 1
+        }
+        .Settle { it, model } => {
+            let .Some(c) = std.mem.replace(mut t.character, .None) else { return 0 }
+            let s = move it
+            let spent = s.step(c, work)
+            if s.is_done() {
+                (move s).take(mut c)
+                t.stage = .Stand { model: move model }
+            } else { t.stage = .Settle { it: move s, model: move model } }
+            t.character = .Some(move c)
+            spent + 1
+        }
+        .Stand { model } => {
+            let stand: Option<artery.character.Stand> = if t.character is .Some(c) { c.stand(model) } else { .None }
+            if stand is .Some(it) {
+                t.low = it.low
+                t.high = it.high
+                t.grown = it.grown
+            } else {
+                let box = model_mesh_box(model_tri_mesh(model))
+                t.low = box.0
+                t.high = box.1
+            }
+            t.stage = .Figure { model: move model }
+            FIGURE_WORK
+        }
+        .Figure { model } => {
+            let unfit = try {
+                let figure = stage.figures.add(move model)?
+                t.figure = .Some(figure)
+                if t.character is .Some(c) { stage.figures.set_material_slots(figure, c.material_slots().view_of())? }
+                ""
+            } catch { artery.figure.Unfit { what } => what }
+            if unfit != "" { fail artery.character.Broken { reason: unfit } }
+            FIGURE_WORK
+        }
+        .Done => 0
+    }
+}
+
+/// Copies more images and meshes, no more than a morph beyond `work`, and gives how much it was: 0 once all are there.
+fn copy_some(from: artery.model.Model, mut to: artery.model.Model, work: u64) -> u64 {
+    let spent: u64 = 0
+    while spent < work {
+        let i = to.images.len().saturating_sub(1)
+        if to.images.len() > 0 && to.images[i].texels.len() < from.images[i].texels.len() {
+            let all = from.images[i].texels
+            let at = to.images[i].texels.len()
+            let end = at + std.num.min(all.len() - at, (work - spent).saturating_mul(COPIED_BYTES))
+            to.images[i].texels.append_move(all[at..end].to_vec())
+            spent += 1 + (end - at) / COPIED_BYTES
+            continue
+        }
+        if to.images.len() < from.images.len() {
+            let next = from.images[to.images.len()]
+            to.images.push(artery.model.Picture { name: next.name.clone(), width: next.width, height: next.height, texels: Vec.with_capacity(next.texels.len()) })
+            spent += 1
+            continue
+        }
+        let m = to.meshes.len().saturating_sub(1)
+        if to.meshes.len() > 0 {
+            let p = to.meshes[m].parts.len().saturating_sub(1)
+            if to.meshes[m].parts.len() > 0 && to.meshes[m].parts[p].morphs.len() < from.meshes[m].parts[p].morphs.len() {
+                let next = from.meshes[m].parts[p].morphs[to.meshes[m].parts[p].morphs.len()]
+                to.meshes[m].parts[p].morphs.push(next.clone())
+                spent += 1 + (next.positions.len() + next.normals.len()) * 12 / COPIED_BYTES
+                continue
+            }
+            if to.meshes[m].parts.len() < from.meshes[m].parts.len() {
+                let next = from.meshes[m].parts[to.meshes[m].parts.len()]
+                to.meshes[m].parts.push(without_morphs(next))
+                spent += 1 + next.positions.len() * 100 / COPIED_BYTES
+                continue
+            }
+        }
+        if to.meshes.len() == from.meshes.len() { break }
+        let next = from.meshes[to.meshes.len()]
+        to.meshes.push(artery.model.Mesh { name: next.name.clone(), parts: [], morphs: next.morphs.clone() })
+        spent += 1
+    }
+    spent
+}
+
+fn without_morphs(p: artery.model.Part) -> artery.model.Part {
+    artery.model.Part {
+        positions: p.positions.clone(), normals: p.normals.clone(), tangents: p.tangents.clone(), uvs: p.uvs.clone(), uvs2: p.uvs2.clone(), colors: p.colors.clone()
+        joints: p.joints.clone(), weights: p.weights.clone(), indices: p.indices.clone(), material: p.material, morphs: [], details: p.details.clone()
+        source_vertices: p.source_vertices.clone(), keep_rim: p.keep_rim
+    }
+}
+
+/// Gives a character that has everything on the weights that are asked for.
+fn fit_outfit(mut c: artery.character.Character, o: Outfit, shape_names: [Vec<str>]) fails { artery.character.Broken } {
+    // Every shape an active ask sets on a worn part must exist on that part's shapes.
+    for i in 0..o.asked.len() {
+        for k in o.asked[i] {
+            if !shape_names[i].contains(k.0) { fail artery.character.Broken { reason: "slot ${o.slots[i]}: asked shape ${k.0} does not exist on its part model" } }
+        }
+        c.set_slot_asked(o.slots[i], o.asked[i].view_of())?
+    }
+    c.set_stacks(o.fp.soft_stacks)?
+    for m in o.fp.morphs {
+        if c.accepts(m.name) { c.set_key(m.name, m.weight); continue }
+        if !o.soft_keys.contains(m.name) { fail artery.character.Broken { reason: "no shape or morph named ${m.name}" } }
+    }
+    for w in o.side_weights { if c.accepts(w.name) { c.set_side_key(w.name, w.left, w.right) } }
+    c.set_marks(o.marks.clone())
+}

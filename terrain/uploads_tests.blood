@@ -1,0 +1,71 @@
+/// What a stream has put into its buffers and textures, whatever pictures it was spread over. Tests use it to see that
+/// loading a little at a time comes to the same as all at once.
+namespace artery.terrain
+
+struct UploadedTexture { width: u64, height: u64, levels: Map<u64, Vec<u32>> }
+
+pub struct Uploads { priv buffers: Map<u32, Vec<u32>>, priv textures: Map<u32, UploadedTexture> }
+
+pub fn Uploads.new() -> Uploads { Uploads { buffers: Map.new(), textures: Map.new() } }
+
+/// Takes in commands of `Stream.making`.
+pub fn Uploads.read(mut u: Uploads, words: [u32]) {
+    let at: u64 = 0
+    while at < words.len {
+        let (op, count) = (words[at], words[at + 1].to_u64())
+        let args = words[at + 2..at + 2 + count]
+        at += 2 + count
+        if op == artery.gpu.OP_BUFFER { let _ = u.buffers.insert(args[0], Vec.filled(args[2].to_u64() / 4, 0)) }
+        if op == artery.gpu.OP_TEXTURE { let _ = u.textures.insert(args[0], UploadedTexture { width: args[2].to_u64(), height: args[3].to_u64(), levels: Map.new() }) }
+        if op == artery.gpu.OP_WRITE_BUFFER {
+            let .Some(held) = u.buffers.remove(args[0]) else { continue }
+            let kept = held
+            for i in 2..count { kept[args[1].to_u64() / 4 + i - 2] = args[i] }
+            let _ = u.buffers.insert(args[0], move kept)
+        }
+        if op == artery.gpu.OP_WRITE_TEXTURE { u.lay(args, 0, args[5].to_u64(), args[6].to_u64(), args[7..count]) }
+        if op == artery.gpu.OP_WRITE_TEXTURE_REGION {
+            // All that loads by parts hands over whole rows.
+            assert args[3] == 0
+            u.lay(args, args[4].to_u64() * args[8].to_u64() / args[6].to_u64(), args[7].to_u64(), args[8].to_u64(), args[9..count])
+        }
+    }
+}
+
+fn Uploads.lay(mut u: Uploads, args: [u32], first: u64, row_bytes: u64, rows: u64, texels: [u32]) {
+    let .Some(held) = u.textures.remove(args[0]) else { return }
+    let t = held
+    let key = args[1].to_u64() << 32 | args[2].to_u64()
+    let level = t.levels.remove(key) ?? Vec.new<u32>()
+    let row = row_bytes / 4
+    while level.len() < (first + rows) * row { level.push(0) }
+    for i in 0..rows * row { level[first * row + i] = texels[i] }
+    let _ = t.levels.insert(key, move level)
+    let _ = u.textures.insert(args[0], move t)
+}
+
+@overflow(wrap) fn stir(hash: u64, word: u64) -> u64 { let x = (hash ^ word) * 0x9E3779B97F4A7C15; x ^ x >> 29 }
+
+/// A number for each buffer and texture, in order of size of the numbers: ids may differ, contents may not.
+pub fn Uploads.marks(u: Uploads) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in u.buffers.keys() {
+        let .Some(words) = u.buffers.lookup(id) else { continue }
+        let h = stir(1, words.len())
+        for w in words { h = stir(h, w.to_u64()) }
+        out.push(h)
+    }
+    for id in u.textures.keys() {
+        let .Some(t) = u.textures.lookup(id) else { continue }
+        let all: u64 = 0
+        for key in t.levels.keys() {
+            let .Some(level) = t.levels.lookup(key) else { continue }
+            let h = stir(stir(2, key), level.len())
+            for w in level { h = stir(h, w.to_u64()) }
+            all = all ^ h
+        }
+        out.push(stir(stir(all, t.width), t.height))
+    }
+    out.sort()
+    out
+}

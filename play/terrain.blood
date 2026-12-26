@@ -19,6 +19,34 @@ struct TerrainState {
     layer_parts: Vec<TerrainLayerPart>
     layers_pending: bool
     fields: Vec<(artery.terrain.Key, artery.physics.BodyId, artery.physics.FieldId, u64)>
+    /// Leaf tiles that bodies cannot stand on yet as they are now.
+    fields_behind: u64 = 0
+}
+
+/// What a row of a tile takes to make, a tile to read from its file, and a tile to stand on.
+const ROW_WORK: u64 = 1000
+const READ_WORK: u64 = 300_000
+const FIELD_WORK: u64 = 3_000_000
+
+/// Whether the ground round the last eye is there whole, to see and to stand on. Tiles that failed have their fault.
+fn terrain_loaded(ts: TerrainState) -> bool {
+    if ts.layers_pending || ts.asked.len() > 0 || ts.fields_behind > 0 || !ts.terrain.is_ready() { return false }
+    if ts.ground.held.len() == 0 && ts.failed.len() == 0 { return false }
+    for key in ts.ground.missing { if !ts.failed.contains(key) { return false } }
+    true
+}
+
+/// About how much of it is there, from 0 to 1.
+fn terrain_share(ts: TerrainState) -> f32 {
+    if terrain_loaded(ts) { return 1.0 }
+    let land: f32 = if ts.country is .Some(c) { c.share() } else { 1.0 }
+    // Finer tiles come after the coarse ones they lie in, so the finest that is held says how far it is. How many are
+    // still to come nobody knows before.
+    let levels = ts.ground.shape.levels
+    let finest = levels + 1
+    for h in ts.ground.held { finest = std.num.min(finest, h.key.level) }
+    let tiles: f32 = (levels + 1 - finest).to_f32() / (levels + 1).to_f32()
+    (0.3 * land + 0.3 * tiles + 0.4 * ts.terrain.share()).min(0.99)
 }
 
 struct PlantsState {
@@ -139,21 +167,11 @@ fn make_terrain(mut s: Set, row: u64, t: TerrainPart, mut stage: artery.engine.S
         return
     }
     let terrain = artery.terrain.Terrain.new(mut stage.renderer, mut out.gpu)
-    let layer_parts: Vec<TerrainLayerPart> = t.layers.clone()
-    let layers_pending = false
-    for lp in layer_parts { if lp.texture != "" { layers_pending = true } }
-    if layer_parts.len() > 0 && !layers_pending {
-        let looks: Vec<artery.terrain.LayerLook> = []
-        for lp in layer_parts {
-            looks.push(artery.terrain.LayerLook { color: v3(lp.color[0], lp.color[1], lp.color[2]), tile: lp.tile })
-        }
-        terrain.set_layers(mut out.gpu, looks)
-    }
     row_add(mut s.terrain_rows, row)
     s.records[row].terrain = .Some(TerrainState {
         item_id: id, source: t.source.clone(), folder: t.folder.clone(), at_once: std.num.max(t.files_at_once, 1).to_u64(), budget: std.num.max(t.budget, 1).to_u64()
         ground: ground, terrain: terrain, country: move country, maker: artery.terrain.Maker.new(), asked: [], failed: []
-        snow: t.snow, wetness: t.wetness, sea_level: t.sea_level, layer_parts: move layer_parts, layers_pending: layers_pending, fields: []
+        snow: t.snow, wetness: t.wetness, sea_level: t.sea_level, layer_parts: t.layers.clone(), layers_pending: t.layers.len() > 0, fields: []
     })
 }
 
@@ -166,9 +184,41 @@ fn is_folder(p: str) -> bool {
 
 fn sync_terrain(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
     if !part_changed(old, new, "terrain") { return }
+    if s.records[row].terrain is .Some(_) && terrain_shape(old) == terrain_shape(new) {
+        // Weather, looks and pace leave the ground as it is.
+        let tp: Option<TerrainPart> = read_part_checked(mut s, s.records[row].id, new, "terrain")
+        if tp is .Some(t) && std.mem.replace(mut s.records[row].terrain, .None) is .Some(ts) {
+            ts.at_once = std.num.max(t.files_at_once, 1).to_u64()
+            ts.budget = std.num.max(t.budget, 1).to_u64()
+            ts.snow = t.snow
+            ts.wetness = t.wetness
+            ts.sea_level = t.sea_level
+            if part_field(old, "terrain", "layers") != part_field(new, "terrain", "layers") {
+                ts.layer_parts = t.layers.clone()
+                ts.layers_pending = true
+            }
+            s.records[row].terrain = .Some(move ts)
+            return
+        }
+    }
     drop_terrain(mut s, row, mut stage, mut out)
     let tp: Option<TerrainPart> = read_part_checked(mut s, s.records[row].id, new, "terrain")
     if tp is .Some(t) { make_terrain(mut s, row, t, mut stage, mut out) }
+}
+
+/// A terrain part without what can change while its ground stays.
+fn terrain_shape(x: artery.level.Item) -> std.json.Value { part_without(x, "terrain", ["files_at_once", "budget", "snow", "wetness", "sea_level", "layers"]) }
+
+fn part_without(x: artery.level.Item, kind: str, fields: [str]) -> std.json.Value {
+    let .Some(i) = x.find(kind) else { return .Null }
+    let v = x.parts[i].value.clone()
+    for f in fields { v = artery.store.remove(move v, f) }
+    v
+}
+
+fn part_field(x: artery.level.Item, kind: str, field: str) -> std.json.Value {
+    let .Some(i) = x.find(kind) else { return .Null }
+    x.parts[i].value.get(field) ?? .Null
 }
 
 fn draw_terrains(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render.Camera, seconds: f32, mut out: artery.app.Output) {
@@ -201,13 +251,18 @@ fn draw_terrains(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rend
             }
         }
         let eyes: Vec<math.Vec3> = [camera.eye]
+        let work = s.budget.late()
         ts.ground.tend(eyes)
         if ts.source == "country" {
             let co = std.mem.replace(mut ts.country, .None)
             if co is .Some(c0) {
                 let c = c0
-                if !artery.terrain.Country.is_ready(c) { let _ = c.work() }
-                else { ts.maker.work(c, mut ts.ground, ts.budget) }
+                if !c.is_ready() { s.budget.spend(c.work_some(work)) }
+                else if ts.ground.missing.len() > 0 {
+                    let rows = std.num.min(ts.budget, std.num.max(work / ROW_WORK, 1))
+                    ts.maker.work(c, mut ts.ground, rows)
+                    s.budget.spend(rows * ROW_WORK)
+                }
                 ts.country = .Some(c)
             }
         } else {
@@ -221,11 +276,15 @@ fn draw_terrains(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rend
             }
             // Take in what has come.
             let kept: Vec<(artery.terrain.Key, artery.assets.FileId)> = []
+            let read: u64 = 0
             for pair in ts.asked {
                 let (key, fid) = (pair.0, pair.1)
                 match stage.assets.file_state(fid) {
                     .Waiting => kept.push(pair)
                     .Ready => {
+                        // One a picture, and more while there is work left.
+                        if read > 0 && read + READ_WORK > work { kept.push(pair); continue }
+                        read += READ_WORK
                         let bytes = stage.assets.look_file(fid).to_owned()
                         let tile: Option<artery.terrain.Tile> = try { .Some(artery.terrain.read_tile(bytes)?) } catch {
                             artery.terrain.BadGround { what } => {
@@ -243,20 +302,25 @@ fn draw_terrains(mut s: Set, mut stage: artery.engine.Stage, camera: artery.rend
                 }
             }
             ts.asked = move kept
+            s.budget.spend(read)
         }
-        sync_terrain_fields(mut ts, mut stage)
+        s.budget.spend(sync_terrain_fields(mut ts, mut stage, s.budget.late()))
         ts.terrain.snow = ts.snow
         ts.terrain.wetness = ts.wetness
         ts.terrain.sea_level = ts.sea_level
+        // The looks come from pictures, so they wait for those.
+        ts.terrain.work = if ts.layers_pending { 0 } else { s.budget.late() }
         ts.terrain.update(mut out.gpu, ts.ground, camera.eye, seconds)
+        s.budget.spend(ts.terrain.spent)
         ts.terrain.draws(ts.ground, mut stage.scene.draws)
         s.records[row].terrain = .Some(move ts)
     }
 }
 
-fn release_plants(mut s: Set, row: u64, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+fn release_plants(mut s: Set, row: u64, mut stage: artery.engine.Stage) -> Option<PlantsState> {
     row_drop(mut s.plant_rows, row)
-    if std.mem.replace(mut s.records[row].plants, .None) is .Some(ps) {
+    let had = std.mem.replace(mut s.records[row].plants, .None)
+    if had is .Some(ps) {
         if ps.prefab_chunks.len() > 0 {
             for c in ps.prefab_chunks {
                 for id in c.ids { s.prefab_drop.push(id) }
@@ -266,11 +330,18 @@ fn release_plants(mut s: Set, row: u64, mut stage: artery.engine.Stage, mut out:
             for p in c.bodies { if stage.space.has(p.body) { stage.space.remove_body(p.body) } }
         }
     }
+    had
 }
 
 fn sync_plants(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
     if !part_changed(old, new, "plants") { return }
-    release_plants(mut s, row, mut stage, mut out)
+    // What draws them stays, and they grow anew.
+    let kept: Option<(artery.scatter.Grass, artery.scatter.Plants)> = .None
+    if release_plants(mut s, row, mut stage) is .Some(ps) {
+        ps.grass.clear(mut out.gpu)
+        ps.plants.clear(mut out.gpu)
+        kept = .Some((move ps.grass, move ps.plants))
+    }
     let pp: Option<PlantsPart> = read_part_checked(mut s, s.records[row].id, new, "plants")
     let .Some(p) = pp else { return }
     let id = s.records[row].id
@@ -292,12 +363,11 @@ fn sync_plants(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.I
         if r.density_map != "" { pending = true }
     }
     let rule_parts = p.rules.clone()
-    let grass = artery.scatter.Grass.new(mut stage.renderer, mut out.gpu)
+    let (grass, plants) = kept ?? (artery.scatter.Grass.new(mut stage.renderer, mut out.gpu), artery.scatter.Plants.new(mut stage.renderer, mut out.gpu))
     grass.reach = p.grass_reach
     grass.chunk = p.grass_chunk
     grass.budget = std.num.max(p.grass_budget, 0).to_u64()
     grass.wind = p.wind
-    let plants = artery.scatter.Plants.new(mut stage.renderer, mut out.gpu)
     plants.reach = p.plant_reach
     plants.chunk = p.plant_chunk
     plants.budget = std.num.max(p.plant_budget, 0).to_u64()
@@ -369,8 +439,13 @@ fn draw_plants(mut s: Set, mut stage: artery.engine.Stage, camera: artery.render
             // A chunk made before its ground arrived would stay empty, so wait until the ground
             // round the eye is whole.
             if ts.ground.missing.len() == 0 && !ps.maps_pending {
+                ps.grass.work = s.budget.late()
                 let _ = ps.grass.update(mut out.gpu, ts.ground, ps.rules, ps.maps, ps.seed, camera.eye, spheres)
+                s.budget.spend(ps.grass.spent)
+                ps.plants.prepare = s.budget.late()
+                ps.plants.work = ps.plants.prepare
                 let _ = ps.plants.update(mut out.gpu, ts.ground, ps.rules, ps.maps, ps.seed, camera.eye)
+                s.budget.spend(ps.plants.spent)
                 update_prefabs(mut s, mut stage, mut out, row, ps.item_id, mut ps, ts.ground, camera.eye)
                 update_plant_colliders(mut stage, mut ps, ts.ground)
             }
@@ -401,43 +476,51 @@ fn terrain_heights(tile: artery.terrain.Tile) -> (Vec<f32>, Vec<(u32, u32)>) {
     (move heights, move holes)
 }
 
+/// The tiles to stand on, which cover the ground once: a tile makes way for its four finer ones when all of them are there.
 fn terrain_leaves(g: artery.terrain.Ground) -> Vec<artery.terrain.Key> {
     let out: Vec<artery.terrain.Key> = []
     for h in g.held {
-        let key = h.key
-        let leaf = true
-        if key.level > 0 {
-            for i in 0..4u32 {
-                let child = artery.terrain.Key { level: key.level - 1, x: key.x * 2 + i % 2, z: key.z * 2 + i / 2 }
-                if g.place_of(child) is .Some(_) { leaf = false }
-            }
+        if is_split(g, h.key) { continue }
+        let (up, leaf) = (h.key, true)
+        while leaf && up.level < g.shape.levels {
+            up = up.parent()
+            leaf = is_split(g, up)
         }
-        if leaf { out.push(key) }
+        if leaf { out.push(h.key) }
     }
     out
 }
 
-/// Gives each leaf tile of the ground a static field body, so bodies and walkers stand on it.
-fn sync_terrain_fields(mut ts: TerrainState, mut stage: artery.engine.Stage) {
-    let leaves = terrain_leaves(ts.ground)
-    let kept: Vec<(artery.terrain.Key, artery.physics.BodyId, artery.physics.FieldId, u64)> = []
-    for f in ts.fields {
-        let still = false
-        for k in leaves { if k == f.0 { still = true } }
-        if still { kept.push(f) } else if stage.space.has(f.1) { stage.space.remove_body(f.1) }
+fn is_split(g: artery.terrain.Ground, key: artery.terrain.Key) -> bool {
+    if key.level == 0 { return false }
+    for i in 0..4u32 {
+        if g.place_of(artery.terrain.Key { level: key.level - 1, x: key.x * 2 + i % 2, z: key.z * 2 + i / 2 }) is .None { return false }
     }
-    let out: Vec<(artery.terrain.Key, artery.physics.BodyId, artery.physics.FieldId, u64)> = []
+    true
+}
+
+/// Gives each leaf tile of the ground a static field body, so bodies and walkers stand on it. Does one that is new or
+/// changed, and more while there is `work` left, and gives how much it did.
+fn sync_terrain_fields(mut ts: TerrainState, mut stage: artery.engine.Stage, work: u64) -> u64 {
+    let leaves = terrain_leaves(ts.ground)
+    let old = std.mem.take(mut ts.fields)
+    let spent: u64 = 0
+    ts.fields_behind = 0
     for key in leaves {
         let .Some(held_at) = ts.ground.place_of(key) else { continue }
         let held = ts.ground.held[held_at]
-        let found: Option<(artery.physics.BodyId, artery.physics.FieldId, u64)> = .None
-        for f in kept { if f.0 == key { found = .Some((f.1, f.2, f.3)) } }
+        let found = old.find_index { f => f.0 == key }
+        if found is .Some(at) && old[at].3 == held.version { ts.fields.push(old[at]); continue }
+        if spent > 0 && spent + FIELD_WORK > work {
+            ts.fields_behind += 1
+            if found is .Some(at) { ts.fields.push(old[at]) }
+            continue
+        }
+        spent += FIELD_WORK
         let (heights, holes) = terrain_heights(held.tile)
-        if found is .Some(old) {
-            if old.2 != held.version {
-                stage.space.change_field(old.1, 0, 0, 257, heights)
-            }
-            out.push((key, old.0, old.1, held.version))
+        if found is .Some(at) {
+            stage.space.change_field(old[at].2, 0, 0, 257, heights)
+            ts.fields.push((key, old[at].1, old[at].2, held.version))
         } else {
             let shape = ts.ground.shape
             let (fx, fz) = key.first()
@@ -445,9 +528,13 @@ fn sync_terrain_fields(mut ts: TerrainState, mut stage: artery.engine.Stage) {
             let fid = stage.space.add_field(artery.physics.FieldSpec { columns: 257, rows: 257, spacing: spacing, heights: move heights, holes: move holes })
             let body = stage.space.add_body(artery.physics.BodySpec { motion: .Static, at: v3(shape.at(fx), 0.0, shape.at(fz)) })
             stage.space.add_shape(body, artery.physics.ShapeSpec { form: .Field { it: fid }, friction: 0.7 })
-            out.push((key, body, fid, held.version))
+            ts.fields.push((key, body, fid, held.version))
         }
     }
-    // The oldest fields that were not leaves are left to go, and the new list replaces them.
-    ts.fields = move out
+    // What is no leaf any more goes once all leaves can be stood on, so that nobody falls through.
+    for f in old {
+        if leaves.contains(f.0) { continue }
+        if ts.fields_behind > 0 { ts.fields.push(f) } else if stage.space.has(f.1) { stage.space.remove_body(f.1) }
+    }
+    spent
 }

@@ -19,7 +19,14 @@ struct MarkSurface {
     tris: Vec<u32>
     mid_x: f32
     has: bool
+    /// How many triangles were counted and then put into their cells, all of them twice once the grid is whole.
+    sorted: u64 = 0
+    /// How many triangles each cell gets, and then where the next one of it goes.
+    fill: Vec<u32> = []
 }
+
+/// How much work it is to find the cells of a triangle.
+const CELLS_WORK: u64 = 10
 
 fn mark_cell_of(s: MarkSurface, p: math.Vec3) -> (i64, i64, i64) {
     (
@@ -42,7 +49,7 @@ fn mark_cell_clamp(s: MarkSurface, x: i64, y: i64, z: i64) -> (i64, i64, i64) {
     (cx, cy, cz)
 }
 
-/// Builds a mark surface from collected material triangles.
+/// A mark surface from collected material triangles, with a grid that is still empty.
 fn mark_surface_finish(move positions: Vec<math.Vec3>, move normals: Vec<math.Vec3>, move uvs: Vec<math.Vec2>, move indices: Vec<u32>) -> MarkSurface {
     let has = positions.len() > 0 && normals.len() == positions.len() && uvs.len() == positions.len()
     let lo = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
@@ -57,49 +64,60 @@ fn mark_surface_finish(move positions: Vec<math.Vec3>, move normals: Vec<math.Ve
     let nx = if has { ((hi.x - lo.x) / cell).floor().to_i64() + 1 } else { 1 }
     let ny = if has { ((hi.y - lo.y) / cell).floor().to_i64() + 1 } else { 1 }
     let nz = if has { ((hi.z - lo.z) / cell).floor().to_i64() + 1 } else { 1 }
-    let s = MarkSurface {
+    MarkSurface {
         positions: positions, normals: normals, uvs: uvs, indices: indices,
         lo: lo, hi: hi, cell: cell, nx: nx, ny: ny, nz: nz,
         first: [], tris: [], mid_x: (lo.x + hi.x) * 0.5, has: has
     }
-    if !has || s.indices.len() < 3 { return s }
-    let cells = (s.nx * s.ny * s.nz).to_u64()
-    let counts = Vec.filled(cells, 0u32)
-    let tri_count = s.indices.len() / 3
-    for ti in 0..tri_count {
-        let i0 = s.indices[ti * 3].to_u64()
-        let i1 = s.indices[ti * 3 + 1].to_u64()
-        let i2 = s.indices[ti * 3 + 2].to_u64()
-        let (a, b, c) = (s.positions[i0], s.positions[i1], s.positions[i2])
-        let (x0, y0, z0) = mark_cell_clamp(s, ((a.x.min(b.x).min(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.min(b.y).min(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.min(b.z).min(c.z) - s.lo.z) / s.cell).floor().to_i64())
-        let (x1, y1, z1) = mark_cell_clamp(s, ((a.x.max(b.x).max(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.max(b.y).max(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.max(b.z).max(c.z) - s.lo.z) / s.cell).floor().to_i64())
-        for z in z0..=z1 { for y in y0..=y1 { for x in x0..=x1 { counts[mark_cell_at(s, x, y, z)] += 1 } } }
-    }
-    let first = Vec.filled(cells + 1, 0u32)
-    for i in 0..cells { first[i + 1] = first[i] + counts[i] }
-    let tris = Vec.filled(first[cells].to_u64(), 0u32)
-    let fill = first.clone()
-    for ti in 0..tri_count {
-        let i0 = s.indices[ti * 3].to_u64()
-        let i1 = s.indices[ti * 3 + 1].to_u64()
-        let i2 = s.indices[ti * 3 + 2].to_u64()
-        let (a, b, c) = (s.positions[i0], s.positions[i1], s.positions[i2])
-        let (x0, y0, z0) = mark_cell_clamp(s, ((a.x.min(b.x).min(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.min(b.y).min(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.min(b.z).min(c.z) - s.lo.z) / s.cell).floor().to_i64())
-        let (x1, y1, z1) = mark_cell_clamp(s, ((a.x.max(b.x).max(c.x) - s.lo.x) / s.cell).floor().to_i64(), ((a.y.max(b.y).max(c.y) - s.lo.y) / s.cell).floor().to_i64(), ((a.z.max(b.z).max(c.z) - s.lo.z) / s.cell).floor().to_i64())
+}
+
+fn MarkSurface.is_whole(s: MarkSurface) -> bool { !s.has || s.indices.len() < 3 || s.sorted == s.indices.len() / 3 * 2 }
+
+/// The first and the last cell that a triangle touches.
+fn MarkSurface.cells_of(s: MarkSurface, ti: u64) -> ((i64, i64, i64), (i64, i64, i64)) {
+    let (a, b, c) = (s.positions[s.indices[ti * 3].to_u64()], s.positions[s.indices[ti * 3 + 1].to_u64()], s.positions[s.indices[ti * 3 + 2].to_u64()])
+    let (low, high) = (mark_cell_of(s, a.min(b).min(c)), mark_cell_of(s, a.max(b).max(c)))
+    (mark_cell_clamp(s, low.0, low.1, low.2), mark_cell_clamp(s, high.0, high.1, high.2))
+}
+
+/// Puts more triangles into the grid and gives how much work it was.
+fn MarkSurface.step(mut s: MarkSurface, work: u64) -> u64 {
+    if work == 0 || s.is_whole() { return 0 }
+    let count = s.indices.len() / 3
+    if s.sorted == 0 { s.fill = Vec.filled((s.nx * s.ny * s.nz).to_u64(), 0) }
+    let filling = s.sorted >= count
+    let from = if filling { s.sorted - count } else { s.sorted }
+    let end = std.num.min(from + (work - 1) / CELLS_WORK + 1, count)
+    for ti in from..end {
+        let ((x0, y0, z0), (x1, y1, z1)) = s.cells_of(ti)
         for z in z0..=z1 { for y in y0..=y1 { for x in x0..=x1 {
-            let ci = mark_cell_at(s, x, y, z)
-            tris[fill[ci].to_u64()] = ti.to_u32()
-            fill[ci] += 1
+            let at = mark_cell_at(s, x, y, z)
+            if filling { s.tris[s.fill[at].to_u64()] = ti.to_u32() }
+            s.fill[at] += 1
         } } }
     }
-    let out = s
-    out.first = first
-    out.tris = tris
-    out
+    s.sorted += end - from
+    if s.sorted == count {
+        let sum: u32 = 0
+        s.first = Vec.with_capacity(s.fill.len() + 1)
+        for n in s.fill { s.first.push(sum); sum += n }
+        s.first.push(sum)
+        s.fill = s.first.clone()
+        s.tris = Vec.filled(sum.to_u64(), 0)
+    }
+    if s.is_whole() { s.fill = [] }
+    (end - from) * CELLS_WORK
 }
 
 /// Builds the material's rest surface triangles and the triangle grid they sit in.
 pub fn MarkSurface.of(m: artery.model.Model, material: u32) -> MarkSurface {
+    let s = MarkSurface.gather(m, material)
+    while !s.is_whole() { s.step(std.u64.MAX) }
+    s
+}
+
+/// The material's rest surface triangles, before `step` puts them into the grid.
+fn MarkSurface.gather(m: artery.model.Model, material: u32) -> MarkSurface {
     let positions: Vec<math.Vec3> = []
     let normals: Vec<math.Vec3> = []
     let uvs: Vec<math.Vec2> = []
@@ -144,7 +162,9 @@ pub fn MarkSurface.of_parts(parts: [(str, Vec<math.Vec3>, Vec<math.Vec3>, Vec<ma
             if idx >= part.1.len() { indices.push(0) } else { indices.push((base.to_u64() + idx).to_u32()) }
         }
     }
-    mark_surface_finish(move positions, move normals, move uvs, move indices)
+    let s = mark_surface_finish(move positions, move normals, move uvs, move indices)
+    while !s.is_whole() { s.step(std.u64.MAX) }
+    s
 }
 
 fn mark_close_point(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> CloseHit {

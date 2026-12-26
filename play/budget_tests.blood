@@ -1,0 +1,244 @@
+namespace artery.play
+
+test "a budget never passes what it was allowed, never stops, and is the same for every shot"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let out = artery.app.Output.new()
+    let live = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let shot = artery.engine.Stage.new(artery.app.Host.read(artery.app.HAS_SHOT, 48000), mut out)
+    let (b, s) = (Budget {}, Budget {})
+    if seed % 2 == 0 { b.lead(mut live); s.lead(mut shot) }
+    let most: u64 = if seed % 2 == 0 { std.u64.MAX } else { 1 + d.below(3000000).to_u64() }
+    for i in 0..300u64 {
+        b.opening = i < 40
+        if seed % 2 == 1 { live.work = most; shot.work = most }
+        // From standing still to pictures that take half a minute.
+        let seconds: f32 = match d.below(5) { 0 => 0.0, 1 => d.between(0.0, 30.0), _ => d.between(0.004, 0.02) }
+        b.open(live, seconds)
+        s.open(shot, seconds)
+        let full = if b.opening { OPENING_WORK } else { PLAY_WORK }
+        assert b.units <= std.num.min(most, full) && b.units >= std.num.min(most, full / 8)
+        assert s.units == std.num.min(most, SHOT_WORK)
+        for _ in 0..d.below(4) {
+            assert b.early() <= b.left() && b.left() <= b.late() && b.late() > 0
+            b.spend(d.below(900000).to_u64())
+        }
+        b.close(mut live)
+        s.close(mut shot)
+        assert live.work > 0 && live.work <= full && shot.work > 0
+    }
+}
+
+test "quick pictures bring the pace back after a slow one" {
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let b = Budget {}
+    b.lead(mut stage)
+    for _ in 0..10 { b.open(stage, 0.016); b.close(mut stage) }
+    assert b.pace == 1.0
+    b.open(stage, 0.2)
+    assert b.pace == 0.5
+    for _ in 0..20 { b.open(stage, 0.016) }
+    assert b.pace == 1.0
+}
+
+/// A level of one person whose files are all there, on its way to the screen.
+struct Arriving { set: Set, stage: artery.engine.Stage, out: artery.app.Output, level: artery.level.Level, checker: artery.gpu.Checker, uploads: artery.terrain.Uploads, seen: f32 = 0.0 }
+
+fn person_of(ears: str, size: f32, skin: i64) -> AppearancePart {
+    app(5, [AppearancePartPin { slot: "ears", part: ears.clone() }, AppearancePartPin { slot: "hair", part: "" }].to_vec(),
+        [AppearanceControlPin { name: "size", value: size }].to_vec(), [AppearanceColourPin { name: "skin", choice: skin }].to_vec(), 1.75)
+}
+
+fn clip_part(speed: f32) -> FigurePart { FigurePart { file: "", height: 0.0, rig: .None, clip: "Idle", speed: speed, start: 0.0, morphs: [], pieces: [], soft_stacks: [] } }
+
+fn arriving(size: f32) -> Arriving fails { artery.level.Bad, artery.gpu.Fault } {
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let a = Arriving { set: Set.new(), stage: move stage, out: move out, level: artery.level.Level.new(), checker: artery.gpu.Checker.new(), uploads: artery.terrain.Uploads.new() }
+    a.level.put(artery.level.Item { id: 1, name: "one", parts: [artery.level.Part.of("appearance", person_of("ears1", size, 0))?, artery.level.Part.of("figure", clip_part(1.0))?] }, 0)
+    a.set.want(a.level, kinds(), [], mut a.stage, mut a.out)
+    a.stage.assets.step([artery.app.Arrival { request: 1, bytes: .Some(bytes_of(APPEARANCE_CHAR)) }], mut a.out.ask, 100000)
+    a.stage.work = 1
+    a.set.follow(a.level, [], mut a.stage, mut a.out)
+    a.stage.assets.step([
+        artery.app.Arrival { request: 2, bytes: .Some(animated_model_bytes()) },
+        artery.app.Arrival { request: 3, bytes: .Some(model_bytes("base", "cloth", "{}")) },
+        artery.app.Arrival { request: 4, bytes: .Some(model_bytes("ears", "skin", "{}")) }
+    ], mut a.out.ask, 100000)
+    a.picture(1)?
+    let shapes = one_move("Large", 0.3)
+    a.stage.assets.step([
+        artery.app.Arrival { request: 5, bytes: .Some(shapes.clone()) }, artery.app.Arrival { request: 6, bytes: .Some(shapes.clone()) }, artery.app.Arrival { request: 7, bytes: .Some(shapes) }
+    ], mut a.out.ask, 100000)
+    a
+}
+
+/// One picture that may do `work`. Its stream must pass, and what it puts on the GPU is kept.
+fn Arriving.picture(mut a: Arriving, work: u64) fails { artery.gpu.Fault } {
+    a.stage.work = work
+    a.set.draw(mut a.stage, artery.render.Camera { eye: v3(0.0, 2.0, 6.0), target: math.Vec3.ZERO }, 0.016, mut a.out)
+    let before = a.out.gpu.making.len()
+    let _ = a.stage.figures.load(mut a.stage.renderer, mut a.out.gpu, a.stage.work)
+    a.uploads.read(a.out.gpu.making[before..a.out.gpu.making.len()])
+    a.checker.read(a.out.gpu)?
+    a.out.begin()
+    a.seen = a.set.loading(a.stage)
+}
+
+@timeout(secs: 200)
+test "a person comes out the same however little of it is made at a time, and loading is over only then"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let size = d.between(-1.0, 2.0)
+    let (whole, parts) = (arriving(size)?, arriving(size)?)
+    for _ in 0..12 { whole.picture(std.u64.MAX)? }
+    assert whole.seen == 1.0 && whole.set.problems().len() == 0
+    let (pictures, last): (u64, f32) = (0, 0.0)
+    while parts.seen < 1.0 {
+        parts.picture(if seed % 3 == 0 { 1 } else { 1 + d.below(4000000).to_u64() })?
+        assert parts.seen >= last
+        last = parts.seen
+        // Nothing is said to be there while anything is still on its way.
+        let there = parts.set.records[0].figure is .Some(fig) && parts.stage.figures.is_finished(fig.spec_figure(parts.set))
+        assert there == (parts.seen == 1.0)
+        pictures += 1
+        assert pictures < 5000
+    }
+    assert parts.set.problems().len() == 0
+    if seed % 3 == 0 { assert pictures > 5 }
+    let a = whole.set.dressed[0]
+    let b = parts.set.dressed[0]
+    assert a.key == b.key && a.low == b.low && a.high == b.high && a.grown == b.grown
+    let (p, q) = (a.character.skeleton().rest, b.character.skeleton().rest)
+    assert p.len() == q.len()
+    for i in 0..p.len() { assert p[i].at == q[i].at && p[i].turn == q[i].turn && p[i].scale == q[i].scale }
+    assert whole.uploads.marks().len() > 2 && whole.uploads.marks() == parts.uploads.marks()
+}
+
+/// The figure that a standing person is drawn as.
+fn FigureState.spec_figure(f: FigureState, s: Set) -> artery.figure.FigureId {
+    if s.figure_specs[f.spec] is .Some(spec) { spec.main_figure } else { artery.figure.FigureId { at: 0, age: 0 } }
+}
+
+test "edits that change no geometry keep the dressed body and put nothing on the GPU"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let a = arriving(0.5)?
+    for _ in 0..12 { a.picture(std.u64.MAX)? }
+    assert a.seen == 1.0
+    let .Some(first) = a.set.records[0].figure else { assert false; return }
+    let (body, spec) = (first.spec_figure(a.set), first.spec)
+    for i in 0..8u64 {
+        let (skin, speed) = (d.below(2).to_i64(), d.between(0.1, 3.0))
+        let item = artery.level.Item { id: 1, name: "one", parts: [artery.level.Part.of("appearance", person_of("ears1", 0.5, skin))?, artery.level.Part.of("figure", clip_part(speed))?] }
+        if d.below(2) == 0 { item.pose = artery.world.Pose { at: v3(d.between(-9.0, 9.0), 0.0, 1.0) } }
+        a.level.put(move item, 0)
+        a.set.follow(a.level, [1], mut a.stage, mut a.out)
+        assert a.set.tailor is .None && a.set.dressed.len() == 1
+        let words = a.uploads.marks()
+        a.picture(1)?
+        a.picture(1)?
+        assert a.uploads.marks() == words && a.stage.figures.waiting() == 0
+        let .Some(now) = a.set.records[0].figure else { assert false; return }
+        assert now.spec_figure(a.set) == body && a.set.loading(a.stage) == 1.0
+    }
+}
+
+test "a body is copied whole however little of it at a time"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let from = artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] }
+    for i in 0..d.below(4) {
+        let side = 1 + d.below(40)
+        let texels: Vec<u8> = []
+        for _ in 0..side * side * 4 { texels.push(d.below(256).to_u8()) }
+        from.images.push(artery.model.Picture { name: "$i", width: side, height: side, texels: move texels })
+    }
+    for i in 0..d.below(4) {
+        let mesh = artery.model.Mesh { name: "m$i", parts: [], morphs: [] }
+        let morphs = d.below(4).to_u64()
+        for m in 0..morphs { mesh.morphs.push(artery.model.MorphName { name: "k$m", weight: 0.5 }) }
+        for _ in 0..d.below(3) {
+            let n = d.below(50).to_u64()
+            let points = Vec.filled(n, v3(d.between(-1.0, 1.0), 2.0, 3.0))
+            let part = artery.model.Part { positions: points.clone(), normals: points.clone(), tangents: [], uvs: [], uvs2: [], colors: [], joints: [], weights: [], indices: [], material: .None, morphs: [], keep_rim: d.below(2) == 0 }
+            for _ in 0..morphs { part.morphs.push(artery.model.Morph { positions: Vec.filled(n, v3(d.between(-1.0, 1.0), 0.0, 0.0)), normals: [] }) }
+            mesh.parts.push(move part)
+        }
+        from.meshes.push(move mesh)
+    }
+    let to = artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] }
+    while copy_some(from, mut to, 1 + d.below(200).to_u64()) > 0 {}
+    assert to.images.len() == from.images.len() && to.meshes.len() == from.meshes.len()
+    for i in 0..from.images.len() { assert to.images[i].texels == from.images[i].texels && to.images[i].width == from.images[i].width }
+    for i in 0..from.meshes.len() {
+        let a = from.meshes[i]
+        let b = to.meshes[i]
+        assert a.name == b.name && a.parts.len() == b.parts.len() && a.morphs.len() == b.morphs.len()
+        for k in 0..a.parts.len() {
+            let p = a.parts[k]
+            let q = b.parts[k]
+            assert p.positions == q.positions && p.normals == q.normals && p.keep_rim == q.keep_rim && p.morphs.len() == q.morphs.len()
+            for m in 0..p.morphs.len() { assert p.morphs[m].positions == q.morphs[m].positions }
+        }
+    }
+}
+
+@timeout(secs: 200)
+test "weather and new rules keep the ground and the plants' pictures"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let set = Set.new()
+    let level = artery.level.Level.new()
+    let ground: TerrainPart = nav_part("terrain", r#"{"source":"country","spacing":4,"levels":1,"seed":7,"nodes":32,"peaks":100,"land":0.8,"steepest":0.85,"gullies":1,"terraces":0.6,"spring":90000,"folder":"ground","files_at_once":4,"budget":544,"snow":0,"wetness":0,"sea_level":0,"rules":[],"layers":[]}"#)?.read<TerrainPart>()?
+    let k = kinds()
+    let plants: PlantsPart = k.list[k.find("plants") ?? 0].fresh().read<PlantsPart>()?
+    level.put(artery.level.Item { id: 1, name: "ground", parts: [artery.level.Part.of("terrain", ground)?] }, 0)
+    level.put(artery.level.Item { id: 2, name: "plants", parts: [artery.level.Part.of("plants", plants)?] }, 1)
+    set.want(level, k, [], mut stage, mut out)
+    set.follow(level, [], mut stage, mut out)
+    let camera = artery.render.Camera { eye: v3(0.0, 60.0, 6.0), target: math.Vec3.ZERO }
+    let (pictures, last): (u64, f32) = (0, 0.0)
+    while set.loading(stage) < 1.0 {
+        stage.work = std.u64.MAX
+        set.draw(mut stage, camera, 0.016, mut out)
+        assert set.loading(stage) >= last
+        last = set.loading(stage)
+        out.begin()
+        pictures += 1
+        assert pictures < 4000
+    }
+    let (heights, tiles) = if set.records[0].terrain is .Some(ts) { (ts.ground.held[0].tile.heights.clone(), ts.ground.held.len()) } else { assert false; return }
+    for _ in 0..3 {
+        ground.snow = d.between(0.0, 1.0)
+        ground.wetness = d.between(0.0, 1.0)
+        plants.seed = d.below(1000).to_i64()
+        level.put(artery.level.Item { id: 1, name: "ground", parts: [artery.level.Part.of("terrain", ground)?] }, 0)
+        level.put(artery.level.Item { id: 2, name: "plants", parts: [artery.level.Part.of("plants", plants)?] }, 1)
+        set.follow(level, [1, 2], mut stage, mut out)
+        let .Some(ts) = set.records[0].terrain else { assert false; return }
+        assert ts.snow == ground.snow
+        assert ts.ground.held.len() == tiles
+        assert ts.ground.held[0].tile.heights == heights
+        assert ts.terrain.is_ready()
+        let .Some(ps) = set.records[1].plants else { assert false; return }
+        assert ps.plants.share() == 1.0
+        out.begin()
+    }
+}
+
+test "ground that comes tile by tile can be stood on everywhere, and on one tile only"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let shape = artery.terrain.Shape { spacing: 2.0, levels: 3 }
+    let g = artery.terrain.Ground.new(shape)
+    let eye = v3(d.between(-1500.0, 1500.0), 20.0, d.between(-1500.0, 1500.0))
+    for _ in 0..12 {
+        g.tend([eye])
+        for key in g.missing.clone() {
+            if d.below(3) == 0 || (key.level < shape.levels && g.place_of(key.parent()) is .None) { continue }
+            g.give(key, artery.terrain.Tile.flat(3.0))
+        }
+        if g.held.len() == 0 { continue }
+        let area: u64 = 0
+        for key in terrain_leaves(g) { area += 1u64 << (2 * key.level).to_u64() }
+        assert area == 1u64 << (2 * shape.levels).to_u64()
+    }
+}

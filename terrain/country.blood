@@ -3,7 +3,7 @@
 /// It is made in two parts. First the lie of the whole land, as rivers and time would shape it: the
 /// ground rises where noise says there are mountains, water runs down it and cuts in the more of it
 /// comes together (the stream power law, solved as Braun and Willett do), and slopes too steep to
-/// stand slide. That runs on a grid over the world, coarse first and then finer, a step a call.
+/// stand slide. That runs on a grid over the world, coarse first and then finer, a piece a call.
 /// Then any tile can be made from it on its own, with gullies, hills, rock and river beds added:
 /// each sample follows from its place alone, so tiles meet without seams whatever the order.
 namespace artery.terrain
@@ -37,6 +37,13 @@ const STAGE_STEPS: [u64; 4] = [90, 50, 36, 24]
 const STEPS: u64 = 8192
 const NIL: u32 = 0xFFFFFFFF
 
+/// What the next call to `Country.work` does.
+@derive(Copy, Eq) enum Shaping { SetOut, Fill, Flood, Drain, Cut, Slide, Slopes, Rivers }
+
+/// Rounds of sliding in a step, and nodes that the water reaches in a piece.
+const SLIDES: u64 = 4
+const FLOOD: u64 = 32768
+
 pub struct Country {
     pub spec: CountrySpec
     /// What lies where. Change them before the first tile is made.
@@ -47,6 +54,11 @@ pub struct Country {
     priv seed: u32
     priv stage: u64
     priv step: u64
+    priv shaping: Shaping
+    /// How far the piece at hand has got: rows set out, sorted heights flooded or rounds of sliding.
+    priv at: u64
+    /// Heights of the stage before.
+    priv before: Vec<f32>
     priv nodes: u64
     /// Metres above the sea.
     priv heights: Vec<f32>
@@ -62,12 +74,14 @@ pub struct Country {
     priv heads: Vec<u32>
     priv nexts: Vec<u32>
     priv drive: f32
+    /// The highest node when the water began to run.
+    priv top: f32
 }
 
 pub fn Country.new(spec: CountrySpec) -> Country requires spec.nodes >= 32 && spec.nodes <= 4096 && spec.nodes & (spec.nodes - 1) == 0 {
     let c = Country {
         spec: spec, rules: natural_layers(), reaches: [], blocks: Blocks { starts: [], items: [] }, seed: ((spec.seed ^ spec.seed >> 32) & 0xFFFFFFFF).to_u32()
-        stage: 0, step: 0, nodes: 0, heights: [], drains: [], rough: [], rise: [], soft: [], level: [], down: [], order: [], heads: [], nexts: [], drive: 1.0
+        stage: 0, step: 0, shaping: .SetOut, at: 0, before: [], nodes: 0, heights: [], drains: [], rough: [], rise: [], soft: [], level: [], down: [], order: [], heads: [], nexts: [], drive: 1.0, top: 1.0
     }
     c.begin_stage()
     c
@@ -85,26 +99,76 @@ fn Country.stages(c: Country) -> u64 {
 }
 fn steps_of(stage: u64) -> u64 { STAGE_STEPS[std.num.min(stage, STAGE_STEPS.len() - 1)] }
 
-/// Shapes the land a little further, and says whether it is done. The last steps take longest,
-/// some 20 milliseconds each for 512 nodes.
+/// Shapes the land a little further, and says whether it is done. The longest calls take a few
+/// milliseconds for 512 nodes.
 pub fn Country.work(mut c: Country) -> bool {
-    if c.is_ready() { return true }
-    c.run_water()
-    c.cut()
-    c.slide()
-    c.step += 1
-    if c.step < steps_of(c.stage) { return false }
-    c.step = 0
-    c.stage += 1
-    if c.is_ready() { c.finish() } else { c.begin_stage() }
+    let _ = c.piece()
     c.is_ready()
 }
 
-/// Calls to `work` still to come.
-pub fn Country.steps_left(c: Country) -> u64 {
-    let left: u64 = 0
-    for i in c.stage..c.stages() { left += steps_of(i) }
-    left - (if c.is_ready() { 0u64 } else { c.step })
+/// Shapes the land for about `work` units of ten nanoseconds, and gives how much it did.
+pub fn Country.work_some(mut c: Country, work: u64) -> u64 {
+    let spent: u64 = 0
+    while spent < work && !c.is_ready() { spent += c.piece() }
+    spent
+}
+
+/// About how much of the land is shaped, from 0 to 1.
+pub fn Country.share(c: Country) -> f32 {
+    if c.is_ready() { return 1.0 }
+    let (done, all): (f32, f32) = (0.0, 0.0)
+    for i in 0..c.stages() {
+        let one: f32 = c.nodes_at(i).to_f32() * c.nodes_at(i).to_f32()
+        all += one * steps_of(i).to_f32()
+        done += one * (if i < c.stage { steps_of(i).to_f32() } else if i == c.stage { c.step.to_f32() } else { 0.0 })
+    }
+    (done / all).min(0.99)
+}
+
+/// Does what comes next, and gives how much it was.
+fn Country.piece(mut c: Country) -> u64 {
+    if c.is_ready() { return 0 }
+    let nodes = c.nodes * c.nodes
+    match c.shaping {
+        .SetOut => {
+            let n = c.nodes
+            c.set_out(c.at)
+            c.at += 1
+            if c.at == n { c.before = []; c.go_to(.Fill) }
+            n * 120
+        }
+        .Fill => { c.fill(); c.go_to(.Flood); nodes / 2 }
+        .Flood => {
+            c.flood()
+            if c.at == STEPS { c.go_to(.Drain) }
+            std.num.min(nodes, FLOOD) * 6
+        }
+        .Drain => {
+            c.drain()
+            c.go_to(if c.step == steps_of(c.stage) { .Slopes } else { .Cut })
+            nodes
+        }
+        .Cut => { c.cut(); c.go_to(.Slide); nodes * 2 }
+        .Slide => {
+            c.slide()
+            c.at += 1
+            if c.at == SLIDES {
+                c.step += 1
+                if c.step < steps_of(c.stage) { c.go_to(.Fill) }
+                else if c.stage + 1 < c.stages() { c.step = 0; c.stage += 1; c.begin_stage() }
+                // Water runs once more, over the land as it ends.
+                else { c.go_to(.Fill) }
+            }
+            nodes * 2
+        }
+        .Slopes => { c.find_slopes(); c.go_to(.Rivers); nodes * 4 }
+        .Rivers => { c.trace_rivers(); c.finish(); nodes * 4 }
+    }
+}
+
+fn Country.go_to(mut c: Country, shaping: Shaping) {
+    c.shaping = shaping
+    c.at = 0
 }
 
 /// How far inland a place is: above 0 on land, and below in the sea.
@@ -119,11 +183,10 @@ fn Country.inland(c: Country, x: f32, z: f32) -> f32 {
     c.spec.land + 0.02 - far + bays - ease(0.78, 1.0, edge) * 1.2
 }
 
-/// Sets out the grid of a stage, from the one before if there was one.
+/// Begins the grid of a stage, which `Country.set_out` fills from the one before if there was one.
 fn Country.begin_stage(mut c: Country) {
-    let (n, before) = (c.nodes_at(c.stage), c.nodes)
-    let size = c.spec.shape.size()
-    let old = std.mem.take(mut c.heights)
+    let n = c.nodes_at(c.stage)
+    c.before = std.mem.take(mut c.heights)
     c.nodes = n
     c.heights = Vec.filled(n * n, 0.0)
     c.drains = Vec.filled(n * n, 0.0)
@@ -133,34 +196,41 @@ fn Country.begin_stage(mut c: Country) {
     c.down = Vec.filled(n * n, 0)
     c.nexts = Vec.filled(n * n, 0)
     c.heads = Vec.filled(STEPS, NIL)
+    c.go_to(.SetOut)
+}
+
+/// Raises the first ground of a row of nodes.
+fn Country.set_out(mut c: Country, j: u64) {
+    let n = c.nodes
+    let size = c.spec.shape.size()
     let apart: f32 = size / n.to_f32()
-    for j in 0..n {
-        for i in 0..n {
-            let (x, z): (f32, f32) = ((i.to_f32() + 0.5) * apart - size * 0.5, (j.to_f32() + 0.5) * apart - size * 0.5)
-            let at = j * n + i
-            let inland = c.inland(x, z)
-            if inland <= 0.0 {
-                c.rise[at] = -1.0
-                c.heights[at] = -1.5 - 70.0 * ease(0.0, 0.5, -inland)
-                continue
-            }
-            // Mountains stand along bent belts, with branching spurs and saddles between summits.
-            let bend = layered(x, z, size * 0.4, size * 0.12, 0.5, 2, c.seed + 21)
-            let belt = crests(x + bend.value, z - bend.value, size * 0.60, 1.0, 3, c.seed + 22)
-            let spur_bend = layered(x, z, size * 0.19, size * 0.055, 0.5, 2, c.seed + 28)
-            let spur = crests(x + bend.value * 1.3 + spur_bend.value, z - bend.value * 1.3 - spur_bend.value, size * 0.23, 1.0, 2, c.seed + 27)
-            let range: f32 = belt * (0.62 + 0.54 * spur)
-            let mass: f32 = ease(0.22, 0.66, inland + layered(x, z, size * 0.25, 0.35, 0.5, 3, c.seed + 23).value) * ease(0.30, 0.94, range)
-            let hills: f32 = ease(-0.2, 0.7, layered(x, z, size * 0.15, 1.0, 0.5, 3, c.seed + 24).value)
-            c.rise[at] = ease(0.0, 0.2, inland) * (0.045 + 0.10 * hills) + mass * (0.6 + 0.4 * hills)
-            c.soft[at] = (layered(x, z, size * 0.06, 1.6, 0.6, 3, c.seed + 25).value).exp()
-            c.heights[at] = if before == 0 { 2.0 + 60.0 * c.rise[at] + 6.0 * share_of(scramble(i.to_u32(), j.to_u32(), c.seed)) } else {
-                // The grid before had a node amid each four of this.
-                let (u, v): (f32, f32) = ((i.to_f32() + 0.5) * 0.5 - 0.5, (j.to_f32() + 0.5) * 0.5 - 0.5)
-                (between_nodes(old, before, u, v) + 0.02 * apart * (share_of(scramble(i.to_u32(), j.to_u32(), c.seed + 26)) - 0.5)).max(0.1)
-            }
+    let old = std.mem.take(mut c.before)
+    for i in 0..n {
+        let (x, z): (f32, f32) = ((i.to_f32() + 0.5) * apart - size * 0.5, (j.to_f32() + 0.5) * apart - size * 0.5)
+        let at = j * n + i
+        let inland = c.inland(x, z)
+        if inland <= 0.0 {
+            c.rise[at] = -1.0
+            c.heights[at] = -1.5 - 70.0 * ease(0.0, 0.5, -inland)
+            continue
+        }
+        // Mountains stand along bent belts, with branching spurs and saddles between summits.
+        let bend = layered(x, z, size * 0.4, size * 0.12, 0.5, 2, c.seed + 21)
+        let belt = crests(x + bend.value, z - bend.value, size * 0.60, 1.0, 3, c.seed + 22)
+        let spur_bend = layered(x, z, size * 0.19, size * 0.055, 0.5, 2, c.seed + 28)
+        let spur = crests(x + bend.value * 1.3 + spur_bend.value, z - bend.value * 1.3 - spur_bend.value, size * 0.23, 1.0, 2, c.seed + 27)
+        let range: f32 = belt * (0.62 + 0.54 * spur)
+        let mass: f32 = ease(0.22, 0.66, inland + layered(x, z, size * 0.25, 0.35, 0.5, 3, c.seed + 23).value) * ease(0.30, 0.94, range)
+        let hills: f32 = ease(-0.2, 0.7, layered(x, z, size * 0.15, 1.0, 0.5, 3, c.seed + 24).value)
+        c.rise[at] = ease(0.0, 0.2, inland) * (0.045 + 0.10 * hills) + mass * (0.6 + 0.4 * hills)
+        c.soft[at] = (layered(x, z, size * 0.06, 1.6, 0.6, 3, c.seed + 25).value).exp()
+        c.heights[at] = if old.len() == 0 { 2.0 + 60.0 * c.rise[at] + 6.0 * share_of(scramble(i.to_u32(), j.to_u32(), c.seed)) } else {
+            // The grid before had a node amid each four of this.
+            let (u, v): (f32, f32) = ((i.to_f32() + 0.5) * 0.5 - 0.5, (j.to_f32() + 0.5) * 0.5 - 0.5)
+            (between_nodes(old, n / 2, u, v) + 0.02 * apart * (share_of(scramble(i.to_u32(), j.to_u32(), c.seed + 26)) - 0.5)).max(0.1)
         }
     }
+    c.before = move old
 }
 
 /// A grid's value between four nodes, held at its sides.
@@ -178,11 +248,12 @@ fn Country.begin_stage(mut c: Country) {
 /// The sea spreads inland over the lowest ground first, so each node is reached from where its
 /// water can leave, also out of a hollow. Sorting heights into steps makes that take a time in
 /// proportion to the nodes (after Barnes' priority flood).
-fn Country.run_water(mut c: Country) {
+/// `Country.fill` begins at the sea, `Country.flood` goes on inland, and `Country.drain` counts the rain.
+fn Country.fill(mut c: Country) {
     let n = c.nodes
     let top: f32 = 1.0
     for h in c.heights { top = top.max(h) }
-    let fine: f32 = (STEPS - 1).to_f32() / (top + 1.0)
+    c.top = top
     let (heads, nexts, level, down, order) = (std.mem.take(mut c.heads), std.mem.take(mut c.nexts), std.mem.take(mut c.level), std.mem.take(mut c.down), std.mem.take(mut c.order))
     order.clear()
     for h in mut heads { h = NIL }
@@ -196,10 +267,22 @@ fn Country.run_water(mut c: Country) {
             heads[0] = i.to_u32()
         }
     }
+    c.heads = move heads
+    c.nexts = move nexts
+    c.level = move level
+    c.down = move down
+    c.order = move order
+}
+
+fn Country.flood(mut c: Country) {
+    let n = c.nodes
+    let fine: f32 = (STEPS - 1).to_f32() / (c.top + 1.0)
+    let (heads, nexts, level, down, order) = (std.mem.take(mut c.heads), std.mem.take(mut c.nexts), std.mem.take(mut c.level), std.mem.take(mut c.down), std.mem.take(mut c.order))
+    let until = order.len() + FLOOD
     let around: [(i64, i64, f32); 8] = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 0.7071), (1, -1, 0.7071), (-1, 1, 0.7071), (1, 1, 0.7071)]
-    let step: u64 = 0
+    let step = c.at
     let side = n.to_i64()
-    while step < STEPS {
+    while step < STEPS && order.len() < until {
         let here = heads[step]
         if here == NIL {
             step += 1
@@ -238,7 +321,11 @@ fn Country.run_water(mut c: Country) {
     c.level = move level
     c.down = move down
     c.order = move order
-    let apart: f32 = c.spec.shape.size() / n.to_f32()
+    c.at = step
+}
+
+fn Country.drain(mut c: Country) {
+    let apart: f32 = c.spec.shape.size() / c.nodes.to_f32()
     for d in mut c.drains { d = apart * apart }
     for k in 0..c.order.len() {
         let i = c.order[c.order.len() - 1 - k].to_u64()
@@ -269,38 +356,35 @@ fn Country.cut(mut c: Country) {
     c.drive = c.drive * (c.spec.peaks / top).max(0.25).min(4.0).pow(0.35)
 }
 
-/// Lets slopes too steep to stand slide, and smooths soft ground a little.
+/// Lets slopes too steep to stand slide, and smooths soft ground a little. One round of `SLIDES`.
 fn Country.slide(mut c: Country) {
     let n = c.nodes
     let apart: f32 = c.spec.shape.size() / n.to_f32()
     let moved = std.mem.take(mut c.level)
-    for round in 0..4 {
-        for m in mut moved { m = 0.0 }
-        for j in 1..n - 1 {
-            for i in 1..n - 1 {
-                let at = j * n + i
-                if c.rise[at] < 0.0 { continue }
-                // Hard rock stands steeper.
-                let stands: f32 = c.spec.steepest * (1.35 - 0.35 * c.soft[at]).max(0.6).min(1.3)
-                let here = c.heights[at]
-                for to in [at + 1, at + n, at + n + 1, at + n - 1] {
-                    let far: f32 = if to == at + 1 || to == at + n { apart } else { apart * 1.4142 }
-                    let fall: f32 = here - c.heights[to]
-                    let over: f32 = (fall.abs() - stands * far).max(0.0) * 0.055 + fall.abs() * 0.004
-                    let part: f32 = if fall > 0.0 { over } else { -over }
-                    moved[at] -= part
-                    if c.rise[to] >= 0.0 { moved[to] += part }
-                }
+    for m in mut moved { m = 0.0 }
+    for j in 1..n - 1 {
+        for i in 1..n - 1 {
+            let at = j * n + i
+            if c.rise[at] < 0.0 { continue }
+            // Hard rock stands steeper.
+            let stands: f32 = c.spec.steepest * (1.35 - 0.35 * c.soft[at]).max(0.6).min(1.3)
+            let here = c.heights[at]
+            for to in [at + 1, at + n, at + n + 1, at + n - 1] {
+                let far: f32 = if to == at + 1 || to == at + n { apart } else { apart * 1.4142 }
+                let fall: f32 = here - c.heights[to]
+                let over: f32 = (fall.abs() - stands * far).max(0.0) * 0.055 + fall.abs() * 0.004
+                let part: f32 = if fall > 0.0 { over } else { -over }
+                moved[at] -= part
+                if c.rise[to] >= 0.0 { moved[to] += part }
             }
         }
-        for i in 0..n * n { c.heights[i] += moved[i] }
     }
+    for i in 0..n * n { c.heights[i] += moved[i] }
     c.level = move moved
 }
 
-/// Works out what tiles are made from, once the land is shaped.
-fn Country.finish(mut c: Country) {
-    c.run_water()
+/// Works out how rough the land is, once it is shaped.
+fn Country.find_slopes(mut c: Country) {
     let n = c.nodes
     let apart: f32 = c.spec.shape.size() / n.to_f32()
     c.rough = Vec.filled(n * n, 0.0)
@@ -312,7 +396,11 @@ fn Country.finish(mut c: Country) {
         }
     }
     for _ in 0..3 { smooth(mut c.rough, n) }
-    c.trace_rivers()
+}
+
+/// Lets go of what only shaping needed.
+fn Country.finish(mut c: Country) {
+    c.stage += 1
     c.rise = []
     c.soft = []
     c.level = []

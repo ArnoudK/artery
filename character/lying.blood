@@ -59,91 +59,169 @@ fn asked(now: [(f32, math.Vec3)], were: [(f32, math.Vec3)], step: math.Vec3) -> 
     (most, way.normalize_or_zero())
 }
 
-/// How the hands lie in every clip in which the body sits.
-fn lays_of(c: Character, k: Contacts, new: Stance, keys: [ShapeKey]) -> Vec<Lay> {
-    let out: Vec<Lay> = []
-    let s = c.skeleton
+/// Looking for how the hands lie in every clip in which the body sits, one round of trying at a time.
+struct LaySearch {
+    /// The body as changed, which gets what is found.
+    new: Stance
+    phase: LayPhase
+    clip: u64 = 0
+    hand: u64 = 0
+    stretch: u64 = 0
+    round: u64 = 0
+    /// Of the clip: its poses as settled, and all joints in model space as made and as settled.
+    poses: Vec<artery.world.Pose> = []
+    was: Vec<artery.world.Pose> = []
+    now: Vec<artery.world.Pose> = []
+    lap_was: Vec<(math.Vec3, math.Vec3)> = []
+    lap: Vec<(math.Vec3, math.Vec3)> = []
+    /// Of the hand: its skin, how that and the forearm's lay over the lap as made, and how much it comes down to it.
+    pads: Vec<(math.Vec3, math.Vec3)> = []
+    hand_were: Vec<(f32, math.Vec3)> = []
+    fore_were: Vec<(f32, math.Vec3)> = []
+    falls: f32 = 0.0
+    /// Of the stretch: where the hand went, and the elbow after it.
+    to: math.Vec3 = math.Vec3.ZERO
+    tried: Vec<artery.world.Pose> = []
+    spent: f32 = 0.0
+    /// The best stretch so far.
+    moved: math.Vec3 = math.Vec3.ZERO
+    turned: f32 = 0.0
+    least: f32 = 1000.0
+}
+@derive(Copy, Eq) enum LayPhase { Clip, Hand, Lie, Clear, Done }
+
+fn lay_search(k: Contacts, move new: Stance) -> LaySearch {
     let lap = k.group(.Lap, 0)
-    if lap.end == lap.first { return out }
-    for still in k.seated {
-        let poses = still.poses.clone()
-        move_shape_joints(c.moves, keys, s.rest.view_of(), mut poses)
-        settle_all(c, k, keys, still.poses, still.weights, .Some(new.clone()), mut poses)
-        let (was, now): (Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], [])
-        s.to_model(still.poses, mut was)
-        s.to_model(poses, mut now)
-        let (lap_was, lap_now) = (placed_group(k, k.plain, lap, was), placed_group(k, new, lap, now))
-        for hand in 0..k.hands.len() {
-            let Lying { limb, on, slide } = k.hands[hand]
-            let end = now[limb.end.to_u64()]
-            let g = k.group(.Hand, hand)
-            let (pads_was, pads) = (placed_group(k, k.plain, g, was), placed_group(k, new, g, now))
-            let (shoulder, elbow) = (now[limb.upper.to_u64()].at, now[limb.lower.to_u64()].at)
-            let whole = shoulder.distance(elbow) + elbow.distance(end.at)
-            let slide = now[on.to_u64()].turn.mul_vec3(slide)
-            // A straight arm cannot go round a belly, so then the hand lies nearer to the hip.
-            let (moved, turned, least): (math.Vec3, f32, f32) = (math.Vec3.ZERO, 0.0, 1000.0)
-            for stretch in ARM_STRETCH {
-                let to = if g.end == g.first { math.Vec3.ZERO } else { hand_lies(pads_was, pads, lap_was, lap_now, end.at.sub(shoulder), slide, whole * stretch) }
-                let tried = poses.clone()
-                let (angle, left) = elbow_clears(k, new, hand, s, was, lap_was, lap_now, end.at.add(to), end.turn, mut tried)
-                if left < least - 0.002 { moved = to; turned = angle; least = left }
-                if least < 0.004 { break }
-            }
-            out.push(Lay { hand: hand, at: artery.animate.under(was[on.to_u64()], was[limb.end.to_u64()]).at, moved: now[on.to_u64()].turn.conjugate().mul_vec3(moved), elbow: turned })
-        }
-    }
-    out
+    LaySearch { new: move new, phase: if lap.end == lap.first || k.seated.len() == 0 { .Done } else { .Clip } }
 }
 
-/// How far a hand moves to be over the changed lap as it was over the made one. The wrist, `way` from the shoulder,
-/// keeps within `most` of it by giving along `slide`.
-fn hand_lies(pads_was: [(math.Vec3, math.Vec3)], pads: [(math.Vec3, math.Vec3)], lap_was: [(math.Vec3, math.Vec3)], lap: [(math.Vec3, math.Vec3)], way: math.Vec3, slide: math.Vec3, most: f32) -> math.Vec3 {
-    let were = over_all(pads_was, math.Vec3.ZERO, lap_was)
+fn LaySearch.is_done(l: LaySearch) -> bool { l.phase == .Done }
+
+/// One round, and what it took, counted in vertices.
+fn LaySearch.step(mut l: LaySearch, c: Character, k: Contacts, keys: [ShapeKey]) -> u64 {
+    match l.phase {
+        .Clip => l.open_clip(c, k, keys)
+        .Hand => l.open_hand(k)
+        .Lie => l.lie(k)
+        .Clear => l.clear(c, k)
+        .Done => 0
+    }
+}
+
+fn LaySearch.open_clip(mut l: LaySearch, c: Character, k: Contacts, keys: [ShapeKey]) -> u64 {
+    if l.clip >= k.seated.len() { l.phase = .Done; return 1 }
+    let s = c.skeleton
+    let still = k.seated[l.clip]
+    // The body as it was before any hand was found, for each clip alike.
+    let bare = l.new.clone()
+    bare.lays = []
+    l.poses = still.poses.clone()
+    move_shape_joints(c.moves, keys, s.rest.view_of(), mut l.poses)
+    settle_all(c, k, keys, still.poses, still.weights, .Some(move bare), mut l.poses)
+    s.to_model(still.poses, mut l.was)
+    s.to_model(l.poses, mut l.now)
+    let lap = k.group(.Lap, 0)
+    l.lap_was = placed_group(k, k.plain, lap, l.was)
+    l.lap = placed_group(k, l.new, lap, l.now)
+    l.hand = 0
+    l.phase = .Hand
+    100 * k.pads.len()
+}
+
+fn LaySearch.open_hand(mut l: LaySearch, k: Contacts) -> u64 {
+    if l.hand >= k.hands.len() { l.clip += 1; l.phase = .Clip; return 1 }
+    let (g, fore) = (k.group(.Hand, l.hand), k.group(.Fore, l.hand))
+    l.pads = placed_group(k, l.new, g, l.now)
+    l.hand_were = over_all(placed_group(k, k.plain, g, l.was), math.Vec3.ZERO, l.lap_was)
+    l.fore_were = over_all(placed_group(k, k.plain, fore, l.was), math.Vec3.ZERO, l.lap_was)
     let touches: f32 = 1000.0
-    for p in were { touches = touches.min(p.0) }
+    for p in l.hand_were { touches = touches.min(p.0) }
     // What lies on the lap comes down to it too; what was over it only keeps out.
-    let falls = ((LIES * 2.0 - touches) / LIES).max(0.0).min(1.0)
-    let moved = math.Vec3.ZERO
-    for _ in 0..16u64 {
-        let now = over_all(pads, moved, lap)
-        let (need, out) = asked(now, were, math.Vec3.ZERO)
-        let step = if need > 0.0 { need } else { need * falls }
-        moved = moved.add(out.scale(step))
-        if moved.length() > HAND_MOST { moved = moved.normalize_or_zero().scale(HAND_MOST) }
-        let gives = slide.scale(slid(way.add(moved), slide, most))
-        moved = moved.add(gives)
-        if step.abs() < 0.0005 && gives.length() < 0.0005 { break }
-    }
-    moved
+    l.falls = ((LIES * 2.0 - touches) / LIES).max(0.0).min(1.0)
+    l.moved = math.Vec3.ZERO
+    l.turned = 0.0
+    l.least = 1000.0
+    l.stretch = 0
+    l.open_stretch()
+    l.over_work(l.hand_were.len() + l.fore_were.len())
 }
 
-/// By which angle the elbow goes out for the forearm to come out of the belly, and how deep it is in it then.
-fn elbow_clears(k: Contacts, new: Stance, hand: u64, s: artery.animate.Skeleton, was: [artery.world.Pose], lap_was: [(math.Vec3, math.Vec3)], lap: [(math.Vec3, math.Vec3)], goal: math.Vec3, turn: math.Quat, mut poses: [artery.world.Pose]) -> (f32, f32) {
-    let (limb, g) = (k.hands[hand].limb, k.group(.Fore, hand))
-    swivel(s, limb, goal, turn, 0.0, mut poses)
-    if g.end == g.first { return (0.0, 0.0) }
-    let were = over_all(placed_group(k, k.plain, g, was), math.Vec3.ZERO, lap_was)
-    let all: Vec<artery.world.Pose> = []
-    let (spent, left): (f32, f32) = (0.0, 0.0)
-    for _ in 0..8u64 {
-        s.to_model(poses, mut all)
-        let (need, way) = asked(over_all(placed_group(k, new, g, all), math.Vec3.ZERO, lap), were, math.Vec3.ZERO)
-        left = need.max(0.0)
-        if need <= 0.001 { break }
-        let (shoulder, elbow) = (all[limb.upper.to_u64()].at, all[limb.lower.to_u64()].at)
-        let axis = goal.sub(shoulder).normalize_or_zero()
-        let arm = elbow.sub(shoulder)
-        let side = arm.sub(axis.scale(arm.dot(axis)))
-        let wide: f32 = side.length()
-        if wide < 0.01 { break }
-        // The forearm's middle goes about half as far as the elbow.
-        let angle = (need * 1.6 / wide).min(0.4)
-        let out = if axis.cross(side).dot(way) >= 0.0 { angle } else { -angle }
-        let next = (spent + out).max(-ELBOW_MOST).min(ELBOW_MOST)
-        if next == spent { break }
-        swivel(s, limb, goal, turn, next - spent, mut poses)
-        spent = next
+fn LaySearch.open_stretch(mut l: LaySearch) {
+    l.to = math.Vec3.ZERO
+    l.round = 0
+    l.phase = .Lie
+}
+
+/// What looking at so many pads over the lap takes, counted in vertices.
+fn LaySearch.over_work(l: LaySearch, pads: u64) -> u64 { 1 + pads * l.lap.len() * 2 }
+
+/// How far the hand moves to be over the changed lap as it was over the made one. The wrist keeps within the arm's
+/// stretch of the shoulder by giving along the way on which it may slide.
+fn LaySearch.lie(mut l: LaySearch, k: Contacts) -> u64 {
+    let Lying { limb, on, slide } = k.hands[l.hand]
+    let end = l.now[limb.end.to_u64()]
+    let (shoulder, elbow) = (l.now[limb.upper.to_u64()].at, l.now[limb.lower.to_u64()].at)
+    if l.pads.len() > 0 && l.round < 16 {
+        l.round += 1
+        let most = (shoulder.distance(elbow) + elbow.distance(end.at)) * ARM_STRETCH[l.stretch]
+        let slide = l.now[on.to_u64()].turn.mul_vec3(slide)
+        let (need, out) = asked(over_all(l.pads, l.to, l.lap), l.hand_were, math.Vec3.ZERO)
+        let step = if need > 0.0 { need } else { need * l.falls }
+        l.to = l.to.add(out.scale(step))
+        if l.to.length() > HAND_MOST { l.to = l.to.normalize_or_zero().scale(HAND_MOST) }
+        let gives = slide.scale(slid(end.at.sub(shoulder).add(l.to), slide, most))
+        l.to = l.to.add(gives)
+        if step.abs() < 0.0005 && gives.length() < 0.0005 { l.round = 16 }
+        return l.over_work(l.pads.len())
     }
-    (spent, left)
+    l.tried = l.poses.clone()
+    l.spent = 0.0
+    l.round = 0
+    l.phase = .Clear
+    1
+}
+
+/// By which angle the elbow goes out for the forearm to come out of the belly.
+fn LaySearch.clear(mut l: LaySearch, c: Character, k: Contacts) -> u64 {
+    let s = c.skeleton
+    let (limb, g) = (k.hands[l.hand].limb, k.group(.Fore, l.hand))
+    let end = l.now[limb.end.to_u64()]
+    let goal = end.at.add(l.to)
+    if l.round == 0 { swivel(s, limb, goal, end.turn, 0.0, mut l.tried) }
+    if g.end == g.first { l.tried_stretch(k, 0.0); return 1 }
+    l.round += 1
+    let all: Vec<artery.world.Pose> = []
+    s.to_model(l.tried, mut all)
+    let (need, way) = asked(over_all(placed_group(k, l.new, g, all), math.Vec3.ZERO, l.lap), l.fore_were, math.Vec3.ZERO)
+    let took = l.over_work(g.end - g.first)
+    let left = need.max(0.0)
+    if need <= 0.001 { l.tried_stretch(k, left); return took }
+    let (shoulder, elbow) = (all[limb.upper.to_u64()].at, all[limb.lower.to_u64()].at)
+    let axis = goal.sub(shoulder).normalize_or_zero()
+    let arm = elbow.sub(shoulder)
+    let side = arm.sub(axis.scale(arm.dot(axis)))
+    let wide: f32 = side.length()
+    if wide < 0.01 { l.tried_stretch(k, left); return took }
+    // The forearm's middle goes about half as far as the elbow.
+    let angle = (need * 1.6 / wide).min(0.4)
+    let out = if axis.cross(side).dot(way) >= 0.0 { angle } else { -angle }
+    let next = (l.spent + out).max(-ELBOW_MOST).min(ELBOW_MOST)
+    if next == l.spent { l.tried_stretch(k, left); return took }
+    swivel(s, limb, goal, end.turn, next - l.spent, mut l.tried)
+    l.spent = next
+    if l.round == 8 { l.tried_stretch(k, left) }
+    took
+}
+
+/// Keeps a stretch that leaves the forearm less deep in the belly, and goes on to the next, or to the next hand.
+/// A straight arm cannot go round a belly, so then the hand lies nearer to the hip.
+fn LaySearch.tried_stretch(mut l: LaySearch, k: Contacts, left: f32) {
+    if left < l.least - 0.002 { l.moved = l.to; l.turned = l.spent; l.least = left }
+    l.stretch += 1
+    if l.least >= 0.004 && l.stretch < ARM_STRETCH.len { l.open_stretch(); return }
+    let Lying { limb, on, slide: _ } = k.hands[l.hand]
+    let under = on.to_u64()
+    l.new.lays.push(Lay { hand: l.hand, at: artery.animate.under(l.was[under], l.was[limb.end.to_u64()]).at, moved: l.now[under].turn.conjugate().mul_vec3(l.moved), elbow: l.turned })
+    l.hand += 1
+    l.phase = .Hand
 }
