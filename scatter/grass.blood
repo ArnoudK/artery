@@ -5,6 +5,11 @@ namespace artery.scatter
 /// A sphere that pushes grass away, such as a player.
 @derive(Copy) pub struct Sphere { pub center: math.Vec3, pub radius: f32 }
 
+@derive(Copy) struct Blades { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32 }
+
+/// Metres within which a chunk gets the tuft of many blades. The shader folds the extra ones away before that.
+const NEAR_GRASS: f32 = 20.0
+
 @derive(Copy) struct GrassChunk { cx: i64, cz: i64, center_y: f32, radius: f32, buffer: Option<artery.gpu.Buffer>, count: u32 }
 
 pub struct Grass {
@@ -15,9 +20,9 @@ pub struct Grass {
     pub wind: f32 = 1.0
     pub instances: u64 = 0
     priv surface: artery.render.SurfaceId
-    priv blade_vertices: artery.gpu.Buffer
-    priv blade_indices: artery.gpu.Buffer
-    priv blade_count: u32
+    /// A tuft of many bent blades for near chunks, and one of four simpler ones for the rest.
+    priv near: Blades
+    priv far: Blades
     priv bend: artery.gpu.Buffer
     priv group: artery.gpu.BindGroup
     priv chunks: Vec<GrassChunk>
@@ -48,12 +53,23 @@ fn grass_hash(x: i32, y: i32) -> u32 {
 
 fn grass_unit(h: u32) -> f32 { return f32(h & 65535u) / 65535.0; }
 
-fn grass_wind(at: vec3f, height: f32, t: f32, phase: f32, strength: f32, tip: f32) -> vec3f {
-    let gust = sin(t * 1.35 + at.x * 0.047 + at.z * 0.031 - phase) * 0.5 + 0.5;
-    let slow = sin(t * 0.37 + at.x * 0.014 - at.z * 0.017 + phase * 1.7) * 0.5 + 0.5;
-    let wind = (0.18 + 0.62 * gust * gust + 0.30 * slow) * strength * tip * tip * height;
-    return vec3f(0.82 * wind * 0.55, -wind * 0.08, 0.57 * wind * 0.55);
+// Gusts roll over the land with the wind: X and Z of the push and how hard it blows, from 0 to 1.
+fn gust_at(at: vec2f, t: f32) -> f32 {
+    let along = vec2f(0.82, 0.57);
+    let moved = at - along * t * 7.5;
+    // Fronts are wider across the wind than along it.
+    let front = vec2f(dot(moved, along) / 15.0, dot(moved, vec2f(-along.y, along.x)) / 38.0);
+    let ripple = 0.5 + 0.5 * sin(dot(at, vec2f(1.1, 0.9)) - t * 5.0 + noise2(at / 5.0) * 6.0);
+    return saturate(smoothstep(0.30, 0.82, noise2(front)) * 0.84 + ripple * 0.18);
 }
+
+fn grass_wind(gust: f32, height: f32, t: f32, phase: f32, strength: f32, tip: f32) -> vec3f {
+    let shiver = sin(t * (5.2 + phase * 0.25) + phase * 3.0) * (0.05 + 0.10 * gust);
+    let wind = (0.10 + 0.72 * gust + shiver) * strength * tip * tip * height;
+    return vec3f(0.82 * wind, -wind * wind * 0.42 / max(height, 0.05), 0.57 * wind) * 0.72;
+}
+
+fn strength_seen(dist: f32) -> f32 { return bend.info.y * (0.35 + 0.65 * smoothstep(3.0, 30.0, dist)); }
 
 fn place(v: Vertex, instance: u32) -> Placed {
     var p = new_placed();
@@ -73,7 +89,7 @@ fn place(v: Vertex, instance: u32) -> Placed {
     let r2 = grass_unit(h >> 7u);
     let r3 = grass_unit(h >> 13u);
     let r4 = grass_unit(h >> 19u);
-    let ang = yaw + (b - 1.5) * 0.66 + (r1 - 0.5) * 0.9;
+    let ang = yaw + b * 2.39996 + (r1 - 0.5) * 0.9;
     let dir = vec2f(cos(ang), sin(ang));
     let side = vec2f(-dir.y, dir.x);
     let eye = frame.eye.xyz;
@@ -82,19 +98,21 @@ fn place(v: Vertex, instance: u32) -> Placed {
     let reach = max(bend.info.z, 1.0);
     // Far off, blades fold into one wider blade, then the whole tuft narrows away.
     let simple = smoothstep(reach * 0.18, reach * 0.55, dist);
-    let keep = select(1.0, 1.0 - simple, b > 0.5);
-    let wide = 1.0 + simple * 1.9;
+    var keep = select(1.0, 1.0 - simple, b > 0.5);
+    // Blades past the fourth are only there near the eye.
+    if (b0 > 3.5) { keep *= 1.0 - smoothstep(NEAR_GRASS * 0.5, NEAR_GRASS * 0.95, dist); }
+    let wide = 1.0 + 0.9 * smoothstep(5.0, NEAR_GRASS, dist) + simple * 2.4;
     let flower = select(0.0, 1.0, kind > 0.5 && kind < 1.5);
     let herb = select(0.0, 1.0, kind > 4.5);
-    let height = scale * select(select(0.48, 0.66, flower > 0.5), 0.72, herb > 0.5) * (0.78 + 0.52 * r2);
-    let width = scale * select(select(0.022, 0.020, flower > 0.5), 0.062, herb > 0.5) * (0.8 + 0.45 * r3) * wide;
-    let lean = (0.18 + 0.25 * r4) * height * select(1.0, 0.72, herb > 0.5);
+    let height = scale * select(select(0.36, 0.60, flower > 0.5), 0.17, herb > 0.5) * (0.62 + 0.70 * r2);
+    let width = scale * select(select(0.0092, 0.0075, flower > 0.5), 0.026, herb > 0.5) * (0.75 + 0.55 * r3) * wide;
+    let lean = select(0.16 + 0.62 * r4 * r4, 0.7 + 1.2 * r4, herb > 0.5) * height;
     // The blades of a tuft stand apart, so that few tufts cover the ground.
-    let apart = scale * select(0.42, 0.0, flower > 0.5) * sqrt(r3) * (1.0 - simple);
+    let apart = scale * select(select(0.34, 0.05, herb > 0.5), 0.0, flower > 0.5) * sqrt(r3) * (1.0 - simple);
     var center = vec3f(at.x + cos(r1 * 40.0 + b * 1.7) * apart, at.y, at.z + sin(r1 * 40.0 + b * 1.7) * apart);
     center.x += dir.x * lean * t * t;
     center.z += dir.y * lean * t * t;
-    center.y += height * t * (0.9 + 0.1 * t) * keep;
+    center.y += height * t * (1.12 - 0.12 * t - 0.22 * r4 * t) * keep;
 
     // Spheres push blades aside and press them down.
     var push = vec2f(0.0);
@@ -115,7 +133,7 @@ fn place(v: Vertex, instance: u32) -> Placed {
     center.z += push.y * t * scale * 0.55;
     center.y -= press * press * t * scale * 0.6;
 
-    var taper = 1.0 - t * 0.82;
+    var taper = (1.0 - t * t * 0.55) * (1.0 - smoothstep(0.55, 1.0, t) * 0.86);
     if (herb > 0.5) {
         // Broad lance-shaped herb leaves, widest a third of the way up.
         taper = (0.42 + 1.25 * sin(3.14159265 * t)) * (1.0 - 0.38 * smoothstep(0.76, 1.0, t));
@@ -125,15 +143,17 @@ fn place(v: Vertex, instance: u32) -> Placed {
         let along = v.blade.y * 2.0 - 1.0;
         let turn = phase + b0 * 1.0472;
         let out = vec2f(cos(turn), sin(turn));
-        let size = scale * (0.085 + 0.05 * r3) * (1.0 + simple);
+        let size = scale * (0.062 + 0.040 * r3) * (1.0 + simple);
         across = out * along * size + vec2f(-out.y, out.x) * side_sign * size * 0.40;
         // Petals rise from the eye like a shallow bowl, turned a little to one side.
         center.y += size * (0.42 * abs(along) + 0.25 * dot(out, dir) * along);
     }
     let clock = frame.time.x;
     let wind_strength = bend.info.y;
-    let shove = grass_wind(at, height, clock, phase, wind_strength, t);
-    let shove_before = grass_wind(at, height, clock - frame.time.y, phase, wind_strength, t);
+    let gust = gust_at(at.xz, clock);
+    let shove = grass_wind(gust, height, clock, phase, wind_strength, t);
+    // A gust takes seconds to pass, so it was the same a picture ago.
+    let shove_before = grass_wind(gust, height, clock - frame.time.y, phase, wind_strength, t);
     var world = center + shove;
     var before = center + shove_before;
     world.x += across.x;
@@ -150,10 +170,14 @@ fn place(v: Vertex, instance: u32) -> Placed {
 
     p.world = world;
     p.before = before;
-    p.normal = normalize(vec3f(-dir.y * 0.3, 0.9, dir.x * 0.3) + vec3f(side.x, 0.0, side.y) * 0.22);
+    p.normal = normalize(vec3f(dir.x * 0.30, 0.9, dir.y * 0.30) + vec3f(side.x, 0.0, side.y) * side_sign * 0.30);
     p.tangent = vec4f(side.x, 0.0, side.y, 1.0);
     p.uv = vec2f(side_sign, v.blade.y);
-    p.color = vec4f(v.tint.rgb, 1.0);
+    // A few blades have withered, and none is quite like the next.
+    let withered = smoothstep(0.82, 0.97, r3);
+    let turf = mix(vec3f(1.0), vec3f(1.75, 1.18, 1.15), withered) * (0.82 + 0.36 * r1);
+    // A gust lays blades over, and their pale undersides show as it passes.
+    p.color = vec4f(v.tint.rgb * select(turf, vec3f(1.0), flower > 0.5), gust * strength_seen(dist));
     p.data = vec4f(select(t, abs(v.blade.y * 2.0 - 1.0), petal), keep, select(kind, 2.0, petal), fade);
     return p;
 }
@@ -188,47 +212,41 @@ fn surface(p: Placed, front: bool) -> Surface {
         let petal = p.color.rgb * (0.80 + 0.35 * tip);
         s.color = select(vec3f(0.055, 0.115, 0.028) * (0.7 + 0.5 * tip), mix(vec3f(0.36, 0.20, 0.02), petal, smoothstep(0.16, 0.34, tip)), kind > 1.5);
     } else {
-        s.color = p.color.rgb * (0.52 + 0.72 * tip);
+        s.color = p.color.rgb * (0.34 + 0.86 * tip) * (1.0 + saturate(p.color.a) * 0.42 * tip);
     }
     s.alpha = 1.0;
     s.normal = normalize(p.normal);
     s.shape_normal = normalize(p.normal);
     s.roughness = 0.78;
     s.metal = 0.0;
-    s.occlusion = 0.7 + 0.3 * tip;
+    s.occlusion = 0.42 + 0.58 * tip;
     // Thin blades let light through instead of taking hard screen-contact shadows.
     s.soft = vec3f(0.40);
     return s;
 }
 "
 
-fn make_blades(mut gpu: artery.gpu.Stream) -> (artery.gpu.Buffer, artery.gpu.Buffer, u32) {
+/// A tuft of `blades` strips, each of `rows` parts. A vertex says which side it is on, how far up, and which blade.
+fn make_blades(mut gpu: artery.gpu.Stream, blades: u64, rows: u64) -> Blades {
     let verts: Vec<f32> = []
     let index: Vec<u32> = []
-    for b in 0..4u64 {
+    for b in 0..blades {
         let first = (verts.len() / 3).to_u32()
-        for row in 0..3u64 {
-            let t: f32 = row.to_f32() * 0.5
-            verts.push(-1.0)
-            verts.push(t)
-            verts.push(b.to_f32())
-            verts.push(1.0)
-            verts.push(t)
-            verts.push(b.to_f32())
+        for row in 0..rows + 1 {
+            let t: f32 = row.to_f32() / rows.to_f32()
+            let pair: [f32; 6] = [-1.0, t, b.to_f32(), 1.0, t, b.to_f32()]
+            for f in pair { verts.push(f) }
         }
-        for row in 0..2u64 {
+        for row in 0..rows {
             let a = first + (row * 2).to_u32()
-            let b2 = a + 1
-            let c = a + 2
-            let d = a + 3
-            for k in [a, b2, c, b2, d, c] { index.push(k) }
+            for k in [a, a + 1, a + 2, a + 1, a + 3, a + 2] { index.push(k) }
         }
     }
     let vertices = gpu.buffer(artery.gpu.VERTICES, verts.len() * 4)
     gpu.write_floats(vertices, 0, verts)
     let indices = gpu.buffer(artery.gpu.INDICES, index.len() * 4)
     gpu.write(indices, 0, index)
-    (vertices, indices, index.len().to_u32())
+    Blades { vertices: vertices, indices: indices, count: index.len().to_u32() }
 }
 
 /// Builds what draws grass. Do this while loading.
@@ -238,15 +256,14 @@ pub fn Grass.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> G
     let zeros = Vec.filled(36, 0.0f32)
     gpu.write_floats(bend, 0, zeros)
     let group = gpu.bind_group(layout, [.Buffer { it: bend }])
-    let (vertices, indices, count) = make_blades(mut gpu)
     let surface = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: GRASS_WGSL, layouts: [layout], vertices: [
+        code: "${artery.terrain.GROUND_NOISE_WGSL}const NEAR_GRASS: f32 = $NEAR_GRASS;\n$GRASS_WGSL", layouts: [layout], vertices: [
             artery.gpu.VertexBuffer { parts: [.Float3] },
             artery.gpu.VertexBuffer { parts: [.Float3, .Float4, .Unorm8x4], per_instance: true }
         ], see: .Solid, cull: .None, lit: .Own
     })
     Grass {
-        surface: surface, blade_vertices: vertices, blade_indices: indices, blade_count: count, bend: bend, group: group, chunks: []
+        surface: surface, near: make_blades(mut gpu, 8, 3), far: make_blades(mut gpu, 4, 2), bend: bend, group: group, chunks: []
     }
 }
 
@@ -260,11 +277,23 @@ fn pack_instances(plants: [Plant]) -> (Vec<u32>, u32) {
     for p in plants {
         if p.kind != GRASS && p.kind != FLOWER && p.kind != HERB { continue }
         let color = if p.kind == FLOWER { petal_tone(p.tone) } else if p.kind == HERB { herb_tone(p.layer, p.wet, p.tone) } else { ground_tone(p.layer, p.wet, p.tone) }
+        // Grass stands high or low by the patch, a few paces across. It is lush and dry where the ground under it is,
+        // and lower where it is dry.
+        let size = p.size
+        if p.kind != FLOWER {
+            let (x, z) = (p.at.x, p.at.z)
+            let dry = artery.terrain.turf_dryness(x, z)
+            color = color.mul(artery.terrain.turf_tint(artery.terrain.ease(0.23, 0.78, dry + 0.06)))
+            if p.kind == GRASS {
+                let patches: f32 = artery.terrain.shader_noise(x / 2.7, z / 2.7) * 0.55 + artery.terrain.shader_noise(x / 9.0 + 7.0, z / 9.0) * 0.45
+                size *= artery.terrain.mix(0.52, 1.46, artery.terrain.ease(0.24, 0.78, patches)) * artery.terrain.mix(1.12, 0.78, artery.terrain.ease(0.30, 0.70, dry))
+            }
+        }
         words.push(p.at.x.to_bits())
         words.push(p.at.y.to_bits())
         words.push(p.at.z.to_bits())
         words.push(p.yaw.to_bits())
-        words.push(p.size.to_bits())
+        words.push(size.to_bits())
         words.push(p.kind.to_f32().to_bits())
         words.push((p.tone * std.f32.TAU).to_bits())
         words.push(pack_color(color))
@@ -353,13 +382,14 @@ pub fn Grass.update(mut gr: Grass, mut gpu: artery.gpu.Stream, g: artery.terrain
 }
 
 /// Adds a draw for each chunk with blades.
-pub fn Grass.draws(gr: Grass, mut out: Vec<artery.render.Draw>) {
+pub fn Grass.draws(gr: Grass, eye: math.Vec3, mut out: Vec<artery.render.Draw>) {
     for c in gr.chunks {
         if c.count == 0 { continue }
         let .Some(buffer) = c.buffer else { continue }
+        let blades = if chunk_offset(eye, c.cx.to_f32() * gr.chunk, c.cz.to_f32() * gr.chunk, gr.chunk) < NEAR_GRASS { gr.near } else { gr.far }
         out.push(artery.render.Draw {
             surface: gr.surface, groups: [.Some(gr.group), .None, .None],
-            vertices: [.Some(gr.blade_vertices), .Some(buffer)], indices: .Some(gr.blade_indices), first: 0, count: gr.blade_count
+            vertices: [.Some(blades.vertices), .Some(buffer)], indices: .Some(blades.indices), first: 0, count: blades.count
             first_instance: 0, instances: c.count, center: math.Vec3.new((c.cx.to_f32() + 0.5) * gr.chunk, c.center_y + 0.35, (c.cz.to_f32() + 0.5) * gr.chunk)
             radius: c.radius, shadows: false
         })

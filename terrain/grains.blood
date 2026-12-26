@@ -1,0 +1,155 @@
+/// The finest detail of ground: blades and clods, fallen leaves, gravel, grit and broken rock, each a repeating picture
+/// of a metre or two. The GPU filters them along the view, so that they stay clear where ground is seen from low down.
+namespace artery.terrain
+
+/// Texels along a side of each picture.
+pub const GRAIN_SIDE: u64 = 512
+/// Pictures: turf, litter, gravel, sand and rock.
+pub const GRAINS: u64 = 5
+
+/// A height and a tone for every texel, wrapping round at the sides, and how the face it lies on leans.
+struct Relief { height: Vec<f32>, tone: Vec<f32>, lean: Vec<math.Vec2> }
+
+/// What one stamp leaves: a leaf or blade that lies flat with a rib, or a round stone.
+@derive(Copy) enum Form { Leaf, Stone }
+
+/// Presses one leaf, blade or stone into a relief where it lies higher than what is there. Lengths are texels.
+fn Relief.stamp(mut r: Relief, x: f32, y: f32, turn: f32, long: f32, wide: f32, lift: f32, tone: f32, form: Form) {
+    let (c, s): (f32, f32) = (turn.cos(), turn.sin())
+    let reach = long.max(wide).ceil().to_i64()
+    let (mx, my) = (x.floor().to_i64(), y.floor().to_i64())
+    let side = GRAIN_SIDE.to_i64()
+    for dy in -reach..reach + 1 {
+        for dx in -reach..reach + 1 {
+            let (px, py): (f32, f32) = (dx.to_f32(), dy.to_f32())
+            let (u, v): (f32, f32) = ((px * c + py * s) / long, (py * c - px * s) / wide)
+            let far: f32 = u * u + v * v
+            if far >= 1.0 { continue }
+            let (h, t): (f32, f32) = match form {
+                // Pointed at both ends, with a rib along the middle.
+                .Leaf => {
+                    if v.abs() > 1.0 - u * u { continue }
+                    (lift * (0.72 + 0.28 * (1.0 - v.abs())), tone * (0.86 + 0.20 * (1.0 - v.abs()) + 0.10 * u))
+                }
+                .Stone => (lift * (1.0 - far * far).sqrt(), tone * (0.80 + 0.26 * (1.0 - far)))
+            }
+            let at = (((my + dy) % side + side) % side * side + ((mx + dx) % side + side) % side).to_u64()
+            if h > r.height[at] {
+                r.height[at] = h
+                r.tone[at] = t
+            }
+        }
+    }
+}
+
+/// Scatters `count` stamps from `long` to `long + more` texels.
+fn Relief.strew(mut r: Relief, count: u32, long: f32, more: f32, slim: f32, low: f32, high: f32, form: Form, seed: u32) {
+    let side: f32 = GRAIN_SIDE.to_f32()
+    for i in 0..count {
+        let (a, b, c) = (scramble(i, 1, seed), scramble(i, 2, seed), scramble(i, 3, seed))
+        // Small ones are many and large ones few.
+        let size: f32 = long + more * share_of(scramble(i, 4, seed)).pow(3.0)
+        let wide: f32 = size * slim * (0.75 + 0.5 * share_of(scramble(i, 5, seed)))
+        r.stamp(share_of(a) * side, share_of(b) * side, share_of(c) * std.f32.TAU, size, wide, mix(low, high, share_of(scramble(i, 6, seed))),
+            0.62 + 0.76 * share_of(scramble(i, 7, seed)), form)
+    }
+}
+
+/// The block of broken rock at a place, `across` blocks to a side and `up` beds: how its face leans, how far the
+/// next block is, and which it is.
+fn block_at(u: f32, v: f32, across: u32, up: u32, seed: u32) -> (math.Vec2, f32, u32) {
+    let (x, y): (f32, f32) = (u * across.to_f32(), v * up.to_f32())
+    let (ix, iy) = (x.floor().to_i32(), y.floor().to_i32())
+    let (first, second, which): (f32, f32, u32) = (9.0, 9.0, 0)
+    for j in -1..2i32 {
+        for i in -1..2i32 {
+            let id = scramble(wrap_i(ix + i, across), wrap_i(iy + j, up), seed)
+            let dx: f32 = (ix + i).to_f32() + 0.1 + 0.8 * share_of(id) - x
+            let dy: f32 = (iy + j).to_f32() + 0.1 + 0.8 * share_of(scramble(id, 5, seed)) - y
+            let away: f32 = (dx * dx + dy * dy).sqrt()
+            if away < first {
+                second = first
+                first = away
+                which = id
+            } else if away < second { second = away }
+        }
+    }
+    (math.Vec2.new(share_of(scramble(which, 11, seed)) - 0.5, share_of(scramble(which, 13, seed)) - 0.5), second - first, which)
+}
+
+fn make_relief(which: u64) -> Relief {
+    let side = GRAIN_SIDE
+    let r = Relief { height: Vec.with_capacity(side * side), tone: Vec.with_capacity(side * side), lean: Vec.with_capacity(side * side) }
+    for j in 0..side {
+        for i in 0..side {
+            let (u, v): (f32, f32) = ((i.to_f32() + 0.5) / side.to_f32(), (j.to_f32() + 0.5) / side.to_f32())
+            let lean = math.Vec2.ZERO
+            let soil: f32 = fbm(u, v, 18, 900 + which.to_u32())
+            let (h, t): (f32, f32) = match which {
+                3 => {
+                    // Wind lays sand in ripples that fork and die out.
+                    let bend: f32 = fbm(u, v, 3, 931)
+                    let wave: f32 = ((v * 9.0 + bend * 2.4) * std.f32.TAU).sin() * 0.5 + 0.5
+                    let grain: f32 = tile_noise(u, v, 256, 941)
+                    (0.22 + 0.34 * wave.pow(1.6) * ease(0.25, 0.60, fbm(u, v, 4, 951)) + 0.10 * soil + 0.07 * grain, 0.82 + 0.16 * wave + 0.36 * (grain - 0.5) + 0.12 * soil)
+                }
+                4 => {
+                    // Blocks wider than high, as beds break, and smaller ones on them. Only some of their edges gape.
+                    let (wu, wv): (f32, f32) = (u + 0.030 * (fbm(u, v, 6, 961) - 0.5), v + 0.030 * (fbm(u, v, 6, 971) - 0.5))
+                    let (big, big_edge, a) = block_at(wu, wv, 3, 6, 981)
+                    let (small, small_edge, b) = block_at(wu, wv, 9, 15, 991)
+                    lean = big.scale(1.05).add(small.scale(0.75))
+                    let face: f32 = 0.30 * share_of(a) + 0.14 * share_of(b) - 0.20
+                    let gape: f32 = ease(0.46, 0.66, fbm(u, v, 5, 1001))
+                    let crack: f32 = ((1.0 - ease(0.0, 0.045, big_edge)) * 0.9 + (1.0 - ease(0.0, 0.06, small_edge)) * 0.4) * gape
+                    (0.42 + face + 0.16 * soil + 0.05 * tile_noise(u, v, 170, 995) - 0.26 * crack, (0.66 + 0.40 * share_of(a) + 0.28 * share_of(b) + 0.50 * (soil - 0.5)) * (1.0 - 0.52 * crack))
+                }
+                _ => (0.22 * soil + 0.05 * tile_noise(u, v, 128, 911), 0.42 + 0.48 * soil)
+            }
+            r.height.push(h)
+            r.tone.push(t)
+            r.lean.push(lean)
+        }
+    }
+    match which {
+        0 => { r.strew(5200, 13.0, 26.0, 0.085, 0.20, 0.72, .Leaf, 21) }
+        1 => {
+            r.strew(1900, 12.0, 20.0, 0.060, 0.18, 0.46, .Leaf, 31)
+            r.strew(1100, 9.0, 15.0, 0.46, 0.24, 0.80, .Leaf, 41)
+        }
+        2 => { r.strew(2600, 3.0, 24.0, 0.78, 0.18, 0.62, .Stone, 51) }
+        3 => { r.strew(240, 1.5, 4.5, 0.80, 0.46, 0.66, .Stone, 61) }
+        _ => {}
+    }
+    r
+}
+
+/// A picture of one relief: X and Y of its normal, its height, and its tone, whose mean is a half.
+fn grain_pixels(which: u64) -> Vec<u8> {
+    let r = make_relief(which)
+    let side = GRAIN_SIDE
+    let sum: f64 = 0.0
+    for t in r.tone { sum += t.to_f64() }
+    let even: f32 = (0.5 * (side * side).to_f64() / sum).to_f32()
+    let out: Vec<u8> = Vec.with_capacity(side * side * 4)
+    for j in 0..side {
+        for i in 0..side {
+            let (left, right) = (r.height[j * side + (i + side - 1) % side], r.height[j * side + (i + 1) % side])
+            let (down, up) = (r.height[(j + side - 1) % side * side + i], r.height[(j + 1) % side * side + i])
+            let lean = r.lean[j * side + i]
+            let n = v3((left - right) * 5.0 + lean.x, (down - up) * 5.0 + lean.y, 1.0).normalize_or_zero()
+            for b in [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, r.height[j * side + i], r.tone[j * side + i] * even] { out.push(byte(b)) }
+        }
+    }
+    out
+}
+
+/// Builds the pictures on the GPU. Do this while loading.
+fn make_grains(mut gpu: artery.gpu.Stream) -> artery.gpu.Texture {
+    let side = GRAIN_SIDE.to_u32()
+    let texture = gpu.texture(artery.gpu.TextureSpec {
+        format: .Rgba8, width: side, height: side, layers: GRAINS.to_u32(), mips: artery.texture.level_count(GRAIN_SIDE, GRAIN_SIDE), shape: .Array
+    })
+    for i in 0..GRAINS { write_layer(mut gpu, texture, .Rgba8, i.to_u32(), grain_pixels(i), GRAIN_SIDE, false) }
+    texture
+}

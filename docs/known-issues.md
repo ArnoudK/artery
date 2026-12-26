@@ -29,7 +29,11 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Small fast drops, such as `splash`, look faint over bright water.
 - Smoke takes the shadows of solid things but casts none, on the ground or on itself, and tails and trails take no light. Smoke is made of sprites: a camera inside it sees them fade out, not a thick cloud.
 - See-through models cost a draw each. Widely different detail models can show a stipple in the transition before temporal smoothing settles or with it off.
-- In low, fast views, ground detail softens at grazing angles. Clouds use five samples through a shallow layer and can still look flat near the horizon.
+- The finest detail of ground fades out about 100 m away, and is filtered at most as many times along the view as the quality's `anisotropy`, so that from very low down it still softens before that. Clouds use five samples through a shallow layer and can still look flat near the horizon.
+- Leaves are flat cards. From a hand's breadth away their edges and the folds of a twig show, and close pine needles are coarse.
+- Plants are 18 species with one shape each, turned, sized and tinted. Two oaks side by side with the same turn look alike.
+- Rock faces close up show flat broken blocks of about half a metre, which look laid like paving where a cliff is smooth and even.
+- Grass casts no shadow. Its gusts always blow the same way; only how hard follows the level's wind.
 - The nets of light on a bed under water and the shafts seen from below are patterns, not traced waves. They know the direct sun but not the shadows of what stands in its way, so they also show on a bed in shade.
 - Rivers know what stands in them only by what is in the picture, so the wake of a stone ends where the stone leaves the view. Rapids are drawn as slope, foam and rough water; the surface itself stays smooth.
 

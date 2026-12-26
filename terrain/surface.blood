@@ -7,13 +7,47 @@ namespace artery.terrain
 /// Every vertex lies on a height of the tile, so that near ground is drawn where it is.
 pub const GRID: u64 = 128
 
+/// What ground and the grass on it share: noise over the land, and where it is lush and where it is dry.
+pub const GROUND_NOISE_WGSL: str = r"
+fn hash_i(x: i32, y: i32) -> u32 {
+    var h = (bitcast<u32>(x) * 0x27D4EB2Du) ^ (bitcast<u32>(y) * 0x9E3779B1u);
+    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12u)) * 0x297A2D39u;
+    return h ^ (h >> 15u);
+}
+
+fn hash_one(c: vec2f) -> f32 {
+    return f32(hash_i(i32(c.x), i32(c.y)) & 0xFFFFu) / 65535.0;
+}
+
+fn noise2(p: vec2f) -> f32 {
+    let base = floor(p);
+    let f = p - base;
+    let t = f * f * (3.0 - 2.0 * f);
+    let a = hash_one(base);
+    let b = hash_one(base + vec2f(1.0, 0.0));
+    let c = hash_one(base + vec2f(0.0, 1.0));
+    let d = hash_one(base + vec2f(1.0, 1.0));
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// How dry turf is at a place, from 0 in lush patches to 1, before its slope and wetness count.
+fn turf_dryness(at: vec2f) -> f32 {
+    let warp = vec2f(noise2(at / 31.0), noise2(at / 27.0 + 8.0)) - 0.5;
+    let field = at + warp * 13.0;
+    return noise2(field / 76.0) * 0.45 + noise2(field / 241.0) * 0.35 + noise2(field / 19.0) * 0.20;
+}
+
+fn turf_tint(dry: f32) -> vec3f { return mix(vec3f(0.74, 0.90, 0.86), vec3f(1.24, 1.07, 0.84), dry); }
+"
+
 const TERRAIN_WGSL: str = r"
 struct Vertex { @location(0) grid: vec3f }
 
 struct Weather {
     // Snow, wetness, sea level and the lift of the eye off the ground.
     amount: vec4f,
-    // Seconds and spare.
+    // Seconds, how many of the first layers have pictures of their own, and spare.
     time: vec4f,
     // Inverse metres of one repeat for layers 0 to 3 and 4 to 7.
     scales_a: vec4f,
@@ -23,6 +57,8 @@ struct Weather {
 @group(1) @binding(0) var<uniform> weather: Weather;
 @group(1) @binding(1) var color_layers: texture_2d_array<f32>;
 @group(1) @binding(2) var surface_layers: texture_2d_array<f32>;
+// Turf, litter, gravel, sand and rock: X and Y of a normal, height, and tone round a half.
+@group(1) @binding(3) var grain_pictures: texture_2d_array<f32>;
 
 struct Piece {
     // Low corner on X and Z, side length and level.
@@ -103,31 +139,9 @@ fn place(v: Vertex, instance: u32) -> Placed {
     return p;
 }
 
-fn hash_i(x: i32, y: i32) -> u32 {
-    var h = (bitcast<u32>(x) * 0x27D4EB2Du) ^ (bitcast<u32>(y) * 0x9E3779B1u);
-    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
-    h = (h ^ (h >> 12u)) * 0x297A2D39u;
-    return h ^ (h >> 15u);
-}
-
 fn hash_cell(c: vec2f) -> vec2f {
     let h = hash_i(i32(c.x), i32(c.y));
     return vec2f(f32(h & 0xFFFFu) / 65535.0, f32(h >> 16u) / 65535.0);
-}
-
-fn hash_one(c: vec2f) -> f32 {
-    return f32(hash_i(i32(c.x), i32(c.y)) & 0xFFFFu) / 65535.0;
-}
-
-fn noise2(p: vec2f) -> f32 {
-    let base = floor(p);
-    let f = p - base;
-    let t = f * f * (3.0 - 2.0 * f);
-    let a = hash_one(base);
-    let b = hash_one(base + vec2f(1.0, 0.0));
-    let c = hash_one(base + vec2f(0.0, 1.0));
-    let d = hash_one(base + vec2f(1.0, 1.0));
-    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
 }
 
 // A layer's colour at a world place in a projection, cut into cells of one texture repeat, each
@@ -174,6 +188,49 @@ fn tiled_surface(layer: i32, at: vec2f, scale: f32, ddx: vec2f, ddy: vec2f) -> v
     }
     let bump = out.xy * 2.0 - 1.0;
     return vec4f(bump, out.z, out.w);
+}
+
+// The picture of fine detail for a layer.
+fn grain_index(layer: i32) -> i32 {
+    switch layer {
+        case 0, 1: { return 0; }
+        case 2: { return 1; }
+        case 4: { return 4; }
+        case 6: { return 3; }
+        default: { return 2; }
+    }
+}
+
+// One picture at two sizes, the larger turned, so that neither shows its repeat: X and Y of the slope, height and tone.
+fn grain_flat(index: i32, at: vec2f, ddx: vec2f, ddy: vec2f) -> vec4f {
+    let turn = mat2x2f(0.8, 0.6, -0.6, 0.8);
+    let a = textureSampleGrad(grain_pictures, texels, at * 0.62, index, ddx * 0.62, ddy * 0.62);
+    let b = textureSampleGrad(grain_pictures, texels, turn * at * 0.163 + 0.37, index, turn * ddx * 0.163, turn * ddy * 0.163);
+    let slope = (a.xy * 2.0 - 1.0) + (b.xy * 2.0 - 1.0) * turn * 0.8;
+    return vec4f(slope, a.z * 0.62 + b.z * 0.38, a.w * b.w * 4.0);
+}
+
+struct Grain { bump: vec3f, height: f32, tone: f32 }
+
+// Fine detail laid from above, and from the sides too where ground is steep.
+fn grain_at(index: i32, world: vec3f, n: vec3f, ddx: vec3f, ddy: vec3f) -> Grain {
+    let steep = smoothstep(0.90, 0.72, n.y);
+    var out = Grain(vec3f(0.0), 0.0, 0.0);
+    let w = pow(abs(n), vec3f(4.0));
+    let share = mix(vec3f(0.0, 1.0, 0.0), w / max(w.x + w.y + w.z, 0.0001), steep);
+    if (share.y > 0.02) {
+        let g = grain_flat(index, world.xz, ddx.xz, ddy.xz);
+        out.bump += vec3f(g.x, 0.0, g.y) * share.y; out.height += g.z * share.y; out.tone += g.w * share.y;
+    }
+    if (share.x > 0.02) {
+        let g = grain_flat(index, world.zy, ddx.zy, ddy.zy);
+        out.bump += vec3f(0.0, g.y, g.x) * share.x; out.height += g.z * share.x; out.tone += g.w * share.x;
+    }
+    if (share.z > 0.02) {
+        let g = grain_flat(index, world.xy, ddx.xy, ddy.xy);
+        out.bump += vec3f(g.x, g.y, 0.0) * share.z; out.height += g.z * share.z; out.tone += g.w * share.z;
+    }
+    return out;
 }
 
 struct Detail { bump: vec3f, height: f32, rough: f32 }
@@ -293,17 +350,22 @@ fn surface(p: Placed, front: bool) -> Surface {
     // Derivatives are found here, where every pixel of a quad reaches them.
     let ddx = dpdx(p.world);
     let ddy = dpdy(p.world);
-    let foot = max(length(ddx), length(ddy));
+    // Seen from low down a pixel is long and thin. Pictures are filtered along it, and noise goes by its middle size.
+    let slim = min(length(ddx), length(ddy));
+    let foot = sqrt(slim * max(length(ddx), length(ddy)));
+    let close = 1.0 - smoothstep(0.02, 0.08, slim);
     // Continuous world coordinates keep patches together across tile and detail boundaries.
-    let warp = vec2f(noise2(p.world.xz / 31.0), noise2(p.world.xz / 27.0 + 8.0)) - 0.5;
-    let field = p.world.xz + warp * 13.0;
-    let broad = noise2(field / 76.0) * 0.55 + noise2(field / 241.0) * 0.45;
+    let field = p.world.xz + (vec2f(noise2(p.world.xz / 31.0), noise2(p.world.xz / 27.0 + 8.0)) - 0.5) * 13.0;
+    let broad = turf_dryness(p.world.xz);
     let clumps = noise2(field / 5.2) * 0.6 + noise2(field / 1.4) * 0.4;
     let broken = (clumps - 0.5) * (1.0 - smoothstep(0.35, 2.8, foot));
     var bump = vec3f(0.0);
     var total = 0.0;
     var color = vec3f(0.0);
     var rough = 0.0;
+    var fine = vec3f(0.0);
+    var hollow = 0.0;
+    var tone = 0.0;
     for (var i = 0; i < 8; i++) {
         let w = weights[i];
         if (w < 0.004) { continue; }
@@ -312,9 +374,14 @@ fn surface(p: Placed, front: bool) -> Surface {
         let detail = layer_relief(layer, p.world, n0, ddx, ddy);
         // Higher layers reach up through lower ones at their edges.
         let edge = select(-1.0, 1.0, i == 0 || i == 1 || i == 2);
-        let reach = w * exp((detail.height - 0.5) * 3.2 + edge * broken * 3.6);
+        var grain = Grain(vec3f(0.0), 0.35, 1.0);
+        if (close > 0.0 && w > 0.02 && f32(i) >= weather.time.y) { grain = grain_at(grain_index(layer), p.world, n0, ddx, ddy); }
+        let reach = w * exp((detail.height - 0.5) * 3.2 + edge * broken * 3.6 + (grain.height - 0.35) * 5.0 * close);
         total += reach;
-        color += c * reach;
+        color += c * mix(1.0, grain.tone, close) * reach;
+        tone += grain.tone * reach;
+        fine += grain.bump * reach;
+        hollow += saturate(0.62 + grain.height * 0.95) * reach;
         bump += detail.bump * reach;
         rough += detail.rough * reach;
     }
@@ -322,43 +389,25 @@ fn surface(p: Placed, front: bool) -> Surface {
         color /= total;
         bump /= total;
         rough /= total;
+        fine /= total;
+        hollow /= total;
+        tone /= total;
     } else {
         rough = 0.9;
+        hollow = 1.0;
+        tone = 1.0;
     }
     // Broad patches of colour and dryness break up any scale of detail left over.
     let turf = saturate(weights[0] + weights[1] + weights[2]);
-    let dry = smoothstep(0.23, 0.78, broad + broken * 0.56 + (1.0 - n0.y) * 0.7 - self_wet * 0.4);
-    let grass = mix(vec3f(0.56, 0.82, 0.86), vec3f(1.55, 1.11, 0.77), dry);
+    let dry = smoothstep(0.23, 0.78, broad + broken * 0.40 + (1.0 - n0.y) * 0.7 - self_wet * 0.4);
+    let grass = turf_tint(dry);
     color *= mix(vec3f(0.84 + dry * 0.32), grass, turf) * (0.90 + broad * 0.20 + broken * 0.34);
-
-    // Near the eye, fine tufts, sand ripples and grit give bare ground tactile relief and fade
-    // smoothly with distance before a pixel spans several grains.
-    let close = 1.0 - smoothstep(0.035, 0.34, foot);
-    if (close > 0.0) {
-        let fine = 1.0 - smoothstep(0.015, 0.14, foot);
-        let grain = noise2(p.world.xz * 2.9 + 7.0);
-        let grit = noise2(p.world.xz * 8.7 + 1.0);
-        let micro = noise2(p.world.xz * 21.0 + 3.0);
-        color *= 1.0 + (grain - 0.5) * 0.24 * close + (grit - 0.5) * 0.22 * close + (micro - 0.5) * 0.14 * fine;
-        let mineral = saturate(weights[3] + weights[5] * 0.8 + weights[4] * 0.45 + weights[6] * 0.5);
-        let pebble = smoothstep(0.69, 0.87, grit) * mineral;
-        color = mix(color, vec3f(0.215, 0.202, 0.180) * (0.70 + 0.50 * grain), pebble * close * 0.62);
-        let sand = weights[6];
-        let ripple = cos(p.world.xz.x * 5.2 + p.world.xz.y * 2.1 + grain * 2.4) * sand * close;
-        let gx = noise2((p.world.xz + vec2f(0.06, 0.0)) * 2.9 + 7.0) - noise2((p.world.xz - vec2f(0.06, 0.0)) * 2.9 + 7.0);
-        let gz = noise2((p.world.xz + vec2f(0.0, 0.06)) * 2.9 + 7.0) - noise2((p.world.xz - vec2f(0.0, 0.06)) * 2.9 + 7.0);
-        let fx = noise2((p.world.xz + vec2f(0.025, 0.0)) * 8.7 + 1.0) - noise2((p.world.xz - vec2f(0.025, 0.0)) * 8.7 + 1.0);
-        let fz = noise2((p.world.xz + vec2f(0.0, 0.025)) * 8.7 + 1.0) - noise2((p.world.xz - vec2f(0.0, 0.025)) * 8.7 + 1.0);
-        bump += vec3f(gx, 0.0, gz) * close * 0.34 + vec3f(fx, 0.0, fz) * fine * 0.48
-            + vec3f(0.92, 0.0, 0.38) * ripple * 0.22;
-        rough = clamp(rough + (grit - 0.5) * 0.12 * close, 0.05, 1.0);
-    }
 
     // Rock faces show beds laid one above another, broken by joints, instead of a stretched texture.
     let steep = smoothstep(0.08, 0.55, 1.0 - n0.y);
     let beds = rock_beds(p.world, foot, steep);
     let rock_cover = saturate(weights[4] * 0.98 + weights[5] * 0.10);
-    color = mix(color, beds.rgb, rock_cover * (0.74 + 0.18 * steep));
+    color = mix(color, beds.rgb * mix(1.0, tone, close), rock_cover * (0.74 + 0.18 * steep));
     // Dark streaks of meltwater and lichen run down the steepest faces.
     let streak = noise2(vec2f(p.world.x * 0.23 + p.world.z * 0.13, p.world.y * 0.018 + 2.0));
     let stain = smoothstep(0.54, 0.80, streak) * steep * rock_cover;
@@ -377,7 +426,8 @@ fn surface(p: Placed, front: bool) -> Surface {
     // stamp dark pits on sunlit banks, and filter them out cleanly with distance.
     let tangent = bump - n0 * dot(n0, bump);
     let strength = mix(0.32, 0.50, rock_cover) * (1.0 - smoothstep(0.05, 0.54, foot));
-    var n = normalize(n0 + tangent * strength * inverseSqrt(1.0 + dot(tangent, tangent)));
+    let fine_tangent = (fine - n0 * dot(n0, fine)) * mix(0.52, 0.95, saturate(rock_cover + weights[6])) * close;
+    var n = normalize(n0 + tangent * strength * inverseSqrt(1.0 + dot(tangent, tangent)) + fine_tangent);
     // Wet ground darkens and turns glossy; the tide leaves a darker glossy line of wet sand above
     // sea level.
     let above_sea = p.world.y - weather.amount.z;
@@ -414,7 +464,7 @@ fn surface(p: Placed, front: bool) -> Surface {
     s.shape_normal = n0;
     s.roughness = clamp(rough, 0.05, 1.0);
     s.metal = 0.0;
-    s.occlusion = 1.0;
+    s.occlusion = mix(1.0, saturate(hollow), close);
     return s;
 }
 "
