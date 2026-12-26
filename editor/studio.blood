@@ -1,7 +1,7 @@
 /// What the editor holds between frames, and what a frame does before it draws.
 namespace artery.editor
 
-@derive(Copy, Eq) enum DialogKind { None, Confirm, SaveAs, Open, Recover, Overwrite, Disk, RealSize, PlaceKind, RenameFile, MoveFile, RemoveFile, FileOverwrite, ImportOverwrite, SaveLook, LoadLook, FileUsed, NoProject, NewLevel, Folders }
+@derive(Copy, Eq) enum DialogKind { None, Confirm, SaveAs, Open, Recover, Overwrite, Disk, RealSize, PlaceKind, RenameFile, MoveFile, RemoveFile, FileOverwrite, ImportOverwrite, SaveLook, LoadLook, FileUsed, NoProject, NewLevel, Folders, Script }
 
 /// What a held button does to the view until it is let go.
 @derive(Copy, Eq) enum Nav { None, Look, Orbit }
@@ -228,6 +228,7 @@ struct Studio {
     project: ProjectState,
     /// Why a dialog cannot do what it was asked.
     dialog_why: str = "",
+    script: ScriptBox = ScriptBox {},
 }
 
 fn studio_theme(a: artery.text.FontId, b: artery.text.FontId, d: artery.text.FontId) -> artery.ui.Theme {
@@ -456,6 +457,8 @@ fn execute_palette(mut s: Studio, mut out: artery.app.Output) {
         frame_selection(mut s)
     } else if kind == 3 {
         s.add_part_kind(path)
+    } else if kind == 2 && artery.level.is_script_path(path) {
+        s.open_script_file(mut out, path)
     } else if kind == 2 && !artery.level.is_level_path(path) {
         s.files.chosen = path
         s.layout.files_fold = false
@@ -593,8 +596,8 @@ fn Studio.apply_pending_frame(mut s: Studio) {
 /// Runs a command. The one table of keys drives menus, help, the search box and shortcuts.
 fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
     match cmd {
-        .Undo => { if s.core.undo() { note(mut s, "Undo") } }
-        .Redo => { if s.core.redo() { note(mut s, "Redo") } }
+        .Undo => { let what = s.core.last_step(); if s.core.undo() { note(mut s, "Undo: $what") } }
+        .Redo => { if s.core.redo() { let what = s.core.last_step(); note(mut s, "Redo: $what") } }
         .Duplicate => { if s.core.duplicate() { note(mut s, "Duplicate") } }
         .Copy => { s.core.copy_selected(); s.status = "Copied ${s.core.clipboard.len()} items" }
         .Cut => { if s.core.cut_selected() { note(mut s, "Cut") } }
@@ -676,6 +679,8 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
         .CopyCameraWeb => s.copy_camera(true)
         .CopySummary => s.copy_summary()
         .CopySchema => s.copy_schema()
+        .RunScript => s.open_script_box(mut out)
+        .CopyScriptExample => s.copy_out(EXAMPLE_SCRIPT, "Copied an example script")
         .CheckProject => s.check_project(mut out)
         .ShowProblems => { if all_problems(s).is_empty() { note(mut s, "Nothing is wrong") } else { s.problems_open = true } }
         .Add { what } => { s.add_template(what); s.tree.reveal = if s.core.selected.len() > 0 { s.core.selected[0] } else { 0 } }
@@ -847,6 +852,7 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     s.take_project_arrivals(input, mut out)
     s.take_file_scan_arrivals(input)
     s.take_check_arrivals(input)
+    s.take_script_arrival(input)
     if s.files.take_moved() is .Some(mv) {
         if mv.2 { s.apply_reference_updates(mut out, mv.0, mv.1) }
         if mv.0 == s.files.path { s.files.follow_move(mut out, mv.1) }
@@ -1059,7 +1065,9 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
             s.pending_path = ""
             return
         }
-        if s.dialog == .NewLevel {
+        if s.dialog == .Script {
+            if ctrl_of(input) && (input.key_down(artery.app.KEY_ENTER) || input.key_down(artery.app.KEY_PAD_ENTER)) { s.run_script_box(false) }
+        } else if s.dialog == .NewLevel {
             if input.key_down(artery.app.KEY_ENTER) { s.confirm_new_level() }
         } else if s.dialog == .NoProject {
             if input.key_down(artery.app.KEY_ENTER) { s.make_project(mut out) }
@@ -1379,7 +1387,7 @@ fn Studio.reparent_drag(mut s: Studio, source: u64, target: u64) {
         let .Some(inv) = parent_world.try_inverse() else { continue }
         let changed = item
         changed.parent = target
-        changed.pose = pose_from_transform(inv.mul(world))
+        changed.pose = artery.level.pose_of(inv.mul(world))
         put.push(changed)
     }
     if put.len() > 0 { let _ = s.core.apply("Reparent", put, [], 0) }
@@ -1492,7 +1500,7 @@ fn tour_pick(s: Studio) -> u64 {
 
 /// The scripted tour that `--shot` plays: each part of the editor in turn.
 fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
-    let seg = (s.tour_time / 3.0).floor().to_u64() % 9
+    let seg = (s.tour_time / 3.0).floor().to_u64() % 10
     if seg == s.tour_seg { return }
     s.tour_seg = seg
     let l = s.core.editing.look()
@@ -1507,7 +1515,7 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
     s.tree.query.clear()
     s.tree.dirty = true
     s.core.clear_selection()
-    if seg != 8 && s.playing > 0 { stop_play(mut s) }
+    if seg != 9 && s.playing > 0 { stop_play(mut s) }
     match seg {
         0 => {
             let pick = tour_pick(s)
@@ -1545,6 +1553,9 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
                 }
                 s.core.select_only(pick)
             }
+            s.script.set(EXAMPLE_SCRIPT, "")
+            s.run_script_box(false)
+            if s.core.undo() && s.core.undo() { let _ = s.core.redo() }
             s.layout.tab = 1
             s.core.tool = .Move
             s.core.camera.look_axis(.Top)
@@ -1575,6 +1586,11 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
             s.core.snap = true
             frame_selection(mut s)
         }
+        8 => {
+            s.open_script_box(mut out)
+            s.script.set(EXAMPLE_SCRIPT, "")
+            s.run_script_box(true)
+        }
         _ => {
             s.layout.tab = 0
             s.core.snap = true
@@ -1582,5 +1598,4 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
             s.play_request = true
         }
     }
-    let _ = out
 }

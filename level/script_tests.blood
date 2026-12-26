@@ -1,0 +1,304 @@
+namespace artery.level
+
+/// Kinds like those of the tests of levels, with one that names items.
+fn yard_kinds() -> Kinds {
+    let k = kinds_for_tests()
+    k.add(Kind { name: "paint", help: "", group: "Shape", fields: [
+        Field { name: "color", help: "", form: .Color, first: artery.store.list([artery.store.number_i(1), artery.store.number_i(1), artery.store.number_i(1)]) }
+        Field { name: "roughness", help: "", form: .Number { low: 0.0, high: 1.0, unit: "" }, first: artery.store.number_f(0.5) }
+    ] })
+    k
+}
+
+fn at_origin(id: u64, name: str, parent: u64) -> Item { Item { id: id, name: name.clone(), parent: parent } }
+
+/// Two posts, one with a lamp below it, and a wall. Two items are named `Lamp`.
+fn yard() -> Level {
+    let l = Level.new()
+    l.put(at_origin(1, "Yard", 0), 9)
+    l.put(at_origin(2, "Post", 1), 9)
+    l.put(at_origin(3, "Lamp", 2), 9)
+    l.put(at_origin(4, "Wall", 0), 9)
+    l.put(at_origin(5, "Lamp", 0), 9)
+    l
+}
+
+fn run_on(mut e: Editing, actions: str) -> Report { run_script(mut e, yard_kinds(), "{\"actions\":[$actions]}", false) }
+
+/// Runs a script that must go through, on the yard, and gives the level after it.
+fn done(actions: str) -> Editing {
+    let e = Editing.new(yard(), 100)
+    let before = e.look().text()
+    let r = run_on(mut e, actions)
+    if !r.ok { dbg(r.why.clone()) }
+    assert r.ok && r.why == ""
+    let after = e.look().text()
+    assert e.steps().len <= 1
+    if e.undo() is .Some(_) { assert e.look().text() == before; assert e.redo() is .Some(_) }
+    assert e.look().text() == after
+    e
+}
+
+/// Why a script is refused, having changed nothing at all.
+fn refused(actions: str) -> str {
+    let e = Editing.new(yard(), 100)
+    let before = e.look().text()
+    let r = run_on(mut e, actions)
+    assert !r.ok && e.look().text() == before && e.steps().len == 0 && e.is_saved() && e.take_touched().is_empty() && !e.is_open()
+    assert r.created.is_empty() && r.touched.is_empty() && r.step == ""
+    r.why
+}
+
+fn the(e: Editing, name: str) -> Item {
+    for x in e.look().items() { if x.name == name { return x.clone() } }
+    assert false
+    at_origin(1, "", 0)
+}
+
+fn near(a: math.Vec3, x: f32, y: f32, z: f32) -> bool { a.sub(math.Vec3.new(x, y, z)).length() < 0.001 }
+
+test "add makes items with parts, handles and what was left out as an editor begins it" {
+    let e = Editing.new(yard(), 100)
+    let r = run_script(mut e, yard_kinds(), r#"{"name": "Light", "actions": [
+        {"do": "add", "name": "Lantern", "parent": "Yard", "at": [1, 2, 3], "turn": [0, 90, 0], "scale": 2, "as": "lantern",
+         "parts": {"lamp": {"lumens": 60}, "paint": {}}},
+        {"do": "add", "name": "Spot", "parent": "$lantern", "id": "00000000000000aa", "note": "looks at what holds it",
+         "parts": {"lamp": {"kind": "spot", "looks_at": "$lantern"}, "model": {"layers": [{"count": 3}]}}}
+    ]}"#, false)
+    assert r.ok && r.step == "Script: Light (2 actions)" && r.summary == "Add Lantern and 1 below it" && r.actions == 2 && r.faults.is_empty()
+    assert e.steps().len == 1 && e.steps()[0].act == .Script && e.steps()[0].actions == 2 && e.steps()[0].name == r.step && e.steps()[0].summary == r.summary
+    let (a, b) = (the(e, "Lantern"), the(e, "Spot"))
+    assert r.created == [("$$lantern", a.id)] && r.touched == [a.id, b.id]
+    assert a.parent == 1 && near(a.pose.at, 1.0, 2.0, 3.0) && a.pose.scale == math.Vec3.new(2.0, 2.0, 2.0) && near(a.pose.turn.mul_vec3(math.Vec3.Z), 1.0, 0.0, 0.0)
+    assert a.parts.len() == 2 && a.parts[0].value.encode() == "{\"color\":[1.0,0.5,0.25],\"lumens\":60,\"shadows\":true,\"kind\":\"ball\",\"looks_at\":null}"
+    assert b.id == 0xAA && b.parent == a.id && b.parts[0].value.encode().contains("\"looks_at\":\"${id_text(a.id)}\"")
+    assert b.parts[1].value.encode() == "{\"file\":\"a.glb\",\"layers\":[{\"count\":3,\"size\":[1,1],\"word\":\"\"}]}"
+}
+
+test "remove, rename and the parts of items" {
+    assert done(r#"{"do":"remove","target":"Yard"}"#).look().items().len == 2
+    assert done(r#"{"do":"remove","target":["Yard","Post","Wall"]}"#).look().items().len == 1
+    let e = done(r#"{"do":"rename","target":"0000000000000005","to":"Lantern"},{"do":"rename","target":"Lamp","to":"Torch"}"#)
+    assert the(e, "Lantern").id == 5 && the(e, "Torch").id == 3
+    let p = done(r#"{"do":"set_part","target":["Wall","Post"],"part":"paint","value":{"roughness":0.25}},
+        {"do":"set_field","target":"Wall","part":"paint","field":"roughness","value":0.4},
+        {"do":"set_field","target":"Wall","part":"paint","field":"color[1]","value":0},
+        {"do":"set_part","target":"Post","part":"model","value":{"layers":[{},{}]}},
+        {"do":"set_field","target":"Post","part":"model","field":"layers[1].size[0]","value":7},
+        {"do":"set_field","target":"Post","part":"model","field":"layers[1].count","value":-2},
+        {"do":"remove_part","target":"Post","part":"paint"}"#)
+    assert the(p, "Wall").parts[0].value.encode() == "{\"color\":[1,0,1],\"roughness\":0.4}"
+    assert the(p, "Post").parts.len() == 1 && the(p, "Post").parts[0].value.encode().contains("{\"count\":-2,\"size\":[7,1],\"word\":\"\"}")
+}
+
+test "move, turn, scale and set_transform go to a value and by one, in the parent and in the world" {
+    let set = r#"{"do":"set_transform","target":"Yard","to":{"at":[10,0,0],"turn":[0,90,0],"scale":2}},"#
+    assert near(the(done("$set{\"do\":\"move\",\"target\":\"Post\",\"to\":[1,0,0]}"), "Post").pose.at, 1.0, 0.0, 0.0)
+    let e = done("$set{\"do\":\"move\",\"target\":\"Post\",\"to\":[10,0,4],\"space\":\"world\"},{\"do\":\"move\",\"target\":\"Post\",\"by\":[0,2,0],\"space\":\"world\"}")
+    assert near(e.look().placed(2).translation, 10.0, 2.0, 4.0) && near(the(e, "Post").pose.at, -2.0, 1.0, 0.0)
+    let m = done(r#"{"do":"move","target":["Post","Wall"],"by":[1.5,0,0]},{"do":"move","target":"Wall","by":[1,1,1]}"#)
+    assert near(the(m, "Post").pose.at, 1.5, 0.0, 0.0) && near(the(m, "Wall").pose.at, 2.5, 1.0, 1.0)
+    let t = done(r#"{"do":"turn","target":"Wall","to":[90,0,0]},{"do":"turn","target":"Wall","by":[0,90,0]},{"do":"scale","target":"Wall","to":[1,2,3]},{"do":"scale","target":"Wall","by":2}"#)
+    // Up went to the front with the first turn, and to the right with the second.
+    assert near(the(t, "Wall").pose.turn.mul_vec3(math.Vec3.Y), 1.0, 0.0, 0.0) && near(the(t, "Wall").pose.scale, 2.0, 4.0, 6.0)
+    let q = done(r#"{"do":"turn","target":"Wall","to":[0,1,0,0]},{"do":"set_transform","target":"Wall","by":{"at":[1,0,0],"turn":[0,180,0],"scale":[1,1,3]}}"#)
+    assert the(q, "Wall").pose.turn.dot(math.Quat.IDENTITY).abs() > 0.999 && near(the(q, "Wall").pose.at, 1.0, 0.0, 0.0) && near(the(q, "Wall").pose.scale, 1.0, 1.0, 3.0)
+}
+
+test "reparent keeps the place in the world, the item's own numbers or neither, and refuses rings" {
+    let set = r#"{"do":"set_transform","target":"Yard","to":{"at":[10,0,0],"turn":[0,90,0]}},{"do":"move","target":"Wall","to":[1,2,3]},"#
+    let e = done("$set{\"do\":\"reparent\",\"target\":\"Wall\",\"parent\":\"Post\"}")
+    assert the(e, "Wall").parent == 2 && near(e.look().placed(4).translation, 1.0, 2.0, 3.0)
+    let own = done("$set{\"do\":\"reparent\",\"target\":\"Wall\",\"parent\":\"Post\",\"keep\":\"local\"}")
+    assert near(the(own, "Wall").pose.at, 1.0, 2.0, 3.0) && !near(own.look().placed(4).translation, 1.0, 2.0, 3.0)
+    assert near(the(done("$set{\"do\":\"reparent\",\"target\":\"Wall\",\"parent\":\"Post\",\"keep\":\"nothing\"}"), "Wall").pose.at, 0.0, 0.0, 0.0)
+    assert the(done(r#"{"do":"reparent","target":["Post","Wall"],"parent":null}"#), "Post").parent == NOTHING
+    assert refused(r#"{"do":"reparent","target":"Yard","parent":"Post"}"#) == "actions[0] (reparent): item 'Post' (0000000000000002) is within item 'Yard' (0000000000000001), so it cannot be its parent"
+    assert refused(r#"{"do":"reparent","target":"Yard","parent":"Yard"}"#).ends_with("cannot be its own parent")
+    assert refused(r#"{"do":"reparent","target":["Yard","Post"],"parent":"Wall"}"#).ends_with("goes with it: leave it out")
+    assert refused(r#"{"do":"set_transform","target":"Yard","to":{"scale":[1,5,1]}},{"do":"turn","target":"Wall","to":[45,0,0]},{"do":"reparent","target":"Wall","parent":"Yard"}"#).contains("would shear it; \"keep\": \"local\"")
+}
+
+test "duplicate copies whole branches, whose items name each other as the first ones do" {
+    let e = done(r#"{"do":"set_part","target":"0000000000000003","part":"lamp","value":{"looks_at":"Post"}},
+        {"do":"set_part","target":"Post","part":"lamp","value":{"looks_at":"Wall"}},
+        {"do":"duplicate","target":"Post","by":[3,0,0],"name":"Post 2","as":"copy"},
+        {"do":"rename","target":"$copy","to":"Second"}"#)
+    let c = the(e, "Second")
+    assert e.look().items().len == 7 && c.parent == 1 && near(c.pose.at, 3.0, 0.0, 0.0)
+    let below = e.look().children(c.id)
+    assert below.len() == 1 && e.look().row(below[0]) is .Some(row) && e.look().items()[row].parts[0].value.encode().contains("\"looks_at\":\"${id_text(c.id)}\"")
+    assert c.parts[0].value.encode().contains("\"looks_at\":\"0000000000000004\"")
+    assert done(r#"{"do":"duplicate","target":["Post","Wall"]}"#).look().items().len == 8
+    assert refused(r#"{"do":"duplicate","target":["Post","Wall"],"as":"x"}"#).contains("are for one target, not 2")
+}
+
+test "group puts items under a new parent in their middle and leaves them where they are" {
+    let e = done(r#"{"do":"move","target":"Wall","to":[4,0,0]},{"do":"group","target":["Wall","0000000000000005"],"name":"Things","as":"things"},{"do":"move","target":"$things","by":[0,1,0]}"#)
+    let g = the(e, "Things")
+    assert near(g.pose.at, 2.0, 1.0, 0.0) && the(e, "Wall").parent == g.id && near(e.look().placed(4).translation, 4.0, 1.0, 0.0)
+    assert refused(r#"{"do":"group","target":["Wall","Post"],"name":"G"}"#).contains("have different parents: say with \"parent\"")
+    assert the(done(r#"{"do":"group","target":["Wall","Post"],"name":"G","parent":"Yard","at":[1,1,1]}"#), "G").parent == 1
+    assert refused(r#"{"do":"group","target":"Yard","name":"G","parent":"Post"}"#).contains("is within")
+}
+
+test "assert stops a script and query tells what is there" {
+    let e = Editing.new(yard(), 100)
+    let good = r#"{"do":"assert","target":"Wall"},{"do":"assert","target":"Gate","exists":false},{"do":"assert","where":{"name":"*am*"},"count":2},
+        {"do":"set_part","target":"Wall","part":"paint","value":{"roughness":0.4}},{"do":"assert","target":"Wall","part":"paint","field":"roughness","equals":0.4},
+        {"do":"assert","target":"Post","part":"paint","exists":false},{"do":"assert","target":"Wall","part":"paint","field":"color","equals":[1,1.0,1]}"#
+    let r = run_on(mut e, "$good,{\"do\":\"query\",\"where\":{\"under\":\"Yard\"},\"as\":\"below\"},{\"do\":\"query\",\"target\":\"Wall\",\"part\":\"paint\",\"field\":\"roughness\"}")
+    assert r.ok && r.queries.len() == 2
+    assert r.queries[0].encode() == r#"{"as":"below","count":2,"items":[{"id":"0000000000000002","name":"Post","parent":"0000000000000001","at":[0.0,0.0,0.0],"world":[0.0,0.0,0.0],"parts":[]},{"id":"0000000000000003","name":"Lamp","parent":"0000000000000002","at":[0.0,0.0,0.0],"world":[0.0,0.0,0.0],"parts":[]}]}"#
+    assert r.queries[1].encode().contains("\"value\":0.4")
+    // One that only asks makes no step.
+    let steps = e.steps().len
+    let asked = run_on(mut e, r#"{"do":"query","where":{"part":"paint"}}"#)
+    assert asked.ok && asked.step == "" && asked.touched.is_empty() && e.steps().len == steps && asked.queries[0].encode().starts_with("{\"as\":null,\"count\":1,")
+    for (bad, want) in [
+        (r#"{"do":"assert","target":"Gate"}"#, "no item is named 'Gate'"), (r#"{"do":"assert","target":"Wall","exists":false}"#, "'Wall' is there, and must not be")
+        (r#"{"do":"assert","where":{"name":"Lamp"},"count":3}"#, "it finds 2 items, not 3"), (r#"{"do":"assert","target":"Wall","part":"paint"}"#, "has no part 'paint', nor any other")
+        (r#"{"do":"assert","where":{}}"#, "\"where\" needs \"count\""), (r#"{"do":"assert","target":"Wall","where":{}}"#, "both"), (r#"{"do":"query"}"#, "it needs \"target\"")
+        (r#"{"do":"set_part","target":"Wall","part":"paint","value":{}},{"do":"assert","target":"Wall","part":"paint","field":"roughness","equals":0.7}"#, "actions[1] (assert): item 'Wall' (0000000000000004): paint.roughness is 0.5, not 0.7")
+    ] { assert refused(bad).contains(want) }
+}
+
+test "a name with a star finds what it should" {
+    for (name, pattern, yes) in [("Lamp", "Lamp", true), ("Lamp", "lamp", false), ("Lamp 2", "Lamp*", true), ("Lamp", "*", true), ("", "*", true), ("abcabc", "a*c*c", true), ("abc", "a*bc*c", false), ("ab", "ab*ab", false), ("狐狸 🦊", "狐*🦊", true), ("aXbXc", "*X*", true), ("abc", "*X*", false)] {
+        assert like(name, pattern) == yes
+    }
+}
+
+test "what is wrong with an action is told with its place, and what was meant" {
+    for (bad, want) in [
+        (r#"{"do":"mvoe","target":"Wall","by":[1,0,0]}"#, "actions[0]: \"do\": no action is named 'mvoe'; did you mean 'move'?")
+        (r#"{"target":"Wall"}"#, "actions[0]: \"do\" is missing: it is one of add, remove,"), (r#"7"#, "actions[0]: an action must be an object")
+        (r#"{"do":"move","traget":"Wall","by":[1,0,0]}"#, "actions[0]: \"traget\" is not known; did you mean 'target'?"), (r#"{"do":"move","target":"Wall"}"#, "actions[0] (move): it needs \"to\"")
+        (r#"{"do":"move","target":"Wall","to":[0,0,0],"by":[1,0,0]}"#, "both \"to\" and \"by\""), (r#"{"do":"move","target":"Wall","to":[0,0]}"#, "\"to\" must be 3 numbers, not [0,0]")
+        (r#"{"do":"move","target":"Wall","to":[0,0,0],"space":"wrold"}"#, "\"space\" must be one of parent, world, not \"wrold\"; did you mean 'world'?")
+        (r#"{"do":"move","target":"Wal","by":[1,0,0]}"#, "no item is named 'Wal'; did you mean 'Wall'?"), (r#"{"do":"move","target":7,"by":[1,0,0]}"#, "\"target\" must be the name, id or $$handle of an item, not 7")
+        (r#"{"do":"move","target":"Lamp","by":[1,0,0]}"#, "2 items are named 'Lamp': say which by its id, one of 0000000000000003 in 'Post', 0000000000000005")
+        (r#"{"do":"move","target":"0000000000000009","by":[1,0,0]}"#, "no item has the id 0000000000000009; did you mean item 'Yard' (0000000000000001)?")
+        (r#"{"do":"remove","target":"$x"}"#, "no action before this made $$x: give an item a handle with \"as\""), (r#"{"do":"remove","target":[]}"#, "empty list"), (r#"{"do":"remove","target":["Wall","Wall"]}"#, "twice")
+        (r#"{"do":"add","name":"A","as":"lantern"},{"do":"remove","target":"$lantrn"}"#, "actions[1] (remove): no action before this made $$lantrn; did you mean '$$lantern'?")
+        (r#"{"do":"add","name":"A","as":"a"},{"do":"add","name":"B","as":"a"}"#, "$$a is taken"), (r#"{"do":"add","name":"A","as":"$a"}"#, "letters, digits")
+        (r#"{"do":"add","name":"A","as":"a"},{"do":"remove","target":"$a"},{"do":"rename","target":"$a","to":"b"}"#, "actions[2] (rename): $$a was removed before this")
+        (r#"{"do":"add","name":"A","id":"0000000000000004"}"#, "\"id\" is that of item 'Wall'"), (r#"{"do":"add","name":"A","id":"4"}"#, "16 digits"), (r#"{"do":"add"}"#, "\"name\" is missing")
+        (r#"{"do":"add","name":"A","parts":{"lmap":{}}}"#, "no kind of part is named 'lmap'; did you mean 'lamp'?")
+        (r#"{"do":"add","name":"A","parts":{"lamp":{"lumen":5}}}"#, "lamp.lumen is not known; did you mean 'lumens'?"), (r#"{"do":"add","name":"A","parts":{"lamp":{"lumens":-5}}}"#, "lamp.lumens must be a number from 0 to 1000000 lm, not -5")
+        (r#"{"do":"add","name":"A","parts":{"lamp":{"kind":"spto"}}}"#, "did you mean 'spot'?"), (r#"{"do":"add","name":"A","parts":{"lamp":{"looks_at":"Wal"}}}"#, "lamp.looks_at: no item is named 'Wal'; did you mean 'Wall'?")
+        (r#"{"do":"add","name":"A","parts":{"model":{"layers":[{"cuont":1}]}}}"#, "model.layers[0].cuont is not known; did you mean 'count'?"), (r#"{"do":"add","name":"A","parts":{"lamp":7}}"#, "lamp must be an object with the fields, not 7")
+        (r#"{"do":"set_field","target":"Wall","part":"paint","field":"roughness","value":1}"#, "has no part 'paint', nor any other")
+        (r#"{"do":"set_part","target":"Wall","part":"paint","value":{}},{"do":"set_field","target":"Wall","part":"paint","field":"roughnes","value":1}"#, "actions[1] (set_field): paint.roughnes is not known; did you mean 'roughness'?")
+        (r#"{"do":"set_part","target":"Wall","part":"paint","value":{}},{"do":"set_field","target":"Wall","part":"paint","field":"roughness","value":3}"#, "paint.roughness must be a number from 0 to 1, not 3")
+        (r#"{"do":"set_part","target":"Wall","part":"paint","value":{}},{"do":"set_field","target":"Wall","part":"paint","field":"color[3]","value":1}"#, "paint.color has 3 entries, counted from 0, and no [3]")
+        (r#"{"do":"set_part","target":"Wall","part":"paint","value":{}},{"do":"set_field","target":"Wall","part":"paint","field":"a..b","value":1}"#, "\"field\" must be a name, or a way such as")
+        (r#"{"do":"scale","target":"Wall","to":[1,0,1]}"#, "must not have a 0"), (r#"{"do":"turn","target":"Wall","to":[0,0,0,2]}"#, "of length 1"), (r#"{"do":"move","target":"Wall","to":[1e39,0,0]}"#, "3 numbers")
+        (r#"{"do":"move","target":"Wall","to":[3e38,0,0]},{"do":"move","target":"Wall","by":[3e38,0,0]}"#, "actions[1] (move): item 'Wall' (0000000000000004) would get a place or scale beyond")
+    ] {
+        let why = refused(bad)
+        if !why.contains(want) { dbg(why.clone()) }
+        assert why.contains(want)
+    }
+    let e = Editing.new(yard(), 9)
+    for (text, want) in [("{", "the script is no JSON"), ("[]", "the script must be an object, not []"), ("{\"actions\":[]}", "\"actions\" is empty"), ("{\"action\":[]}", "\"action\" is not known; did you mean 'actions'?"), ("{\"actions\":[7],\"seed\":-1}", "\"seed\" must be a whole number")] {
+        let r = run_script(mut e, yard_kinds(), text, false)
+        assert !r.ok && r.failed is .None && r.why.contains(want)
+        assert artery.store.get(std.json.Value.parse(r.json())?, "error") == .Some(artery.store.text(r.why))
+    }
+}
+
+test "faults that a script would bring are told with the action that brings them, and old ones do not stand in the way" {
+    let l = yard()
+    l.put(Item { id: 7, name: "Old", parts: [Part { kind: "ghost", value: artery.store.empty_object() }] }, 9)
+    let e = Editing.new(l, 100)
+    let before = e.look().text()
+    let r = run_on(mut e, r#"{"do":"add","name":"A","parts":{"lamp":{"looks_at":"Wall"}}},{"do":"rename","target":"Post","to":"P"},{"do":"remove","target":"Wall"},{"do":"rename","target":"P","to":"Q"}"#)
+    assert !r.ok && r.failed == .Some(2) && r.why.contains("actions[2]: the level would not be sound: item 'A'") && r.why.contains("names the item 0000000000000004, which is not there")
+    assert r.faults.len() == 1 && e.look().text() == before && e.steps().len == 0
+    // The same comes out when the items are mended before the end.
+    let mended = run_on(mut e, r#"{"do":"add","name":"A","as":"a","parts":{"lamp":{"looks_at":"Wall"}}},{"do":"remove","target":"Wall"},{"do":"set_field","target":"$a","part":"lamp","field":"looks_at","value":null}"#)
+    assert mended.ok && mended.faults.len() == 1 && mended.faults[0].contains("ghost")
+    assert run_on(mut e, r#"{"do":"remove_part","target":"Old","part":"ghost"}"#).faults.is_empty()
+}
+
+test "a dry run tells what a run would do and leaves level, history and what was touched alone" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let e = Editing.new(yard(), 100)
+    let k = yard_kinds()
+    for i in 0..4 {
+        let _ = run_script(mut e, k, some_script(e.look(), mut d), false)
+        if i == 2 { let _ = e.undo() }
+        if d.below(2) == 0 { let _ = e.take_touched() }
+        if d.below(2) == 0 { e.mark_saved() }
+        let (before, steps, ahead, saved, touched) = (e.look().text(), e.steps().len, e.steps_ahead().len, e.is_saved(), e.touched.clone())
+        let script = some_script(e.look(), mut d)
+        let dry = run_script(mut e, k, script, true)
+        assert e.look().text() == before && e.steps().len == steps && e.steps_ahead().len == ahead && e.is_saved() == saved && e.touched == touched && !e.is_open()
+        let wet = run_script(mut e, k, script, false)
+        assert dry.json().replace("\"dry_run\": true", "\"dry_run\": false") == wet.json()
+        if !wet.ok { assert e.look().text() == before && e.steps_ahead().len == ahead && e.touched == touched }
+        assert !dry.json().contains("\"dry_run\": false") && std.json.Value.parse(wet.json())? is .Object { .. }
+    }
+}
+
+/// A script of actions that mostly go through, and now and then do not.
+fn some_script(l: Level, mut d: artery.world.Dice) -> str {
+    let out: Vec<str> = []
+    let made = 0u32
+    let count = 1 + d.below(9)
+    for _ in 0..count {
+        let who = if made > 0 && d.below(2) == 0 { "$$h${d.below(made)}" } else if l.items().len > 0 { id_text(l.items()[d.below(l.items().len.to_u32()).to_u64()].id) } else { "nobody" }
+        let (x, y) = (d.between(-5.0, 5.0), d.between(0.2, 3.0))
+        out.push(match d.below(12) {
+            0 | 1 | 2 => {
+                made += 1
+                "{\"do\":\"add\",\"name\":\"N${d.below(5)}\",\"as\":\"h${made - 1}\",\"at\":[$x,$y,0],\"parts\":{\"lamp\":{\"lumens\":$y}}${if made > 1 && d.below(2) == 0 { ",\"parent\":\"$$h${d.below(made - 1)}\"" } else { "" }}}"
+            }
+            3 => "{\"do\":\"move\",\"target\":\"$who\",\"by\":[$x,0,$y]${if d.below(2) == 0 { ",\"space\":\"world\"" } else { "" }}}"
+            4 => "{\"do\":\"turn\",\"target\":\"$who\",\"by\":[$x,$y,30]}"
+            5 => "{\"do\":\"set_part\",\"target\":\"$who\",\"part\":\"paint\",\"value\":{\"roughness\":${y / 3.0}}}"
+            6 => "{\"do\":\"reparent\",\"target\":\"$who\",\"parent\":null}"
+            7 => { made += 1; "{\"do\":\"duplicate\",\"target\":\"$who\",\"by\":[1,0,0],\"as\":\"h${made - 1}\"}" }
+            8 => { made += 1; "{\"do\":\"group\",\"target\":\"$who\",\"name\":\"G\",\"as\":\"h${made - 1}\"}" }
+            9 => "{\"do\":\"rename\",\"target\":\"$who\",\"to\":\"R${d.below(9)}\"}"
+            10 => if d.below(4) == 0 { "{\"do\":\"remove\",\"target\":\"$who\"}" } else { "{\"do\":\"query\",\"target\":\"$who\"}" }
+            _ => "{\"do\":\"scale\",\"target\":\"$who\",\"by\":$y}"
+        })
+    }
+    "{\"name\":\"S\",\"actions\":[${listed(out)}]}"
+}
+
+test "scripts of any kind are one step or nothing, come out the same twice, and undo to the bit" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (e, twin, k) = (Editing.new(yard(), 1000), Editing.new(yard(), 1000), yard_kinds())
+    let texts: Vec<str> = [e.look().text()]
+    for _ in 0..20 {
+        let script = some_script(e.look(), mut d)
+        let before = e.look().text()
+        let r = run_script(mut e, k, script, false)
+        assert run_script(mut twin, k, script, false).json() == r.json() && twin.look().text() == e.look().text()
+        if r.step != "" { texts.push(e.look().text()) } else { assert e.look().text() == before }
+        if !r.ok { assert r.failed is .Some(_) && r.why.len > 0 }
+        assert e.steps().len == texts.len() - 1 && e.look().faults(k).is_empty()
+    }
+    for i in 0..texts.len() - 1 { assert e.undo() is .Some(_); assert e.look().text() == texts[texts.len() - 2 - i] }
+    for i in 1..texts.len() { assert e.redo() is .Some(_); assert e.look().text() == texts[i] }
+    assert Level.read(e.look().text())?.text() == e.look().text()
+}
+
+test "no broken script gets through or leaves anything behind" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (e, k) = (Editing.new(yard(), 10), yard_kinds())
+    for _ in 0..20 {
+        let bytes = bytes_of(some_script(e.look(), mut d))
+        for _ in 0..1 + d.below(3) {
+            let at = d.below(bytes.len().to_u32()).to_u64()
+            match d.below(3) { 0 => bytes[at] = 32 + d.below(95).to_u8(), 1 => { let _ = try { bytes.remove(at)? } catch { std.NotFound { .. } => 0 } }, _ => bytes.push(bytes[at]) }
+        }
+        let before = e.look().text()
+        let r = run_script(mut e, k, std.text.from_utf8_lossy(bytes), false)
+        assert !e.is_open() && e.look().faults(k).is_empty()
+        if !r.ok { assert r.why.len > 0 && e.look().text() == before }
+    }
+}

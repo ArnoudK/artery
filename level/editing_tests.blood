@@ -1,0 +1,208 @@
+/// Tests of transactions, of what steps say, and of taking in what another program left.
+namespace artery.level
+
+fn moved(l: Level, id: u64, by: math.Vec3) -> Item {
+    let x = if l.row(id) is .Some(row) { l.items()[row].clone() } else { at_origin(id, "new", 0) }
+    x.pose.at = x.pose.at.add(by)
+    x
+}
+
+/// What the one step says that comes of putting and taking out these.
+fn told(put: [Item], gone: [u64]) -> str {
+    let e = Editing.new(yard(), 9)
+    try { e.change("x", put, gone, 0)? } catch { Bad { why } => return why }
+    "${e.steps()[0].act.name()}: ${e.steps()[0].summary}"
+}
+
+test "a step says in a line what it did" {
+    let l = yard()
+    let wall = l.items()[3].clone()
+    let right = math.Vec3.new(1.5, 0.0, 0.0)
+    assert told([moved(l, 4, right)], []) == "move: Move Wall (+1.5, 0, 0)"
+    assert told([moved(l, 4, right), moved(l, 5, right), moved(l, 2, right)], []) == "move: Move 3 items (+1.5, 0, 0)"
+    assert told([Item { name: "Gate", ..wall.clone() }], []) == "rename: Rename Wall to Gate"
+    assert told([at_origin(9, "Lamp", 0)], []) == "add: Add Lamp"
+    assert told([], [4]) == "remove: Remove Wall"
+    let painted = Item { parts: [Part { kind: "paint", value: artery.store.object([("roughness", artery.store.number_f(0.5))]) }], ..wall.clone() }
+    let e = Editing.new(yard(), 9)
+    e.change("Paint", [painted.clone()], [], 0)?
+    painted.parts[0].value = artery.store.object([("roughness", artery.store.number_f(0.4))])
+    e.change("Rough", [painted], [], 0)?
+    assert e.steps()[1].summary == "Set Wall.paint.roughness = 0.4" && e.steps()[1].act == .Parts && e.steps()[1].name == "Rough"
+}
+
+test "a drag is one step whose summary follows it" {
+    let e = Editing.new(yard(), 9)
+    for i in 1..5 { e.change("Move", [moved(e.look(), 4, math.Vec3.X)], [], 7)?; assert e.steps().len == 1 && e.steps()[0].summary == "Move Wall (+$i, 0, 0)" && e.steps()[0].actions == 1 }
+    assert e.undo() == .Some("Move") && e.look().text() == yard().text()
+}
+
+test "a transaction is one step, the inner ones with it, and an abort leaves no trace" {
+    let e = Editing.new(yard(), 9)
+    let start = e.look().text()
+    e.change("First", [moved(e.look(), 5, math.Vec3.X)], [], 0)?
+    let first = e.look().text()
+    let _ = e.undo()
+    let _ = e.take_touched()
+    // Taken back: also what could be done again is still there.
+    e.begin("Lost")
+    e.change("a", [at_origin(9, "New", 4)], [], 0)?
+    e.begin("inner")
+    e.change("b", [], [9, 4], 0)?
+    assert e.is_open() && !e.is_saved() && e.undo() is .None && e.redo() is .None && !e.commit() && e.is_open()
+    e.abort()
+    assert !e.is_open() && e.is_saved() && e.look().text() == start && e.steps().len == 0 && e.steps_ahead().len == 1 && e.take_touched().is_empty()
+    // One with nothing in the end is no step.
+    e.begin("Nothing")
+    e.change("a", [moved(e.look(), 4, math.Vec3.X)], [], 0)?
+    e.change("a", [moved(e.look(), 4, math.Vec3.X.neg())], [], 0)?
+    e.change("a", [at_origin(9, "New", 0)], [], 0)?
+    e.change("a", [], [9], 0)?
+    assert !e.commit() && e.steps_ahead().len == 1 && e.is_saved()
+    assert e.redo() is .Some(_) && e.look().text() == first
+    // Kept, in one step, joined with none before or after it.
+    e.begin("Build")
+    e.change("a", [at_origin(9, "New", 4)], [], 3)?
+    e.begin("inner")
+    e.change("b", [moved(e.look(), 9, math.Vec3.X)], [], 3)?
+    assert !e.commit() && e.commit()
+    e.change("c", [moved(e.look(), 9, math.Vec3.X)], [], 3)?
+    assert e.steps().len == 3 && e.steps()[1].name == "Build" && e.steps()[1].actions == 2 && e.steps()[1].changes.len() == 1 && e.steps()[1].summary == "Add New"
+    // An inner abort takes all back, and what comes after it is refused.
+    let before = e.look().text()
+    e.begin("Outer")
+    e.change("a", [moved(e.look(), 4, math.Vec3.X)], [], 0)?
+    e.begin("inner")
+    e.abort()
+    let why = ""
+    try { e.change("a", [moved(e.look(), 4, math.Vec3.X)], [], 0)? } catch { Bad { why: w } => { why = w } }
+    assert why == "the transaction was taken back" && !e.commit() && e.look().text() == before && e.steps().len == 3
+}
+
+test "a refused change within a transaction leaves the rest of it whole" {
+    let e = Editing.new(yard(), 9)
+    e.begin("Mixed")
+    e.change("a", [moved(e.look(), 4, math.Vec3.X)], [], 0)?
+    let refused = false
+    try { e.change("b", [], [1], 0)? } catch { Bad { .. } => { refused = true } }
+    assert refused && e.commit() && e.steps()[0].actions == 1 && e.look().items().len == 5
+}
+
+/// Some change that may be refused, with `again` now and then items that go and come back at other rows.
+fn some_change(mut e: Editing, k: Kinds, mut d: artery.world.Dice, again: bool) {
+    let n = e.look().items().len
+    let (put, gone): (Vec<Item>, Vec<u64>) = ([], [])
+    match if n == 0 { 0 } else { d.below(5) } {
+        0 => put.push(some_item(e.look(), k, mut d))
+        1 | 2 => for _ in 0..1 + d.below(3) { let id = e.look().items()[d.below(n.to_u32()).to_u64()].id; put.push(moved(e.look(), id, math.Vec3.new(d.between(-2.0, 2.0), 0.0, 1.0))) }
+        3 => {
+            let top = e.look().items()[d.below(n.to_u32()).to_u64()].id
+            for x in e.look().items() { if e.look().within(x.id, top) { gone.push(x.id) } }
+        }
+        _ => { let x = e.look().items()[d.below(n.to_u32()).to_u64()].clone(); x.parent = e.look().items()[d.below(n.to_u32()).to_u64()].id; put.push(x) }
+    }
+    let back: Vec<Item> = []
+    if again && d.below(2) == 0 { for id in gone { if e.look().row(id) is .Some(row) { back.push(e.look().items()[row].clone()) } } }
+    let before = e.look().text()
+    let join = d.below(3).to_u64()
+    try { e.change("one", put, gone, join)? } catch { Bad { .. } => { assert e.look().text() == before; return } }
+    if !back.is_empty() { try { e.change("back", back, [], 0)? } catch { Bad { .. } => assert false } }
+}
+
+test "storms of transactions, undo and redo come back to the bit" (seed: u64) {
+    let (d, k) = (artery.world.Dice { state: seed }, kinds_for_tests())
+    let e = Editing.new(yard(), 1000)
+    let texts: Vec<str> = [e.look().text()]
+    for _ in 0..40 {
+        match d.below(4) {
+            0 => {
+                let back = d.below(e.steps().len.to_u32() + 1)
+                for _ in 0..back { assert e.undo() is .Some(_) }
+                for _ in 0..d.below(back + 1) { assert e.redo() is .Some(_) }
+                assert e.look().text() == texts[e.steps().len]
+            }
+            1 => some_change(mut e, k, mut d, false)
+            _ => {
+                let (before, steps, ahead, saved) = (e.look().text(), e.steps().len, e.steps_ahead().len, e.is_saved())
+                let asked = e.take_touched()
+                assert asked.len() < 100000
+                let (depth, lost) = (1u32, false)
+                e.begin("T")
+                for _ in 0..d.below(12) {
+                    match d.below(5) {
+                        0 => { e.begin("in"); depth += 1 }
+                        1 => if depth > 1 { depth -= 1; if d.below(4) == 0 { e.abort(); lost = true } else { assert !e.commit() } }
+                        _ => if !lost { some_change(mut e, k, mut d, true) }
+                    }
+                }
+                while depth > 1 { let _ = e.commit(); depth -= 1 }
+                if lost || d.below(3) == 0 {
+                    if d.below(2) == 0 || !lost { e.abort() } else { assert !e.commit() }
+                    assert e.look().text() == before && e.steps().len == steps && e.steps_ahead().len == ahead && e.is_saved() == saved && e.take_touched().is_empty()
+                } else {
+                    let came = e.commit()
+                    assert came == (e.steps().len == steps + 1 && e.steps_ahead().is_empty() && e.steps()[steps].name == "T")
+                    assert came == (e.look().text() != before)
+                    if came { assert e.steps()[steps].summary != "" }
+                }
+            }
+        }
+        // Joined changes alter the last text, and all others add one.
+        if e.steps_ahead().is_empty() {
+            texts.truncate(e.steps().len)
+            texts.push(e.look().text())
+        }
+        if d.below(6) == 0 { e.mark_saved() }
+        assert e.is_saved() == (e.saved_after() == .Some(e.steps().len))
+    }
+    while e.steps_ahead().len > 0 { let _ = e.redo() }
+    let last = e.look().text()
+    let n = e.steps().len
+    while e.steps().len > 0 { let _ = e.undo() }
+    assert e.look().text() == yard().text()
+    for _ in 0..n { assert e.redo() is .Some(_) }
+    assert e.look().text() == last
+}
+
+test "what another program left is one step, and undo leads back past it to the bit" (seed: u64) {
+    let (d, k) = (artery.world.Dice { state: seed }, kinds_for_tests())
+    let e = Editing.new(yard(), 1000)
+    let texts: Vec<str> = [e.look().text()]
+    for _ in 0..12 {
+        if d.below(3) == 0 { some_change(mut e, k, mut d, false); texts.truncate(e.steps().len); texts.push(e.look().text()); continue }
+        // The other program changes, adds, takes out and puts in another order.
+        let other = Editing.new(Level.read(e.look().text())?, 100)
+        for _ in 0..d.below(6) { some_change(mut other, k, mut d, true) }
+        let shuffled = Level.new()
+        for x in other.look().items() { shuffled.put(x.clone(), if d.below(5) == 0 { d.below(shuffled.items().len.to_u32() + 1).to_u64() } else { shuffled.items().len }) }
+        let (text, before) = (shuffled.text(), e.look().text())
+        let steps = e.steps().len
+        let _ = e.take_touched()
+        let came = e.take_in("External edit: yard.json", shuffled)?
+        assert e.look().text() == text && came == (text != before)
+        if came {
+            assert e.take_touched().len() == e.steps()[steps].changes.len()
+            let s = e.steps()[steps]
+            assert e.steps().len == steps + 1 && s.act == .External && s.name == "External edit: yard.json" && s.summary != ""
+            texts.truncate(steps + 1)
+            texts.push(text)
+        } else { assert e.steps().len == steps }
+        e.mark_saved()
+        assert e.is_saved()
+    }
+    for i in 0..texts.len() - 1 { assert e.undo() is .Some(_); assert e.look().text() == texts[texts.len() - 2 - i] }
+    for i in 1..texts.len() { assert e.redo() is .Some(_); assert e.look().text() == texts[i] }
+}
+
+test "an edit from outside that moves one item names that one only" {
+    let e = Editing.new(yard(), 9)
+    let other = yard()
+    let x = other.items()[4].clone()
+    assert other.take(5) is .Some(_)
+    other.put(x, 0)
+    assert e.take_in("External edit: a.json", other)? && e.steps()[0].changes.len() == 1
+    e.begin("t")
+    let why = ""
+    try { let _ = e.take_in("x", yard())? } catch { Bad { why: w } => { why = w } }
+    assert why == "a transaction is open"
+}

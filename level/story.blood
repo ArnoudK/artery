@@ -1,0 +1,180 @@
+/// Steps in words: what a set of changes comes to, in one line for people and agents.
+namespace artery.level
+
+/// The most names that a line lists.
+const MOST_NAMES: u64 = 3
+
+/// A number as a line shows it, to a thousandth.
+fn short(x: f64) -> str {
+    if !x.is_finite() || x.abs() >= 1.0e12 { return "$x" }
+    number_text((x * 1000.0).round() / 1000.0)
+}
+
+fn short_signed(x: f32) -> str { let t = short(x.to_f64()); if t != "0" && !t.starts_with("-") { "+$t" } else { t } }
+
+fn called(x: Item) -> str { if x.name == "" { id_text(x.id) } else { x.name.clone() } }
+
+fn count_items(n: u64) -> str { if n == 1 { "1 item" } else { "$n items" } }
+
+const DIFF_NAME: u32 = 1
+const DIFF_PARENT: u32 = 2
+const DIFF_AT: u32 = 4
+const DIFF_TURN: u32 = 8
+const DIFF_SCALE: u32 = 16
+const DIFF_PARTS: u32 = 32
+
+/// In what an item differs from how it was.
+fn differs(a: Item, b: Item) -> u32 {
+    let out = 0u32
+    if a.name != b.name { out |= DIFF_NAME }
+    if a.parent != b.parent { out |= DIFF_PARENT }
+    if !same_place(a.pose.at, b.pose.at) { out |= DIFF_AT }
+    if !same_turn(a.pose.turn, b.pose.turn) { out |= DIFF_TURN }
+    if !same_place(a.pose.scale, b.pose.scale) { out |= DIFF_SCALE }
+    let parts = a.parts.len() == b.parts.len()
+    if parts { for k in 0..a.parts.len() { if a.parts[k].kind != b.parts[k].kind || !same_value(a.parts[k].value, b.parts[k].value) { parts = false; break } } }
+    if !parts { out |= DIFF_PARTS }
+    out
+}
+
+fn name_list(items: [str]) -> str { "${listed(items[0..std.num.min(items.len, MOST_NAMES)])}${if items.len > MOST_NAMES { ", …" } else { "" }}" }
+
+/// Tells of items that all came or all went: the one at the top with how many are below it, or some names.
+fn tell_whole(verb: str, items: [Item]) -> str {
+    let there: Map<u64, bool> = Map.new()
+    for x in items { let _ = there.insert(x.id, true) }
+    let tops: Vec<str> = []
+    for x in items { if !there.contains(x.parent) { tops.push(called(x)) } }
+    if tops.len() == 1 { return "$verb ${tops[0]}${if items.len > 1 { " and ${items.len - 1} below it" } else { "" }}" }
+    "$verb ${items.len} items (${name_list(tops)})"
+}
+
+/// What a set of changes does and a line that says so. `l` is the level after them.
+fn tell_changes(l: Level, changes: [Change]) -> (Act, str) {
+    let (came, went): (Vec<Item>, Vec<Item>) = ([], [])
+    // Those that stay, by their places in `changes`, and in what they differ.
+    let (stay, all): (Vec<u64>, u32) = ([], 0)
+    for i in 0..changes.len {
+        let c = changes[i]
+        if c.before is .Some(b) {
+            if c.after is .Some(a) {
+                let d = differs(b.0, a.0)
+                if d != 0 { stay.push(i); all |= d }
+            } else { went.push(b.0.clone()) }
+        } else if c.after is .Some(a) { came.push(a.0.clone()) }
+    }
+    if stay.is_empty() && went.is_empty() && came.is_empty() { return if changes.len == 0 { (.Several, "Nothing changed") } else { tell_order(changes) } }
+    if stay.is_empty() && went.is_empty() { return (.Add, tell_whole("Add", came)) }
+    if stay.is_empty() && came.is_empty() { return (.Remove, tell_whole("Remove", went)) }
+    if came.is_empty() && went.is_empty() { return tell_stay(l, changes, stay, all) }
+    if went.is_empty() && came.len() == 1 {
+        let grouped = for i in stay { if changes[i].after is .Some(a) && a.0.parent != came[0].id { break false } } else { true }
+        if grouped { return (.Group, "Group ${count_items(stay.len())} under ${called(came[0])}") }
+    }
+    let out: Vec<str> = []
+    if !came.is_empty() { out.push("add ${came.len()}") }
+    if !stay.is_empty() { out.push("change ${stay.len()}") }
+    if !went.is_empty() { out.push("remove ${went.len()}") }
+    let words = listed(out)
+    // The first word begins the line.
+    (.Several, "${if came.is_empty() { "C" } else { "A" }}${words[1..words.len]} items")
+}
+
+fn tell_order(changes: [Change]) -> (Act, str) {
+    let first = if changes[0].after is .Some(a) { called(a.0) } else { "" }
+    (.Order, "Reorder ${if changes.len == 1 { first } else { count_items(changes.len) }}")
+}
+
+/// Tells of items that are there before and after.
+fn tell_stay(l: Level, changes: [Change], stay: [u64], all: u32) -> (Act, str) {
+    let (.Some((was, _)), .Some((now, _))) = (changes[stay[0]].before.clone(), changes[stay[0]].after.clone()) else { return (.Several, "") }
+    let whom = if stay.len == 1 { called(now) } else { "${stay.len} items" }
+    if all == DIFF_NAME { return (.Rename, if stay.len == 1 { "Rename ${called(was)} to ${called(now)}" } else { "Rename $whom" }) }
+    if all & DIFF_PARENT != 0 && all & (DIFF_NAME | DIFF_PARTS) == 0 {
+        for i in stay { if changes[i].after is .Some(a) && a.0.parent != now.parent { return (.Reparent, "Reparent $whom") } }
+        let to = if now.parent == NOTHING { "to the top" } else if l.row(now.parent) is .Some(row) { "under ${called(l.items[row])}" } else { "" }
+        return (.Reparent, "Reparent $whom $to")
+    }
+    if all == DIFF_AT {
+        let by = now.pose.at.sub(was.pose.at)
+        let near = 0.001 * (1.0 + by.length())
+        for i in stay {
+            if changes[i].before is .Some(b) && changes[i].after is .Some(a) && a.0.pose.at.sub(b.0.pose.at).sub(by).length() > near { return (.Move, "Move $whom") }
+        }
+        return (.Move, "Move $whom (${short_signed(by.x)}, ${short_signed(by.y)}, ${short_signed(by.z)})")
+    }
+    if all | DIFF_AT | DIFF_TURN == (DIFF_AT | DIFF_TURN) {
+        let by = degrees_between(was.pose.turn, now.pose.turn)
+        for i in stay {
+            if changes[i].before is .Some(b) && changes[i].after is .Some(a) && (degrees_between(b.0.pose.turn, a.0.pose.turn) - by).abs() > 0.1 { return (.Turn, "Turn $whom") }
+        }
+        return (.Turn, "Turn $whom by ${short((by * 10.0).round() / 10.0)}°")
+    }
+    if all | DIFF_AT | DIFF_SCALE == (DIFF_AT | DIFF_SCALE) {
+        let s = now.pose.scale
+        if stay.len == 1 { return (.Scale, "Scale $whom to ${short(s.x.to_f64())}, ${short(s.y.to_f64())}, ${short(s.z.to_f64())}") }
+        return (.Scale, "Scale $whom")
+    }
+    if all | DIFF_AT | DIFF_TURN | DIFF_SCALE == (DIFF_AT | DIFF_TURN | DIFF_SCALE) { return (.Place, "Place $whom") }
+    if all == DIFF_PARTS { return (.Parts, tell_parts(changes, stay, whom)) }
+    let what: Vec<str> = []
+    if all & DIFF_NAME != 0 { what.push("name") }
+    if all & DIFF_PARENT != 0 { what.push("parent") }
+    if all & (DIFF_AT | DIFF_TURN | DIFF_SCALE) != 0 { what.push("place") }
+    if all & DIFF_PARTS != 0 { what.push("parts") }
+    (.Several, "Change $whom (${listed(what)})")
+}
+
+fn degrees_between(a: math.Quat, b: math.Quat) -> f64 { a.dot(b).abs().min(1.0).to_f64().acos() * 360.0 / std.f64.PI }
+
+/// One difference between the parts of an item and what they were: a whole part, or one of its fields.
+struct PartDiff { kind: str, field: str, value: str, added: bool, gone: bool }
+
+fn Change.part_diffs(c: Change) -> Vec<PartDiff> {
+    if c.before is .Some(b) && c.after is .Some(a) { part_diffs(b.0, a.0) } else { [] }
+}
+
+fn part_diffs(a: Item, b: Item) -> Vec<PartDiff> {
+    let out: Vec<PartDiff> = []
+    for p in b.parts {
+        let .Some(k) = a.find(p.kind) else { out.push(PartDiff { kind: p.kind.clone(), field: "", value: "", added: true, gone: false }); continue }
+        let q = a.parts[k]
+        let .Object { keys, values } = p.value else { if !same_value(p.value, q.value) { out.push(PartDiff { kind: p.kind.clone(), field: "", value: "", added: false, gone: false }) }; continue }
+        for i in 0..keys.len() {
+            let same = if q.value.get_view(keys[i]) is .Some(old) { same_value(old.to_owned(), values[i]) } else { false }
+            if !same { out.push(PartDiff { kind: p.kind.clone(), field: keys[i].clone(), value: shown(values[i]), added: false, gone: false }) }
+        }
+    }
+    for p in a.parts { if b.find(p.kind) is .None { out.push(PartDiff { kind: p.kind.clone(), field: "", value: "", added: false, gone: true }) } }
+    out
+}
+
+/// Tells of parts that changed: the field and its value where that is all, or which parts they are.
+fn tell_parts(changes: [Change], stay: [u64], whom: str) -> str {
+    let first = changes[stay[0]].part_diffs()
+    let kinds: Vec<str> = []
+    for d in first { if !kinds.contains(d.kind) { kinds.push(d.kind.clone()) } }
+    // Whether all differ in the same one thing, and whether to the same value.
+    let (alike, equal) = (first.len() == 1, true)
+    for n in 1..stay.len {
+        let diffs = changes[stay[n]].part_diffs()
+        for d in diffs { if !kinds.contains(d.kind) { kinds.push(d.kind.clone()) } }
+        if !alike || diffs.len() != 1 { alike = false; continue }
+        let (d, f) = (diffs[0].clone(), first[0].clone())
+        if d.kind != f.kind || d.field != f.field || d.added != f.added || d.gone != f.gone { alike = false } else if d.value != f.value { equal = false }
+    }
+    if alike {
+        let d = first[0]
+        if d.added { return "Add ${d.kind} to $whom" }
+        if d.gone { return "Remove ${d.kind} from $whom" }
+        if d.field != "" {
+            let to = if !equal { "" } else { " = ${d.value}" }
+            return if stay.len == 1 { "Set $whom.${d.kind}.${d.field}$to" } else { "Set ${d.kind}.${d.field}$to on $whom" }
+        }
+    }
+    if stay.len == 1 && kinds.len() == 1 && first.len() > 1 {
+        return "Set $whom.${kinds[0]} (${name_list([d.field.clone() for d in first])})"
+    }
+    if kinds.is_empty() { return "Reorder the parts of $whom" }
+    "Edit $whom (${name_list(kinds)})"
+}

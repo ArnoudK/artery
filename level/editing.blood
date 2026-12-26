@@ -5,8 +5,46 @@ namespace artery.level
 /// One item before and after. Nothing stands for one that was not there, or is gone.
 pub struct Change { pub id: u64, pub before: Option<(Item, u64)>, pub after: Option<(Item, u64)> }
 
-/// What one undo takes back.
-pub struct Step { pub name: str, pub changes: Vec<Change>, join: u64 }
+/// What a step does as a whole, for programs that read the history.
+@derive(Copy, Eq) pub enum Act { Add, Remove, Rename, Move, Turn, Scale, Place, Reparent, Group, Parts, Order, Several, Script, External }
+
+pub fn Act.name(a: Act) -> str {
+    match a {
+        .Add => "add", .Remove => "remove", .Rename => "rename", .Move => "move", .Turn => "turn", .Scale => "scale", .Place => "place"
+        .Reparent => "reparent", .Group => "group", .Parts => "parts", .Order => "order", .Several => "several", .Script => "script", .External => "external"
+    }
+}
+
+/// What one undo takes back. `changes` has every item once, and `summary` says in a line what they
+/// come to, as in `Move 3 items (+1.5, 0, 0)`.
+pub struct Step {
+    pub name: str
+    pub act: Act
+    /// How many edits became this step. A drag is one.
+    pub actions: u64
+    pub summary: str
+    pub changes: Vec<Change>
+    join: u64
+}
+
+/// Edits that are to become one step. There is none while `depth` is 0.
+struct Open {
+    depth: u64 = 0
+    name: str = ""
+    act: Option<Act> = .None
+    actions: u64 = 0
+    /// Each item as it was when this began, with its row of then. What it is after is known at the end.
+    changes: Vec<Change> = []
+    at: Map<u64, u64>
+    rows: Map<u64, u64>
+    /// Of each change whether its item was out in between, and may have come back in another row.
+    out: Vec<bool> = []
+    /// Whether an inner one was taken back, and all of it with that.
+    dead: bool = false
+    touched: u64 = 0
+    /// Whether what was touched has been asked for since.
+    seen: bool = false
+}
 
 pub struct Editing {
     priv level: Level
@@ -17,34 +55,138 @@ pub struct Editing {
     /// Items that changed since `take_touched`.
     priv touched: Vec<u64>
     priv most: u64
+    priv open: Open
 }
 
 /// Begins with a level as it is in its file. It keeps at most `most` steps.
 pub fn Editing.new(move level: Level, most: u64) -> Editing requires most > 0 {
-    Editing { level: level, done: [], undone: [], saved: .Some(0), touched: [], most: most }
+    Editing { level: level, done: [], undone: [], saved: .Some(0), touched: [], most: most, open: Open { at: Map.new(), rows: Map.new() } }
 }
 
 pub fn Editing.look(e: Editing) -> view Level from { e } { e.level }
 pub fn Editing.steps(e: Editing) -> [Step] { e.done }
 /// Steps that can be done again, the next one last.
 pub fn Editing.steps_ahead(e: Editing) -> [Step] { e.undone }
-pub fn Editing.is_saved(e: Editing) -> bool { e.saved == .Some(e.done.len()) }
+pub fn Editing.is_saved(e: Editing) -> bool { e.saved == .Some(e.done.len()) && e.open.changes.is_empty() }
+/// After how many steps it was last saved, unless no way leads back there.
+pub fn Editing.saved_after(e: Editing) -> Option<u64> { e.saved }
+/// Whether `begin` waits for its `commit` or `abort`.
+pub fn Editing.is_open(e: Editing) -> bool { e.open.depth > 0 }
 pub fn Editing.mark_saved(mut e: Editing) {
+    assert e.open.depth == 0
     e.saved = .Some(e.done.len())
     // What is dragged on after a save is a step of its own.
     if e.done.len() > 0 { let last = e.done.len() - 1; e.done[last].join = 0 }
 }
 
 /// The items to look at again, each once: changed, new or gone.
-pub fn Editing.take_touched(mut e: Editing) -> Vec<u64> { std.mem.take(mut e.touched) }
+pub fn Editing.take_touched(mut e: Editing) -> Vec<u64> {
+    e.open.seen = true
+    std.mem.take(mut e.touched)
+}
 
 fn Editing.touch(mut e: Editing, id: u64) { if !e.touched.contains(id) { e.touched.push(id) } }
 
+/// Begins a transaction: every change until `commit` becomes one step of this name, and `abort`
+/// takes them all back. One within another is part of the outermost, which keeps its name.
+pub fn Editing.begin(mut e: Editing, name: str) {
+    e.open.depth += 1
+    if e.open.depth > 1 { return }
+    e.open = Open { depth: 1, name: name.clone(), at: Map.new(), rows: e.level.rows.clone(), touched: e.touched.len() }
+}
+
+/// Says what the step of the open transaction is, where its changes alone do not tell.
+pub fn Editing.call(mut e: Editing, act: Act, actions: u64) {
+    assert e.open.depth > 0
+    e.open.act = .Some(act)
+    e.open.actions = actions
+}
+
+/// Ends the transaction. The outermost makes the step, and answers whether there is one: there is
+/// none when nothing came of the changes or an inner one was taken back.
+pub fn Editing.commit(mut e: Editing) -> bool {
+    assert e.open.depth > 0
+    e.open.depth -= 1
+    if e.open.depth > 0 { return false }
+    let changes = e.pending()
+    let (name, act, actions) = (e.open.name.clone(), e.open.act, e.open.actions)
+    e.open = Open { at: Map.new(), rows: Map.new() }
+    if changes.is_empty() { return false }
+    e.push_step(name, act, actions, move changes, 0)
+    true
+}
+
+/// Ends the transaction and takes back all that was done since the outermost `begin`, with what was
+/// touched and what can be done again as they were. After that of an inner one nothing can be
+/// changed until the outermost ends.
+pub fn Editing.abort(mut e: Editing) {
+    assert e.open.depth > 0
+    e.open.depth -= 1
+    if !e.open.dead {
+        let changes = std.mem.take(mut e.open.changes)
+        e.back(changes)
+        if e.open.seen { for c in changes { e.touch(c.id) } } else { e.touched.truncate(e.open.touched) }
+        e.open.dead = true
+    }
+    if e.open.depth == 0 { e.open = Open { at: Map.new(), rows: Map.new() } }
+}
+
+/// What the open transaction comes to so far: the items that are not as they were.
+fn Editing.pending(e: Editing) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..e.open.changes.len() {
+        let c = e.open.changes[i]
+        let after = e.held(c.id)
+        if c.before is .Some(b) {
+            if after is .Some(a) && !e.open.out[i] && same_item(b.0, a.0) { continue }
+        } else if after is .None { continue }
+        out.push(Change { id: c.id, before: c.before.clone(), after: after })
+    }
+    // Items that went and came back to where they were make no difference.
+    for c in out { if !c.is_same() { return out } }
+    []
+}
+
+fn Change.is_same(c: Change) -> bool {
+    let .Some(b) = c.before else { return c.after is .None }
+    let .Some(a) = c.after else { return false }
+    a.1 == b.1 && same_item(a.0, b.0)
+}
+
+/// Whether two items stand the same in a file, to the last bit.
+fn same_item(a: Item, b: Item) -> bool {
+    if a.id != b.id || a.name != b.name || a.parent != b.parent || !same_pose(a.pose, b.pose) || a.parts.len() != b.parts.len() { return false }
+    for k in 0..a.parts.len() { if a.parts[k].kind != b.parts[k].kind || !same_value(a.parts[k].value, b.parts[k].value) { return false } }
+    true
+}
+
+fn same_value(a: std.json.Value, b: std.json.Value) -> bool { a.encode() == b.encode() }
+
+fn same_place(a: math.Vec3, b: math.Vec3) -> bool { a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits() }
+
+fn same_turn(a: math.Quat, b: math.Quat) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits() && a.w.to_bits() == b.w.to_bits()
+}
+
+fn same_pose(a: artery.world.Pose, b: artery.world.Pose) -> bool { same_place(a.at, b.at) && same_turn(a.turn, b.turn) && same_place(a.scale, b.scale) }
+
+/// Puts a step on the history, which ends what could be done again.
+fn Editing.push_step(mut e: Editing, name: str, act: Option<Act>, actions: u64, move changes: Vec<Change>, join: u64) {
+    e.undone.clear()
+    if e.saved is .Some(n) && n > e.done.len() { e.saved = .None }
+    let told = tell_changes(e.level, changes)
+    e.done.push(Step { name: name.clone(), act: act ?? told.0, actions: actions, summary: told.1, changes: changes, join: join })
+    if e.done.len() <= e.most { return }
+    try { let _ = e.done.remove(0)? } catch { std.NotFound { .. } => assert false }
+    e.saved = if e.saved is .Some(n) && n > 0 { .Some(n - 1) } else { .None }
+}
 
 /// Does one step: puts these items in, new ones at the end, and takes out those of `gone`, whose
 /// children must be among them. With the same `join` as the step before, other than 0, both become
 /// one, as a drag wants. Refuses what would leave an item without its parent, or in a ring.
+/// In a transaction it is a part of that one's step instead.
 pub fn Editing.change(mut e: Editing, name: str, put: [Item], gone: [u64], join: u64) fails { Bad } {
+    if e.open.dead { fail Bad { why: "the transaction was taken back" } }
     let changes: Vec<Change> = []
     for x in put {
         if x.id == NOTHING { fail Bad { why: "an item needs an id" } }
@@ -65,24 +207,84 @@ pub fn Editing.change(mut e: Editing, name: str, put: [Item], gone: [u64], join:
         e.back(changes)
         fail Bad { why: why }
     }
-    for c in mut changes {
-        c.after = e.held(c.id)
-        e.touch(c.id)
+    for c in changes { e.touch(c.id) }
+    if e.open.depth > 0 {
+        e.open.actions += 1
+        for c in changes { e.gather(c, among(gone, c.id)) }
+        return
     }
-    e.undone.clear()
-    if e.saved is .Some(n) && n > e.done.len() { e.saved = .None }
+    for c in mut changes { c.after = e.held(c.id) }
     if join != 0 && e.done.len() > 0 && e.done[e.done.len() - 1].join == join && e.joins(changes) {
         let last = e.done.len() - 1
+        e.undone.clear()
+        if e.saved is .Some(n) && n > e.done.len() { e.saved = .None }
         for c in changes {
             if e.done[last].find(c.id) is .Some(k) { e.done[last].changes[k].after = c.after.clone() } else { e.done[last].changes.push(c.clone()) }
         }
+        let told = tell_changes(e.level, e.done[last].changes)
+        e.done[last].act = told.0
+        e.done[last].summary = told.1
         return
     }
-    e.done.push(Step { name: name.clone(), changes: changes, join: join })
-    if e.done.len() > e.most {
-        try { let _ = e.done.remove(0)? } catch { std.NotFound { .. } => assert false }
-        e.saved = if e.saved is .Some(n) && n > 0 { .Some(n - 1) } else { .None }
+    e.push_step(name, .None, 1, move changes, join)
+}
+
+/// Makes a change part of the open transaction, which keeps how the item was at its beginning.
+fn Editing.gather(mut e: Editing, c: Change, gone: bool) {
+    if e.open.at.lookup(c.id) is .Some(k) { if gone { e.open.out[k] = true }; return }
+    let before: Option<(Item, u64)> = if c.before is .Some(b) { .Some((b.0.clone(), e.open.rows.lookup(c.id) ?? b.1)) } else { .None }
+    let _ = e.open.at.insert(c.id, e.open.changes.len())
+    e.open.changes.push(Change { id: c.id, before: before, after: .None })
+    e.open.out.push(gone)
+}
+
+/// Takes in the whole level as another program left it, as one step that can be taken back like any
+/// other. Answers whether anything was different.
+pub fn Editing.take_in(mut e: Editing, name: str, move next: Level) -> bool fails { Bad } {
+    if e.open.depth > 0 { fail Bad { why: "a transaction is open" } }
+    let changes: Vec<Change> = []
+    let kept = still_in_order(e.level, next)
+    for row in 0..e.level.items.len() {
+        let x = e.level.items[row]
+        let to = next.rows.lookup(x.id)
+        if to is .Some(at) {
+            if kept[row] && same_item(x, next.items[at]) { continue }
+            changes.push(Change { id: x.id, before: .Some((x.clone(), row)), after: .Some((next.items[at].clone(), at)) })
+        } else { changes.push(Change { id: x.id, before: .Some((x.clone(), row)), after: .None }) }
     }
+    for at in 0..next.items.len() {
+        if !e.level.has(next.items[at].id) { changes.push(Change { id: next.items[at].id, before: .None, after: .Some((next.items[at].clone(), at)) }) }
+    }
+    if changes.is_empty() { return false }
+    e.level = move next
+    let known: Map<u64, bool> = Map.new()
+    for id in e.touched { let _ = known.insert(id, true) }
+    for c in changes { if !known.contains(c.id) { e.touched.push(c.id) } }
+    e.push_step(name, .Some(.External), 1, move changes, 0)
+    true
+}
+
+/// Of each row of `a` whether its item is among the most that follow each other the same way in `b`.
+/// All others are taken out and put back in when one level becomes the other.
+fn still_in_order(a: Level, b: Level) -> Vec<bool> {
+    let n = a.items.len()
+    // `ends[k]` is the row of `a` that ends the best run of k + 1 items, the one that ends earliest in `b`.
+    let (ends, before, to): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], Vec.filled(n, std.u64.MAX), Vec.filled(n, std.u64.MAX))
+    for row in 0..n {
+        let .Some(at) = b.rows.lookup(a.items[row].id) else { continue }
+        to[row] = at
+        let (low, high) = (0u64, ends.len())
+        while low < high {
+            let middle = (low + high) / 2
+            if to[ends[middle]] < at { low = middle + 1 } else { high = middle }
+        }
+        if low > 0 { before[row] = ends[low - 1] }
+        if low < ends.len() { ends[low] = row } else { ends.push(row) }
+    }
+    let out: Vec<bool> = Vec.filled(n, false)
+    let row = if ends.is_empty() { std.u64.MAX } else { ends[ends.len() - 1] }
+    while row != std.u64.MAX { out[row] = true; row = before[row] }
+    out
 }
 
 fn among(ids: [u64], id: u64) -> bool {
@@ -132,7 +334,9 @@ fn Editing.back(mut e: Editing, changes: [Change]) {
 }
 
 /// Takes the last step back, and gives its name.
+/// Neither this nor `redo` or `cancel` does anything while a transaction is open.
 pub fn Editing.undo(mut e: Editing) -> Option<str> {
+    if e.open.depth > 0 { return .None }
     let step = try { e.done.pop()? } catch { std.NotFound { .. } => return .None }
     e.back(step.changes)
     for c in step.changes { e.touch(c.id) }
@@ -144,6 +348,7 @@ pub fn Editing.undo(mut e: Editing) -> Option<str> {
 
 /// Does again what was taken back.
 pub fn Editing.redo(mut e: Editing) -> Option<str> {
+    if e.open.depth > 0 { return .None }
     let step = try { e.undone.pop()? } catch { std.NotFound { .. } => return .None }
     let news: Vec<(Item, u64)> = []
     for c in step.changes {
@@ -161,7 +366,7 @@ pub fn Editing.redo(mut e: Editing) -> Option<str> {
 /// Takes back the last step with this `join` without leaving a way to do it again, as cancelling
 /// a drag wants. Answers whether it took one back.
 pub fn Editing.cancel(mut e: Editing, join: u64) -> bool {
-    if join == 0 || e.done.len() == 0 || e.done[e.done.len() - 1].join != join { return false }
+    if join == 0 || e.open.depth > 0 || e.done.len() == 0 || e.done[e.done.len() - 1].join != join { return false }
     let step = try { e.done.pop()? } catch { std.NotFound { .. } => return false }
     e.back(step.changes)
     for c in step.changes { e.touch(c.id) }

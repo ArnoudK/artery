@@ -62,35 +62,6 @@ fn Core.new(move level: artery.level.Level, move kinds: artery.level.Kinds) -> C
     }
 }
 
-fn quat_from_mat3(m: math.Mat3) -> math.Quat {
-    let (m00, m01, m02) = (m.x_axis.x, m.y_axis.x, m.z_axis.x)
-    let (m10, m11, m12) = (m.x_axis.y, m.y_axis.y, m.z_axis.y)
-    let (m20, m21, m22) = (m.x_axis.z, m.y_axis.z, m.z_axis.z)
-    let trace = m00 + m11 + m22
-    if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0
-        math.Quat { x: (m21 - m12) / s, y: (m02 - m20) / s, z: (m10 - m01) / s, w: 0.25 * s }.normalize_or_identity()
-    } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0
-        math.Quat { x: 0.25 * s, y: (m01 + m10) / s, z: (m02 + m20) / s, w: (m21 - m12) / s }.normalize_or_identity()
-    } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0
-        math.Quat { x: (m01 + m10) / s, y: 0.25 * s, z: (m12 + m21) / s, w: (m02 - m20) / s }.normalize_or_identity()
-    } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0
-        math.Quat { x: (m02 + m20) / s, y: (m12 + m21) / s, z: 0.25 * s, w: (m10 - m01) / s }.normalize_or_identity()
-    }
-}
-
-fn pose_from_transform(t: math.Transform) -> artery.world.Pose {
-    let sx = t.x_axis.length()
-    let sy = t.y_axis.length()
-    let sz = t.z_axis.length()
-    let inv = math.Vec3.new(1.0 / sx.max(1e-6), 1.0 / sy.max(1e-6), 1.0 / sz.max(1e-6))
-    let m = math.Mat3.from_cols(t.x_axis.scale(inv.x), t.y_axis.scale(inv.y), t.z_axis.scale(inv.z))
-    artery.world.Pose { at: t.translation, turn: quat_from_mat3(m), scale: v3(sx, sy, sz) }
-}
-
 fn world_pose_of(l: artery.level.Level, id: u64) -> artery.world.Pose {
     let chain: Vec<u64> = []
     let at = id
@@ -137,11 +108,13 @@ fn Core.load(mut c: Core, move level: artery.level.Level) {
     c.last_error = ""
 }
 
-/// Takes in the level as another program left it. What was selected, folded, hidden and locked stays
-/// so for the items that are still there, and so does what was copied.
-fn Core.reload(mut c: Core, move level: artery.level.Level) {
-    c.editing = artery.level.Editing.new(move level, 4000)
-    c.drag = Drag.new()
+/// Takes in the level as another program left it at `path`, as one step after those before it. What
+/// was selected, folded, hidden and locked stays so for the items that are still there, and so does
+/// what was copied. A drag that goes on is taken back first.
+fn Core.reload(mut c: Core, path: str, move level: artery.level.Level) {
+    cancel_drag(mut c)
+    try { let _ = c.editing.take_in("External edit: $path", move level)? } catch { artery.level.Bad { .. } => assert false }
+    c.editing.mark_saved()
     c.last_error = ""
     c.prune()
     c.folded = still_there(c.editing.look(), c.folded)
@@ -257,6 +230,15 @@ fn Core.apply(mut c: Core, name: str, put: Vec<artery.level.Item>, gone: Vec<u64
     !refused
 }
 
+/// A step in a line: its name, and what it did where the name does not say it.
+fn step_line(s: artery.level.Step) -> str { if s.summary == "" || s.summary == s.name { s.name.clone() } else { "${s.name}: ${s.summary}" } }
+
+/// What `undo` would take back.
+fn Core.last_step(c: Core) -> str {
+    let done = c.editing.steps()
+    if done.len == 0 { "" } else { step_line(done[done.len - 1]) }
+}
+
 fn Core.undo(mut c: Core) -> bool {
     let name = c.editing.undo()
     if name is .None { return false }
@@ -278,14 +260,12 @@ fn Core.history_len(c: Core) -> u64 { c.editing.steps().len() + c.editing.steps_
 
 /// Jumps to the state after `target` steps, where 0 is where the level began.
 fn Core.jump_history(mut c: Core, target: u64) -> bool {
-    let done = c.editing.steps().len()
     let end = c.history_len()
     let to = std.num.min(target, end)
     while c.editing.steps().len() > to { if c.editing.undo() is .None { break } }
     while c.editing.steps().len() < to {
         if c.editing.redo() is .None { break }
     }
-    let _ = done
     c.drag = Drag.new()
     c.prune()
     true
@@ -312,7 +292,7 @@ fn Core.set_parent(mut c: Core, id: u64, parent: u64) -> bool {
     let parent_world = if parent == artery.level.NOTHING { math.Transform.IDENTITY } else { l.placed(parent) }
     let .Some(local) = parent_world.try_inverse() else { c.last_error = "the parent cannot be turned round"; return false }
     item.parent = parent
-    item.pose = pose_from_transform(local.mul(world))
+    item.pose = artery.level.pose_of(local.mul(world))
     c.put_item("Reparent", item, 0)
 }
 
@@ -404,7 +384,7 @@ fn Core.group_selected(mut c: Core, low: math.Vec3, high: math.Vec3) -> bool {
         let item = l.items()[row].clone()
         let world = l.placed(id)
         item.parent = group_id
-        item.pose = pose_from_transform(inv.mul(world))
+        item.pose = artery.level.pose_of(inv.mul(world))
         put.push(item)
     }
     let group = artery.level.Item { id: group_id, name: "Group", parent: artery.level.NOTHING, pose: group_world, parts: [] }
@@ -441,7 +421,7 @@ fn Core.drop_to_ground(mut c: Core, boxes: [(u64, math.Vec3, math.Vec3)]) -> boo
         let parent_world = if item.parent == artery.level.NOTHING { math.Transform.IDENTITY } else { l.placed(item.parent) }
         let .Some(local) = parent_world.try_inverse() else { continue }
         let changed = item
-        changed.pose = pose_from_transform(local.mul(moved))
+        changed.pose = artery.level.pose_of(local.mul(moved))
         put.push(changed)
     }
     if put.is_empty() { return false }

@@ -1,0 +1,936 @@
+/// Editing a level by a script: a list of actions as JSON, for agents and whoever would rather write
+/// than click. All of a script happens as one step of the history, or none of it.
+namespace artery.level
+
+/// What a script file's name ends in.
+pub const SCRIPT_END: str = ".script.json"
+
+/// Whether a path of the project names a script.
+pub fn is_script_path(p: str) -> bool { is_path(p) && p.ends_with(SCRIPT_END) && !p.ends_with("/$SCRIPT_END") && p != SCRIPT_END }
+
+/// A script as it was written. New items get their ids from `seed`, which is made from the text when
+/// the script names none, so that the same script on the same level always makes the same ids.
+pub struct Script { pub name: str, pub seed: u64, pub actions: Vec<std.json.Value> }
+
+/// What a script did, or why it did nothing.
+pub struct Report {
+    pub ok: bool
+    pub dry_run: bool
+    /// The step it is in the history, or empty when nothing changed. A dry run names what would be one.
+    pub step: str = ""
+    pub summary: str = ""
+    /// How many actions the script has.
+    pub actions: u64 = 0
+    /// Which action failed, counted from 0, if it was one.
+    pub failed: Option<u64> = .None
+    pub why: str = ""
+    /// What `as` named, with its `$`, and the item it stands for.
+    pub created: Vec<(str, u64)> = []
+    /// Every item that is new, changed or gone.
+    pub touched: Vec<u64> = []
+    pub queries: Vec<std.json.Value> = []
+    /// What is wrong with the level after the script, or, where that is why it failed, what it would bring.
+    pub faults: Vec<str> = []
+}
+
+/// What a script made so far.
+struct Run { handles: Vec<(str, u64)>, dice: artery.world.Dice, queries: Vec<std.json.Value> }
+
+struct Failure { at: Option<u64>, why: str, faults: Vec<str> }
+
+@overflow(wrap) fn seed_of(t: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for i in 0..t.len { h = (h ^ t.byte(i).to_u64()) * 0x100000001B3 }
+    h
+}
+
+// ---------------------------------------------------------------------------------------------
+// Members of an action.
+
+/// Every action by its name, with the members it must have and those it may have. Each may have a
+/// `note` besides, which is for whoever reads it.
+fn action_members(name: str) -> Option<(str, str)> {
+    match name {
+        "add" => .Some(("name", "parent at turn scale parts id as"))
+        "remove" => .Some(("target", ""))
+        "rename" => .Some(("target to", ""))
+        "move" => .Some(("target", "to by space"))
+        "turn" | "scale" | "set_transform" => .Some(("target", "to by"))
+        "reparent" => .Some(("target parent", "keep"))
+        "set_part" => .Some(("target part value", ""))
+        "remove_part" => .Some(("target part", ""))
+        "set_field" => .Some(("target part field value", ""))
+        "duplicate" => .Some(("target", "by name as"))
+        "group" => .Some(("target name", "parent at as"))
+        "assert" => .Some(("", "target where exists part field equals count"))
+        "query" => .Some(("", "target where part field as"))
+        _ => .None
+    }
+}
+
+const ACTIONS: [str; 15] = ["add", "remove", "rename", "move", "turn", "scale", "set_transform", "reparent", "set_part", "remove_part", "set_field", "duplicate", "group", "assert", "query"]
+
+
+fn words_in(t: str) -> Vec<str> { if t == "" { [] } else { t.split(" ") } }
+
+fn has_word(of: [str], word: str) -> bool {
+    for x in of { if x == word { return true } }
+    false
+}
+
+/// Refuses members that are not known, are missing or are there twice.
+fn takes(v: std.json.Value, needed: [str], more: [str], what: str) fails { Bad } {
+    let .Object { keys, .. } = v else { fail Bad { why: "$what must be an object, not ${shown(v)}" } }
+    for i in 0..keys.len() {
+        for j in 0..i { if keys[j] == keys[i] { fail Bad { why: "\"${keys[i]}\" is there twice" } } }
+        if has_word(needed, keys[i]) || has_word(more, keys[i]) || keys[i] == "note" { continue }
+        // What it already has was not meant.
+        let (lacking, all): (Vec<str>, Vec<str>) = ([], [])
+        for n in needed { all.push(n.clone()); if v.get_view(n) is .None { lacking.push(n.clone()) } }
+        for n in more { all.push(n.clone()); if v.get_view(n) is .None { lacking.push(n.clone()) } }
+        let hint = if nearest(keys[i], lacking) is .Some(x) { "; did you mean '$x'?" } else { "; $what takes ${listed(all)}" }
+        fail Bad { why: "\"${keys[i]}\" is not known$hint" }
+    }
+    for n in needed { if v.get_view(n) is .None { fail Bad { why: "\"$n\" is missing" } } }
+}
+
+fn member_text(v: std.json.Value, name: str) -> str fails { Bad } {
+    let .Some(x) = v.get_view(name) else { fail Bad { why: "\"$name\" is missing" } }
+    x.as_str() ?? fail Bad { why: "\"$name\" must be text, not ${shown(x)}" }
+}
+
+/// One of some words, or the first when the member is left out.
+fn member_word(v: std.json.Value, name: str, of: [str]) -> str fails { Bad } {
+    if v.get_view(name) is .None { return of[0].clone() }
+    let word = member_text(v, name)?
+    if has_word(of, word) { return word }
+    fail Bad { why: "\"$name\" must be one of ${listed(of)}, not \"$word\"${if nearest(word, of) is .Some(x) { "; did you mean '$x'?" } else { "" }}" }
+}
+
+fn member_place(v: std.json.Value, name: str) -> math.Vec3 fails { Bad } {
+    let .Some(x) = v.get_view(name) else { fail Bad { why: "\"$name\" is missing" } }
+    if numbers_misfit(x, 3) is .Some(why) { fail Bad { why: "\"$name\" $why" } }
+    math.Vec3.new(number_at(x, 0), number_at(x, 1), number_at(x, 2))
+}
+
+fn number_at(v: std.json.Value, i: u64) -> f32 { if v.at_view(i) is .Some(x) { (x.as_f64() ?? 0.0).to_f32() } else { 0.0 } }
+
+/// Three numbers for a scale, or one for all three. None may be 0, which nothing could undo.
+fn member_scale(v: std.json.Value, name: str) -> math.Vec3 fails { Bad } {
+    let .Some(x) = v.get_view(name) else { fail Bad { why: "\"$name\" is missing" } }
+    let s = if x.as_f64() is .Some(n) { math.Vec3.new(n.to_f32(), n.to_f32(), n.to_f32()) } else {
+        if numbers_misfit(x, 3) is .Some(_) { fail Bad { why: "\"$name\" must be a number or 3 numbers, not ${shown(x)}" } }
+        math.Vec3.new(number_at(x, 0), number_at(x, 1), number_at(x, 2))
+    }
+    if !(s.x.abs() * s.y.abs() * s.z.abs() > 0.0) || !finite(s) { fail Bad { why: "\"$name\" must not have a 0, as in ${shown(x)}" } }
+    s
+}
+
+/// A turn: 3 numbers are degrees about X, Y and Z, turned about Z first, then X, then Y, and 4 are a
+/// quaternion as files have it.
+fn member_turn(v: std.json.Value, name: str) -> math.Quat fails { Bad } {
+    let .Some(x) = v.get_view(name) else { fail Bad { why: "\"$name\" is missing" } }
+    if numbers_misfit(x, 3) is .None {
+        let r = std.f32.PI / 180.0
+        return math.Quat.from_rotation_y(number_at(x, 1) * r).mul(math.Quat.from_rotation_x(number_at(x, 0) * r)).mul(math.Quat.from_rotation_z(number_at(x, 2) * r)).normalize_or_identity()
+    }
+    if numbers_misfit(x, 4) is .Some(_) { fail Bad { why: "\"$name\" must be 3 numbers, degrees about X, Y and Z, or a quaternion of 4, not ${shown(x)}" } }
+    let q = math.Quat { x: number_at(x, 0), y: number_at(x, 1), z: number_at(x, 2), w: number_at(x, 3) }
+    if (q.dot(q) - 1.0).abs() > 0.001 { fail Bad { why: "\"$name\" must be a quaternion x, y, z, w of length 1, such as [0, 0, 0, 1], not one of length ${q.dot(q).sqrt()}" } }
+    q
+}
+
+fn finite(p: math.Vec3) -> bool { p.x.is_finite() && p.y.is_finite() && p.z.is_finite() }
+
+/// Whether the change is to a value (`to`) and not by one (`by`). It must be one of them.
+fn is_to(v: std.json.Value) -> bool fails { Bad } {
+    let (to, by) = (v.get_view("to") is .Some(_), v.get_view("by") is .Some(_))
+    if to == by { fail Bad { why: if to { "it has both \"to\" and \"by\": keep one" } else { "it needs \"to\", what it becomes, or \"by\", how much it changes" } } }
+    to
+}
+
+// ---------------------------------------------------------------------------------------------
+// Naming items.
+
+/// How a message calls an item: its name, and its id where the name does not tell enough.
+fn Level.call(l: Level, id: u64) -> str { if l.row(id) is .Some(row) { item_words(l.items[row].name, id) } else { "item ${id_text(id)}" } }
+
+/// Finds the item that `word` stands for: a `$handle`, an id, or a name that only one item has.
+fn Run.item(r: Run, l: Level, word: str) -> u64 fails { Bad } {
+    if word.starts_with("$$") {
+        for h in r.handles { if h.0 == word { if l.has(h.1) { return h.1 }; fail Bad { why: "$word was removed before this" } } }
+        let names = [h.0.clone() for h in r.handles]
+        fail Bad { why: "no action before this made $word${if names.is_empty() { ": give an item a handle with \"as\"" } else { instead(word, names, "there are") }}" }
+    }
+    let found: Vec<u64> = []
+    if read_id(word) is .Some(id) {
+        if l.has(id) { return id }
+    }
+    for x in l.items { if x.name == word { found.push(x.id) } }
+    if found.len() == 1 { return found[0] }
+    if found.len() > 1 {
+        let some: Vec<str> = []
+        for id in found {
+            if some.len() == 8 { some.push("… ${found.len() - 8} more"); break }
+            let up = if l.row(id) is .Some(row) { l.items[row].parent } else { NOTHING }
+            some.push(if l.row(up) is .Some(row) { "${id_text(id)} in '${l.items[row].name}'" } else { id_text(id) })
+        }
+        fail Bad { why: "${found.len()} items are named '$word': say which by its id, one of ${listed(some)}" }
+    }
+    if read_id(word) is .Some(id) { fail Bad { why: "no item has the id $word${l.near_id(id)}" } }
+    let names = [x.name.clone() for x in l.items if x.name != ""]
+    let hint = if nearest(word, names) is .Some(x) { "; did you mean '$x'?" } else if names.is_empty() { ": no item has a name" } else { "; there are ${name_list(names)}" }
+    fail Bad { why: "no item is named '$word'$hint" }
+}
+
+fn Run.member_item(r: Run, l: Level, v: std.json.Value, name: str) -> u64 fails { Bad } {
+    let .Some(x) = v.get_view(name) else { fail Bad { why: "\"$name\" is missing" } }
+    let .Some(word) = x.as_str() else { fail Bad { why: "\"$name\" must be the name, id or $$handle of an item, not ${shown(x)}" } }
+    r.item(l, word)?
+}
+
+/// The parent an action names, where `null` is the top.
+fn Run.member_parent(r: Run, l: Level, v: std.json.Value) -> u64 fails { Bad } {
+    let .Some(x) = v.get_view("parent") else { return NOTHING }
+    if x.is_null() { NOTHING } else { r.member_item(l, v, "parent")? }
+}
+
+/// The items that `target` names: one, or a list of them.
+fn Run.targets(r: Run, l: Level, v: std.json.Value) -> Vec<u64> fails { Bad } {
+    let .Some(x) = v.get_view("target") else { fail Bad { why: "\"target\" is missing" } }
+    if !x.is_array() { return [r.member_item(l, v, "target")?] }
+    if x.len() == 0 { fail Bad { why: "\"target\" is an empty list" } }
+    let out: Vec<u64> = []
+    for i in 0..x.len() {
+        let .Some(one) = x.at_view(i) else { break }
+        let .Some(word) = one.as_str() else { fail Bad { why: "\"target\"[$i] must be the name, id or $$handle of an item, not ${shown(one)}" } }
+        let id = r.item(l, word)?
+        if out.contains(id) { fail Bad { why: "\"target\" names ${l.call(id)} twice" } }
+        out.push(id)
+    }
+    out
+}
+
+/// Targets none of which is within another, as anything that moves whole branches needs.
+fn Run.branches(r: Run, l: Level, v: std.json.Value) -> Vec<u64> fails { Bad } {
+    let out = r.targets(l, v)?
+    if out.len() == 1 { return out }
+    for a in out { for b in out { if a != b && l.within(a, b) { fail Bad { why: "${l.call(a)} is within ${l.call(b)} and goes with it: leave it out" } } } }
+    out
+}
+
+fn Run.fresh(mut r: Run, l: Level) -> u64 {
+    let d = r.dice
+    let id = l.fresh(mut d)
+    r.dice = d
+    id
+}
+
+/// Checks a handle that `as` gives, before anything is made for it.
+fn Run.new_handle(r: Run, v: std.json.Value) -> str fails { Bad } {
+    if v.get_view("as") is .None { return "" }
+    let word = member_text(v, "as")?
+    if word == "" { fail Bad { why: "\"as\" must not be empty" } }
+    for i in 0..word.len {
+        let c = word.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { fail Bad { why: "\"as\" must be letters, digits, _ and -, and has no $$ there, not \"$word\"" } }
+    }
+    let name = "$$$word"
+    for h in r.handles { if h.0 == name { fail Bad { why: "$name is taken: an action before this made it" } } }
+    name
+}
+
+fn Run.keep(mut r: Run, handle: str, id: u64) { if handle != "" { r.handles.push((handle.clone(), id)) } }
+
+// ---------------------------------------------------------------------------------------------
+// Parts and fields.
+
+/// Brings a value into its form: what names an item becomes its id, and fields that are left out of a
+/// group begin as they do in an editor. `way` leads messages to it.
+fn Run.shaped(r: Run, l: Level, form: Form, v: std.json.Value, way: str) -> std.json.Value fails { Bad } {
+    match form {
+        .Item => {
+            let .Some(word) = v.as_str() else { return v.clone() }
+            if word == "" { return v.clone() }
+            artery.store.text(id_text(try { r.item(l, word)? } catch { Bad { why } => fail Bad { why: "$way: $why" } }))
+        }
+        .Maybe { of } => if v.is_null() { v.clone() } else { r.shaped(l, of[0], v, way)? }
+        .List { of } => {
+            if !v.is_array() { return v.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(r.shaped(l, of[0], x.to_owned(), "$way[$i]")?) } }
+            artery.store.list(out)
+        }
+        .Group { fields } => r.filled(l, fields, v, way)?
+        _ => v.clone()
+    }
+}
+
+fn Run.filled(r: Run, l: Level, fields: [Field], v: std.json.Value, way: str) -> std.json.Value fails { Bad } {
+    let .Object { keys, .. } = v else { fail Bad { why: "$way must be an object with the fields, not ${shown(v)}" } }
+    let (names, lacking): (Vec<str>, Vec<str>) = ([], [])
+    for f in fields { names.push(f.name.clone()); if v.get_view(f.name) is .None { lacking.push(f.name.clone()) } }
+    for i in 0..keys.len() {
+        for j in 0..i { if keys[j] == keys[i] { fail Bad { why: "$way.${keys[i]} is there twice" } } }
+        if names.contains(keys[i]) { continue }
+        fail Bad { why: "$way.${keys[i]} is not known${if nearest(keys[i], lacking) is .Some(x) { "; did you mean '$x'?" } else { instead(keys[i], names, "its fields are") }}" }
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    for f in fields {
+        out.push((f.name.clone(), if v.get_view(f.name) is .Some(x) { r.shaped(l, f.form, x.to_owned(), "$way.${f.name}")? } else { f.first.clone() }))
+    }
+    artery.store.object(out)
+}
+
+fn kind_at(k: Kinds, name: str) -> u64 fails { Bad } {
+    k.find(name) ?? fail Bad { why: "no kind of part is named '$name'${instead(name, k.names(), "the kinds are")}" }
+}
+
+fn Run.part(r: Run, l: Level, k: Kinds, kind: str, v: std.json.Value) -> Part fails { Bad } {
+    let at = kind_at(k, kind)?
+    let value = r.filled(l, k.list[at].fields, v, kind)?
+    if k.list[at].misfit(value) is .Some(why) { fail Bad { why: if why.starts_with(".") { "$kind$why" } else { "$kind $why" } } }
+    Part { kind: kind.clone(), value: value }
+}
+
+/// A step on the way to a value within a part: a field by its name, or an entry of a list.
+enum Way { Name { of: str }, Entry { at: u64 } }
+
+fn read_way(t: str) -> Vec<Way> fails { Bad } {
+    let out: Vec<Way> = []
+    let at = 0u64
+    while at < t.len {
+        if t.byte(at) == '[' {
+            let (n, from) = (0u64, at + 1)
+            at = from
+            while at < t.len && t.byte(at) >= '0' && t.byte(at) <= '9' && at - from < 9 { n = n * 10 + (t.byte(at) - '0').to_u64(); at += 1 }
+            if at == from || at >= t.len || t.byte(at) != ']' { fail Bad { why: "\"field\" must be a name, or a way such as layers[0].count, not \"$t\"" } }
+            out.push(.Entry { at: n })
+            at += 1
+            continue
+        }
+        if t.byte(at) == '.' && out.len() > 0 { at += 1 }
+        let from = at
+        while at < t.len && t.byte(at) != '.' && t.byte(at) != '[' { at += 1 }
+        if at == from { fail Bad { why: "\"field\" must be a name, or a way such as layers[0].count, not \"$t\"" } }
+        out.push(.Name { of: t[from..at].clone() })
+    }
+    if out.is_empty() { fail Bad { why: "\"field\" must not be empty" } }
+    out
+}
+
+/// The value of a form with one at the end of a way within it replaced.
+fn Run.replaced(r: Run, l: Level, form: Form, v: std.json.Value, way: [Way], new: std.json.Value, told: str) -> std.json.Value fails { Bad } {
+    if way.len == 0 { return r.shaped(l, form, new, told)? }
+    match way[0] {
+        .Name { of } => {
+            let inner: Form = match form {
+                .Maybe { of } => { if v.is_null() { fail Bad { why: "$told is null: set all of it" } }; of[0].clone() }
+                _ => form.clone()
+            }
+            let .Group { fields } = inner else { fail Bad { why: "$told has no fields: it is ${wanted(form)}" } }
+            for f in fields {
+                if f.name != of { continue }
+                let old = if v.get_view(of) is .Some(x) { x.to_owned() } else { f.first.clone() }
+                return artery.store.put(v.clone(), of, r.replaced(l, f.form, old, way[1..way.len], new, "$told.$of")?)
+            }
+            fail Bad { why: "$told.$of is not known${instead(of, [f.name.clone() for f in fields], "its fields are")}" }
+        }
+        .Entry { at } => {
+            if !v.is_array() { fail Bad { why: "$told is no list, but ${shown(v)}" } }
+            if at >= v.len() { fail Bad { why: "$told has ${v.len()} entries, counted from 0, and no [$at]" } }
+            let inner: Form = match form { .List { of } => of[0].clone(), .Maybe { of } => (match of[0] { .List { of } => of[0].clone(), _ => .Text }), _ => .Text }
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() {
+                let .Some(x) = v.at_view(i) else { break }
+                if i != at { out.push(x.to_owned()); continue }
+                // The numbers of a color or a place have no form of their own.
+                let plain = match form { .Numbers { .. } | .Color => true, _ => false }
+                if plain && way.len == 1 { out.push(new.clone()) } else if plain { fail Bad { why: "$told[$at] is a number" } }
+                else { out.push(r.replaced(l, inner, x.to_owned(), way[1..way.len], new, "$told[$at]")?) }
+            }
+            artery.store.list(out)
+        }
+    }
+}
+
+fn Item.part_at(x: Item, kind: str) -> u64 fails { Bad } {
+    x.find(kind) ?? fail Bad { why: "${item_words(x.name, x.id)} has no part '$kind'${if x.parts.is_empty() { ", nor any other" } else { "; it has ${listed([p.kind.clone() for p in x.parts])}" }}" }
+}
+
+/// The value at the end of a way, if it leads anywhere.
+fn value_at(v: std.json.Value, way: [Way]) -> Option<std.json.Value> {
+    let now = v.clone()
+    for w in way {
+        let next: Option<std.json.Value> = match w {
+            .Name { of } => if now.get_view(of) is .Some(x) { .Some(x.to_owned()) } else { .None }
+            .Entry { at } => if now.at_view(at) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        }
+        if next is .Some(x) { now = x } else { return .None }
+    }
+    .Some(now)
+}
+
+/// Whether two values say the same. Numbers do when they are the same number, to what an `f32` holds.
+fn alike(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return x == y || x.to_f32() == y.to_f32() }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) && !alike(x.to_owned(), y.to_owned()) { return false } }
+        return true
+    }
+    if a is .Object { keys, .. } && b.is_object() {
+        if a.len() != b.len() { return false }
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if a.get_view(key) is .Some(x) && b.get_view(key) is .Some(y) && alike(x.to_owned(), y.to_owned()) { continue }
+            return false
+        }
+        return true
+    }
+    a.encode() == b.encode()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Doing.
+
+fn set(mut e: Editing, put: [Item]) fails { Bad } {
+    for x in put {
+        if !finite(x.pose.at) || !finite(x.pose.scale) || !x.pose.turn.dot(x.pose.turn).is_finite() { fail Bad { why: "${item_words(x.name, x.id)} would get a place or scale beyond what a file can hold" } }
+    }
+    e.change("", put, [], 0)?
+}
+
+fn copy_of(l: Level, id: u64) -> Item fails { Bad } {
+    let .Some(row) = l.row(id) else { fail Bad { why: "item ${id_text(id)} is not there" } }
+    l.items[row].clone()
+}
+
+/// The transform of what an item at a place of the tree is measured from.
+fn above(l: Level, parent: u64) -> math.Transform { if parent == NOTHING { math.Transform.IDENTITY } else { l.placed(parent) } }
+
+fn turned_back(l: Level, parent: u64) -> math.Transform fails { Bad } {
+    above(l, parent).try_inverse() ?? fail Bad { why: "${l.call(parent)} is scaled to nothing, so no place can be found within it" }
+}
+
+/// The pose that keeps an item where it is in the world under another parent.
+fn kept_pose(l: Level, id: u64, parent: u64) -> artery.world.Pose fails { Bad } {
+    let want = l.placed(id)
+    let local = turned_back(l, parent)?.mul(want)
+    let pose = pose_of(local)
+    let got = pose.transform()
+    let size = 1.0 + local.x_axis.length() + local.y_axis.length() + local.z_axis.length()
+    if got.x_axis.sub(local.x_axis).length() + got.y_axis.sub(local.y_axis).length() + got.z_axis.sub(local.z_axis).length() > 0.002 * size {
+        fail Bad { why: "${l.call(id)} cannot keep its shape in the world under ${if parent == NOTHING { "nothing" } else { l.call(parent) }}, whose uneven scale would shear it; \"keep\": \"local\" keeps its own numbers instead" }
+    }
+    pose
+}
+
+/// Refuses a parent that is the item itself or below it, by their names.
+fn no_ring(l: Level, id: u64, parent: u64) fails { Bad } {
+    if parent == id { fail Bad { why: "${l.call(id)} cannot be its own parent" } }
+    if parent != NOTHING && l.within(parent, id) { fail Bad { why: "${l.call(parent)} is within ${l.call(id)}, so it cannot be its parent" } }
+}
+
+fn Run.act(mut r: Run, mut e: Editing, k: Kinds, name: str, v: std.json.Value) fails { Bad } {
+    match name {
+        "add" => r.add(mut e, k, v)?
+        "remove" => {
+            let l = e.look()
+            let tops = r.targets(l, v)?
+            let gone: Vec<u64> = []
+            for x in l.items { for t in tops { if l.within(x.id, t) { gone.push(x.id); break } } }
+            e.change("", [], gone, 0)?
+        }
+        "rename" => {
+            let x = copy_of(e.look(), r.member_item(e.look(), v, "target")?)?
+            x.name = member_text(v, "to")?
+            set(mut e, [x])?
+        }
+        "move" => r.move_to(mut e, v)?
+        "turn" => {
+            let to = is_to(v)?
+            let q = member_turn(v, if to { "to" } else { "by" })?
+            let put: Vec<Item> = []
+            for id in r.targets(e.look(), v)? {
+                let x = copy_of(e.look(), id)?
+                x.pose.turn = if to { q } else { q.mul(x.pose.turn).normalize_or_identity() }
+                put.push(x)
+            }
+            set(mut e, put)?
+        }
+        "scale" => {
+            let to = is_to(v)?
+            let s = member_scale(v, if to { "to" } else { "by" })?
+            let put: Vec<Item> = []
+            for id in r.targets(e.look(), v)? {
+                let x = copy_of(e.look(), id)?
+                x.pose.scale = if to { s } else { x.pose.scale.mul(s) }
+                put.push(x)
+            }
+            set(mut e, put)?
+        }
+        "set_transform" => {
+            let to = is_to(v)?
+            let member = if to { "to" } else { "by" }
+            let t = if v.get_view(member) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+            takes(t, [], ["at", "turn", "scale"], "\"$member\"")?
+            if t.len() == 0 { fail Bad { why: "\"$member\" needs at, turn or scale" } }
+            let put: Vec<Item> = []
+            for id in r.targets(e.look(), v)? {
+                let x = copy_of(e.look(), id)?
+                if t.get_view("at") is .Some(_) { let p = member_place(t, "at")?; x.pose.at = if to { p } else { x.pose.at.add(p) } }
+                if t.get_view("turn") is .Some(_) { let q = member_turn(t, "turn")?; x.pose.turn = if to { q } else { q.mul(x.pose.turn).normalize_or_identity() } }
+                if t.get_view("scale") is .Some(_) { let s = member_scale(t, "scale")?; x.pose.scale = if to { s } else { x.pose.scale.mul(s) } }
+                put.push(x)
+            }
+            set(mut e, put)?
+        }
+        "reparent" => {
+            let l = e.look()
+            let parent = r.member_parent(l, v)?
+            let keep = member_word(v, "keep", ["world", "local", "nothing"])?
+            let put: Vec<Item> = []
+            for id in r.branches(l, v)? {
+                no_ring(l, id, parent)?
+                let x = copy_of(l, id)?
+                if keep == "world" && x.parent != parent { x.pose = kept_pose(l, id, parent)? } else if keep == "nothing" { x.pose = artery.world.Pose {} }
+                x.parent = parent
+                put.push(x)
+            }
+            set(mut e, put)?
+        }
+        "set_part" => {
+            let l = e.look()
+            let given = if v.get_view("value") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+            let part = r.part(l, k, member_text(v, "part")?, given)?
+            let put: Vec<Item> = []
+            for id in r.targets(l, v)? {
+                let x = copy_of(l, id)?
+                if x.find(part.kind) is .Some(at) { x.parts[at] = part.clone() } else { x.parts.push(part.clone()) }
+                put.push(x)
+            }
+            set(mut e, put)?
+        }
+        "remove_part" => {
+            let kind = member_text(v, "part")?
+            let put: Vec<Item> = []
+            for id in r.targets(e.look(), v)? {
+                let x = copy_of(e.look(), id)?
+                let _ = x.part_at(kind)?
+                x.parts.retain({ p => p.kind != kind })
+                put.push(x)
+            }
+            set(mut e, put)?
+        }
+        "set_field" => {
+            let l = e.look()
+            let kind = member_text(v, "part")?
+            let at = kind_at(k, kind)?
+            let way = read_way(member_text(v, "field")?)?
+            let given = if v.get_view("value") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+            let form = Form.Group { fields: k.list[at].fields.clone() }
+            let put: Vec<Item> = []
+            for id in r.targets(l, v)? {
+                let x = copy_of(l, id)?
+                let p = x.part_at(kind)?
+                let value = r.replaced(l, form, x.parts[p].value, way, given, kind)?
+                // A part that was wrong elsewhere before may be mended field by field.
+                if k.list[at].misfit(value) is .Some(why) {
+                    if k.list[at].misfit(x.parts[p].value) != .Some(why.clone()) { fail Bad { why: if why.starts_with(".") { "$kind$why" } else { "$kind $why" } } }
+                }
+                x.parts[p].value = value
+                put.push(x)
+            }
+            set(mut e, put)?
+        }
+        "duplicate" => r.duplicate(mut e, k, v)?
+        "group" => r.group(mut e, v)?
+        "assert" => r.check(e.look(), v)?
+        _ => r.ask(e.look(), v)?
+    }
+}
+
+fn Run.add(mut r: Run, mut e: Editing, k: Kinds, v: std.json.Value) fails { Bad } {
+    let l = e.look()
+    let handle = r.new_handle(v)?
+    let parts: Vec<Part> = []
+    if v.get_view("parts") is .Some(given) {
+        let whole = given.to_owned()
+        let .Object { keys, values } = whole else { fail Bad { why: "\"parts\" must be an object with a member for each part, not ${shown(whole)}" } }
+        for i in 0..keys.len() {
+            for j in 0..i { if keys[j] == keys[i] { fail Bad { why: "\"parts\" has ${keys[i]} twice" } } }
+            parts.push(r.part(l, k, keys[i], values[i])?)
+        }
+    }
+    let x = Item { id: 0, name: member_text(v, "name")?, parent: r.member_parent(l, v)?, parts: parts }
+    if v.get_view("at") is .Some(_) { x.pose.at = member_place(v, "at")? }
+    if v.get_view("turn") is .Some(_) { x.pose.turn = member_turn(v, "turn")? }
+    if v.get_view("scale") is .Some(_) { x.pose.scale = member_scale(v, "scale")? }
+    if v.get_view("id") is .Some(_) {
+        let word = member_text(v, "id")?
+        x.id = read_id(word) ?? fail Bad { why: "\"id\" must be 16 digits of 0-9 and a-f, not all 0, not \"$word\"" }
+        if l.has(x.id) { fail Bad { why: "\"id\" is that of ${l.call(x.id)}" } }
+    } else { x.id = r.fresh(l) }
+    let id = x.id
+    set(mut e, [x])?
+    r.keep(handle, id)
+}
+
+fn Run.move_to(r: Run, mut e: Editing, v: std.json.Value) fails { Bad } {
+    let l = e.look()
+    let to = is_to(v)?
+    let p = member_place(v, if to { "to" } else { "by" })?
+    let world = member_word(v, "space", ["parent", "world"])? == "world"
+    let put: Vec<Item> = []
+    for id in (if world { r.branches(l, v)? } else { r.targets(l, v)? }) {
+        let x = copy_of(l, id)?
+        if world {
+            let want = if to { p } else { l.placed(id).translation.add(p) }
+            x.pose.at = turned_back(l, x.parent)?.transform_point3(want)
+        } else { x.pose.at = if to { p } else { x.pose.at.add(p) } }
+        put.push(x)
+    }
+    set(mut e, put)?
+}
+
+fn Run.duplicate(mut r: Run, mut e: Editing, k: Kinds, v: std.json.Value) fails { Bad } {
+    let handle = r.new_handle(v)?
+    let by = if v.get_view("by") is .Some(_) { member_place(v, "by")? } else { math.Vec3.ZERO }
+    let l = e.look()
+    let tops = r.branches(l, v)?
+    if tops.len() > 1 && (handle != "" || v.get_view("name") is .Some(_)) { fail Bad { why: "\"as\" and \"name\" are for one target, not ${tops.len()}" } }
+    let (put, ids): (Vec<Item>, Map<u64, u64>) = ([], Map.new())
+    for x in l.items {
+        let top = tops.contains(x.id)
+        if !top && !(for t in tops { if l.within(x.id, t) { break true } } else { false }) { continue }
+        let copy = x.clone()
+        copy.id = r.fresh(l)
+        let _ = ids.insert(x.id, copy.id)
+        if top {
+            copy.pose.at = copy.pose.at.add(by)
+            if v.get_view("name") is .Some(_) { copy.name = member_text(v, "name")? }
+        }
+        put.push(copy)
+    }
+    for x in mut put {
+        if ids.lookup(x.parent) is .Some(up) { x.parent = up }
+        // What names an item that was copied too names its copy.
+        for p in mut x.parts {
+            let .Some(at) = k.find(p.kind) else { continue }
+            p.value = renamed(Form.Group { fields: k.list[at].fields.clone() }, p.value, ids)
+        }
+    }
+    set(mut e, put)?
+    if ids.lookup(tops[0]) is .Some(id) { r.keep(handle, id) }
+}
+
+/// A value with every id that is in `ids` replaced by the one it leads to.
+fn renamed(form: Form, v: std.json.Value, ids: Map<u64, u64>) -> std.json.Value {
+    match form {
+        .Item => {
+            if v.as_str() is .Some(x) && read_id(x) is .Some(id) && ids.lookup(id) is .Some(to) { return artery.store.text(id_text(to)) }
+            v.clone()
+        }
+        .Maybe { of } => if v.is_null() { v.clone() } else { renamed(of[0], v, ids) }
+        .List { of } => {
+            if !v.is_array() || !names_items(of[0]) { return v.clone() }
+            let out: Vec<std.json.Value> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(renamed(of[0], x.to_owned(), ids)) } }
+            artery.store.list(out)
+        }
+        .Group { fields } => {
+            let out = v.clone()
+            for f in fields { if names_items(f.form) && v.get_view(f.name) is .Some(x) { out = artery.store.put(out, f.name, renamed(f.form, x.to_owned(), ids)) } }
+            out
+        }
+        _ => v.clone()
+    }
+}
+
+/// Whether a value of this form can name items.
+fn names_items(form: Form) -> bool {
+    match form {
+        .Item => true
+        .Maybe { of } | .List { of } => names_items(of[0])
+        .Group { fields } => { for f in fields { if names_items(f.form) { return true } }; false }
+        _ => false
+    }
+}
+
+fn Run.group(mut r: Run, mut e: Editing, v: std.json.Value) fails { Bad } {
+    let handle = r.new_handle(v)?
+    let l = e.look()
+    let ids = r.branches(l, v)?
+    let first = copy_of(l, ids[0])?
+    let parent = first.parent
+    if v.get_view("parent") is .Some(_) { parent = r.member_parent(l, v)? } else {
+        for id in ids { if copy_of(l, id)?.parent != parent { fail Bad { why: "${l.call(ids[0])} and ${l.call(id)} have different parents: say with \"parent\" which one the group gets, or null for the top" } } }
+    }
+    for id in ids { no_ring(l, id, parent)? }
+    let g = Item { id: r.fresh(l), name: member_text(v, "name")?, parent: parent }
+    if v.get_view("at") is .Some(_) { g.pose.at = member_place(v, "at")? } else {
+        // In the middle of what it holds.
+        let sum = math.Vec3.ZERO
+        for id in ids { sum = sum.add(l.placed(id).translation) }
+        g.pose.at = turned_back(l, parent)?.transform_point3(sum.scale(1.0 / ids.len().to_f32()))
+    }
+    let id = g.id
+    set(mut e, [g])?
+    let put: Vec<Item> = []
+    for i in ids {
+        let x = copy_of(e.look(), i)?
+        x.pose = kept_pose(e.look(), i, id)?
+        x.parent = id
+        put.push(x)
+    }
+    set(mut e, put)?
+    r.keep(handle, id)
+}
+
+/// The items that a `where` picks: by name, where a `*` stands for anything, by a part they have, and
+/// by what they are below.
+fn Run.matching(r: Run, l: Level, v: std.json.Value) -> Vec<u64> fails { Bad } {
+    let .Some(given) = v.get_view("where") else { return r.targets(l, v)? }
+    let w = given.to_owned()
+    takes(w, [], ["name", "part", "under"], "\"where\"")?
+    let name: Option<str> = if w.get_view("name") is .Some(_) { .Some(member_text(w, "name")?) } else { .None }
+    let part: Option<str> = if w.get_view("part") is .Some(_) { .Some(member_text(w, "part")?) } else { .None }
+    let under: Option<u64> = if w.get_view("under") is .Some(_) { .Some(r.member_item(l, w, "under")?) } else { .None }
+    let out: Vec<u64> = []
+    for x in l.items {
+        if name is .Some(n) && !like(x.name, n) { continue }
+        if part is .Some(p) && x.find(p) is .None { continue }
+        if under is .Some(u) && (x.id == u || !l.within(x.id, u)) { continue }
+        out.push(x.id)
+    }
+    out
+}
+
+/// Whether a name is as the pattern has it, where each `*` stands for any letters.
+fn like(name: str, pattern: str) -> bool {
+    let pieces = pattern.split("*")
+    if pieces.len() == 1 { return name == pattern }
+    let (first, last) = (pieces[0].clone(), pieces[pieces.len() - 1].clone())
+    if name.len < first.len + last.len || !name.starts_with(first) || !name.ends_with(last) { return false }
+    let (at, end) = (first.len, name.len - last.len)
+    for i in 1..pieces.len() - 1 {
+        let p = pieces[i]
+        let found = false
+        while at + p.len <= end {
+            if name.is_char_boundary(at) && name.is_char_boundary(at + p.len) && name[at..at + p.len] == p { found = true; at += p.len; break }
+            at += 1
+        }
+        if !found { return false }
+    }
+    true
+}
+
+fn one_of_both(v: std.json.Value) fails { Bad } {
+    let (a, b) = (v.get_view("target") is .Some(_), v.get_view("where") is .Some(_))
+    if a == b { fail Bad { why: if a { "it has both \"target\" and \"where\": keep one" } else { "it needs \"target\", the items by name, id or $$handle, or \"where\", what they have in common" } } }
+}
+
+/// The part and field that an action asks for must go together, and the kind must be known.
+fn asked_way(v: std.json.Value) -> Vec<Way> fails { Bad } {
+    if v.get_view("field") is .None { return [] }
+    if v.get_view("part") is .None { fail Bad { why: "\"field\" needs \"part\", the part that has it" } }
+    read_way(member_text(v, "field")?)?
+}
+
+fn Run.check(r: Run, l: Level, v: std.json.Value) fails { Bad } {
+    one_of_both(v)?
+    let way = asked_way(v)?
+    if v.get_view("equals") is .Some(_) && way.is_empty() { fail Bad { why: "\"equals\" needs \"part\" and \"field\", what it is compared with" } }
+    if v.get_view("where") is .Some(_) && v.get_view("count") is .None { fail Bad { why: "\"where\" needs \"count\", how many items it must find" } }
+    let there = true
+    if v.get_view("exists") is .Some(x) { there = x.as_bool() ?? fail Bad { why: "\"exists\" must be true or false, not ${shown(x)}" } }
+    if v.get_view("equals") is .Some(_) && !there { fail Bad { why: "\"equals\" cannot go with \"exists\": false" } }
+    let part = if v.get_view("part") is .Some(_) { member_text(v, "part")? } else { "" }
+    if !there && part == "" && v.get_view("target") is .Some(one) {
+        // Any item of the name is one too many, so it need not be the only one.
+        let word = one.as_str() ?? fail Bad { why: "\"target\" must be one name, id or $$handle with \"exists\": false" }
+        let made = for h in r.handles { if h.0 == word && l.has(h.1) { break true } } else { false }
+        let known = if read_id(word) is .Some(id) { l.has(id) } else { false }
+        if made || known || (for x in l.items { if x.name == word { break true } } else { false }) { fail Bad { why: "'$word' is there, and must not be" } }
+        return
+    }
+    let ids = r.matching(l, v)?
+    if v.get_view("count") is .Some(x) {
+        let want = x.as_u64() ?? fail Bad { why: "\"count\" must be a whole number from 0, not ${shown(x)}" }
+        if ids.len() != want { fail Bad { why: "it finds ${count_items(ids.len())}, not $want" } }
+    }
+    if part == "" { return }
+    for id in ids {
+        let x = copy_of(l, id)?
+        if !there && way.is_empty() {
+            if x.find(part) is .Some(_) { fail Bad { why: "${l.call(id)} has the part '$part', and must not" } }
+            continue
+        }
+        let at = x.part_at(part)?
+        if way.is_empty() { continue }
+        let told = "${l.call(id)}: $part.${member_text(v, "field")?}"
+        let found = value_at(x.parts[at].value, way)
+        if !there { if found is .Some(_) { fail Bad { why: "$told is there, and must not be" } }; continue }
+        let .Some(have) = found else { fail Bad { why: "$told is not there" } }
+        if v.get_view("equals") is .Some(want) && !alike(have, want.to_owned()) { fail Bad { why: "$told is ${shown(have)}, not ${shown(want)}" } }
+    }
+}
+
+fn three(p: math.Vec3) -> std.json.Value fails { Bad } {
+    // As files write them, and not with the digits that an `f64` adds.
+    try { std.json.Value.parse("[${p.x},${p.y},${p.z}]")? } catch { std.json.Bad { .. } => fail Bad { why: "a place is no number" } }
+}
+
+fn Run.ask(mut r: Run, l: Level, v: std.json.Value) fails { Bad } {
+    one_of_both(v)?
+    let way = asked_way(v)?
+    let part = if v.get_view("part") is .Some(_) { member_text(v, "part")? } else { "" }
+    let out: Vec<std.json.Value> = []
+    for id in r.matching(l, v)? {
+        let x = copy_of(l, id)?
+        let row: Vec<(str, std.json.Value)> = [
+            ("id", artery.store.text(id_text(id))), ("name", artery.store.text(x.name)), ("parent", if x.parent == NOTHING { .Null } else { artery.store.text(id_text(x.parent)) })
+            ("at", three(x.pose.at)?), ("world", three(l.placed(id).translation)?), ("parts", texts([p.kind.clone() for p in x.parts]))
+        ]
+        if part != "" {
+            let whole: std.json.Value = if x.find(part) is .Some(at) { x.parts[at].value.clone() } else { .Null }
+            row.push(("value", value_at(whole, way) ?? .Null))
+        }
+        out.push(artery.store.object(row))
+    }
+    let label = if v.get_view("as") is .Some(_) { artery.store.text(member_text(v, "as")?) } else { std.json.Value.Null }
+    r.queries.push(artery.store.object([("as", label), ("count", artery.store.number_u(out.len())), ("items", artery.store.list(out))]))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The whole script.
+
+/// Reads a script, and checks that every action is one with the members it takes.
+pub fn Script.read(t: str) -> Script fails { Bad } {
+    let s = read_script(t)?
+    for i in 0..s.actions.len() { let _ = try { action_name(s.actions[i])? } catch { Bad { why } => fail Bad { why: "actions[$i]: $why" } } }
+    s
+}
+
+fn read_script(t: str) -> Script fails { Bad } {
+    let v = try { std.json.Value.parse(t)? } catch { b => fail Bad { why: "the script is no JSON: ${b.format_in(bytes_of(t))}" } }
+    takes(v, ["actions"], ["name", "seed"], "the script")?
+    let .Some(list) = v.get_view("actions") else { fail Bad { why: "\"actions\" is missing" } }
+    if !list.is_array() { fail Bad { why: "\"actions\" must be a list, not ${shown(list)}" } }
+    if list.len() == 0 { fail Bad { why: "\"actions\" is empty" } }
+    let seed = seed_of(t)
+    if v.get_view("seed") is .Some(x) { seed = x.as_u64() ?? fail Bad { why: "\"seed\" must be a whole number from 0, not ${shown(x)}" } }
+    let name = if v.get_view("name") is .Some(_) { member_text(v, "name")? } else { "" }
+    let actions: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { actions.push(x.to_owned()) } }
+    Script { name: name, seed: seed, actions: actions }
+}
+
+/// What an action does, from its `do`, once its other members are known to go with it.
+fn action_name(v: std.json.Value) -> str fails { Bad } {
+    if !v.is_object() { fail Bad { why: "an action must be an object such as {\"do\": \"add\", \"name\": \"Lamp\"}, not ${shown(v)}" } }
+    let .Some(given) = v.get_view("do") else { fail Bad { why: "\"do\" is missing: it is one of ${listed(ACTIONS)}" } }
+    let name = given.as_str() ?? fail Bad { why: "\"do\" must be text, not ${shown(given)}" }
+    let .Some(members) = action_members(name) else { fail Bad { why: "\"do\": no action is named '$name'${instead(name, ACTIONS, "there are")}" } }
+    takes(artery.store.remove(v.clone(), "do"), words_in(members.0), words_in(members.1), name)?
+    name
+}
+
+/// A fault without its hint, which goes by what else is in the level.
+fn fault_key(f: Fault) -> str {
+    let why = f.why.clone()
+    if why.contains("; did you mean") { why = why.split("; did you mean")[0].clone() }
+    "${id_text(f.item)}|${f.part}|$why"
+}
+
+/// The faults of a level that are not among `known`.
+fn new_faults(l: Level, k: Kinds, known: Map<str, bool>) -> Vec<str> { [l.tell(f) for f in l.faults(k) if !known.contains(fault_key(f))] }
+
+/// Does the first `count` actions in the open transaction.
+fn do_actions(mut e: Editing, k: Kinds, s: Script, count: u64) -> Run fails { Failure } {
+    let r = Run { handles: [], dice: artery.world.Dice { state: s.seed }, queries: [] }
+    for i in 0..count {
+        let name = try { action_name(s.actions[i])? } catch { Bad { why } => fail Failure { at: .Some(i), why: "actions[$i]: $why", faults: [] } }
+        try { r.act(mut e, k, name, s.actions[i])? } catch { Bad { why } => fail Failure { at: .Some(i), why: "actions[$i] ($name): $why", faults: [] } }
+    }
+    r
+}
+
+/// The action that brought the first of the new faults: one after which it is there and before which
+/// it was not. The transaction that did them all has been taken back.
+fn blame(mut e: Editing, k: Kinds, s: Script, known: Map<str, bool>) -> u64 {
+    let (good, bad) = (0u64, s.actions.len())
+    while bad - good > 1 {
+        let middle = (good + bad) / 2
+        e.begin("")
+        let clean = try { let _ = do_actions(mut e, k, s, middle)?; new_faults(e.look(), k, known).is_empty() } catch { Failure { .. } => false }
+        e.abort()
+        if clean { good = middle } else { bad = middle }
+    }
+    bad - 1
+}
+
+/// Runs a script on the level. Every action and then the whole level are checked first: the script
+/// becomes one step of the history, or, when anything is wrong with it or this is a dry run, nothing at
+/// all happens to the level, its history and what was touched. Faults that the level had before do not
+/// stand in the way.
+pub fn run_script(mut e: Editing, kinds: Kinds, text: str, dry_run: bool) -> Report {
+    let out = Report { ok: false, dry_run: dry_run }
+    if e.is_open() { out.why = "a transaction is open"; return out }
+    let s = try { read_script(text)? } catch { Bad { why } => { out.why = why; return out } }
+    out.actions = s.actions.len()
+    let known: Map<str, bool> = Map.new()
+    for f in e.look().faults(kinds) { let _ = known.insert(fault_key(f), true) }
+    let count = if s.actions.len() == 1 { "1 action" } else { "${s.actions.len()} actions" }
+    let step = if s.name == "" { "Script ($count)" } else { "Script: ${s.name} ($count)" }
+    e.begin(step)
+    let run = try { do_actions(mut e, kinds, s, s.actions.len())? } catch { Failure { at, why, faults } => {
+        e.abort()
+        out.failed = at
+        out.why = why
+        out.faults = faults
+        return out
+    } }
+    let brought = new_faults(e.look(), kinds, known)
+    if !brought.is_empty() {
+        e.abort()
+        let at = blame(mut e, kinds, s, known)
+        out.failed = .Some(at)
+        out.why = "actions[$at]: the level would not be sound: ${brought[0]}${if brought.len() > 1 { " (and ${brought.len() - 1} more)" } else { "" }}"
+        out.faults = brought
+        return out
+    }
+    out.ok = true
+    out.faults = [e.look().tell(f) for f in e.look().faults(kinds)]
+    out.created = run.handles.clone()
+    out.queries = run.queries.clone()
+    let changes = e.pending()
+    if !changes.is_empty() { out.step = step; out.summary = tell_changes(e.look(), changes).1 }
+    out.touched = [c.id for c in changes]
+    e.call(.Script, s.actions.len())
+    if dry_run { e.abort() } else { let _ = e.commit() }
+    out
+}
+
+/// The report as JSON with a line for each member. One that failed has `failed`, the index of the
+/// action or `null`, and `error` in place of `step` and `summary`.
+pub fn Report.json(r: Report) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\n\"ok\": ${r.ok},\n\"dry_run\": ${r.dry_run},\n")
+    if r.ok {
+        out.push_str("\"step\": ${if r.step == "" { "null" } else { quoted(r.step) }},\n\"summary\": ${quoted(r.summary)},\n")
+    } else {
+        out.push_str("\"failed\": ${if r.failed is .Some(at) { "$at" } else { "null" }},\n\"error\": ${quoted(r.why)},\n")
+    }
+    out.push_str("\"actions\": ${r.actions},\n\"created\": ")
+    out.push_str(artery.store.object([(h.0.clone(), artery.store.text(id_text(h.1))) for h in r.created]).encode())
+    out.push_str(",\n\"touched\": ")
+    out.push_str(texts([id_text(id) for id in r.touched]).encode())
+    out.push_str(",\n\"queries\": [")
+    for i in 0..r.queries.len() { out.push_str(if i > 0 { ",\n  " } else { "\n  " }); out.push_str(r.queries[i].encode()) }
+    out.push_str(if r.queries.is_empty() { "],\n\"faults\": [" } else { "\n],\n\"faults\": [" })
+    for i in 0..r.faults.len() { out.push_str(if i > 0 { ",\n  " } else { "\n  " }); out.push_str(quoted(r.faults[i])) }
+    out.push_str(if r.faults.is_empty() { "]\n}\n" } else { "\n]\n}\n" })
+    out.finish()
+}

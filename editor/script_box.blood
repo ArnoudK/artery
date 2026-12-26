@@ -1,0 +1,581 @@
+/// The dialog that runs a script on the open level: the scripts of the project, the text to change,
+/// and what a run did or would do.
+namespace artery.editor
+
+/// Where the text of the open script is typed.
+const SCRIPT_FIELD: u64 = 0xEDE010
+/// The most earlier texts that Ctrl+Z leads back to.
+const MOST_BACK: u64 = 100
+/// The most lines of one kind that the report shows. A copy of it has them all.
+const MOST_TOLD: u64 = 40
+/// The most bytes that the report shows of one answer to a query.
+const MOST_ANSWER: u64 = 600
+
+/// A script that shows most of what there is to do, and runs on any level.
+const EXAMPLE_SCRIPT: str = r#"{
+"name": "Build yard",
+"note": "All of it becomes one step, or nothing does. A target is a unique name, a 16 digit id, a $handle that \"as\" gave, or a list of these.",
+"actions": [
+{"do": "add", "name": "Yard", "at": [0, 0, -4], "as": "yard"},
+{"do": "add", "name": "Post", "parent": "$yard", "at": [-2, 1, 0], "as": "post",
+ "parts": {"shape": {"form": "block", "size": [0.3, 2, 0.3]}, "paint": {"color": [0.55, 0.36, 0.2]}},
+ "note": "Fields that are left out get what the editor gives a new part. Copy Part Schema lists them."},
+{"do": "duplicate", "target": "$post", "by": [4, 0, 0], "name": "Post 2", "as": "post2"},
+{"do": "add", "name": "Beam", "parent": "$yard", "at": [0, 2.15, 0], "as": "beam",
+ "parts": {"shape": {"form": "block", "size": [4.6, 0.3, 0.3]}, "paint": {}}},
+{"do": "set_field", "target": ["$post2", "$beam"], "part": "paint", "field": "roughness", "value": 0.4},
+{"do": "set_field", "target": "$beam", "part": "paint", "field": "color[0]", "value": 0.9},
+{"do": "add", "name": "Lantern", "parent": "$beam", "at": [0, -0.5, 0], "as": "lantern",
+ "parts": {"lamp": {"lumens": 600, "color": [1, 0.8, 0.5]}}},
+{"do": "move", "target": "$lantern", "by": [0.5, 0, 0], "note": "\"to\" and \"by\", within the parent; \"space\": \"world\" goes by the world."},
+{"do": "turn", "target": "$yard", "to": [0, 20, 0], "note": "Degrees about x, y and z."},
+{"do": "scale", "target": "$yard", "by": 1.1},
+{"do": "assert", "where": {"under": "$yard", "part": "shape"}, "count": 3, "note": "Stops the script, and nothing is changed, when it does not hold."},
+{"do": "query", "where": {"under": "$yard"}, "as": "built", "note": "Its answer is in the report."}
+]
+}
+"#
+
+/// One row of the text as it was laid out last.
+struct LaidRow { row: u64, version: u32, para: artery.text.Paragraph }
+
+struct ScriptBox {
+    text: str = ""
+    /// The file it was read from, or empty.
+    path: str = ""
+    /// The bytes that each row on the screen shows. A long line goes on in the next row.
+    rows: Vec<(u64, u64)> = []
+    /// The width that `rows` are for, or below 0 when the text has changed since.
+    wide: f32 = -1.0
+    version: u32 = 0
+    laid: Vec<LaidRow> = []
+    caret: u64 = 0
+    anchor: u64 = 0
+    /// Where across the caret wants to be as it goes up and down, or below 0.
+    across: f32 = -1.0
+    /// Whether to bring the caret into sight.
+    follow: bool = false
+    blink: f32 = 0.0
+    /// Earlier texts with their carets, the last one last.
+    back: Vec<(str, u64)> = []
+    /// Whether the last change was typing, which goes back as a whole.
+    typed: bool = false
+    request: u32 = 0
+    wanted: str = ""
+    /// What the last run told: lines with 0 for plain, 1 good, 2 bad, 3 a warning, 4 dim.
+    told: Vec<(str, u8)> = []
+    told_height: f32 = 0.0
+    /// The last run's report as a program reads it.
+    json: str = ""
+}
+
+/// Forgets what a run told, for the text is no longer the one that ran.
+fn ScriptBox.changed(mut b: ScriptBox) {
+    b.wide = -1.0
+    b.told.clear()
+    b.json.clear()
+    b.follow = true
+    b.across = -1.0
+}
+
+/// Puts `with` in place of the bytes from `from` to `to`. Typing goes back as one with the typing before it.
+fn ScriptBox.put(mut b: ScriptBox, from: u64, to: u64, with: str, typing: bool) {
+    if from == to && with.len == 0 { return }
+    if !typing || !b.typed {
+        b.back.push((b.text.clone(), b.caret))
+        if b.back.len() > MOST_BACK { try { let _ = b.back.remove(0)? } catch { std.NotFound { .. } => assert false } }
+    }
+    b.typed = typing
+    let out = std.text.Builder.new()
+    out.push_str(b.text[0..from])
+    out.push_str(with)
+    out.push_str(b.text[to..b.text.len])
+    b.text = out.finish()
+    b.caret = from + with.len
+    b.anchor = b.caret
+    b.changed()
+}
+
+/// Puts a whole other text in, which can be taken back too.
+fn ScriptBox.set(mut b: ScriptBox, text: str, path: str) {
+    let whole = b.text.len
+    b.put(0, whole, clean_text(text), false)
+    b.path = path.clone()
+    b.caret = 0
+    b.anchor = 0
+}
+
+fn ScriptBox.go_back(mut b: ScriptBox) {
+    let was = try { b.back.pop()? } catch { std.NotFound { .. } => return }
+    b.text = was.0
+    b.caret = was.1
+    b.anchor = was.1
+    b.typed = false
+    b.changed()
+}
+
+fn ScriptBox.chosen(b: ScriptBox) -> (u64, u64) { (std.num.min(b.caret, b.anchor), std.num.max(b.caret, b.anchor)) }
+
+fn ScriptBox.go(mut b: ScriptBox, to: u64, keep: bool) {
+    b.caret = to
+    if !keep { b.anchor = to }
+    b.follow = true
+    b.typed = false
+}
+
+/// The row that holds a byte: where a long line goes on, the later one.
+fn ScriptBox.row_of(b: ScriptBox, at: u64) -> u64 {
+    let (low, high) = (0u64, b.rows.len())
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if b.rows[middle].0 <= at { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// Text as the box holds it: lines that end in one byte, two spaces for a tab, and nothing that does not show.
+fn clean_text(text: str) -> str {
+    let (out, from) = (std.text.Builder.new(), 0u64)
+    for i in 0..text.len {
+        let c = text.byte(i)
+        if c >= 32 && c != 127 || c == '\n' { continue }
+        out.push_str(text[from..i])
+        if c == '\t' { out.push_str("  ") } else if c == '\r' && (i + 1 == text.len || text.byte(i + 1) != '\n') { out.push_str("\n") }
+        from = i + 1
+    }
+    out.push_str(text[from..text.len])
+    out.finish()
+}
+
+fn before_char(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 { i -= 1; if text.is_char_boundary(i) { return i } }
+    0
+}
+
+fn after_char(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len { i += 1; if text.is_char_boundary(i) { return i } }
+    text.len
+}
+
+fn is_word_byte(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80 }
+
+fn before_word(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word_byte(text.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word_byte(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+fn after_word(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len && !is_word_byte(text.byte(i)) { i += 1 }
+    while i < text.len && is_word_byte(text.byte(i)) { i += 1 }
+    i
+}
+
+/// The character that begins at a byte.
+fn char_at(text: str, at: u64) -> u32 {
+    let c = text.byte(at).to_u32()
+    let (value, more) = if c < 0x80 { (c, 0u64) } else if c < 0xE0 { (c & 0x1F, 1u64) } else if c < 0xF0 { (c & 0x0F, 2u64) } else { (c & 0x07, 3u64) }
+    for k in 1..=more { if at + k < text.len { value = value << 6 | text.byte(at + k).to_u32() & 0x3F } }
+    value
+}
+
+/// Finds the rows anew when the text or the room for it has changed.
+fn Studio.shape_script(mut s: Studio, wide: f32, style: artery.text.Style) {
+    if s.script.wide == wide { return }
+    s.script.wide = wide
+    s.script.version += 1
+    let font = s.ui.fonts.font(style.font)
+    let scale = style.size / font.units
+    let ascii: [f32; 128] = [0.0; 128]
+    for c in 32..127u32 { ascii[c.to_u64()] = font.advance(font.glyph(c)) * scale + style.tracking * style.size }
+    let rows: Vec<(u64, u64)> = []
+    let text = s.script.text
+    let (from, at, x, space) = (0u64, 0u64, 0.0f32, 0u64)
+    while at < text.len {
+        let c = text.byte(at)
+        if c == '\n' {
+            rows.push((from, at))
+            at += 1
+            from = at
+            x = 0.0
+            space = at
+            continue
+        }
+        let next = if c < 0x80 { at + 1 } else { after_char(text, at) }
+        let step = if c < 0x80 { ascii[c.to_u64()] } else {
+            let g = font.glyph(char_at(text, at))
+            if g == 0 { style.size * 1.2 } else { font.advance(g) * scale + style.tracking * style.size }
+        }
+        if x + step > wide && at > from {
+            // Behind the last space or comma, unless that leaves a short row.
+            let cut = if space > from + (at - from) / 2 { space } else { at }
+            rows.push((from, cut))
+            from = cut
+            at = cut
+            x = 0.0
+            space = cut
+            continue
+        }
+        x += step
+        at = next
+        if c == ' ' || c == ',' { space = at }
+    }
+    rows.push((from, text.len))
+    s.script.rows = rows
+}
+
+/// Lays a row out, or takes it as it was laid out before. Answers where it is kept.
+fn Studio.lay_script_row(mut s: Studio, row: u64, room: u64, style: artery.text.Style) -> u64 {
+    while s.script.laid.len() < room { s.script.laid.push(LaidRow { row: std.u64.MAX, version: 0, para: s.ui.fonts.lay_out(artery.text.Text.of("", style), artery.text.Layout { wrap: false }) }) }
+    let at = row % s.script.laid.len()
+    if s.script.laid[at].row == row && s.script.laid[at].version == s.script.version { return at }
+    let span = s.script.rows[row]
+    let para = s.ui.fonts.lay_out(artery.text.Text.of(s.script.text[span.0..span.1], style), artery.text.Layout { wrap: false })
+    s.script.laid[at] = LaidRow { row: row, version: s.script.version, para: para }
+    at
+}
+
+/// Takes the keys that change the text or move the caret. `page` is how many rows show.
+fn Studio.type_script(mut s: Studio, input: artery.app.Input, page: u64, style: artery.text.Style) {
+    let ctrl = ctrl_of(input)
+    let shift = shift_of(input)
+    let (from, to) = s.script.chosen()
+    if s.ui.has_paste {
+        s.script.put(from, to, clean_text(s.ui.pasted), false)
+        s.ui.has_paste = false
+        return
+    }
+    if ctrl {
+        if input.key_down(artery.app.KEY_A) { s.script.anchor = 0; s.script.caret = s.script.text.len; return }
+        if (input.key_down(artery.app.KEY_C) || input.key_down(artery.app.KEY_X)) && from != to {
+            s.ui.copy_text(s.script.text[from..to].clone())
+            if input.key_down(artery.app.KEY_X) { s.script.put(from, to, "", false) }
+            return
+        }
+        if input.key_typed(artery.app.KEY_Z) { s.script.go_back(); return }
+        if input.key_typed(artery.app.KEY_ENTER) || input.key_typed(artery.app.KEY_PAD_ENTER) { return }
+    } else if s.ui.typed.len > 0 {
+        let typed = clean_text(s.ui.typed)
+        // Hosts differ in whether Enter comes as text too: here it is a key.
+        s.script.put(from, to, typed.replace("\n", ""), true)
+        s.ui.typed.clear()
+        if typed != "" && typed != "\n" { return }
+    }
+    if input.key_typed(artery.app.KEY_ENTER) || input.key_typed(artery.app.KEY_PAD_ENTER) {
+        // The next line begins as far in as this one.
+        let start = from
+        while start > 0 && s.script.text.byte(start - 1) != '\n' { start -= 1 }
+        let end = start
+        while end < from && s.script.text.byte(end) == ' ' { end += 1 }
+        let with = "\n${s.script.text[start..end]}"
+        s.script.put(from, to, with, false)
+        return
+    }
+    if input.key_typed(artery.app.KEY_TAB) && !shift { s.script.put(from, to, "  ", false); return }
+    if input.key_typed(artery.app.KEY_BACKSPACE) || input.key_typed(artery.app.KEY_DELETE) {
+        let (a, b) = if from != to { (from, to) } else if input.key_typed(artery.app.KEY_BACKSPACE) {
+            (if ctrl { before_word(s.script.text, from) } else { before_char(s.script.text, from) }, from)
+        } else { (from, if ctrl { after_word(s.script.text, from) } else { after_char(s.script.text, from) }) }
+        s.script.put(a, b, "", from == to)
+        return
+    }
+    let caret = s.script.caret
+    if input.key_typed(artery.app.KEY_LEFT) {
+        s.script.across = -1.0
+        s.script.go(if from != to && !shift { from } else if ctrl { before_word(s.script.text, caret) } else { before_char(s.script.text, caret) }, shift)
+    }
+    if input.key_typed(artery.app.KEY_RIGHT) {
+        s.script.across = -1.0
+        s.script.go(if from != to && !shift { to } else if ctrl { after_word(s.script.text, caret) } else { after_char(s.script.text, caret) }, shift)
+    }
+    let row = s.script.row_of(caret)
+    if input.key_down(artery.app.KEY_HOME) { s.script.across = -1.0; s.script.go(if ctrl { 0 } else { s.script.rows[row].0 }, shift) }
+    if input.key_down(artery.app.KEY_END) { s.script.across = -1.0; s.script.go(if ctrl { s.script.text.len } else { s.script.end_of(row) }, shift) }
+    let up = if input.key_typed(artery.app.KEY_UP) { 1u64 } else if input.key_typed(artery.app.KEY_PAGE_UP) { page } else { 0 }
+    let down = if input.key_typed(artery.app.KEY_DOWN) { 1u64 } else if input.key_typed(artery.app.KEY_PAGE_DOWN) { page } else { 0 }
+    if up == 0 && down == 0 { return }
+    if s.script.across < 0.0 {
+        let at = s.lay_script_row(row, page + 2, style)
+        s.script.across = s.script.laid[at].para.caret(caret - s.script.rows[row].0).x
+    }
+    let to_row = if up > 0 { if up > row { s.script.go(0, shift); return }; row - up } else { std.num.min(row + down, s.script.rows.len() - 1) }
+    if to_row == row { s.script.go(s.script.text.len, shift); return }
+    let at = s.script_spot(to_row, s.script.across, page + 2, style)
+    s.script.go(at, shift)
+}
+
+/// The last place in a row that is not already the next row's first.
+fn ScriptBox.end_of(b: ScriptBox, row: u64) -> u64 {
+    let end = b.rows[row].1
+    if row + 1 < b.rows.len() && b.rows[row + 1].0 == end { before_char(b.text, end) } else { end }
+}
+
+/// The byte nearest to a place across a row.
+fn Studio.script_spot(mut s: Studio, row: u64, x: f32, room: u64, style: artery.text.Style) -> u64 {
+    let at = s.lay_script_row(row, room, style)
+    std.num.min(s.script.rows[row].0 + s.script.laid[at].para.nearest(x, 0.0), s.script.end_of(row))
+}
+
+/// Draws the text and lets it be changed.
+fn Studio.draw_script_text(mut s: Studio, input: artery.app.Input, r: artery.paint.Rect) {
+    let t = s.theme.clone()
+    let style = artery.ui.Theme.body(t, t.text)
+    let row_h: f32 = 18.0
+    let sounds = s.ui.sounds.len()
+    let resp = s.ui.button_at(SCRIPT_FIELD, r, "", .Ghost)
+    s.ui.sounds.truncate(sounds)
+    if resp.hovered { s.ui.cursor = .Text }
+    if resp.pressed { s.ui.focus[0] = SCRIPT_FIELD }
+    let focused = s.ui.focus[0] == SCRIPT_FIELD
+    let inner = artery.paint.Rect.new(r.x + 10.0, r.y + 6.0, r.w - 24.0, r.h - 12.0)
+    let page = std.num.max((inner.h / row_h).floor().to_u64(), 1)
+    let room = page + 2
+    s.shape_script(inner.w, style)
+    if focused {
+        s.ui.edit_field(SCRIPT_FIELD, r)
+        let (caret, version) = (s.script.caret, s.script.text.len)
+        s.type_script(input, page, style)
+        if s.script.caret != caret || s.script.text.len != version { s.script.blink = s.ui.time }
+        s.shape_script(inner.w, style)
+    }
+    s.ui.painter.round(r, t.radius_small, t.field)
+    s.ui.painter.border(r, [t.radius_small, t.radius_small, t.radius_small, t.radius_small], artery.paint.CLEAR, if focused { t.accent } else { t.line }, 1.0)
+    if s.script.follow {
+        s.script.follow = false
+        let y = s.script.row_of(s.script.caret).to_f32() * row_h
+        let off = s.ui.scroll_of(SCRIPT_FIELD + 1)
+        if y < off { s.ui.scroll_to(SCRIPT_FIELD + 1, y) } else if y + row_h > off + inner.h { s.ui.scroll_to(SCRIPT_FIELD + 1, y + row_h - inner.h) }
+    }
+    let area = artery.paint.Rect.new(inner.x, inner.y, inner.w + 10.0, inner.h)
+    let sc = s.ui.virtual_list(SCRIPT_FIELD + 1, area, s.script.rows.len(), row_h)
+    if resp.held || resp.pressed {
+        // A drag beyond the top or bottom goes on into what does not show.
+        let y = (s.ui.pointer.y - inner.y + sc.offset) / row_h
+        let row = std.num.min(y.floor().max(0.0).to_u64(), s.script.rows.len() - 1)
+        let at = s.script_spot(row, s.ui.pointer.x - inner.x, room, style)
+        if at != s.script.caret || resp.pressed {
+            s.script.across = -1.0
+            s.script.blink = s.ui.time
+            s.script.go(at, !resp.pressed || shift_of(input))
+        }
+    }
+    if resp.double_clicked {
+        let at = s.script.caret
+        let (from, to) = (at, at)
+        while from > 0 && is_word_byte(s.script.text.byte(from - 1)) { from -= 1 }
+        while to < s.script.text.len && is_word_byte(s.script.text.byte(to)) { to += 1 }
+        s.script.anchor = from
+        s.script.caret = to
+    }
+    let (from, to) = s.script.chosen()
+    let boxes: Vec<[f32; 4]> = []
+    for row in sc.from..std.num.min(sc.to, sc.from + room) {
+        let at = s.lay_script_row(row, room, style)
+        let y = inner.y - sc.offset + row.to_f32() * row_h
+        let span = s.script.rows[row]
+        if from != to && from <= span.1 && to > span.0 {
+            s.script.laid[at].para.chosen(if from > span.0 { from - span.0 } else { 0 }, std.num.min(to, span.1) - span.0, mut boxes)
+            // The end of a line that is chosen as well shows as a little more.
+            if to > span.1 && (row + 1 == s.script.rows.len() || s.script.rows[row + 1].0 > span.1) { boxes.push([s.script.laid[at].para.caret(span.1 - span.0).x, 0.0, 5.0, row_h]) }
+            for b in boxes { s.ui.painter.rect(artery.paint.Rect.new(inner.x + b[0], y, b[2], row_h), artery.paint.Ink.fade(t.accent, 0.32)) }
+        }
+        let para = s.script.laid[at].para
+        s.ui.painter.paragraph(s.ui.fonts, para, math.Vec2.new(inner.x, y + (row_h - para.height) * 0.5))
+        if focused && (s.ui.time - s.script.blink) % 1.06 < 0.62 && s.script.row_of(s.script.caret) == row {
+            s.ui.painter.rect(artery.paint.Rect.new(inner.x + para.caret(s.script.caret - span.0).x, y + 1.0, 1.5, row_h - 2.0), t.accent)
+        }
+    }
+    s.ui.end_virtual()
+    if s.script.text.len == 0 {
+        let _ = s.ui.label(SCRIPT_FIELD + 2, inner, "Paste or type a script here, choose one of the project, or begin with the example.", artery.ui.Theme.body(t, t.faint), .Start, 0, true, 0)
+    }
+}
+
+/// Opens the dialog, with the script that was there before.
+fn Studio.open_script_box(mut s: Studio, mut out: artery.app.Output) {
+    if s.core.drag.active { cancel_drag(mut s.core) }
+    s.files.refresh_list(mut out)
+    s.palette_open = false
+    s.help_open = false
+    s.dialog = .Script
+    s.script.told.clear()
+    s.script.json.clear()
+    s.ui.focus[0] = SCRIPT_FIELD
+}
+
+/// Opens the dialog with a script of the project once it is read.
+fn Studio.open_script_file(mut s: Studio, mut out: artery.app.Output, path: str) {
+    s.open_script_box(mut out)
+    s.script.wanted = path.clone()
+    s.script.request = out.ask.read(path)
+    s.status = "Reading $path…"
+}
+
+fn Studio.take_script_arrival(mut s: Studio, input: artery.app.Input) {
+    if s.script.request == 0 { return }
+    for a in input.files {
+        if a.request != s.script.request { continue }
+        s.script.request = 0
+        let path = s.script.wanted.clone()
+        let text: Option<str> = if a.bytes is .Some(b) { utf8(b) } else { .None }
+        if text is .Some(x) {
+            s.script.set(x, path)
+            s.status = "Read $path"
+        } else {
+            let why = if a.bytes is .Some(_) { "it is not text" } else { "the file is not there, or could not be read" }
+            s.script.json.clear()
+            s.script.told = [("Cannot read $path: $why", 2u8)]
+        }
+        return
+    }
+}
+
+/// The first locked item that a run changes, by its name.
+fn Studio.locked_of(s: Studio, touched: [u64]) -> Option<str> {
+    for id in touched { if s.core.is_locked(id) && s.core.item(id) is .Some(x) { return .Some(shown_name(x)) } }
+    .None
+}
+
+/// Runs the script of the box, or only tells what it would do. What is locked is not changed.
+fn Studio.run_script_box(mut s: Studio, dry_run: bool) {
+    if s.script.text.trim().len == 0 { s.script.told = [("There is no script yet: paste one, choose a file or take the example.", 3u8)]; return }
+    let text = s.script.text.clone()
+    let kinds = s.core.kinds.clone()
+    let r = artery.level.run_script(mut s.core.editing, kinds, text, true)
+    let held: Option<str> = if r.ok { s.locked_of(r.touched) } else { .None }
+    if r.ok && !dry_run && held is .None {
+        r = artery.level.run_script(mut s.core.editing, kinds, text, false)
+        s.core.prune()
+        if r.step != "" {
+            s.core.selected.clear()
+            for h in r.created { s.core.select_add(h.1) }
+            if s.core.selected.is_empty() { for id in r.touched { s.core.select_add(id) } }
+        }
+        s.tree.dirty = true
+        note(mut s, if r.step == "" { "The script changed nothing" } else { r.step.clone() })
+    }
+    s.script.json = r.json()
+    s.script.told = s.script_told(r, dry_run)
+    if held is .Some(name) {
+        let first = ("'$name' is locked, and the script changes it: ${if dry_run { "it cannot be applied until that is unlocked" } else { "nothing was changed. Unlock it first" }}", if dry_run { 3u8 } else { 2u8 })
+        let rest = std.mem.replace(mut s.script.told, [first])
+        if dry_run { for x in rest { s.script.told.push(x.clone()) } }
+    }
+    s.ui.scroll_to(SCRIPT_FIELD + 8, 0.0)
+    // Back to the text, for the next change to it.
+    s.ui.focus[0] = SCRIPT_FIELD
+}
+
+/// A report in lines for a person.
+fn Studio.script_told(s: Studio, r: artery.level.Report, dry_run: bool) -> Vec<(str, u8)> {
+    if !r.ok {
+        let out: Vec<(str, u8)> = [(r.why.clone(), 2u8), ("Nothing was changed.", 4u8)]
+        if r.faults.len() > 1 { push_some(mut out, "", r.faults, 2) }
+        return out
+    }
+    let out: Vec<(str, u8)> = []
+    if r.step == "" { out.push(("Every action is right, and none changes the level.", 1u8)) } else {
+        out.push(("${if dry_run { "Would do" } else { "Done" }}: ${r.step}", 1u8))
+        out.push((r.summary.clone(), 0u8))
+    }
+    push_some(mut out, "Creates ", ["${h.0} = ${artery.level.id_text(h.1)}" for h in r.created], 0)
+    if r.touched.len() > 0 { out.push(("Touches ${count_of(r.touched.len(), "item")}", 4u8)) }
+    let answers: Vec<str> = []
+    for q in r.queries {
+        let text = q.encode()
+        let end = std.num.min(text.len, MOST_ANSWER)
+        while !text.is_char_boundary(end) { end -= 1 }
+        answers.push(if end < text.len { "${text[0..end]}… (${text.len} bytes; Copy Report has them all)" } else { text })
+    }
+    push_some(mut out, "Answer ", answers, 0)
+    push_some(mut out, "Still wrong in the level: ", r.faults, 3)
+    out
+}
+
+fn push_some(mut out: Vec<(str, u8)>, before: str, lines: [str], tone: u8) {
+    for i in 0..std.num.min(lines.len, MOST_TOLD) { out.push(("$before${lines[i]}", tone)) }
+    if lines.len > MOST_TOLD { out.push(("and ${lines.len - MOST_TOLD} more", 4u8)) }
+}
+
+fn count_of(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// The room the dialog takes.
+fn script_box_rect(s: Studio) -> artery.paint.Rect {
+    let (w, h) = ((s.ui.width - 32.0).min(960.0), (s.ui.height - 32.0).min(680.0))
+    artery.paint.Rect.new((s.ui.width - w) * 0.5, (s.ui.height - h) * 0.5, w, h)
+}
+
+/// Where the list of files, the text, the report and the buttons are in the dialog.
+fn script_box_parts(c: artery.paint.Rect) -> [artery.paint.Rect; 4] {
+    let left = (c.w * 0.24).min(220.0)
+    let (x, w) = (c.x + left + 12.0, c.w - left - 12.0)
+    let below = c.y + c.h - 34.0
+    let told = ((below - c.y) * 0.32).floor()
+    [
+        artery.paint.Rect.new(c.x, c.y + 20.0, left, below - 12.0 - c.y - 20.0)
+        artery.paint.Rect.new(x, c.y + 20.0, w, below - 12.0 - told - 26.0 - c.y - 20.0)
+        artery.paint.Rect.new(x, below - 12.0 - told, w, told)
+        artery.paint.Rect.new(c.x, below, c.w, 34.0)
+    ]
+}
+
+fn Studio.draw_script_box(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    let t = s.theme.clone()
+    let d = s.ui.dialog(0xEDE001, script_box_rect(s), "Run script")
+    if d.closed { s.dialog = .None; return }
+    let (files_r, text_r, told_r, bar) = { let p = script_box_parts(d.content); (p[0], p[1], p[2], p[3]) }
+    let (dim, small) = (artery.ui.Theme.small(t, t.dim), 16.0f32)
+    let _ = s.ui.label(0xEDE002, artery.paint.Rect.new(files_r.x, files_r.y - 20.0, files_r.w, small), "Scripts of the project", dim, .Start, 1, false, 1)
+    // The scripts of the project.
+    let paths = [p.clone() for p in s.files.known if artery.level.is_script_path(p)]
+    s.ui.painter.round(files_r, t.radius_small, t.field)
+    if paths.is_empty() {
+        let _ = s.ui.label(0xEDE003, files_r.inset(10.0), "None yet. Files that end in .script.json show here.", artery.ui.Theme.small(t, t.faint), .Start, 0, true, 0)
+    } else {
+        let row_h: f32 = 26.0
+        let list = files_r.inset(3.0)
+        let sc = s.ui.virtual_list(0xEDE004, list, paths.len(), row_h)
+        for i in sc.from..sc.to {
+            let row = artery.paint.Rect.new(list.x, list.y - sc.offset + i.to_f32() * row_h, list.w, row_h)
+            let resp = s.ui.button_at(0xEDE100 + i % 128, row, "", .Ghost)
+            if paths[i] == s.script.path { s.ui.painter.round(row.inset(1.0), 4.0, t.selected) }
+            row_text(mut s, 0xEDE200 + i % 128, artery.paint.Rect.new(row.x + 8.0, row.y, row.w - 16.0, row.h), paths[i], artery.ui.Theme.small(t, t.text), .Start)
+            if resp.clicked && list.contains(s.ui.pointer) { s.open_script_file(mut out, paths[i]) }
+        }
+        s.ui.end_virtual()
+    }
+    // The text and what a run told.
+    let head = if s.script.path.len > 0 { s.script.path.clone() } else { "Script" }
+    row_text(mut s, 0xEDE005, artery.paint.Rect.new(text_r.x, text_r.y - 20.0, text_r.w * 0.6, small), head, dim, .Start)
+    row_text(mut s, 0xEDE006, artery.paint.Rect.new(text_r.x + text_r.w * 0.6, text_r.y - 20.0, text_r.w * 0.4, small), "Ctrl+Enter applies it", artery.ui.Theme.small(t, t.faint), .End)
+    s.draw_script_text(input, text_r)
+    let _ = s.ui.label(0xEDE007, artery.paint.Rect.new(told_r.x, told_r.y - 20.0, 200.0, small), "Report", dim, .Start, 1, false, 1)
+    if s.script.json.len > 0 && compact_button(mut s, 0xEDE008, artery.paint.Rect.new(told_r.x + told_r.w - 84.0, told_r.y - 23.0, 84.0, 20.0), "Copy Report", .Quiet) {
+        let json = s.script.json.clone()
+        s.copy_out(json, "Copied the report")
+    }
+    s.ui.painter.round(told_r, t.radius_small, t.field)
+    let inner = told_r.inset(8.0)
+    let sc = s.ui.begin_scroll(SCRIPT_FIELD + 8, inner, s.script.told_height)
+    let y = inner.y - sc.offset
+    if s.script.told.is_empty() {
+        y += s.ui.label(0xEDE009, artery.paint.Rect.new(inner.x, y, inner.w - 8.0, 20.0), "Dry Run tells what the script would do without doing it. Apply makes it one step that Undo takes back.", artery.ui.Theme.body(t, t.faint), .Start, 0, true, 0)
+    }
+    for i in 0..s.script.told.len() {
+        let (line, tone) = (s.script.told[i].0.clone(), s.script.told[i].1)
+        let ink = match tone { 1 => t.good, 2 => t.danger, 3 => t.warn, 4 => t.dim, _ => t.text }
+        let style = if i == 0 { artery.ui.Theme.strong(t, ink) } else { artery.ui.Theme.body(t, ink) }
+        y += s.ui.label(0xEDE300 + i, artery.paint.Rect.new(inner.x, y, inner.w - 8.0, 20.0), line, style, .Start, 0, true, 0) + 3.0
+    }
+    s.script.told_height = y + sc.offset - inner.y
+    s.ui.end_scroll()
+    // The buttons.
+    if s.ui.button_at(0xEDE00A, artery.paint.Rect.new(bar.x, bar.y, 84.0, bar.h), "Close", .Quiet).changed { s.dialog = .None }
+    if s.ui.button_at(0xEDE00B, artery.paint.Rect.new(bar.x + 92.0, bar.y, 96.0, bar.h), "Example", .Quiet).changed { s.script.set(EXAMPLE_SCRIPT, ""); s.ui.focus[0] = SCRIPT_FIELD }
+    if s.ui.button_at(0xEDE00C, artery.paint.Rect.new(bar.x + bar.w - 206.0, bar.y, 100.0, bar.h), "Dry Run", .Normal).changed { s.run_script_box(true) }
+    if s.ui.button_at(0xEDE00D, artery.paint.Rect.new(bar.x + bar.w - 100.0, bar.y, 100.0, bar.h), "Apply", .Primary).changed { s.run_script_box(false) }
+}

@@ -1,0 +1,257 @@
+/// Tests of the dialog that runs scripts, of the history as it shows, and of edits from outside.
+namespace artery.editor
+
+fn no_frames(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, count: u32) {
+    for _ in 0..count { asking_frame(mut s, mut out, mut input, frame_event(), []) }
+}
+
+/// Presses a button of the dialog: 0 Close, 1 Example, 2 Dry Run, 3 Apply.
+fn press_script(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, which: u64) {
+    let c = content_of(s)
+    let bar = script_box_parts(c)[3]
+    let x = [bar.x + 40.0, bar.x + 140.0, bar.x + bar.w - 156.0, bar.x + bar.w - 50.0][which]
+    press_at(mut s, mut out, mut input, x, bar.y + 17.0, 0)
+}
+
+/// The dialog's room within its frame, as `Ui.dialog` leaves it once it has settled.
+fn content_of(s: Studio) -> artery.paint.Rect {
+    let r = script_box_rect(s)
+    artery.paint.Rect.new(r.x + 16.0, r.y + 52.0, r.w - 32.0, r.h - 68.0)
+}
+
+fn typing(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, text: str, paste: bool) {
+    let ev = frame_event()
+    let words = artery.app.option_event(text)
+    words[0] = if paste { artery.app.EVENT_PASTE } else { artery.app.EVENT_TEXT }
+    for w in words { ev.push(w) }
+    asking_frame(mut s, mut out, mut input, ev, [])
+    no_frames(mut s, mut out, mut input, 1)
+}
+
+fn press_with(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, held: u32, usage: u32) {
+    let ev = frame_event(); push_key(mut ev, held, true); push_key(mut ev, usage, true)
+    asking_frame(mut s, mut out, mut input, ev, [])
+    ev = frame_event(); push_key(mut ev, usage, false); push_key(mut ev, held, false)
+    asking_frame(mut s, mut out, mut input, ev, [])
+}
+
+const CTRL: u32 = artery.app.KEY_LEFT_CONTROL
+
+test "the example is one step on any level, runs twice, and undo takes each back" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let k = test_kinds()
+    let l = if seed == 0 { artery.level.Level.new() } else { random_level(mut d, d.below(12).to_u64()) }
+    let e = artery.level.Editing.new(l, 10)
+    let before = e.look().text()
+    for i in 1..3u64 {
+        let r = artery.level.run_script(mut e, k, EXAMPLE_SCRIPT, false)
+        assert r.ok && r.why == "" && e.steps().len == i && r.created.len() == 5 && r.queries.len() == 1
+    }
+    assert e.undo() is .Some(_) && e.undo() is .Some(_) && e.look().text() == before
+}
+
+test "a script goes through the dialog: dry run, apply, undo, and what is wrong stays out" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        let before = s.core.editing.look().text()
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_E)
+        assert s.dialog == .Script
+        no_frames(mut s, mut out, mut input, 60)
+        // A script pasted with the line ends of another system.
+        typing(mut s, mut out, mut input, "{\"name\":\"Up\",\r\n\"actions\":[\r\n\t{\"do\":\"move\",\"target\":\"Crate\",\"by\":[0,1.5,0]},{\"do\":\"add\",\"name\":\"New\",\"as\":\"n\"}]}", true)
+        assert s.script.text == "{\"name\":\"Up\",\n\"actions\":[\n  {\"do\":\"move\",\"target\":\"Crate\",\"by\":[0,1.5,0]},{\"do\":\"add\",\"name\":\"New\",\"as\":\"n\"}]}"
+        press_script(mut s, mut out, mut input, 2)
+        assert s.core.editing.look().text() == before && s.core.editing.steps().is_empty() && !is_dirty(s)
+        assert s.script.told[0].0 == "Would do: Script: Up (2 actions)" && s.script.json.contains("\"dry_run\": true")
+        press_script(mut s, mut out, mut input, 3)
+        assert s.core.editing.steps().len == 1 && s.core.editing.steps()[0].name == "Script: Up (2 actions)" && s.status == "Script: Up (2 actions)"
+        assert s.script.told[0].0 == "Done: Script: Up (2 actions)" && s.dialog == .Script && is_dirty(s)
+        assert s.core.item(1) is .Some(x) && x.pose.at.y == 1.5
+        assert s.core.selected.len() == 1 && s.core.item(s.core.selected[0]) is .Some(n) && n.name == "New"
+        // Typing goes into the text, and takes the old report away.
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_A)
+        typing(mut s, mut out, mut input, "{\"actions\":[{\"do\":\"mvoe\",\"target\":\"Crate\"}]}", false)
+        assert s.script.told.is_empty() && s.script.json == ""
+        let after = s.core.editing.look().text()
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_ENTER)
+        assert s.script.told[0].0.contains("did you mean 'move'?") && s.script.told[0].1 == 2 && !s.script.text.contains("\n")
+        assert s.core.editing.look().text() == after && s.core.editing.steps().len == 1
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_Z)
+        assert s.script.text.contains("\"Up\"") && s.core.editing.steps().len == 1
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        assert s.dialog == .None
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_Z)
+        assert s.core.editing.look().text() == before && s.status.starts_with("Undo: Script: Up (2 actions): ")
+        // What is locked stays as it is.
+        s.core.toggle_locked(1)
+        s.open_script_box(mut out)
+        s.run_script_box(false)
+        assert s.core.editing.look().text() == before && s.script.told.len() == 1 && s.script.told[0].0.contains("'Crate' is locked")
+        s.run_script_box(true)
+        assert s.script.told[0].1 == 3 && s.script.told[1].0.starts_with("Would do: ")
+    }
+}
+
+test "a script of the project opens from the files, and the example from its button and the menu" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.files.known = ["a.level.json", "b.script.json", "tools/c.script.json"]
+        s.files.query = "b.script"
+        no_frames(mut s, mut out, mut input, 2)
+        // Its row is the only one that the search leaves.
+        let r = layout_rects(s).files
+        for y in 0..40u32 {
+            press_at(mut s, mut out, mut input, r.x + 100.0, r.y + 60.0 + y.to_f32() * 4.0, 2)
+            if s.dialog == .Script { break }
+        }
+        assert s.dialog == .Script && s.script.wanted == "b.script.json" && s.script.request != 0
+        let id = s.script.request
+        asking_frame(mut s, mut out, mut input, frame_event(), [answer(id, "{\"actions\":[{\"do\":\"query\",\"where\":{}}]}")])
+        input.files.clear()
+        assert s.script.path == "b.script.json" && s.script.text.starts_with("{\"actions\"")
+        no_frames(mut s, mut out, mut input, 60)
+        press_script(mut s, mut out, mut input, 3)
+        assert s.script.told[0].0.starts_with("Every action is right") && s.core.editing.steps().is_empty() && !is_dirty(s)
+        // Another from the list of the dialog, which is not there.
+        let list = script_box_parts(content_of(s))[0]
+        press_at(mut s, mut out, mut input, list.x + 60.0, list.y + 3.0 + 39.0, 0)
+        assert s.script.wanted == "tools/c.script.json"
+        let id2 = s.script.request
+        asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: id2, bytes: .None }])
+        input.files.clear()
+        assert s.script.told[0].0.contains("Cannot read tools/c.script.json") && s.script.path == "b.script.json"
+        press_script(mut s, mut out, mut input, 1)
+        assert s.script.text == EXAMPLE_SCRIPT && s.script.path == ""
+        press_script(mut s, mut out, mut input, 0)
+        assert s.dialog == .None
+        assert copy_by(mut s, mut out, mut input, .CopyScriptExample) == EXAMPLE_SCRIPT
+        // The search for commands finds it.
+        s.palette_query = "run script"
+        refresh_palette(mut s)
+        assert s.palette_hits[0].cmd == .RunScript
+        assert import_fault("x.script.json", bytes_of("{\"actions\":[]}")) is .Some(why) && why.contains("is empty")
+        assert import_fault("x.script.json", bytes_of(EXAMPLE_SCRIPT)) is .None
+    }
+}
+
+test "any typing keeps the text of the box whole, its rows in order and the caret on a character" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let d = artery.world.Dice { state: seed | 1 }
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.open_script_box(mut out)
+        no_frames(mut s, mut out, mut input, 2)
+        let bits = ["{\"do\": ", "狐狸", "🦊é", "\n", "  a, b, c", "\r\n\t\u{7}", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"]
+        let keys = [artery.app.KEY_LEFT, artery.app.KEY_RIGHT, artery.app.KEY_UP, artery.app.KEY_DOWN, artery.app.KEY_HOME, artery.app.KEY_END, artery.app.KEY_BACKSPACE, artery.app.KEY_DELETE, artery.app.KEY_ENTER, artery.app.KEY_TAB, artery.app.KEY_PAGE_UP, artery.app.KEY_PAGE_DOWN]
+        let r = script_box_parts(content_of(s))[1]
+        for _ in 0..60 {
+            match d.below(6) {
+                0 | 1 => typing(mut s, mut out, mut input, bits[d.below(7).to_u64()], d.below(2) == 0)
+                2 => press_with(mut s, mut out, mut input, if d.below(2) == 0 { CTRL } else { artery.app.KEY_LEFT_SHIFT }, keys[d.below(12).to_u64()])
+                3 => press_at(mut s, mut out, mut input, r.x + d.between(0.0, r.w), r.y + d.between(0.0, r.h), 0)
+                4 => press_with(mut s, mut out, mut input, CTRL, [artery.app.KEY_Z, artery.app.KEY_X, artery.app.KEY_A, artery.app.KEY_C][d.below(4).to_u64()])
+                _ => press_key(mut s, mut out, mut input, keys[d.below(12).to_u64()])
+            }
+            let b = s.script.text
+            assert b.is_char_boundary(s.script.caret) && b.is_char_boundary(s.script.anchor) && s.script.caret <= b.len && s.script.anchor <= b.len
+            assert !b.contains("\r") && !b.contains("\t") && s.dialog == .Script && s.core.editing.steps().is_empty()
+            // All bytes but the line ends are in the rows, once each.
+            let at = 0u64
+            for i in 0..s.script.rows.len() {
+                let span = s.script.rows[i]
+                if span.0 != at { assert span.0 == at + 1 && b.byte(at) == '\n' }
+                assert span.1 >= span.0 && b.is_char_boundary(span.1)
+                at = span.1
+            }
+            assert at == b.len
+        }
+        // All of it goes back to nothing.
+        for _ in 0..200 { s.script.go_back() }
+        assert s.script.text == "" || s.script.back.is_empty()
+    }
+}
+
+test "the arrows keep their place across rows, and words go as one" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.open_script_box(mut out)
+        s.script.set("aaaaaaaa\nb\naaaaaaaa", "")
+        no_frames(mut s, mut out, mut input, 2)
+        press_key(mut s, mut out, mut input, artery.app.KEY_END)
+        assert s.script.caret == 8
+        press_key(mut s, mut out, mut input, artery.app.KEY_DOWN)
+        assert s.script.caret == 10
+        press_key(mut s, mut out, mut input, artery.app.KEY_DOWN)
+        assert s.script.caret == 19
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_BACKSPACE)
+        assert s.script.text == "aaaaaaaa\nb\n"
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_HOME)
+        press_with(mut s, mut out, mut input, artery.app.KEY_LEFT_SHIFT, artery.app.KEY_DOWN)
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_X)
+        assert s.script.text == "b\n"
+    }
+}
+
+test "the history names each step and what it did, goes to any, and marks the saved one" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.layout.tab = 1
+        assert s.core.rename(1, "Box")
+        s.run_script_box(false)
+        s.script.set(EXAMPLE_SCRIPT, "")
+        s.run_script_box(false)
+        s.core.editing.mark_saved()
+        s.core.select_only(2)
+        assert s.core.delete_selected()
+        let step = s.core.step_at(2)
+        assert step.name == "Script: Build yard (12 actions)" && step_size(step) == "12 actions · 5 items" && step_size(s.core.step_at(1)) == "1 item"
+        assert step_line(s.core.step_at(1)) == "Rename: Rename Crate to Box" && s.core.editing.saved_after() == .Some(2)
+        no_frames(mut s, mut out, mut input, 2)
+        let r = layout_rects(s).right
+        for want in [1u64, 3, 0, 2] {
+            press_at(mut s, mut out, mut input, r.x + 90.0, r.y + 44.0 + (want.to_f32() + 0.5) * 40.0, 0)
+            assert s.core.editing.steps().len == want && s.core.history_len() == 3 && is_dirty(s) == (want != 2)
+            if want < 3 { assert s.core.step_at(3).name == "Delete" && s.core.step_at(want + 1).name == ["Rename", "Script: Build yard (12 actions)", "Delete"][want] }
+        }
+    }
+}
+
+test "an edit from outside is a step: undo leads back past it, and redo to it" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let d = artery.world.Dice { state: seed | 1 }
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, random_level(mut d, 4).text())?
+        let texts: Vec<str> = [s.core.editing.look().text()]
+        for _ in 0..6 {
+            if d.below(2) == 0 {
+                random_edit(mut s.core, mut d)
+                texts.truncate(s.core.editing.steps().len)
+                texts.push(s.core.editing.look().text())
+                s.core.editing.mark_saved()
+            }
+            let next = random_level(mut d, 1 + d.below(6).to_u64()).text()
+            let (steps, before) = (s.core.editing.steps().len, s.core.editing.look().text())
+            if !artery.level.Level.read(next)?.faults(s.core.kinds).is_empty() { continue }
+            write_outside(mut s, mut out, mut input, next)
+            if next == before { assert s.core.editing.steps().len == steps; continue }
+            assert s.core.editing.steps().len == steps + 1 && s.core.editing.steps()[steps].name == "External edit: a.level.json" && !is_dirty(s)
+            assert s.core.editing.look().text() == next
+            texts.push(next)
+        }
+        let n = s.core.editing.steps().len
+        assert n + 1 == texts.len()
+        for i in 0..n { assert s.core.undo() && s.core.editing.look().text() == texts[n - 1 - i] && is_dirty(s) }
+        for i in 1..=n { assert s.core.redo() && s.core.editing.look().text() == texts[i] }
+        assert !is_dirty(s)
+    }
+}
