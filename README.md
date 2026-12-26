@@ -21,39 +21,46 @@ It has a renderer with bounced light, glTF models, animated and customisable peo
 
 ## Build and run
 
-On the desktop:
+Open the studio editor from the repository root with no arguments:
+
+```sh
+blood run --release
+```
+
+Run any [demo](#demos) the same way, or pass a project folder to the editor:
+
+```sh
+blood run --release fox.main
+blood run --release -- path/to/project
+```
+
+Built programs also start from any folder without arguments:
 
 ```sh
 mkdir -p build
-blood build first_light.main --release -o build/first_light
-build/first_light
+blood build studio_demo.main --release -o build/studio
+build/studio
+build/studio path/to/project
 ```
 
-In the browser, build and then serve `web/`:
+In the browser, build a web package and serve a folder beside its `assets`:
 
 ```sh
 blood build first_light_web --release --emit cdylib --target wasm32-unknown-unknown -o web/program.wasm
-```
-
-The [demos](#demos) build the same way. On the desktop they find their files with `--assets`; in the browser the files are in `assets`, beside the page:
-
-```sh
-blood build gallery.main --release -o build/gallery
-build/gallery --assets demos/gallery/assets
 ```
 
 ### Options
 
 | Desktop | Browser | Does |
 | --- | --- | --- |
-| `--assets FOLDER` | | the program's files; `assets` if left out |
+| `FOLDER` or `--assets FOLDER` | | the program's files; if left out, each demo finds its own folder |
 | `--shot FILE [SECONDS [WIDTH HEIGHT]]` | `shot=SECONDS&width=&height=` | plays without a window at 60 steps a second and saves the last picture; 1 second, 1280 by 720 |
 | `--level PATH`, `--camera …`, `--frame ITEM`, `--level-light` | `level=`, `camera=`, `frame=`, `level_light=1` | [what an editor shot shows](docs/editor.md#pictures-without-a-window) |
 | `--character PATH`, `--view`, `--group NAME`, `--feature NAME`, `--details` | `character=`, `view=`, `group=`, `feature=`, `details=1` | a character file, and what of it to show; views are `face`, `body`, `hands`, `feet` |
 | `--tab parts\|history\|creator` | `tab=` | the editor's open tab |
 | `--record FILE`, `--replay FILE` | `record`, `replay=ADDRESS` | keeps input, and plays it again |
 | `--sound FILE` | | writes the sound to a file |
-| `--edit` | | lets the program change its project's files |
+| `--edit`, `--read-only` | | allow or forbid changing project files (studio enables editing by default) |
 | `--cores N` | | how many cores to use; changes only speed |
 
 Saves are kept in `$XDG_DATA_HOME`, and the reasons of crashes in `$XDG_STATE_HOME`.
@@ -61,8 +68,14 @@ Saves are kept in `$XDG_DATA_HOME`, and the reasons of crashes in `$XDG_STATE_HO
 ## The editor
 
 ```sh
+blood run --release
+```
+
+Or build once and run from anywhere:
+
+```sh
 blood build studio_demo.main --release -o build/studio
-build/studio --assets demos/studio/assets --edit
+build/studio
 ```
 
 For the browser, serve `build/studio_web`:

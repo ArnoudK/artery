@@ -369,7 +369,7 @@ Every `f32` is written as the eight small hex digits of its bits.
 
 ```sh
 blood build character_demo.main --release -o build/character_demo
-build/character_demo --assets build/charassets --shot build/char.png 4 1280 720
+build/character_demo build/charassets --shot build/char.png 4 1280 720
 ```
 
 The assets folder holds the `.glb` and `.shapes` files, `fonts/` and `character.txt`:

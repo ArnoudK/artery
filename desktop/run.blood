@@ -1,11 +1,15 @@
 /// Runs a program on this machine.
 namespace artery.desktop
 
-const USAGE: str = "usage: [--assets FOLDER] [--character PATH] [--view face|body|hands|feet] [--group NAME] [--feature NAME] [--details] [--tab parts|history|creator] [--edit] [--level-light] [--shot FILE [SECONDS [WIDTH HEIGHT]] [--level PATH] [--camera EX EY EZ TX TY TZ [FOV]] [--frame ITEM]] [--record FILE] [--replay FILE] [--sound FILE] [--cores N]"
+const USAGE: str = "usage: [FOLDER | --assets FOLDER] [--edit | --read-only] [--character PATH] [--view face|body|hands|feet] [--group NAME] [--feature NAME] [--details] [--tab parts|history|creator] [--level-light] [--shot FILE [SECONDS [WIDTH HEIGHT]] [--level PATH] [--camera EX EY EZ TX TY TZ [FOV]] [--frame ITEM]] [--record FILE] [--replay FILE] [--sound FILE] [--cores N]"
+
+/// The folder of a program that names no other.
+const DEFAULT_ASSETS: str = "assets"
 
 /// What the command line asks for, with empty text for what it does not.
 struct Options {
-    assets: str = "assets"
+    /// The folder of the program's files; empty from `read_args` when the command line names none.
+    assets: str = ""
     /// The whole path of `assets`, or empty when the working folder is not known.
     place: str = ""
     /// The folder the program was started with, whose interface fonts serve projects without any.
@@ -46,23 +50,40 @@ struct Options {
 
 /// Runs `P` in a window until the player closes it or it quits.
 ///
-/// `--assets` names the folder of its files, which is `assets` otherwise. `--shot` plays without a
-/// window instead, 60 steps a second, and saves the last picture as PNG; nothing is recalled or
-/// stored. `--record` keeps all that happens in a file. `--replay` plays such a file again, and with
-/// `--shot` draws exactly what was drawn then. `--sound` puts what is heard in a WAV file, and the
-/// speakers stay silent.
+/// `assets` is the folder of its files where the command line names none, and `edit` whether it may
+/// list and change them. A relative folder is looked for from the working folder and from the program's
+/// own file, as `default_assets` says, so that the program starts from anywhere without arguments.
+///
+/// A folder alone, or after `--assets`, is taken as it is and must be there. `--edit` and `--read-only`
+/// go before `edit`. `--shot` plays without a window instead, 60 steps a second, and saves the last
+/// picture as PNG; nothing is recalled or stored. `--record` keeps all that happens in a file.
+/// `--replay` plays such a file again, and with `--shot` draws exactly what was drawn then. `--sound`
+/// puts what is heard in a WAV file, and the speakers stay silent.
 ///
 /// `--cores` holds it to so many processor cores, which changes nothing but its speed.
 ///
 /// What the program stores is kept in `$XDG_DATA_HOME`, in a folder by its title in small letters.
 /// When it stops by a fault, the reason is kept below `$XDG_STATE_HOME`.
-pub fn run<P: artery.app.Program>(title: str) -> u8
+pub fn run<P: artery.app.Program>(title: str, assets: str = DEFAULT_ASSETS, edit: bool = false) -> u8
     needs { Player, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
-    let args = options()
+    let words: Vec<str> = []
+    while std.sys.Env.arg(words.len()) is .Some(word) { words.push(word) }
+    let args = read_args(words, edit)
     if args.why.len > 0 { return complain("${args.why}\n${USAGE}") }
     let o = args.options
-    o.place = whole_path(std.sys.Env.var("PWD") ?? "", o.assets) ?? ""
+    let here = link_of("/proc/self/cwd") ?? ""
+    if o.assets != "" {
+        if !is_folder(o.assets) { return complain("${o.assets} is no folder that can be read") }
+    } else if default_assets(assets, here, parent_of(link_of("/proc/self/exe") ?? "")) is .Some(found) {
+        o.assets = found
+    } else if assets == DEFAULT_ASSETS && !o.edit {
+        // It may be a program without files. One with files gives the reason itself when they do not come.
+        o.assets = DEFAULT_ASSETS
+    } else {
+        return complain("there is no folder $assets above the working folder or the program; name the folder of its files\n${USAGE}")
+    }
+    o.place = whole_path(here, o.assets) ?? ""
     o.fonts = o.assets.clone()
     let replay: Option<Recording> = .None
     if o.replay != "" {
@@ -180,18 +201,75 @@ struct Args { options: Options, why: str }
 
 fn bad_args(o: Options, why: str) -> Args { Args { options: o.clone(), why: why.clone() } }
 
-/// Reads the command line, with a reason when it is wrong.
-fn options() -> Args needs { std.sys.Env } {
-    let (o, i): (Options, u64) = (Options {}, 0)
-    loop {
-        let flag = std.sys.Env.arg(i) ?? return Args { options: o, why: "" }
-        if flag == "--edit" { o.edit = true; i += 1; continue }
+/// What a link of the system's points at.
+fn link_of(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None } }
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `path` is a folder of a program's files, and not a Blood package that is called the same.
+fn holds_assets(path: str) -> bool needs { std.sys.Fs } {
+    is_folder(path) && !(try { std.sys.Fs.exists("$path/package.blood")? } catch { std.sys.IoError { .. } => false })
+}
+
+/// The folder `assets` as seen from the folder `from`, when it holds a program's files.
+fn assets_from(from: str, assets: str) -> Option<str> needs { std.sys.Fs } {
+    let path = whole_path(from, assets) ?? return .None
+    if holds_assets(path) { .Some(path) } else { .None }
+}
+
+/// The whole path of a program's own folder `assets`: in the working folder `here`, else `assets` beside
+/// the program in the folder `home`, else in the nearest folder above `here` or then `home` that has it.
+fn default_assets(assets: str, here: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if assets_from(here, assets) is .Some(found) { return .Some(found) }
+    if assets_from(home, DEFAULT_ASSETS) is .Some(found) { return .Some(found) }
+    for start in [here.clone(), home.clone()] {
+        let at = start
+        while at != "" {
+            if assets_from(at, assets) is .Some(found) { return .Some(found) }
+            at = parent_of(at)
+        }
+    }
+    .None
+}
+
+/// Whether `flag` is an option with a value after it.
+fn takes_value(flag: str) -> bool {
+    for known in ["--assets", "--character", "--view", "--group", "--feature", "--tab", "--record", "--replay", "--sound", "--cores", "--level", "--frame", "--camera", "--shot"] {
+        if flag == known { return true }
+    }
+    false
+}
+
+/// Reads the command line, with a reason when it is wrong. `edit` holds where it does not say.
+fn read_args(args: [str], edit: bool) -> Args {
+    let (o, i, chosen): (Options, u64, str) = (Options { edit: edit }, 0, "")
+    while i < args.len {
+        let flag = args[i]
+        if flag == "--edit" || flag == "--read-only" {
+            if chosen != "" && chosen != flag { return bad_args(o, "--edit and --read-only exclude each other") }
+            chosen = flag.clone()
+            o.edit = flag == "--edit"
+            i += 1
+            continue
+        }
         if flag == "--level-light" { o.level_light = true; i += 1; continue }
         if flag == "--details" { o.details = true; i += 1; continue }
-        let .Some(file) = std.sys.Env.arg(i + 1) else { return bad_args(o, "missing the value of ${flag}") }
+        let folder = !flag.starts_with("-")
+        if !folder && !takes_value(flag) { return bad_args(o, "unknown option ${flag}") }
+        if !folder && i + 1 >= args.len { return bad_args(o, "missing the value of ${flag}") }
+        if folder || flag == "--assets" {
+            let path = if folder { flag } else { args[i + 1] }
+            if path == "" { return bad_args(o, "the folder of the program's files has an empty name") }
+            if o.assets != "" { return bad_args(o, "only one folder can be opened, not both ${o.assets} and ${path}") }
+            o.assets = path.clone()
+            i += if folder { 1 } else { 2 }
+            continue
+        }
+        let file = args[i + 1].clone()
         i += 2
         match flag {
-            "--assets" => { o.assets = file }
             "--character" => { o.character = file }
             "--view" => {
                 if !(file == "face" || file == "body" || file == "hands" || file == "feet") { return bad_args(o, "--view must be face, body, hands or feet, not ${file}") }
@@ -223,8 +301,10 @@ fn options() -> Args needs { std.sys.Env } {
                 let count = 0u64
                 let first = true
                 loop {
-                    let text = if first { file.clone() } else { std.sys.Env.arg(i) ?? "" }
+                    let text = if first { file.clone() } else { if i < args.len { args[i].clone() } else { "" } }
                     if !first && (text == "" || text.starts_with("--")) { break }
+                    // After six numbers a word may be the folder.
+                    if count >= 6 && !(try { std.num.parse_f64(text)?; true } catch { std.Malformed { .. } => false }) { break }
                     if count >= 7 { return bad_args(o, "--camera takes six or seven numbers") }
                     let n: f64 = std.num.parse_f64(text) ?? return bad_args(o, "--camera needs numbers, not ${text}")
                     if !n.is_finite() { return bad_args(o, "--camera needs finite numbers, not ${text}") }
@@ -242,8 +322,9 @@ fn options() -> Args needs { std.sys.Env } {
                 o.shot = file
                 let numbers: Vec<u32> = []
                 while numbers.len() < 3 {
-                    let text = std.sys.Env.arg(i) ?? ""
-                    if text == "" || text.starts_with("--") { break }
+                    let text = if i < args.len { args[i].clone() } else { "" }
+                    // What does not begin like a number is another option or the folder.
+                    if text == "" || text.starts_with("--") || !(text.byte(0) == '-' || text.byte(0) >= '0' && text.byte(0) <= '9') { break }
                     let n = std.num.parse_u64(text) ?? return bad_args(o, "--shot needs whole numbers, not ${text}")
                     if n > 16384 { return bad_args(o, "--shot takes at most 16384") }
                     numbers.push(n.to_u32())
@@ -260,6 +341,7 @@ fn options() -> Args needs { std.sys.Env } {
             _ => { return bad_args(o, "unknown option ${flag}") }
         }
     }
+    Args { options: o, why: "" }
 }
 
 /// A title as the name of a folder: small letters and digits, with `-` between them.

@@ -321,3 +321,106 @@ test "whole paths leave out dots and never climb above the root" {
     assert whole_path("/a/b", "../c/./d") == .Some("/a/c/d") && whole_path("/a", "/x//y/") == .Some("/x/y")
     assert whole_path("/a", "../../..") == .Some("/") && whole_path("", "x") is .None
 }
+
+/// An empty folder for a test, away from any other files.
+fn test_folder(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "/tmp/opencode/artery-$name-test"
+    let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.make_dir_all(root)?
+    root
+}
+
+fn put_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    std.sys.Fs.write(path, [123u8, 125])?
+}
+
+test "a program finds its own folder from the repository, from below it and from anywhere else" {
+    provide { std.sys.SystemFs } {
+        let root = test_folder("found")?
+        let (repo, own) = ("$root/repo", "demos/studio/assets")
+        put_file("$repo/assets/package.blood")?
+        put_file("$repo/$own/project.json")?
+        for deep in ["build", "demos/studio/desktop"] { std.sys.Fs.make_dir_all("$repo/$deep")? }
+        for far in ["away", "bin"] { std.sys.Fs.make_dir_all("$root/$far")? }
+        let whole: Option<str> = .Some("$repo/$own")
+        for here in [repo.clone(), "$repo/build", "$repo/demos/studio/desktop", "$repo/$own"] { assert default_assets(own, here, "$root/bin") == whole }
+        // By the program's own file, when the working folder leads nowhere or is not known.
+        assert default_assets(own, "$root/away", "$repo/build") == whole && default_assets(own, "", "$repo/build") == whole
+        assert default_assets(own, "$root/away", "$root/bin") is .None && default_assets(own, "", "") is .None
+        // The Blood package called `assets` is passed over, and so is a plain file.
+        for here in [repo.clone(), "$repo/build"] { assert default_assets("assets", here, "$repo/build") is .None }
+        put_file("$root/bin/assets")?
+        assert default_assets("assets", "$root/bin", "$root/bin") is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a packaged program takes the folder beside it before one further up, and the working folder first" {
+    provide { std.sys.SystemFs } {
+        let root = test_folder("packaged")?
+        put_file("$root/game/assets/level.json")?
+        put_file("$root/home/assets/other.txt")?
+        std.sys.Fs.make_dir_all("$root/home/deep")?
+        assert default_assets("assets", "$root/home/deep", "$root/game") == .Some("$root/game/assets")
+        assert default_assets("demos/x/assets", "$root/home/deep", "$root/game") == .Some("$root/game/assets")
+        assert default_assets("assets", "$root/home/deep", "$root/none") == .Some("$root/home/assets")
+        assert default_assets("assets", "$root/home", "$root/game") == .Some("$root/home/assets")
+        // A package beside the program is no folder of its files either.
+        put_file("$root/game/assets/package.blood")?
+        assert default_assets("assets", "$root", "$root/game") is .None
+        // A whole path is taken from nowhere else.
+        assert default_assets("$root/home/assets", "/", "/") == .Some("$root/home/assets") && default_assets("$root/none", "$root/home", "$root/home") == .Some("$root/home/assets")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a folder named by the player is taken as it is, and must be there" {
+    provide { std.sys.SystemFs } {
+        let root = test_folder("named")?
+        put_file("$root/project/project.json")?
+        assert is_folder("$root/project") && is_folder("$root/project/") && !is_folder("$root/projekt") && !is_folder("$root/project/project.json") && !is_folder("")
+        assert link_of("$root/project") is .None && (link_of("/proc/self/cwd") ?? "").starts_with("/") && (link_of("/proc/self/exe") ?? "").starts_with("/")
+        std.sys.Fs.symlink("$root/project", "$root/link")?
+        assert is_folder("$root/link")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the command line names one folder, alone or after its option, and says what is wrong" {
+    let none = read_args([], false)
+    assert none.why == "" && none.options.assets == "" && !none.options.edit
+    assert read_args([], true).options.edit && !read_args(["--read-only"], true).options.edit
+    assert read_args(["--edit"], false).options.edit && read_args(["--edit"], true).options.edit && !read_args(["--read-only"], false).options.edit
+    assert read_args(["--edit", "--read-only"], true).why.contains("exclude") && read_args(["--read-only", "--edit"], false).why.contains("exclude")
+    assert read_args(["my game"], false).options.assets == "my game" && read_args(["--assets", "my game"], false).options.assets == "my game"
+    let shot = read_args(["--shot", "a.png", "3", "640", "480", "demos/x", "--camera", "-1", "2", "3", "0", "0", "0", "--level", "l.json"], true)
+    assert shot.why == "" && shot.options.assets == "demos/x" && shot.options.edit && shot.options.shot == "a.png" && shot.options.seconds == .Some(3) && shot.options.width == 640
+    assert shot.options.has_camera && shot.options.camera[0] == -1.0 && shot.options.level == "l.json"
+    let twice: Vec<Vec<str>> = [["a", "b"], ["--assets", "a", "b"], ["a", "--assets", "b"], ["--assets", "a", "--assets", "a"]]
+    for wrong in twice { assert read_args(wrong, false).why.contains("only one folder") }
+    assert read_args([""], false).why.contains("empty name") && read_args(["--assets", ""], false).why.contains("empty name")
+    assert read_args(["--shot", "a.png", "2.5"], false).why.contains("whole numbers") && read_args(["--shot", "a.png", "-2"], false).why.contains("whole numbers")
+    assert read_args(["--camera", "1", "2", "3", "4", "5", "6", "1", "8"], false).why.contains("six or seven")
+    assert read_args(["--camera", "1", "2", "x"], false).why.contains("needs numbers, not x")
+    assert read_args(["--assets"], false).why == "missing the value of --assets"
+    let unknown: Vec<Vec<str>> = [["--bogus"], ["-h"], ["a", "--bogus"], ["--bogus", "a"]]
+    for wrong in unknown { assert read_args(wrong, false).why.contains("unknown option -") }
+}
+
+test "a command line in any order gives the same, or a reason"(seed: u64) {
+    let d = dice(seed)
+    let parts: Vec<Vec<str>> = [["here/it is"], ["--read-only"], ["--level-light"], ["--shot", "s.png", "2"], ["--cores", "3"], ["--tab", "history"], ["--frame", "Pillar"], ["--camera", "1", "2", "3", "4", "5", "-6"], ["--sound", "s.wav"]]
+    if d.below(2) == 0 { parts[7].push("1.5") }
+    let line: Vec<str> = []
+    while parts.len() > 0 { for word in parts.remove(d.below(parts.len().to_u32()).to_u64())? { line.push(word.clone()) } }
+    let all = read_args(line, true)
+    let o = all.options
+    assert all.why == "" && o.assets == "here/it is" && !o.edit && o.level_light && o.shot == "s.png" && o.seconds == .Some(2) && o.cores == 3 && o.tab == "history" && o.frame_item == "Pillar" && o.camera[5] == -6.0
+    // Any words at all end with one folder at most, or a reason.
+    let words = ["", "-", "--", "--assets", "--edit", "--read-only", "--shot", "--camera", "--cores", "--view", "7", "face", "∞", "a b", "--Edit", "..", "--view=face"]
+    let some: Vec<str> = [words[d.below(words.len.to_u32()).to_u64()].clone() for _ in 0..d.below(8)]
+    let got = read_args(some, false)
+    if got.why == "" && some.len() > 0 && !some[0].starts_with("-") { assert got.options.assets == some[0] }
+    if some.contains("-") && some[0] == "-" { assert got.why == "unknown option -" }
+}

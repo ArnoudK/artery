@@ -4,7 +4,7 @@
 
 ## Projects
 
-`--assets FOLDER` names the project folder: `project.json`, levels, models, pictures and sounds, and the interface fonts `AlegreyaSans-Regular.ttf`, `AlegreyaSans-Bold.ttf` and `BarlowCondensed-SemiBold.ttf` under `fonts/`. A project opened later may leave the fonts out; those of the first folder are then used. Without `--edit` the editor can only read.
+`FOLDER` (or `--assets FOLDER`) names the project folder: `project.json`, levels, models, pictures and sounds, and the interface fonts `AlegreyaSans-Regular.ttf`, `AlegreyaSans-Bold.ttf` and `BarlowCondensed-SemiBold.ttf` under `fonts/`. Without arguments, `studio` opens `demos/studio/assets` with editing enabled; pass `--read-only` to disallow file changes. A project opened later may leave the fonts out; those of the first folder are then used.
 
 ```json
 {"version": 1, "name": "Valley", "start": "level.json", "levels": ["level.json", "portrait.level.json"]}
@@ -81,7 +81,7 @@ Select one item with an `appearance` part. The panel is [`artery.creator`](chara
 `--shot` alone runs the demo's scripted tour. With a level, camera or item it saves the editor's picture of that:
 
 ```sh
-build/studio --assets demos/studio/assets --edit \
+build/studio \
   --shot build/level.png 3 1280 720 \
   --level level.json --camera 6 4.4 8 0 0.5 0 0.75 --frame Pillar
 ```
