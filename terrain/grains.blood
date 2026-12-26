@@ -72,26 +72,60 @@ fn Relief.strew(mut r: Relief, s: Strew, i: u32) -> u64 {
     across * across
 }
 
-/// The block of broken rock at a place, `across` blocks to a side and `up` beds: how its face leans, how far the
-/// next block is, and which it is.
-fn block_at(u: f32, v: f32, across: u32, up: u32, seed: u32) -> (math.Vec2, f32, u32) {
-    let (x, y): (f32, f32) = (u * across.to_f32(), v * up.to_f32())
-    let (ix, iy) = (x.floor().to_i32(), y.floor().to_i32())
-    let (first, second, which): (f32, f32, u32) = (9.0, 9.0, 0)
-    for j in -1..2i32 {
-        for i in -1..2i32 {
-            let id = scramble(wrap_i(ix + i, across), wrap_i(iy + j, up), seed)
-            let dx: f32 = (ix + i).to_f32() + 0.1 + 0.8 * share_of(id) - x
-            let dy: f32 = (iy + j).to_f32() + 0.1 + 0.8 * share_of(scramble(id, 5, seed)) - y
-            let away: f32 = (dx * dx + dy * dy).sqrt()
-            if away < first {
-                second = first
-                first = away
-                which = id
-            } else if away < second { second = away }
+/// One bowl that rock has broken out in: where in its cell it lies, which way it leans, and how deep it goes.
+@derive(Copy) struct Bowl { x: f32, y: f32, lean_x: f32, lean_y: f32, deep: f32 }
+
+/// Rock broken into shallow bowls that meet in sharp ridges, no two of a size.
+///
+/// Each of the scattered bowls has a depth of its own and the lowest one counts, which lets some swallow their
+/// neighbours and leaves no row of blocks. `across` and `up` say how many there are, and `slant` how many whole
+/// turns they slip aside on the way up.
+struct Breaks { across: u32, up: u32, slant: i32, bowls: Vec<Bowl> }
+
+fn Breaks.new(across: u32, up: u32, slant: i32, seed: u32) -> Breaks {
+    let bowls: Vec<Bowl> = Vec.with_capacity((across * up).to_u64())
+    for y in 0..up {
+        for x in 0..across {
+            let id = scramble(x, y, seed)
+            bowls.push(Bowl {
+                x: share_of(id), y: share_of(scramble(id, 5, seed)),
+                lean_x: (share_of(scramble(id, 11, seed)) - 0.5) * 1.1, lean_y: (share_of(scramble(id, 13, seed)) - 0.5) * 1.1,
+                deep: 0.95 * share_of(scramble(id, 17, seed)).pow(1.5)
+            })
         }
     }
-    (math.Vec2.new(share_of(scramble(which, 11, seed)) - 0.5, share_of(scramble(which, 13, seed)) - 0.5), second - first, which)
+    Breaks { across: across, up: up, slant: slant, bowls: move bowls }
+}
+
+/// Which way the rock looks at a place, how high it is, and how near the edge of its bowl is.
+fn Breaks.at(b: Breaks, u: f32, v: f32) -> (math.Vec2, f32, f32) {
+    let (x, y): (f32, f32) = ((u + v * b.slant.to_f32()) * b.across.to_f32(), v * b.up.to_f32())
+    let (ix, iy) = (x.floor().to_i32(), y.floor().to_i32())
+    let (least, next): (f32, f32) = (9.0, 9.0)
+    let lean = math.Vec2.ZERO
+    for j in -2..3i32 {
+        // A cell that leaves the picture above comes back below, as many cells aside as the slant has gone.
+        let cy = iy + j
+        let turns = if cy < 0 { -1 } else if cy >= b.up.to_i32() { 1 } else { 0i32 }
+        let row = wrap_i(cy, b.up) * b.across
+        for i in -2..3i32 {
+            let cx = ix + i
+            let bowl = b.bowls[(row + wrap_i(cx - turns * b.slant * b.across.to_i32(), b.across)).to_u64()]
+            let (dx, dy): (f32, f32) = (x - cx.to_f32() - bowl.x, y - cy.to_f32() - bowl.y)
+            let h: f32 = bowl.deep + bowl.lean_x * dx + bowl.lean_y * dy + 0.52 * (dx * dx + dy * dy)
+            if h < least {
+                next = least
+                least = h
+                lean = math.Vec2.new(bowl.lean_x + 1.04 * dx, bowl.lean_y + 1.04 * dy)
+            } else if h < next { next = h }
+        }
+    }
+    (lean.scale(-1.0), least, next - least)
+}
+
+/// The breaks of broken rock at three sizes that cross. Other pictures have none.
+fn breaks_of(which: u64) -> Vec<Breaks> {
+    if which == 4 { [Breaks.new(3, 5, 0, 981), Breaks.new(7, 10, 1, 991), Breaks.new(19, 23, -1, 1011)] } else { [] }
 }
 
 /// Paints one picture of a relief, a row or a stamp at a time: X and Y of its normal, its height, and its tone, whose
@@ -100,6 +134,7 @@ struct GrainPainter {
     which: u64
     relief: Relief
     strews: Vec<Strew>
+    breaks: Vec<Breaks>
     phase: GrainPhase = .Bed
     /// The next row, or the next stamp of the scattering at hand.
     at: u64 = 0
@@ -112,7 +147,7 @@ struct GrainPainter {
 
 fn GrainPainter.new(which: u64) -> GrainPainter {
     let texels = GRAIN_SIDE * GRAIN_SIDE
-    GrainPainter { which: which, relief: Relief { height: Vec.with_capacity(texels), tone: Vec.with_capacity(texels), lean: Vec.with_capacity(texels) }, strews: strews_of(which) }
+    GrainPainter { which: which, relief: Relief { height: Vec.with_capacity(texels), tone: Vec.with_capacity(texels), lean: Vec.with_capacity(texels) }, strews: strews_of(which), breaks: breaks_of(which) }
 }
 
 fn GrainPainter.is_done(p: GrainPainter) -> bool { p.phase == .Done }
@@ -120,7 +155,7 @@ fn GrainPainter.is_done(p: GrainPainter) -> bool { p.phase == .Done }
 fn GrainPainter.step(mut p: GrainPainter) -> u64 {
     match p.phase {
         .Bed => {
-            p.relief.lay_row(p.which, p.at)
+            p.relief.lay_row(p.which, p.breaks, p.at)
             p.at += 1
             if p.at == GRAIN_SIDE { p.at = 0; p.phase = .Strew }
             GRAIN_SIDE * BED_WORK[p.which]
@@ -161,7 +196,7 @@ fn GrainPainter.pixel_row(mut p: GrainPainter, j: u64) {
 }
 
 /// One row of the bed on which stamps lie.
-fn Relief.lay_row(mut r: Relief, which: u64, j: u64) {
+fn Relief.lay_row(mut r: Relief, which: u64, breaks: [Breaks], j: u64) {
     let side = GRAIN_SIDE
     for i in 0..side {
         let (u, v): (f32, f32) = ((i.to_f32() + 0.5) / side.to_f32(), (j.to_f32() + 0.5) / side.to_f32())
@@ -176,15 +211,23 @@ fn Relief.lay_row(mut r: Relief, which: u64, j: u64) {
                 (0.22 + 0.34 * wave.pow(1.6) * ease(0.25, 0.60, fbm(u, v, 4, 951)) + 0.10 * soil + 0.07 * grain, 0.82 + 0.16 * wave + 0.36 * (grain - 0.5) + 0.12 * soil)
             }
             4 => {
-                // Blocks wider than high, as beds break, and smaller ones on them. Only some of their edges gape.
-                let (wu, wv): (f32, f32) = (u + 0.030 * (fbm(u, v, 6, 961) - 0.5), v + 0.030 * (fbm(u, v, 6, 971) - 0.5))
-                let (big, big_edge, a) = block_at(wu, wv, 3, 6, 981)
-                let (small, small_edge, b) = block_at(wu, wv, 9, 15, 991)
-                lean = big.scale(1.05).add(small.scale(0.75))
-                let face: f32 = 0.30 * share_of(a) + 0.14 * share_of(b) - 0.20
-                let gape: f32 = ease(0.46, 0.66, fbm(u, v, 5, 1001))
-                let crack: f32 = ((1.0 - ease(0.0, 0.045, big_edge)) * 0.9 + (1.0 - ease(0.0, 0.06, small_edge)) * 0.4) * gape
-                (0.42 + face + 0.16 * soil + 0.05 * tile_noise(u, v, 170, 995) - 0.26 * crack, (0.66 + 0.40 * share_of(a) + 0.28 * share_of(b) + 0.50 * (soil - 0.5)) * (1.0 - 0.52 * crack))
+                // Fresh breaks lie in patches between rock that weather has rubbed smooth, at three sizes that cross.
+                let (bend, bow): (f32, f32) = (fbm(u, v, 4, 961) - 0.5, fbm(u, v, 5, 971) - 0.5)
+                let (rag, tear): (f32, f32) = (fbm(u, v, 24, 963) - 0.5, fbm(u, v, 24, 973) - 0.5)
+                let (wu, wv): (f32, f32) = (u + 0.20 * bend + 0.030 * rag, v + 0.13 * bow + 0.030 * tear)
+                let (big, deep, rim) = breaks[0].at(wu, wv)
+                let (middle, less, edge) = breaks[1].at(wu, wv)
+                let (small, least, _) = breaks[2].at(wu + 0.02 * rag, wv)
+                let fresh: f32 = ease(0.36, 0.62, fbm(u, v, 4, 1021))
+                let chipped: f32 = ease(0.40, 0.66, fbm(u, v, 7, 1031))
+                lean = big.scale(0.62 + 0.20 * fresh).add(middle.scale(0.62 * fresh)).add(small.scale(0.42 * chipped))
+                // A few long cracks run where they like, and only here and there does a break gape.
+                let run: f32 = (fbm(u + 0.05 * rag, v + 0.10 * bend, 3, 1041) - 0.5).abs()
+                let gape: f32 = ease(0.52, 0.72, fbm(u, v, 6, 1001))
+                let crack: f32 = ((1.0 - ease(0.0, 0.016, run)) * ease(0.40, 0.60, fbm(u, v, 5, 1051))).max((1.0 - ease(0.0, 0.05, rim)) * gape * 0.8).max((1.0 - ease(0.0, 0.07, edge)) * gape * fresh * 0.5)
+                let grit: f32 = tile_noise(u, v, 170, 995)
+                (0.20 + 0.34 * deep.min(1.0) + 0.16 * less.min(1.0) * fresh + 0.10 * least.min(1.0) * chipped + 0.24 * soil + 0.05 * grit - 0.22 * crack,
+                    (0.70 + 0.52 * (soil - 0.5) + 0.34 * bend + 0.12 * (grit - 0.5) + 0.10 * fresh) * (1.0 - 0.46 * crack))
             }
             _ => (0.22 * soil + 0.05 * tile_noise(u, v, 128, 911), 0.42 + 0.48 * soil)
         }

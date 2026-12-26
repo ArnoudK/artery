@@ -34,9 +34,10 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - Cloud shadows are 32 m texels, 8 km each way, then an even mean. Under a closed sky they fade into one dim light. High thin clouds cast none, and light under water ignores them.
 - The first cloud costs one picture a few milliseconds more, to make the shapes all clouds share.
 - Leaves are flat cards: edges and folds show from a hand's breadth away, and pine needles are coarse.
-- Each of the 18 plant species has one shape, so two oaks with the same turn look alike.
-- Close rock faces show flat blocks of half a metre, like paving where a cliff is even.
-- Grass casts no shadow. Its gusts always blow the same way; only their strength follows the wind.
+- Tundra shrubs, crags, dead trees, dwarf birches, ferns, crystals, logs, stumps and reeds have one shape each.
+- From above, dense woods show the rows their plants are spaced in.
+- `artery.play` draws terrain before grass and plants, so levels pay for ground that leaves hide. `demos/land` does not.
+- Grass casts no shadow. Trees and bushes always sway the same way; only grass follows veering gusts.
 - Caustics and shafts under water are patterns. They ignore shadows, so they also show in shade.
 - A stone's wake in a river ends where the stone leaves the picture. Rapids are slope, foam and roughness on a smooth surface.
 

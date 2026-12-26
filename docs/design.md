@@ -184,6 +184,7 @@ Eyes reach their target within a tenth of a second and stay on it while the head
 - Level 0 is the truth: `Ground.height`, `spot`, `masks` and `ray` answer from it, and `Ground.grid` gives columns for physics.
 - Call `Terrain.new` while loading, `Terrain.update` in each frame after `Ground.tend` and feeding the maker or files, then `Terrain.draws`. Snow, wetness and sea level are fields of `Terrain`. A hole is a sample's lowest bit.
 - The shader blends eight layer looks, with made pictures of a metre or two near the eye. Layers that a terrain brings pictures for keep those. Rock, moss and snow follow the shape of the ground.
+- Broken rock is one made picture of hollow breaks at three sizes that cross (`Breaks`). Steep faces show it twice, at arm's length and at the size of boulders; the larger one ends before its repeats could be seen from afar, where the beds take over.
 
 ## Scatter
 
@@ -191,10 +192,12 @@ Eyes reach their target within a tenth of a second and stay on it while the head
 
 Species: 0 oak, 1 pine, 2 birch, 3 leafy bush, 4 tundra shrub, 5 and 12 to 14 boulders, 6 crag, 7 snowy pine, 8 dead tree, 9 dwarf birch, 10 fern, 11 crystals, 15 fallen log (its size is its length), 16 stump, 17 reeds.
 
-- `Plants` grows its meshes while loading. Each plant picks a level by how many of its own sizes away it stands: a close mesh, a middle one, then one of eight flat pictures, four from the level and four from half way up the sky. Neighbouring levels share a pixel's samples, so none jumps.
+- Oaks, pines, birches, leafy bushes, snowy pines and boulders have three shapes each, the others one. `shape_at` picks by where a plant stands, so levels keep their species numbers. A species in one shape is a `Form`, with its own meshes and pictures.
+- `Plants` grows its meshes while loading. Each plant picks a level by how many of its own sizes away it stands: a close mesh, a middle one, then one of eight flat pictures, four from the level and four from half way up the sky. Neighbouring levels share a pixel's samples, so none jumps. A picture bulges towards the eye like a crown, so neighbours do not cut each other in straight lines.
+- `Plants.draws` goes from near to far. Add plants first, then grass, then terrain: what is hidden behind leaves is then never shaded.
 - The middle mesh casts the close one's shadow, and the picture casts it farther off. Pictures keep colour, normals and openness, so the sun lights them as it lights the mesh.
 - A trunk is one tube that begins under the ground. Bark, moss and broken stone faces are made in the shader; leaves are cut from one picture of sixteen sprigs.
-- `Grass` grows tufts, flowers and broad-leaf `HERB`s: eight blades near the eye, four farther off, one wide one before it fades. Gusts roll over it, and `Sphere`s such as players bend it.
+- `Grass` grows tufts, flowers and broad-leaf `HERB`s: eight blades near the eye, four farther off, one wide one before it fades. Gusts roll over it in bent fronts, their way veers with place and time, and `Sphere`s such as players bend it. Blades darken towards the ground.
 
 ## Water
 

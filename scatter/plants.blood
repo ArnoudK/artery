@@ -3,17 +3,20 @@
 namespace artery.scatter
 
 @derive(Copy) struct SpeciesMesh { vertices: artery.gpu.Buffer, indices: artery.gpu.Buffer, count: u32 }
-@derive(Copy) struct PlantSpecies { near: SpeciesMesh, mid: SpeciesMesh, wide: f32, tall: f32 }
+/// One form of a species as the GPU has it.
+@derive(Copy) struct PlantForm { near: SpeciesMesh, mid: SpeciesMesh, wide: f32, tall: f32 }
 
-/// The plants of one species in one square of a chunk, and a ball round them all.
+/// The plants of one form in one square of a chunk, and a ball round them all.
 @derive(Copy) struct PlantCell { first: u32, count: u32, center: math.Vec3, radius: f32, least: f32, most: f32 }
-struct PlantGroup { species: u32, buffer: artery.gpu.Buffer, count: u32, cells: Vec<PlantCell> }
+struct PlantGroup { form: u32, species: u32, buffer: artery.gpu.Buffer, count: u32, cells: Vec<PlantCell> }
 struct PlantChunk { cx: i64, cz: i64, groups: Vec<PlantGroup> }
 
 /// Squares along each side of a chunk that are drawn apart while they are near.
 const CELLS: u64 = 4
 /// Words of one plant for the GPU.
 const PLANT_WORDS: u64 = 10
+/// Forms there may be; `form_dims` of the shader has as many rows.
+const MOST_FORMS: u64 = 64
 
 /// How many times its own size away a plant goes over to the next level: trees, stones and small growth, each with the
 /// change to the middle mesh, to the picture, and the size at which it is too small to see.
@@ -44,9 +47,12 @@ pub struct Plants {
     priv detail_buffer: artery.gpu.Buffer
     priv detail_reach: f32
     priv group_leaf: artery.gpu.BindGroup,
-    priv group_imp: artery.gpu.BindGroup,
-    priv quad: SpeciesMesh,
-    priv species: Vec<PlantSpecies>,
+    /// The far pictures of what grew, and of stones.
+    priv group_imp: [artery.gpu.BindGroup; 2],
+    priv shield: SpeciesMesh,
+    priv forms: Vec<Form>,
+    /// The meshes of the first of them, as far as they are made.
+    priv made: Vec<PlantForm>,
     priv chunks: Vec<PlantChunk>,
 }
 
@@ -58,41 +64,65 @@ fn upload_mesh(mut gpu: artery.gpu.Stream, built: Built) -> SpeciesMesh {
     SpeciesMesh { vertices: vertices, indices: indices, count: built.indices.len().to_u32() }
 }
 
-fn make_quad(mut gpu: artery.gpu.Stream) -> SpeciesMesh {
-    let vertices = gpu.buffer(artery.gpu.VERTICES, 48)
-    gpu.write_floats(vertices, 0, [-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, -0.5, 1.0, 0.0])
-    let indices = gpu.buffer(artery.gpu.INDICES, 24)
-    gpu.write(indices, 0, [0, 1, 2, 0, 2, 3])
-    SpeciesMesh { vertices: vertices, indices: indices, count: 6 }
+/// What a far picture is drawn on: nine corners, from -0.5 to 0.5 across and 0 to 1 up, and how far each bulges.
+fn make_shield(mut gpu: artery.gpu.Stream) -> SpeciesMesh {
+    let verts: Vec<f32> = []
+    for j in 0..3u64 { for i in 0..3u64 {
+        let rims: u64 = (if i == 1 { 0 } else { 1 }) + (if j == 1 { 0 } else { 1 })
+        for f in [i.to_f32() * 0.5 - 0.5, j.to_f32() * 0.5, match rims { 0 => 1.0f32, 1 => 0.62, _ => 0.0 }] { verts.push(f) }
+    } }
+    let index: Vec<u32> = []
+    for j in 0..2u32 { for i in 0..2u32 {
+        let a = j * 3 + i
+        // Each square is cut from the middle outwards, so that all four halves of the shield are alike.
+        let cut: [u32; 6] = if i == j { [a, a + 1, a + 4, a, a + 4, a + 3] } else { [a, a + 1, a + 3, a + 1, a + 4, a + 3] }
+        for k in cut { index.push(k) }
+    } }
+    let vertices = gpu.buffer(artery.gpu.VERTICES, verts.len() * 4)
+    gpu.write_floats(vertices, 0, verts)
+    let indices = gpu.buffer(artery.gpu.INDICES, index.len() * 4)
+    gpu.write(indices, 0, index)
+    SpeciesMesh { vertices: vertices, indices: indices, count: index.len().to_u32() }
 }
 
 /// Which row of `EDGES` a species goes by.
 fn class_of(species: u32) -> u64 { if is_tree(species) { 0 } else if is_stone(species) { 1 } else { 2 } }
 
-/// Makes the leaf atlas, the meshes of all species and their far pictures, a little at a time.
+/// Which of the two arrays of far pictures a species is in. One array holds at most 256 layers, too few for all.
+fn album_of(species: u32) -> u64 { if is_stone(species) { 1 } else { 0 } }
+
+/// Where in its array the pictures of a form begin.
+fn first_layer(forms: [Form], form: u64) -> u32 {
+    let own = album_of(forms[form].species)
+    let before = 0u64
+    for i in 0..form { if album_of(forms[i].species) == own { before += 1 } }
+    (before * IMPOSTOR_VIEWS).to_u32()
+}
+
+/// Makes the leaf atlas, the meshes of all forms and their far pictures, a little at a time.
 struct PlantMaker {
     atlas: Vec<u8>
     /// The next cell of the atlas.
     cell: u64 = 0
     light: Vec<f32>
-    /// The next of a species' pictures, and the middle mesh that they show, once its meshes are there.
+    /// The next of a form's pictures, and the middle mesh that they show, once its meshes are there.
     view: u64 = 0
     mid: Option<Built> = .None
     baking: Option<ImpostorBake> = .None
     writing: Vec<artery.terrain.LayerWriter> = []
     leaves: artery.gpu.Texture
-    color: artery.gpu.Texture
-    normal: artery.gpu.Texture
-    /// For each species its width and height, and whether it is stone.
+    color: [artery.gpu.Texture; 2]
+    normal: [artery.gpu.Texture; 2]
+    /// For each form its width and height, whether it is stone, and its first picture.
     sizes: artery.gpu.Buffer
 }
 
-/// What a card of leaves and the two meshes of a species take.
+/// What a card of leaves and the two meshes of a form take.
 const CARD_WORK: u64 = 200_000
-const SPECIES_WORK: u64 = 200_000
+const FORM_WORK: u64 = 200_000
 
 /// One piece of the work, and how much it was.
-fn PlantMaker.step(mut m: PlantMaker, mut species: Vec<PlantSpecies>, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
+fn PlantMaker.step(mut m: PlantMaker, forms: [Form], mut made: Vec<PlantForm>, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
     if m.writing.len() > 0 {
         let last = m.writing.len() - 1
         let spent = m.writing[last].step(mut gpu, work)
@@ -106,23 +136,25 @@ fn PlantMaker.step(mut m: PlantMaker, mut species: Vec<PlantSpecies>, mut gpu: a
         return CARD_WORK
     }
     let .Some(mid) = std.mem.replace(mut m.mid, .None) else {
-        let s = species.len()
-        let (near, mid) = (make_species(s.to_u32(), 0), make_species(s.to_u32(), 1))
+        let n = made.len()
+        let f = forms[n]
+        let (near, mid) = (make_species(f.species, f.shape, 0), make_species(f.species, f.shape, 1))
         let (wide, tall) = species_size(mid)
-        gpu.write_floats(m.sizes, s * 16, [wide, tall, if is_stone(s.to_u32()) { 1.0 } else { 0.0 }, 0.0])
-        species.push(PlantSpecies { near: upload_mesh(mut gpu, near), mid: upload_mesh(mut gpu, mid), wide: wide, tall: tall })
+        gpu.write_floats(m.sizes, n * 16, [wide, tall, if is_stone(f.species) { 1.0 } else { 0.0 }, first_layer(forms, n).to_f32()])
+        made.push(PlantForm { near: upload_mesh(mut gpu, near), mid: upload_mesh(mut gpu, mid), wide: wide, tall: tall })
         m.mid = .Some(move mid)
         m.view = 0
-        return SPECIES_WORK
+        return FORM_WORK
     }
     // The picture takes over from the middle mesh, so it shows that one.
     let b = std.mem.replace(mut m.baking, .None) ?? ImpostorBake.new(mid, m.view)
     let spent = b.step(mid, m.atlas, m.light, work)
     if b.is_done(mid) {
-        let layer = ((species.len() - 1) * IMPOSTOR_VIEWS + m.view).to_u32()
-        let made = b.finish()
-        m.writing.push(artery.terrain.LayerWriter.new(m.color, .Rgba8Srgb, layer, IMPOSTOR_SIDE, made.color, true, .Cutout { cutoff: 0.5 }))
-        m.writing.push(artery.terrain.LayerWriter.new(m.normal, .Rgba8, layer, IMPOSTOR_SIDE, made.normal, false, .Color))
+        let n = made.len() - 1
+        let (album, layer) = (album_of(forms[n].species), first_layer(forms, n) + m.view.to_u32())
+        let baked = b.finish()
+        m.writing.push(artery.terrain.LayerWriter.new(m.color[album], .Rgba8Srgb, layer, IMPOSTOR_SIDE, baked.color, true, .Cutout { cutoff: 0.5 }))
+        m.writing.push(artery.terrain.LayerWriter.new(m.normal[album], .Rgba8, layer, IMPOSTOR_SIDE, baked.normal, false, .Color))
         m.view += 1
         spent += IMPOSTOR_SIDE * IMPOSTOR_SIDE / 8
     } else { m.baking = .Some(move b) }
@@ -130,14 +162,14 @@ fn PlantMaker.step(mut m: PlantMaker, mut species: Vec<PlantSpecies>, mut gpu: a
     spent
 }
 
-fn PlantMaker.is_done(m: PlantMaker, species: [PlantSpecies]) -> bool { species.len == SPECIES && m.mid is .None && m.writing.len() == 0 }
+fn PlantMaker.is_done(m: PlantMaker, forms: [Form], made: [PlantForm]) -> bool { made.len == forms.len && m.mid is .None && m.writing.len() == 0 }
 
 /// Goes on with meshes and pictures for about `work`, and gives how much it did.
 fn Plants.prepare_some(mut pl: Plants, mut gpu: artery.gpu.Stream, work: u64) -> u64 {
     let .Some(m) = std.mem.replace(mut pl.making, .None) else { return 0 }
     let spent: u64 = 0
-    while spent < work && !m.is_done(pl.species) { spent += m.step(mut pl.species, mut gpu, work - spent) }
-    if !m.is_done(pl.species) { pl.making = .Some(move m) }
+    while spent < work && !m.is_done(pl.forms, pl.made) { spent += m.step(pl.forms, mut pl.made, mut gpu, work - spent) }
+    if !m.is_done(pl.forms, pl.made) { pl.making = .Some(move m) }
     spent
 }
 
@@ -153,9 +185,9 @@ pub fn Plants.clear(mut pl: Plants, mut gpu: artery.gpu.Stream) {
 }
 
 /// About how much of its meshes and pictures is there, from 0 to 1.
-pub fn Plants.share(pl: Plants) -> f32 { if pl.making is .None { 1.0 } else { pl.species.len().to_f32() / (SPECIES + 1).to_f32() } }
+pub fn Plants.share(pl: Plants) -> f32 { if pl.making is .None { 1.0 } else { pl.made.len().to_f32() / (pl.forms.len() + 1).to_f32() } }
 
-/// Begins to build the species meshes, leaf atlas and far pictures, and the surfaces that draw them. `Plants.update`
+/// Begins to build the meshes, leaf atlas and far pictures, and the surfaces that draw them. `Plants.update`
 /// goes on with it, and plants grow once all of that is there.
 pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> Plants {
     let leaf_layout = gpu.layout([artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }])
@@ -165,15 +197,27 @@ pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> 
         artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }
     ])
     let leaves = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8Srgb, width: LEAF_SIDE.to_u32(), height: LEAF_SIDE.to_u32(), mips: artery.texture.level_count(LEAF_SIDE, LEAF_SIDE) })
-    // Eight layers for each species.
-    let spec = artery.gpu.TextureSpec {
-        format: .Rgba8Srgb, width: IMPOSTOR_SIDE.to_u32(), height: IMPOSTOR_SIDE.to_u32(), layers: (SPECIES * IMPOSTOR_VIEWS).to_u32()
-        mips: artery.texture.level_count(IMPOSTOR_SIDE, IMPOSTOR_SIDE), shape: .Array
+    // Eight layers for each form.
+    let forms = forms()
+    let (color, normal): (Vec<artery.gpu.Texture>, Vec<artery.gpu.Texture>) = ([], [])
+    for album in 0..2u64 {
+        let many = 0u64
+        for f in forms { if album_of(f.species) == album { many += 1 } }
+        assert many * IMPOSTOR_VIEWS <= 256
+        let spec = artery.gpu.TextureSpec {
+            format: .Rgba8Srgb, width: IMPOSTOR_SIDE.to_u32(), height: IMPOSTOR_SIDE.to_u32(), layers: (many * IMPOSTOR_VIEWS).to_u32()
+            mips: artery.texture.level_count(IMPOSTOR_SIDE, IMPOSTOR_SIDE), shape: .Array
+        }
+        color.push(gpu.texture(spec))
+        normal.push(gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, ..spec }))
     }
-    let (color, normal) = (gpu.texture(spec), gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, ..spec }))
-    let sizes = gpu.buffer(artery.gpu.UNIFORM, 32 * 4 * 4)
+    let sizes = gpu.buffer(artery.gpu.UNIFORM, MOST_FORMS * 16)
+    assert forms.len() <= MOST_FORMS
     let group_leaf = gpu.bind_group(leaf_layout, [.Texture { it: leaves }])
-    let group_imp = gpu.bind_group(imp_layout, [.Texture { it: color }, .Texture { it: normal }, .Buffer { it: sizes }])
+    let group_imp: [artery.gpu.BindGroup; 2] = [
+        gpu.bind_group(imp_layout, [.Texture { it: color[0] }, .Texture { it: normal[0] }, .Buffer { it: sizes }])
+        gpu.bind_group(imp_layout, [.Texture { it: color[1] }, .Texture { it: normal[1] }, .Buffer { it: sizes }])
+    ]
     let detail_layout = gpu.layout([artery.gpu.Slot { kind: .Uniform, stages: artery.gpu.VERTEX }])
     let detail_buffer = gpu.buffer(artery.gpu.UNIFORM, 9 * 256)
     let details: Vec<artery.gpu.BindGroup> = []
@@ -191,8 +235,8 @@ pub fn Plants.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream) -> 
     })
     Plants {
         surface: surface, impostor: impostor, details: move details, detail_buffer: detail_buffer, detail_reach: 0.0, group_leaf: group_leaf, group_imp: group_imp
-        quad: make_quad(mut gpu), species: [], chunks: []
-        making: .Some(PlantMaker { atlas: bare_atlas(), light: light_table(), leaves: leaves, color: color, normal: normal, sizes: sizes })
+        shield: make_shield(mut gpu), forms: forms, made: [], chunks: []
+        making: .Some(PlantMaker { atlas: bare_atlas(), light: light_table(), leaves: leaves, color: [color[0], color[1]], normal: [normal[0], normal[1]], sizes: sizes })
     }
 }
 
@@ -212,14 +256,14 @@ fn plant_chunk_offset(eye: math.Vec3, x0: f32, z0: f32, size: f32) -> f32 {
     (x0 - eye.x).max(eye.x - x0 - size).max((z0 - eye.z).max(eye.z - z0 - size)).max(0.0)
 }
 
-fn instance_words(mut words: Vec<u32>, p: Plant) {
+fn instance_words(mut words: Vec<u32>, p: Plant, form: u32) {
     // Neighbours differ in warmth and shade, and now and then one turns early.
     let warm: f32 = (p.tone * 7.31).fract()
     let shade: f32 = 0.74 + 0.26 * p.tone
     let tint = if is_stone(p.variant) { v3(shade, shade * 0.985, shade * (0.94 + 0.06 * warm)) } else { v3(shade * (0.86 + 0.14 * warm + if warm > 0.93 { 0.12 } else { 0.0 }), shade, shade * (1.0 - 0.18 * warm)) }
     let sink: f32 = p.size * if is_stone(p.variant) { 0.03 } else { 0.0 }
     let lean: f32 = leans(p.variant)
-    for f in [p.at.x, p.at.y - sink, p.at.z, p.yaw, p.size, p.variant.to_f32(), p.tone * std.f32.TAU, p.normal.x * lean, p.normal.z * lean] { words.push(f.to_bits()) }
+    for f in [p.at.x, p.at.y - sink, p.at.z, p.yaw, p.size, form.to_f32(), p.tone * std.f32.TAU, p.normal.x * lean, p.normal.z * lean] { words.push(f.to_bits()) }
     words.push(pack_color(tint))
 }
 
@@ -230,8 +274,8 @@ fn square_of(p: Plant, low_x: f32, low_z: f32, size: f32) -> u64 {
     z * CELLS + x
 }
 
-/// Puts one species' plants of a chunk on the GPU, square by square.
-fn make_group(mut gpu: artery.gpu.Stream, species: u32, mesh: PlantSpecies, plants: [Plant], low_x: f32, low_z: f32, size: f32) -> PlantGroup {
+/// Puts one form's plants of a chunk on the GPU, square by square.
+fn make_group(mut gpu: artery.gpu.Stream, form: u32, species: u32, mesh: PlantForm, plants: [Plant], low_x: f32, low_z: f32, size: f32) -> PlantGroup {
     let words: Vec<u32> = Vec.with_capacity(plants.len * PLANT_WORDS)
     let cells: Vec<PlantCell> = []
     for square in 0..CELLS * CELLS {
@@ -240,7 +284,7 @@ fn make_group(mut gpu: artery.gpu.Stream, species: u32, mesh: PlantSpecies, plan
         let (least, most): (f32, f32) = (1e30, 0.0)
         for p in plants {
             if square_of(p, low_x, low_z, size) != square { continue }
-            instance_words(mut words, p)
+            instance_words(mut words, p, form)
             let far = v3(mesh.wide * 0.5, 0.0, mesh.wide * 0.5).scale(p.size)
             low = low.min(p.at.sub(far))
             high = high.max(p.at.add(far).add(v3(0.0, mesh.tall * p.size, 0.0)))
@@ -254,7 +298,7 @@ fn make_group(mut gpu: artery.gpu.Stream, species: u32, mesh: PlantSpecies, plan
     }
     let buffer = gpu.buffer(artery.gpu.VERTICES, words.len() * 4)
     gpu.write(buffer, 0, words)
-    PlantGroup { species: species, buffer: buffer, count: plants.len.to_u32(), cells: cells }
+    PlantGroup { form: form, species: species, buffer: buffer, count: plants.len.to_u32(), cells: cells }
 }
 
 /// Grows the chunks of bushes, trees and stones near the eye, one at least, and lets go of far ones.
@@ -302,10 +346,11 @@ pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terra
         let plants: Vec<Plant> = []
         spent += gather(g, rules, maps, seed, x0, z0, x0 + pl.chunk, z0 + pl.chunk, mut plants)
         let groups: Vec<PlantGroup> = []
-        for species in 0..SPECIES.to_u32() {
+        for n in 0..pl.forms.len() {
+            let f = pl.forms[n]
             let own: Vec<Plant> = []
-            for p in plants { if p.variant == species && (p.kind == BUSH || p.kind == TREE || p.kind == ROCK) { own.push(p) } }
-            if own.len() > 0 { groups.push(make_group(mut gpu, species, pl.species[species.to_u64()], own, x0, z0, pl.chunk)) }
+            for p in plants { if p.variant == f.species && (p.kind == BUSH || p.kind == TREE || p.kind == ROCK) && shape_at(p.variant, p.at.x, p.at.z) == f.shape { own.push(p) } }
+            if own.len() > 0 { groups.push(make_group(mut gpu, n.to_u32(), f.species, pl.made[n], own, x0, z0, pl.chunk)) }
         }
         pl.chunks.push(PlantChunk { cx: cx, cz: cz, groups: groups })
         made += 1
@@ -321,11 +366,13 @@ pub fn Plants.update(mut pl: Plants, mut gpu: artery.gpu.Stream, g: artery.terra
 fn plant_share(far: f32, edge: f32) -> f32 { ((1.1 - far / edge) * 5.0).max(0.0).min(1.0) }
 
 /// Adds draws for the plants on the GPU: a square at a time for the close and middle meshes, and a chunk at a time for
-/// the pictures. The shader leaves out what a level does not own.
+/// the pictures. The shader leaves out what a level does not own. They go from near to far, so that near leaves spare
+/// the work on what they hide. Add them before the ground for the same reason.
 pub fn Plants.draws(pl: Plants, eye: math.Vec3, mut out: Vec<artery.render.Draw>) {
+    let found: Vec<artery.render.Draw> = []
     for c in pl.chunks {
         for grp in c.groups {
-            let mesh = pl.species[grp.species.to_u64()]
+            let mesh = pl.made[grp.form.to_u64()]
             let class = class_of(grp.species)
             let edges = EDGES[class]
             let (pictured, largest) = (false, 0.0f32)
@@ -343,7 +390,7 @@ pub fn Plants.draws(pl: Plants, eye: math.Vec3, mut out: Vec<artery.render.Draw>
                     if plant_share(near, edges[level]) <= 0.0 { continue }
                     let part = if level == 0 { mesh.near } else { mesh.mid }
                     let whole = plant_share(far, edges[level]) >= 1.0 && (level == 0 || plant_share(near, edges[0]) <= 0.0)
-                    out.push(artery.render.Draw {
+                    found.push(artery.render.Draw {
                         fading: !whole, surface: pl.surface, groups: [.Some(pl.group_leaf), .Some(pl.details[class * 3 + level]), .None]
                         vertices: [.Some(part.vertices), .Some(grp.buffer)], indices: .Some(part.indices), first: 0, count: part.count
                         first_instance: cell.first, instances: cell.count, center: cell.center, radius: cell.radius, shadows: level == 1
@@ -354,11 +401,14 @@ pub fn Plants.draws(pl: Plants, eye: math.Vec3, mut out: Vec<artery.render.Draw>
             let radius: f32 = high.distance(low) * 0.5
             let center = low.add(high).scale(0.5)
             if center.distance(eye) - radius > pl.reach.min(edges[2] * largest * 1.1) { continue }
-            out.push(artery.render.Draw {
-                fading: true, surface: pl.impostor, groups: [.Some(pl.group_imp), .Some(pl.details[class * 3 + 2]), .None]
-                vertices: [.Some(pl.quad.vertices), .Some(grp.buffer)], indices: .Some(pl.quad.indices), first: 0, count: pl.quad.count
+            found.push(artery.render.Draw {
+                fading: true, surface: pl.impostor, groups: [.Some(pl.group_imp[album_of(grp.species)]), .Some(pl.details[class * 3 + 2]), .None]
+                vertices: [.Some(pl.shield.vertices), .Some(grp.buffer)], indices: .Some(pl.shield.indices), first: 0, count: pl.shield.count
                 first_instance: 0, instances: grp.count, center: center, radius: radius, shadows: true
             })
         }
     }
+    // Counted in steps of a few centimetres, for whole numbers sort alike everywhere.
+    found.sort_by_key { d => ((d.center.distance(eye) - d.radius) * 32.0).to_i64() }
+    for d in found { out.push(move d) }
 }
