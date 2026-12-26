@@ -56,7 +56,8 @@ A game without a stage writes its own world: `Entities`, `Places` and a `Table` 
 | `navigate(stage, item, goal)`, `navigation(item)` | sends an agent; whether it is idle, moving, arrived or unreachable |
 | `entity`, `item`, `bounds`, `pick` | join items and entities; an item's box in its own space; what a ray meets first, by real shape |
 
-- `OnLevel<G>` makes a `LevelGame` an engine `Game`. It opens a big level in counted chunks with a larger work budget, then gives back `Stage.work` for play.
+- `OnLevel<G>` makes a `LevelGame` an engine `Game`. Loading is counted in work units (~10 ns each on desktop; `play/budget.blood`): live play aims for ~5 ms/frame (~10 ms while opening) and backs off when frames slow down; shots use a fixed 4,000,000 units/frame so they stay repeatable. `Set.loading` reaches `1.0` only when all items are on the GPU and ground can be stood on.
+- Hot-reload preserves warm state: colour, transform, clip, light and camera edits do not rebake or re-upload figures; terrain weather edits keep the ground; plant rule edits keep plant meshes and pictures.
 - `draw` runs while the level loads. `Set.step` and `LevelGame.step` begin once `Set.loading` reaches 1.
 - The host hands over run options through `Input.option`, and `Stage.option` keeps them. `LevelGame.configure` may change the level before any of its files are asked for.
 

@@ -86,8 +86,8 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 
 ## Browser and network
 
+- Single-step loading spikes that remain on one core (outside `play`/`figure`/`character`/`terrain`/`scatter`): shader/pipeline compilation (20–260 ms), first step of a large glTF / `add_tangents` (up to 93 ms), one large PNG inflate (~90 ms for 8.4M texels), effects atlas build (~39 ms once), `animate.Clip.new` (17–39 ms per clip), and terrain collision `physics.Field.of` (~31 ms per tile).
 - A browser's memory ends at 4 GB. Six different people take 1.7 GB, sixteen 1.9 GB, and every model and shapes file read stays, so a level with very many models may stop the page.
-- Opening things while playing stops the browser for 0.2–1.1 s.
 - A game in the browser always joins `127.0.0.1:8765`.
 - Desktop and browser may differ by a few steps of 255 with water and effects.
 
