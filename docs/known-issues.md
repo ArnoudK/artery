@@ -37,7 +37,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Long locks can still part at the shoulder blades with stoop, rounded back and forward shoulders all at their limits.
 - The buzz cut goes with high ties only, not with low ones, sides or backs. The crossing locks of the crew cut look woven up close.
 - When seated with very short arms on a long torso, only the fingers reach the thighs: palms hover up to 7 cm or lie in the hip. With very short legs and feet flat on the ground, the thighs slope down in front of the seat.
-- On the cart people of other builds hold their hands up to 17 cm wider apart or closer than the clip does. The clips `DriveCart`, `DriveCartRelaxed` and `DriveCartBrisk` carry no `Sit` track, so nothing is held there: their model files need one.
+- On the cart people of other builds hold their hands up to 17 cm wider apart or closer than the clip does. Nothing holds hands to the reins: a `Sit` track in the `DriveCart` clips would lay them on the thighs, which puts them further off still, and a held limb without `on` is taken for a leg. It needs a hold of its own for hands that keep to a thing.
 - Feet of changed bodies slide up to 3 mm more than those of the made ones, and up to 7 mm in turns on the spot. The clips themselves slide 5–8 mm walking and 13–50 mm in those turns.
 - Clothes (parked until the owner asks): ragged edges at hems and collars, waistbands standing off, skirts and hoods that poke through, looser cuts missing.
 - A changed hairstyle or piece takes 1.2 s to show (about 1.0 s re-dressing the worn pieces and 0.1 s baking), more than 2 s the first time.
