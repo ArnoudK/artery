@@ -593,7 +593,11 @@ overhanging hairlines, bangs and locks without guessing positions.
   root-darkened hair shading, and softens the transition into the forehead skin.
 - **Brows and lashes (`"extras": {"surface": "fibre"}`, `OPAQUE`, `MASK` or `BLEND`)**: roughness
   must be in `(0, 1]` and cannot combine with `hair: true`, `skin_wrap` or `eye`. Needs no
-  `_DETAIL`. Textured strand cards (`baseColorTexture` with white-relative RGB and individual
+  `_DETAIL`. An optional `"sink"` in `[-0.01, 0.01]` metres
+  sets how far behind its shape a hair is tested against what stands before it; the shape and its
+  outline stay where they are. A little below zero (`-0.004`) keeps brows on top of the skin at
+  extreme face sliders, without corrective brow `.shapes`. Other finishes, words and values
+  outside the bounds are refused with a reason. In toon these hairs get no rim or highlight. Textured strand cards (`baseColorTexture` with white-relative RGB and individual
   tapered hairs in A) automatically preserve thin-strand coverage across mip levels at portrait
   distance while keeping crisp fine hairs up close, with subtle dielectric hair sheen and
   translucent warmth. Upper-lid and overhanging lash shade falls across the upper sclera, limbus,
