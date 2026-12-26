@@ -31,6 +31,8 @@ struct Vertex {
     @location(0) position: vec3f,
     @location(1) uv: vec2f,
     @location(2) flow: vec4f,
+    // How much a river falls in a metre, and half its width.
+    @location(3) river: vec2f,
 }
 
 struct W_Move {
@@ -168,32 +170,107 @@ fn w_ripples(p: vec2f, time: f32, wind: vec2f, strength: f32, foot: f32) -> vec2
     return g * strength * 0.034 * patches;
 }
 
-// Trace the sun back through the mean surface. Where the refracted rays of
-// crossing waves converge, the area of their footprint shrinks towards zero.
-fn w_focus(g: vec3f, depth: f32, time: f32, foot: f32) -> f32 {
+fn w_chance2(c: vec2i) -> vec2f {
+    var h = (bitcast<u32>(c.x) * 0x9e3779b1u) ^ (bitcast<u32>(c.y) * 0x85ebca77u);
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    h = h ^ (h >> 15u);
+    return vec2f(f32(h & 0xffffu), f32(h >> 16u)) / 65535.0;
+}
+
+// How much further the second nearest of a crowd of wandering points is than the nearest: 0 on the
+// walls between their cells.
+fn w_wall(p: vec2f, time: f32) -> f32 {
+    let cell = floor(p);
+    let f = p - cell;
+    var near = 9.0;
+    var next = 9.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let o = vec2f(f32(x), f32(y));
+            let c = w_chance2(vec2i(cell) + vec2i(x, y));
+            let d = o + 0.5 + 0.38 * sin(time * (0.6 + 0.8 * c.yx) + 6.2831853 * c) - f;
+            let far = dot(d, d);
+            if (far < near) { next = near; near = far; } else if (far < next) { next = far; }
+        }
+    }
+    return sqrt(next) - sqrt(near);
+}
+
+// Foam as a net of bubbles in two sizes. A little `amount` leaves threads between wide holes, much
+// of it closes the holes. A net too fine for a pixel becomes its mean.
+fn w_lace(p: vec2f, much: f32, time: f32, foot: f32) -> f32 {
+    if (much <= 0.01) { return 0.0; }
+    let amount = min(much, 0.76);
+    let warp = vec2f(w_noise(p * 0.7), w_noise(p * 0.7 + 19.3)) * 0.55 + vec2f(w_noise(p * 2.3 + 5.1), w_noise(p * 2.3 + 31.7)) * 0.16;
+    let mean = amount * amount * 0.75;
+    let blend = smoothstep(0.12, 0.6, foot);
+    if (blend >= 1.0) { return mean; }
+    let wide = w_wall(p * 1.05 + warp, time * 0.7);
+    let fine = w_wall(p * 3.1 + warp * 2.2, time);
+    // Each thread is thick where the foam is, thin out to its end.
+    let clumps = saturate(amount * 1.25 + 0.33 * w_noise(p * 0.45 + 3.7) + 0.16 * w_noise(p * 1.7 - 8.2) - 0.12);
+    let thick = clumps * clumps;
+    let net = 1.0 - smoothstep(thick * 0.18, thick * 0.80 + 0.02, wide);
+    let froth = 1.0 - smoothstep(thick * 0.25, thick * 1.10 + 0.03, fine);
+    let lace = max(net * (0.55 + 0.45 * froth), froth * smoothstep(0.25, 0.8, clumps)) * smoothstep(0.10, 0.42, clumps);
+    return mix(lace, mean, blend);
+}
+
+// Light that waves gather on what lies `depth` metres under them: two nets that slide over each
+// other, seen from where the sun's ray came in. Red, green and blue bend a little apart.
+fn w_focus(g: vec3f, depth: f32, time: f32, foot: f32) -> vec3f {
     let sun = frame.to_sun.xyz;
+    let direct = smoothstep(0.0, 0.32, sun.y) * smoothstep(0.0, 18.0, frame.sun.g);
+    let sharp = 1.0 - smoothstep(0.05, 0.30, foot);
+    let share = direct * sharp * smoothstep(0.0, 0.35, depth) * exp(-depth * 0.16);
+    if (share <= 0.002) { return vec3f(0.0); }
     let down = refract(-sun, vec3f(0.0, 1.0, 0.0), 0.75);
     let at = g.xz + down.xz * depth / min(down.y, -0.01);
-    let q = at + 0.22 * w_noise_slope(at * 0.73 + time * vec2f(0.18, -0.22));
-    // xx, xz, zz of the change in ray direction with position.
-    var curve = vec3f(0.0);
-    var dir = vec2f(0.8, 0.6);
-    var frequency = 2.8;
-    for (var i = 0; i < 5; i++) {
-        let phase = dot(dir, q) * frequency - time * sqrt(9.81 * frequency);
-        curve += cos(phase) * vec3f(dir.x * dir.x, dir.x * dir.y, dir.y * dir.y);
-        dir = vec2f(-0.6 * dir.x - 0.8 * dir.y, 0.8 * dir.x - 0.6 * dir.y);
-        frequency *= 1.29;
-    }
-    curve *= 0.62 * smoothstep(0.0, 2.0, depth);
-    let area = abs((1.0 + curve.x) * (1.0 + curve.z) - curve.y * curve.y);
-    let focus = 1.0 - smoothstep(0.0, 0.23 + foot, area);
-    let direct = smoothstep(0.0, 0.32, sun.y) * smoothstep(0.0, 18.0, frame.sun.g);
-    return 2.4 * focus * direct * (1.0 - smoothstep(0.06, 0.35, foot)) * exp(-depth * 0.12);
+    let q = at * 1.25 + 0.42 * vec2f(w_noise(at * 0.9 + time * 0.21), w_noise(at * 0.9 + 14.7 - time * 0.17))
+        + 0.17 * vec2f(w_noise(at * 2.6 - time * 0.33), w_noise(at * 2.6 + 8.1 + time * 0.29));
+    let soft = 0.10 + 0.05 * saturate(depth * 0.25);
+    let a = w_wall(q + vec2f(time * 0.10, time * 0.06), time * 1.1);
+    let b = w_wall(q * 0.83 + vec2f(7.3 - time * 0.08, 2.9 + time * 0.05), time * 0.9 + 4.0);
+    let near = vec3f(0.0, 0.012, 0.030);
+    let first = soft / (soft + max(vec3f(a) - near, vec3f(0.0)));
+    let second = soft / (soft + max(vec3f(b) - near, vec3f(0.0)));
+    // Bright where both nets cross, faint along one alone, and stronger here than there.
+    let some = 0.75 + 0.55 * w_noise(at * 0.37 + vec2f(time * 0.07, 3.3));
+    let net = (first * second * 2.3 + pow(first, vec3f(3.0)) * 0.42 + pow(second, vec3f(3.0)) * 0.30) * some;
+    return (net - 0.24) * 1.75 * share;
 }
 
 fn w_light_in() -> vec3f {
     return sky(vec3f(0.0, 1.0, 0.0), 1.0) + frame.sun.rgb * max(frame.to_sun.y, 0.0) * 0.3183;
+}
+
+// How much of the body is there at its own ends.
+fn cover_of(kind: f32, p: Placed) -> f32 {
+    if (kind > 0.5 && kind < 1.5) { return 1.0 - smoothstep(0.965, 1.0, length((p.uv2 - body.center.xy) / max(body.center.zw, vec2f(0.001)))); }
+    if (kind > 1.5 && kind < 2.5) { return smoothstep(0.0, 1.0, p.data.w); }
+    return 1.0;
+}
+
+// How much a thing that stands out of the water upstream troubles it here, from 0 to 1: the water
+// piles up against it and leaves a wake behind it.
+fn w_wake(world: vec3f, dir: vec2f, foot: f32) -> f32 {
+    if (foot > 0.12) { return 0.0; }
+    var clear = 1.0;
+    for (var i = 0; i < 6; i++) {
+        let far = select(f32(i) * 0.42 - 0.35, -0.22, i == 0);
+        let side = 0.12 * far * sin(f32(i) * 2.4 + world.x + world.z);
+        let q = world + vec3f(-dir.x * far - dir.y * side, 0.10, -dir.y * far + dir.x * side);
+        let clip = frame.view_proj * vec4f(q, 1.0);
+        if (clip.w <= 0.05) { continue; }
+        let pixel = (clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * frame.time.zw;
+        if (any(pixel < vec2f(1.0)) || any(pixel > frame.time.zw - 1.0)) { continue; }
+        let g = scene_place(pixel);
+        // Something is there when the scene stands above the water about where the ray looked.
+        let there = smoothstep(0.0, 0.14, g.y - world.y) * (1.0 - smoothstep(0.08, 0.60, length(g.xz - q.xz)));
+        clear *= 1.0 - 0.72 * there * (1.0 - max(far, 0.0) / 2.1);
+    }
+    return 1.0 - clear;
 }
 
 fn w_shade(p_in: Placed, below: bool) -> Surface {
@@ -207,46 +284,77 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
     let wave = w_move(p_in.uv2, time, cell);
     let world_y = p_in.world.y;
     let p = p_in;
-    if (kind > 0.5 && kind < 1.5) {
-        let q = (p_in.uv2 - body.center.xy) / max(body.center.zw, vec2f(0.001));
-        let cover = 1.0 - smoothstep(0.965, 1.0, length(q));
-        if (cover <= 0.002) { s.alpha = 0.0; return s; }
-        s.alpha = cover;
-    }
-    // A river's ends melt into the water they meet.
-    if (kind > 1.5 && kind < 2.5) {
-        if (p.data.w <= 0.002) { s.alpha = 0.0; return s; }
-        s.alpha = smoothstep(0.0, 1.0, p.data.w);
-    }
+    // Lakes end at their ellipse, and a river's ends melt into the water they meet.
+    s.alpha = cover_of(kind, p);
+    if (s.alpha <= 0.002) { s.alpha = 0.0; return s; }
     let eye = frame.eye.xyz;
     let forward = frame.forward.xyz;
     let sd = scene_depth(p.at);
     let solid = sd < 100000.0;
     let deep = dot(p.world - eye, forward);
-    // What stands in front of the wave hides it: the ground at a shore, or a thing above it.
-    if (!below && solid && sd < deep - max(0.02, deep * 0.0005)) { s.alpha = 0.0; return s; }
+    let river = kind > 1.5 && kind < 2.5;
     let ground = scene_place(p.at);
+    // What stands in front of the wave hides it, seen from above and from below.
+    if (solid && sd < deep - max(0.02, deep * 0.0005)) {
+        s.alpha = 0.0;
+        // Ground that waves have just left is dark and wet, a hand high above the water.
+        let level = select(body.frame.y, p.world.y, river);
+        let reach = 0.05 + min(body.frame.w * 0.10, 0.22) + 0.03 * w_noise(ground.xz * 1.3);
+        let up = ground.y - level;
+        if (!below && up > -0.3 && up < reach && sd < 160.0) {
+            s.color = vec3f(0.0);
+            s.gleam = 0.0;
+            s.roughness = 1.0;
+            var there = 1.0 - smoothstep(0.8, 1.6, length(ground.xz - p.world.xz));
+            if (kind < 0.5) { there = 1.0; }
+            if (kind > 0.5 && kind < 1.5) { there = 1.0 - smoothstep(1.0, 1.06, length((ground.xz - body.center.xy) / max(body.center.zw, vec2f(0.001)))); }
+            s.alpha = 0.45 * there * cover_of(kind, p) * (1.0 - smoothstep(reach * 0.35, reach, up)) * (1.0 - smoothstep(80.0, 160.0, sd));
+        }
+        return s;
+    }
     var n = w_normal(p_in.uv2, time, foot);
-    if (below) { n = -n; }
+    let steep = p.data2.x;
+    let half_wide = max(p.data2.y, 0.01);
+    let speed = length(p.data.xy);
+    let dir = select(vec2f(1.0, 0.0), p.data.xy / max(speed, 0.001), speed > 0.01);
+    // Water that falls or races is rough: 0 on a quiet stretch, 1 in rapids.
+    let wild = select(0.0, saturate(steep * 9.0 + max(speed - 1.5, 0.0) * 0.20), river);
+    // Two short journeys along the current, out of step, keep it from stretching for ever in bends.
+    let clock = time * 0.55 + 0.35 * w_noise(p_in.uv2 * 0.13);
+    let first = fract(clock);
+    let second = fract(clock + 0.5);
+    let share = abs(first * 2.0 - 1.0);
+    let bank = smoothstep(0.55, 1.0, abs(p.uv.y));
+    let flow = p.data.xy * (1.0 - 0.55 * bank) * (1.0 + 1.5 * wild);
     if (look.spot.w > 0.5) {
-        let speed = length(p.data.xy);
-        let bank = smoothstep(0.45, 1.0, abs(p.uv.y));
-        let flow = p.data.xy * (1.0 - 0.58 * bank);
-        var wind = body.wave_a[0].xy;
-        if (kind > 1.5 && kind < 2.5 && speed > 0.01) { wind = p.data.xy / speed; }
-        // Two short journeys keep the current from stretching forever in bends.
-        let phase = fract(time * 0.25);
-        let drift = phase * 4.0 - 2.0;
-        var g = w_ripples(p_in.uv2 - flow * drift, time, wind, look.tune.z, foot);
+        var g = vec2f(0.0);
         if (speed > 0.01) {
-            let other = fract(phase + 0.5) * 4.0 - 2.0;
-            g = mix(g, w_ripples(p_in.uv2 - flow * other, time, wind, look.tune.z, foot), abs(drift) * 0.5);
+            let q0 = p_in.uv2 - flow * (first - 0.5) * 1.8;
+            let q1 = p_in.uv2 - flow * (second - 0.5) * 1.8 + 5.3;
+            let strong = look.tune.z * (0.8 + 3.2 * wild);
+            // Slack sheets on a calm run, short steep ones in rapids.
+            g = mix(w_ripples(q0, time, dir, strong, foot), w_ripples(q1, time, dir, strong, foot), share);
+            g += mix(w_ripples(q0 * 2.7, time * 1.7, dir, strong, foot * 2.7), w_ripples(q1 * 2.7, time * 1.7, dir, strong, foot * 2.7), share) * (0.35 + 0.65 * wild);
+        } else {
+            let wind = body.wave_a[0].xy;
+            let sea = saturate(body.frame.w * 1.4);
+            g = w_ripples(p_in.uv2, time, wind, look.tune.z, foot);
+            // Longer chop across the swell, which breaks its long even ridges.
+            g += w_ripples(p_in.uv2 * 0.23 + 3.1, time * 0.5, vec2f(wind.x * 0.8 - wind.y * 0.6, wind.x * 0.6 + wind.y * 0.8), look.tune.z * 1.25 * sea, foot * 0.23);
         }
         n = normalize(n + vec3f(-g.x, 0.0, -g.y));
     }
+    if (river) { n = normalize(n + vec3f(dir.x, 0.0, dir.y) * steep); }
+    if (below) { n = -n; }
     let view = normalize(eye - p.world);
     let nv = saturate(dot(n, view));
-    let fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+    var fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+    if (below) {
+        // Out of water light bends away, until past 49 degrees the surface is a mirror.
+        let out = 1.0 - 1.777 * (1.0 - nv * nv);
+        fres = select(1.0, 0.02 + 0.98 * pow(1.0 - sqrt(max(out, 0.0)), 5.0), out > 0.0);
+        fres = mix(fres, 1.0, 1.0 - smoothstep(0.0, 0.30, out));
+    }
     let surf_depth = max(dot(p.world - eye, forward), 0.02);
     var thickness = look.deep.w * 2.0;
     var vert_depth = look.deep.w * 2.0;
@@ -277,10 +385,15 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
             var sample = at;
             if (!(od < 100000.0 && od >= surf_depth - 0.1)) { sample = p.at; }
             refr = scene_color(sample / frame.time.zw);
+            // The water is as thick as where the bent ray lands, or a rock's edge would show twice.
+            let g = scene_place(sample);
+            thickness = max(scene_depth(sample) - surf_depth, 0.0);
+            let under = max(world_y - g.y, 0.0);
             if (look.flags.w > 0.5 && look.tune.y > 0.0) {
-                let g = scene_place(sample);
-                refr *= 1.0 + w_focus(g, vert_depth, time, foot) * look.tune.y;
+                refr *= max(vec3f(1.0) + w_focus(g, under, time, foot) * look.tune.y, vec3f(0.25));
             }
+            // Its light came down through the water as well.
+            refr *= exp(-look.murk.rgb * under * 0.6);
         }
     }
     let absorb = exp(-look.murk.rgb * thickness);
@@ -289,66 +402,124 @@ fn w_shade(p_in: Placed, below: bool) -> Surface {
     let scatter = scatter_color * w_light_in() * (1.0 - absorb) * 0.55;
     let transmit = select(1.0, 1.0 - fres, refract_on);
     var emission = refr * absorb * transmit + scatter * transmit;
+    if (below) {
+        // What the surface mirrors is the water under it; both sink into the same murk as the rest.
+        let tilt = dot(n.xz, view.xz);
+        let glint = smoothstep(0.02, 0.45, tilt + 0.25 * w_noise(p_in.uv2 * 1.4 + time * 0.2));
+        let mirrored = mix(look.deep.rgb, look.shallow.rgb * 1.7, 0.25 + 0.75 * glint) * w_light_in() * 0.85;
+        emission = (refr * (1.0 - fres) + mirrored * fres) * absorb
+            + mix(look.shallow.rgb, look.deep.rgb, saturate(thickness / 14.0)) * w_light_in() * (1.0 - absorb) * 0.85;
+        if (look.flags.w > 0.5 && look.tune.y > 0.0) {
+            emission += w_shafts(p.at, eye, -view, min(length(p.world - eye), 16.0), max(world_y, eye.y), time);
+        }
+    }
 
     var foam = 0.0;
     if (look.flags.z > 0.5) {
-        if (!below && solid) {
-            let river = kind > 1.5 && kind < 2.5;
-            let band = max(look.foam.w * select(0.45, 1.0, river), 0.025);
-            let q = p_in.uv2;
-            let swirl = w_noise(q * 0.32 + vec2f(time * 0.035, -time * 0.027)) * 0.62
-                + w_noise(q * 1.15 + vec2f(-time * 0.06, time * 0.04) + 7.3) * 0.38;
-            // Lines of foam follow lines of equal depth and roll towards the shore.
-            let spacing = band * 0.24;
-            let phase = vert_depth / spacing + time * 0.42 + swirl * 1.5;
-            let f = fract(phase);
-            let lead = smoothstep(0.64, 0.90, f) * (1.0 - smoothstep(0.95, 1.0, f));
-            let lace = (1.0 - smoothstep(0.0, 0.45, f)) * 0.42;
-            let grain = w_noise(q * 2.6 + vec2f(time * 0.11, -time * 0.09));
-            let broken = saturate(0.62 + 0.38 * grain);
-            let fade = 1.0 - smoothstep(band * 0.70, band * 1.12, vert_depth);
-            let edge = 1.0 - smoothstep(0.0, band * 0.10, vert_depth);
-            foam = max(foam, saturate((lead * 1.15 + lace * 0.6) * broken * fade + edge * 0.7));
+        let q = p_in.uv2;
+        let calm = max(body.frame.w, 0.001);
+        var amount = 0.0;
+        if (!below && solid && !river) {
+            // Waves run up the shore as fronts, sharp towards the land, with lace left behind them.
+            let band = max(look.foam.w * min(calm * 0.8, 1.0), 0.03);
+            let swirl = w_noise(q * 0.11 + vec2f(time * 0.02, -time * 0.017)) * 0.9 + w_noise(q * 0.42 + 7.3) * 0.35;
+            let roll = vert_depth / band * 1.7 + time * 0.16 + swirl;
+            let f = fract(roll);
+            let front = smoothstep(0.0, 0.07, f) * exp(-f * 2.6);
+            let some = 0.55 + 0.45 * w_noise(q * 0.21 + floor(roll) * 5.7);
+            let lively = saturate(calm * 1.6);
+            amount = front * some * (1.0 - smoothstep(band * 0.55, band * 1.15, vert_depth)) * lively * 1.05;
+            amount = max(amount, (1.0 - smoothstep(0.0, 0.03 + band * 0.07, vert_depth)) * (0.35 + 0.4 * lively));
         }
-        let reach = max(body.frame.w, 0.001);
-        let high = wave.height / reach;
-        let steep = saturate((1.0 - n.y) * 3.2);
-        let crest = smoothstep(0.12, 0.45, high) * saturate(0.4 + 1.6 * steep);
-        let fleck = 0.5 + 0.5 * w_noise(p_in.uv2 * 0.45 + vec2f(time * 0.07, time * 0.05));
-        foam = max(foam, smoothstep(0.25, 0.68, crest * (0.55 + 0.45 * fleck)) * look.spot.y);
-        let speed = length(p.data.xy);
-        if (speed > 0.05) {
-            // Follow distance along the channel, so the lines turn with the banks.
-            let across = p.uv.y;
-            let eddy = w_noise(vec2f(p.uv.x * 0.43, across * 4.0) + vec2f(-time * 0.3, 0.0));
-            let lane = across * 14.0 + eddy * (0.25 + 1.4 * abs(across));
-            let along = p.uv.x - speed * time;
-            let trail = w_noise(vec2f(along * 0.44, lane));
-            let flecks = w_noise(vec2f(along * 2.3, lane * 3.2));
-            let shallow = 1.0 - smoothstep(0.08, 0.65, vert_depth);
-            let broken = smoothstep(0.22, 0.82, trail + flecks * 0.42 + shallow * 0.25);
-            let rapids = broken * saturate(speed * 0.44) * look.spot.z;
-            foam = max(foam * (0.24 + 0.36 * broken), rapids * (0.45 + shallow));
+        if (!river) {
+            // Only the tops of tall waves break, in patches that come and go, and leave streaks.
+            let high = wave.height / calm;
+            let gusts = w_noise(q * 0.045 + vec2f(time * 0.02, 0.0)) * 0.5 + w_noise(q * 0.19 - time * 0.03) * 0.32;
+            let crest = smoothstep(0.24, 0.72, high + gusts * 0.55) * saturate(calm * 1.1 - 0.45);
+            amount = max(amount, crest * look.spot.y * 0.56);
+            foam = w_lace(q, amount, time, foot);
+        } else {
+            // Only what lies right under counts, not a stone seen through the water from the side.
+            let under_it = 1.0 - smoothstep(0.10, 0.45, length(ground.xz - p.world.xz));
+            let shallow = (1.0 - smoothstep(0.04, 0.42, vert_depth)) * under_it;
+            let wake = select(w_wake(p.world, dir, foot), 0.0, below);
+            let edge = bank * 0.18 + select(shallow * 0.42, 0.0, below || !solid);
+            // Long lines drift down the middle of the stream.
+            let line = saturate(w_noise(vec2f(p.uv.x * 0.10 - time * 0.15, p.uv.y * half_wide * 1.1)) * 0.9 + 0.1) * 0.40;
+            amount = saturate((line + edge) * min(speed * 0.7, 1.0) + wild * (0.74 + 0.20 * shallow) + wake * 0.80) * look.spot.z;
+            // Foam lives in metres along and across the channel, stretched by the current.
+            let stretch = vec2f(0.62, 1.0);
+            let lane = vec2f(p.uv.x, p.uv.y * half_wide);
+            let run = speed * (1.0 - 0.55 * bank) * (1.0 + 1.5 * wild);
+            let a = (lane - vec2f(run * (first - 0.5) * 1.8, 0.0)) * stretch * 1.35;
+            let b = (lane - vec2f(run * (second - 0.5) * 1.8, 0.0) + vec2f(0.0, 4.9)) * stretch * 1.35;
+            foam = mix(w_lace(a, amount, time, foot), w_lace(b, amount, time, foot), share);
         }
         foam = saturate(foam * look.tune.w);
+        if (below) { foam *= 0.4; }
     }
     if (!below && solid) {
         // The surface melts into the sand at its edge, so no step shows where the water stops.
-        s.alpha = min(s.alpha, smoothstep(0.0, max(look.foam.w * select(0.16, 0.06, kind > 1.5 && kind < 2.5), 0.015), vert_depth));
+        s.alpha = min(s.alpha, smoothstep(0.0, 0.05, vert_depth));
     }
-    emission *= 1.0 - foam;
-    s.color = look.foam.rgb * foam;
+    // Thin foam lets the water through, and stirred water under it is pale with air.
+    emission = emission * (1.0 - foam) + look.shallow.rgb * w_light_in() * wild * 0.10 * (1.0 - foam);
+    s.color = look.foam.rgb * foam * (0.72 + 0.28 * foam);
     s.emission = emission;
     s.normal = n;
     s.shape_normal = n;
     var rough = look.murk.w;
-    if (kind > 1.5 && kind < 2.5) { rough += 0.085; }
+    rough += wild * 0.10;
     rough = mix(rough, 0.9, foam);
     s.roughness = clamp(rough, 0.02, 0.95);
     s.metal = 0.0;
     s.gleam = mix(0.02, 0.0, foam);
     s.occlusion = mix(1.0, 0.95, foam);
+    if (below) { s.gleam = 0.0; }
     return s;
+}
+
+// Beams that the waves cut out of the sunlight, and specks that drift in it, up to `far` metres away.
+fn w_shafts(pixel: vec2f, eye: vec3f, dir: vec3f, far: f32, top: f32, time: f32) -> vec3f {
+    let sun = frame.to_sun.xyz;
+    let down = refract(-sun, vec3f(0.0, 1.0, 0.0), 0.75);
+    let direct = smoothstep(0.0, 0.30, sun.y);
+    if (direct <= 0.0) { return vec3f(0.0); }
+    // Each step starts elsewhere in its share of the way, which smoothing over time makes even.
+    let start = fract(52.9829189 * fract(dot(floor(pixel), vec2f(0.06711056, 0.00583715))) + frame.time.x * 7.13);
+    let steps = 12;
+    let step_far = far / f32(steps);
+    var beams = 0.0;
+    var sum = vec3f(0.0);
+    for (var i = 0; i < steps; i++) {
+        let away = (f32(i) + start) * step_far;
+        let at = eye + dir * away;
+        let depth = top - at.y;
+        if (depth <= 0.0) { break; }
+        // Where the light that passes here came in.
+        let q = at.xz + down.xz * depth / min(down.y, -0.01);
+        let a = w_noise(q * 0.75 + vec2f(time * 0.13, time * 0.09));
+        let b = w_noise(q * 1.7 + vec2f(5.2 - time * 0.16, 9.1 + time * 0.12));
+        beams = smoothstep(0.12, 0.75, a * 0.75 + b * 0.45);
+        sum += beams * exp(-look.murk.rgb * (away + depth * 0.7)) * step_far;
+    }
+    // Water throws light on in the way it was going.
+    let ahead = saturate(dot(dir, -down));
+    let toward = 0.35 + 1.3 * pow(ahead, 5.0);
+    var light = sum * look.shallow.rgb * frame.sun.rgb * 0.3183 * direct * toward * 0.55;
+    // Specks: one to a cube of water, seen where a sheet through the cubes passes close by it.
+    for (var i = 0; i < 4; i++) {
+        let away = 0.55 + f32(i) * 0.62;
+        if (away > far) { break; }
+        let at = (eye + dir * away) * 4.6 + vec3f(time * 0.10, -time * 0.05, time * 0.07);
+        let cell = floor(at);
+        let c = w_chance2(vec2i(vec2f(cell.x + cell.y * 57.0, cell.z - cell.y * 113.0)));
+        let d = w_chance2(vec2i(vec2f(cell.z * 31.0 + cell.y, cell.x * 17.0 - cell.z)));
+        let off = at - cell - vec3f(0.2 + 0.6 * c.x, 0.2 + 0.6 * c.y, 0.2 + 0.6 * d.x);
+        let size = 0.006 + 0.016 * d.y;
+        light += (1.0 - smoothstep(size * 0.3, size, length(off))) * exp(-look.murk.rgb * away) * w_light_in() * 0.16 * step(0.35, d.y);
+    }
+    return light;
 }
 
 fn w_under(p: Placed) -> Surface {
@@ -367,27 +538,21 @@ fn w_under(p: Placed) -> Surface {
     if (eye.y >= top) { s.alpha = 0.0; return s; }
     let across = across_at(p.at);
     let dir = normalize(frame.forward.xyz + frame.right.xyz * across.x + frame.up.xyz * across.y);
-    if (dir.y > 0.0001) {
-        let to_surf = (top - eye.y) / dir.y;
-        let sd = scene_depth(p.at);
-        if (to_surf > 0.0 && to_surf < min(sd, 1e5)) {
-            s.alpha = 0.0;
-            return s;
-        }
-    }
+    // It covers the whole picture, and the surface seen from below is drawn over it.
     let px = p.at / frame.time.zw;
     var col = scene_color(px);
     let sd = scene_depth(p.at);
     let thick = min(sd, 60.0);
-    if (look.flags.w > 0.5 && look.tune.y > 0.0 && sd < 100000.0) {
+    let rich = look.flags.w > 0.5 && look.tune.y > 0.0;
+    if (rich && sd < 100000.0) {
         let g = scene_place(p.at);
         let foot = sd * 2.0 * length(frame.up.xyz) / frame.time.w;
-        let glow = w_focus(g, max(top - g.y, 0.0), time, foot) * look.tune.y;
-        col = col * (1.0 + glow) + look.shallow.rgb * w_light_in() * glow * 0.55;
+        col *= max(vec3f(1.0) + w_focus(g, max(top - g.y, 0.0), time, foot) * look.tune.y, vec3f(0.25));
     }
     let absorb = exp(-look.murk.rgb * thick);
     let scatter_color = mix(look.shallow.rgb, look.deep.rgb, saturate(thick / 14.0));
-    let scatter = scatter_color * w_light_in() * (1.0 - absorb) * 0.85;
+    var scatter = scatter_color * w_light_in() * (1.0 - absorb) * 0.85;
+    if (rich) { scatter += w_shafts(p.at, eye, dir, min(thick, 16.0), top, time); }
     s.emission = col * absorb + scatter;
     s.color = vec3f(0.0);
     s.alpha = 1.0;
@@ -433,18 +598,24 @@ fn place(v: Vertex, i: u32) -> Placed {
     p.tangent = vec4f(1.0, 0.0, 0.0, 1.0);
     p.uv2 = rest;
     p.data = v.flow;
+    p.data2 = vec4f(v.river, 0.0, 0.0);
     return p;
 }
 
 fn surface(p: Placed, front: bool) -> Surface {
     if (body.frame.x > 2.5) { return w_under(p); }
-    return w_shade(p, frame.eye.xyz.y < p.world.y);
+    // Under water is on the lower side of the sheet, not merely lower than it: a stream may run down a hill above the eye.
+    let across = cross(dpdx(p.world), dpdy(p.world));
+    let side = dot(across, frame.eye.xyz - p.world) * across.y;
+    return w_shade(p, side < 0.0);
 }
 
 fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
     if (body.frame.x > 2.5) { return vec3f(0.0); }
     return standard_light(s, p, b);
 }
+
+fn w_stride(part: f32, steps: f32, far: f32) -> f32 { return 2.0 * part / steps * far; }
 
 // What the screen's solid scene shows in the mirror of the water: marched along the reflected ray
 // from the wave's own place and normal, against the solid scene's depth.
@@ -476,14 +647,18 @@ fn w_reflected_scene(world: vec3f, n: vec3f, rough: f32) -> vec4f {
     var low = 0.0;
     var hit = -1.0;
     for (var i = 0; i < steps; i++) {
-        let t = (f32(i) + 0.5) / f32(steps) * cut;
+        // Short steps first, for what stands at the water's edge.
+        let part = (f32(i) + 0.5) / f32(steps);
+        let t = part * part * cut;
         let pt = start + r * far * t;
         let depth = dot(pt - eye, frame.forward.xyz);
         let clip = frame.view_proj * vec4f(pt, 1.0);
         if (clip.w <= 0.02) { break; }
         let pixel = clamp(clip.xy / clip.w * half_size + frame.time.zw * 0.5, vec2f(0.0), frame.time.zw - 1.0);
         let sd = scene_depth(pixel);
-        if (sd < 100000.0 && depth > sd + 0.015) {
+        // A ray that passes far behind a thing has not met it.
+        let stride = w_stride(part, f32(steps), cut * far);
+        if (sd < 100000.0 && depth > sd + 0.015 && depth < sd + 0.4 + stride * 1.5) {
             var lo = low;
             var hi = t;
             for (var k = 0; k < 5; k++) {

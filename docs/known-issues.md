@@ -28,7 +28,8 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Soft sprites sort within their batch when given the camera. Ribbons and separate batches still sort as whole draws.
 - See-through models cost a draw each. Widely different detail models can show a stipple in the transition before temporal smoothing settles or with it off.
 - In low, fast views, ground detail softens at grazing angles. Clouds use five samples through a shallow layer and can still look flat near the horizon.
-- Underwater light uses a wave approximation and direct sunlight. It does not trace the shadows of objects between the surface and the bed.
+- The nets of light on a bed under water and the shafts seen from below are patterns, not traced waves. They know the direct sun but not the shadows of what stands in its way, so they also show on a bed in shade.
+- Rivers know what stands in them only by what is in the picture, so the wake of a stone ends where the stone leaves the view. Rapids are drawn as slope, foam and rough water; the surface itself stays smooth.
 
 ## People
 
