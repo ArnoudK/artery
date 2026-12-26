@@ -92,6 +92,8 @@ The engine never calls a graphics API: everything goes through the streams of `a
 - Pictures are drawn in order, and each keeps its place in the list, where its memory of the last frame belongs. A canvas seen in its own picture shows the picture before.
 - Light is in real units: lamps in lumens, falling light in kilolux, shining light in kilonits. `Light.at` gives a sky and sun that agree, and `Look.exposure` brings it to the screen. Other numbers work too, as long as sun, sky and lamps agree.
 - Lamp shadows are kept until something moves in their reach. A `Draw` that looks the same as last time says `still`, or lamps round it are drawn again in every picture.
+- Clouds are a layer of real depth on a round earth, marched at half the picture's size. `Air.clouds`, `cloud_depth`, `cloud_height` and `wind` shape them, and `Quality.cloud_steps` says how finely. Thin ones lie higher up.
+- Cloud shadows come from the same clouds, so what covers the sun shades the ground below it. They lie on everything that takes sunlight or moonlight, never to black. The wind moves both alike.
 - `Thing.id` tells things apart when the list changes. Without ids, what moves up the list seems to jump.
 - `Quality` says how much work goes into a picture and `Look` what film and lens make of it. What is off costs nothing. Changing the quality may make shaders anew, so do it in a menu.
 

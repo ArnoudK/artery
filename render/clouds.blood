@@ -1,0 +1,205 @@
+/// The clouds of `Air`: the map of their weather, their shape, and the shadow they draw on the ground.
+///
+/// One field of clouds stands over the world and drifts with `Air.wind`. Shaders cut it from two
+/// textures that repeat: a map of the weather made here, whose red says how soon a place is under cloud
+/// as cover grows, and a volume of billows made once on the GPU. Pictures look through it at half their
+/// size, mirrors and probes see a dome of it, and a square of the ground round the eye keeps the share of
+/// sun or moon it lets by.
+namespace artery.render
+
+/// Texels along a side of the weather's map, and of the volume of billows.
+const WEATHER_SIDE: u32 = 256
+const SHAPES_SIDE: u32 = 128
+/// Texels along a side of the dome.
+const DOME_SIDE: u32 = 256
+/// The square of shade: its texels, the row of the probes' texture it begins at, and the metres that a
+/// texel and thus the square covers. Below a light this low, shadows stop growing longer.
+const SHADE_SIDE: u32 = 512
+const SHADE_ROW: u32 = 704
+const SHADE_TEXEL: f32 = 32.0
+const SHADE_LOW: f32 = 0.05
+
+/// Numbers that shaders share with this file.
+fn shade_numbers() -> str { "const R_SHADE_SIDE = $SHADE_SIDE.0;\nconst R_SHADE_ROW = $SHADE_ROW.0;\nconst R_SHADE_LOW = $SHADE_LOW;\n" }
+
+/// What scene shaders are told of the clouds' shade. Without a reach there is none.
+@derive(Copy) struct Shade {
+    /// The middle of the square, and half its side in metres.
+    x: f32 = 0.0
+    z: f32 = 0.0
+    reach: f32 = 0.0
+    /// The share of light let by beyond the square, and how high the clouds begin.
+    mean: f32 = 1.0
+    base: f32 = 0.0
+}
+
+/// The shade under `light` round an eye. Its square moves by whole texels, so shadows hold still.
+fn Light.cloud_shade(l: Light, eye: math.Vec3) -> Shade {
+    let .Air { it } = l.sky else { return Shade {} }
+    if it.clouds <= 0.0 || l.to_sun.y <= 0.0 { return Shade {} }
+    Shade {
+        x: (eye.x / SHADE_TEXEL).floor() * SHADE_TEXEL, z: (eye.z / SHADE_TEXEL).floor() * SHADE_TEXEL, reach: (SHADE_SIDE - 1).to_f32() * SHADE_TEXEL * 0.5
+        mean: 1.0 - it.clouds.min(1.0) * (1.0 - it.shade_least()) * it.shade_share(), base: it.cloud_height * 1000.0
+    }
+}
+
+/// The share of direct light that comes through the middle of a cloud.
+fn Air.shade_least(a: Air) -> f32 { (0.26 - 0.16 * a.cloud_depth).max(0.08).min(0.26) }
+
+/// How much of its shade a cloud draws on the ground. `Air.cloud_clear` already dims all direct light
+/// under a closed sky, so there single clouds draw fainter shadows and nothing is dimmed twice.
+fn Air.shade_share(a: Air) -> f32 { if a.clouds <= 0.0 { 0.0 } else { 1.0 - 0.85 * smooth(0.45, 0.98, a.clouds) } }
+
+/// Kilometres from the flat feet of clouds to their highest tops.
+fn Air.cloud_tall(a: Air) -> f32 { 0.45 + 0.85 * a.cloud_depth.max(0.0).min(1.5) }
+
+/// The last numbers of `AIR_WGSL`: height, least light, share of shade, and what a kilometre of dense cloud takes.
+fn push_cloud_numbers(mut out: Vec<f32>, a: Air) {
+    push4(mut out, a.cloud_tall(), a.shade_least(), a.shade_share(), 34.0 * a.cloud_depth.max(0.0).min(1.5))
+}
+
+@overflow(wrap)
+fn mixed_cell(x: u32, y: u32, seed: u32) -> f32 {
+    let h: u32 = (x * 0x9E3779B1) ^ (y * 0x85EBCA77) ^ (seed * 0xC2B2AE3D)
+    h = (h ^ (h >> 15)) * 0x2C1B3C6D
+    h = (h ^ (h >> 12)) * 0x297A2D39
+    ((h ^ (h >> 15)) >> 8).to_f32() / 16777216.0
+}
+
+/// A slope at a corner of the noise, from -1 to 1 along each side.
+fn slope_at(x: u32, y: u32, seed: u32) -> (f32, f32) { (mixed_cell(x, y, seed) * 2.0 - 1.0, mixed_cell(x, y, seed + 7919) * 2.0 - 1.0) }
+
+/// Along a row that lies `part` of the way from corners `row` to `under`, noise beside a corner is a
+/// line: its value at the corner, and its slope.
+fn line_at(x: u32, row: u32, under: u32, part: f32, seed: u32) -> (f32, f32) {
+    let (p, q) = (slope_at(x, row, seed), slope_at(x, under, seed))
+    let s: f32 = part * part * part * (part * (part * 6.0 - 15.0) + 10.0)
+    ((p.1 * part) * (1.0 - s) + (q.1 * (part - 1.0)) * s, p.0 * (1.0 - s) + q.0 * s)
+}
+
+/// Adds smooth noise of `across` by `down` cells to a square map, joined at its sides, after Perlin.
+fn add_noise(mut to: [f32], side: u32, across: u32, down: u32, seed: u32, size: f32) {
+    let (wide, tall): (f32, f32) = (across.to_f32() / side.to_f32(), down.to_f32() / side.to_f32())
+    for y in 0..side {
+        let v: f32 = (y.to_f32() + 0.5) * tall
+        let row: u32 = v.to_u32()
+        let under: u32 = (row + 1) % down
+        let fy: f32 = v - row.to_f32()
+        let (cell, a, b) = (0u32, line_at(0, row, under, fy, seed), line_at(1 % across, row, under, fy, seed))
+        for x in 0..side {
+            let u: f32 = (x.to_f32() + 0.5) * wide
+            while cell < u.to_u32() {
+                cell += 1
+                a = b
+                b = line_at((cell + 1) % across, row, under, fy, seed)
+            }
+            let fx: f32 = u - cell.to_f32()
+            let sx: f32 = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+            let (left, right): (f32, f32) = (a.0 + a.1 * fx, b.0 + b.1 * (fx - 1.0))
+            to[(y * side + x).to_u64()] += (left + (right - left) * sx) * size
+        }
+    }
+}
+
+/// Steps that ranks are counted in.
+const RANK_BINS: u64 = 4096
+
+/// Puts each value's rank among all in its place, from 0 to 1, so that a share `s` of them lies over `1 - s`.
+fn rank_all(mut all: [f32]) {
+    let (low, high): (f32, f32) = (all[0], all[0])
+    for v in all {
+        low = low.min(v)
+        high = high.max(v)
+    }
+    assert high > low
+    let counts: Vec<u32> = Vec.filled(RANK_BINS + 1, 0)
+    let scale: f32 = (RANK_BINS - 1).to_f32() / (high - low)
+    for v in all { counts[((v - low) * scale).to_u64() + 1] += 1 }
+    for i in 1..RANK_BINS + 1 { counts[i] += counts[i - 1] }
+    let whole: f32 = all.len.to_f32()
+    for v in mut all {
+        let at: f32 = (v - low) * scale
+        let bin = at.to_u64()
+        let (from, to): (f32, f32) = (counts[bin].to_f32(), counts[bin + 1].to_f32())
+        v = (from + (to - from) * (at - bin.to_f32())) / whole
+    }
+}
+
+/// The map of the weather, four bytes a texel: how soon a place is under cloud, how high its clouds
+/// grow, and two fields for high ice clouds. It repeats at its sides.
+fn cloud_weather() -> Vec<u8> {
+    let count = WEATHER_SIDE.to_u64() * WEATHER_SIDE.to_u64()
+    let maps: [Vec<f32>; 4] = [Vec.filled(count, 0.0), Vec.filled(count, 0.0), Vec.filled(count, 0.0), Vec.filled(count, 0.0)]
+    // Groups of clouds, and clouds. Finer cells would show the map's texels as boxes; billows do the rest.
+    for (cells, size) in [(4u32, 0.50f32), (9, 0.45), (17, 0.55), (31, 0.30)] { add_noise(mut maps[0], WEATHER_SIDE, cells, cells, cells, size) }
+    for (cells, size) in [(9u32, 0.6f32), (21, 0.4)] { add_noise(mut maps[1], WEATHER_SIDE, cells, cells, cells + 100, size) }
+    for (cells, size) in [(4u32, 0.6f32), (9, 0.4)] { add_noise(mut maps[2], WEATHER_SIDE, cells, cells * 2, cells + 200, size) }
+    for (cells, size) in [(6u32, 0.6f32), (15, 0.4)] { add_noise(mut maps[3], WEATHER_SIDE, cells, cells, cells + 300, size) }
+    for m in mut maps { rank_all(mut m) }
+    let out: Vec<u8> = Vec.with_capacity(count * 4)
+    for i in 0..count { for c in 0..4u64 { out.push((maps[c][i] * 255.0 + 0.5).to_u8()) } }
+    out
+}
+
+/// What clouds are cut from. It is made when the first cloud is drawn.
+@derive(Copy) struct CloudTextures {
+    weather: artery.gpu.Texture
+    shapes: artery.gpu.Texture
+    dome: artery.gpu.Texture
+    repeating: artery.gpu.Sampler
+}
+
+fn shapes_spec() -> TexSpec { TexSpec { format: .Rgba8, width: SHAPES_SIDE, height: SHAPES_SIDE, layers: SHAPES_SIDE, shape: .Volume } }
+
+fn Renderer.cloud_textures(mut r: Renderer, mut gpu: artery.gpu.Stream) -> CloudTextures {
+    if r.skies.clouds is .Some(made) { return made }
+    let weather = gpu.texture(artery.gpu.TextureSpec { format: .Rgba8, width: WEATHER_SIDE, height: WEATHER_SIDE })
+    gpu.write_texture(weather, .Rgba8, 0, 0, WEATHER_SIDE, WEATHER_SIDE, cloud_weather())
+    let made = CloudTextures {
+        weather: weather, shapes: gpu.texture(shapes_spec().gpu(false, true)), dome: target_texture(mut gpu, LIGHT_FORMAT, DOME_SIDE, DOME_SIDE)
+        repeating: gpu.sampler(artery.gpu.SamplerSpec { wrap: .Repeat })
+    }
+    r.skies.clouds = .Some(made)
+    let fill = r.fx(mut gpu, .CloudShapes, .Screen, 1)
+    let shapes = r.graph.outside(made.shapes, shapes_spec())
+    r.graph.compute("cloud shapes", fill, [.Whole { it: shapes }], SHAPES_SIDE / 4, SHAPES_SIDE / 4, SHAPES_SIDE / 4)
+    made
+}
+
+/// The weather, the billows and their sampler as shaders are bound to them.
+fn Renderer.cloud_takes(mut r: Renderer, c: CloudTextures) -> [Take; 3] {
+    let weather = r.graph.outside(c.weather, TexSpec { format: .Rgba8, width: WEATHER_SIDE, height: WEATHER_SIDE })
+    let shapes = r.graph.outside(c.shapes, shapes_spec())
+    [.Whole { it: weather }, .Whole { it: shapes }, .Sampler { it: c.repeating }]
+}
+
+/// Draws the clouds' shade on the ground into its square of the probes' texture.
+fn Renderer.draw_cloud_shade(mut r: Renderer, mut gpu: artery.gpu.Stream, air: Take, frame: Take, probes: Tex) {
+    let s = r.shade
+    if s.reach <= 0.0 { return }
+    let field = r.cloud_takes(r.cloud_textures(mut gpu))
+    let draw = r.fx(mut gpu, .CloudShade, .Screen, 1)
+    let how = r.graph.numbers([s.x, s.z, s.reach, SHADE_ROW.to_f32()])
+    r.graph.cover_area("cloud shade", draw, [air, field[0], field[1], field[2], how, frame], [To { tex: probes, load: .Keep }]
+        [0.0, SHADE_ROW.to_f32(), SHADE_SIDE.to_f32(), SHADE_SIDE.to_f32()])
+}
+
+/// Draws the dome of clouds that the sky's cube and light probes show.
+fn Renderer.draw_cloud_dome(mut r: Renderer, mut gpu: artery.gpu.Stream, sky: [Take; 6], dome: Tex) {
+    let field = r.cloud_takes(r.cloud_textures(mut gpu))
+    let draw = r.fx(mut gpu, .CloudDome, .Screen, 1)
+    let how = r.graph.numbers([32.0, DOME_SIDE.to_f32(), 0.0, 0.0])
+    r.graph.cover("cloud dome", draw, [sky[0], sky[1], sky[2], sky[3], sky[4], sky[5], field[0], field[1], field[2], how], [To { tex: dome }])
+}
+
+/// Draws the clouds behind one picture at half its size.
+fn Renderer.draw_clouds(mut r: Renderer, mut gpu: artery.gpu.Stream, which: u64, sky: [Take; 6], frame: Take, metres: Tex, width: u32, height: u32) -> Tex {
+    let field = r.cloud_takes(r.cloud_textures(mut gpu))
+    let spec = light_spec(half_of(width), half_of(height))
+    if r.kept[which].clouds is .None { r.kept[which].clouds = .Some(gpu.texture(spec.gpu(true, false))) }
+    let out = r.graph.outside(r.kept[which].clouds ?? artery.gpu.SCREEN, spec)
+    let draw = r.fx(mut gpu, .CloudPicture, .Screen, 1)
+    let how = r.graph.numbers([r.quality.cloud_steps.to_f32(), 0.0, 0.0, 0.0])
+    r.graph.cover("clouds", draw, [sky[0], sky[1], sky[2], sky[3], frame, sky[5], field[0], field[1], field[2], how, metres_level(metres, 0)], [To { tex: out }])
+    out
+}

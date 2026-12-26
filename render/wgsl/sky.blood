@@ -18,6 +18,9 @@ struct Air {
     stars_z: vec4f,
     // The share of clouds, how high they are, how fast they drift, and how thick.
     clouds: vec4f,
+    // Kilometres from their feet to their tops, the least light under one, how much of its shade it
+    // draws on the ground, and what a kilometre of dense cloud takes from light.
+    cloud_more: vec4f,
 }
 
 const R_PI = 3.14159265;
@@ -202,15 +205,6 @@ const SKY_LIGHT_WGSL: str = r"
 @group(0) @binding(4) var<uniform> frame: Frame;
 @group(0) @binding(5) var sky_image: texture_2d<f32>;
 
-fn hash(p: vec3f) -> vec3f {
-    var q = vec3u(vec3i(p)) * vec3u(1597334673u, 3812015801u, 2798796415u);
-    q = vec3u(q.x ^ q.y ^ q.z) * vec3u(1597334673u, 3812015801u, 2798796415u);
-    q ^= q >> vec3u(15u);
-    q *= 2246822519u;
-    q ^= q >> vec3u(13u);
-    return vec3f(q >> vec3u(8u)) / 16777216.0;
-}
-
 fn noise(p: vec3f) -> f32 {
     let i = floor(p);
     let f = p - i;
@@ -265,39 +259,6 @@ fn clear_up(dir: vec3f) -> vec3f {
     return textureSampleLevel(clear_air, smooth_clamped, clear_uv(r, dir.y), 0.0).rgb;
 }
 
-// Sample a shallow bank from its base to its sunlit tops.
-fn clouds(dir: vec3f) -> vec4f {
-    if (air.clouds.x <= 0.0 || dir.y < 0.01) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-    let height = air.clouds.y;
-    let far = height / (dir.y + 0.03);
-    let at = (frame.eye.xz * 0.001 + dir.xz * far) + vec2f(1.0, 0.35) * air.clouds.z * frame.time.x * 0.001;
-    let toward = select(air.to_moon.xyz, air.to_sun.xyz, air.to_sun.y > -0.1);
-    let drift = frame.time.x * 0.0005;
-    let edge = (1.0 - air.clouds.x) * 0.76;
-    var depth = 0.0;
-    var lit = 0.0;
-    for (var i = 0; i < 5; i++) {
-        let h = (f32(i) + 0.5) * 0.2;
-        let pos = vec3f((at + dir.xz * min(far, 5.0) * h * 0.12) * 0.65, drift + h * 0.53);
-        let body = billows(pos, 5);
-        let detail = billows(pos * 4.7 + vec3f(body, h, 7.0 + h * 2.0), 3);
-        let density = smoothstep(edge + 0.015, edge + 0.18, body * 0.77 + detail * 0.23 - h * h * 0.14);
-        let ahead = billows(pos + vec3f(toward.xz, toward.y) * 0.18, 4);
-        let thickness = density * air.clouds.w * 0.93;
-        lit += exp(-depth) * (1.0 - exp(-thickness)) * exp(-max(ahead - edge, 0.0) * (6.0 - 4.0 * h));
-        depth += thickness;
-    }
-    let shade = lit / max(1.0 - exp(-depth), 0.0001);
-    let fade = smoothstep(0.01, 0.12, dir.y);
-    let kept = mix(1.0, exp(-depth), fade);
-    let c = dot(dir, toward);
-    let g = 0.6;
-    let phase = 0.6 * (1.0 - g * g) / (4.0 * R_PI * pow(1.0 + g * g - 2.0 * g * c, 1.5)) + 0.4 / (4.0 * R_PI);
-    let sun = air.sun.rgb * clear_up(normalize(air.to_sun.xyz + vec3f(0.0, 0.03, 0.0))) + air.moon.rgb * clear_up(air.to_moon.xyz);
-    let above = sky_light(vec3f(0.0, 1.0, 0.0));
-    return vec4f((sun * phase * 6.4 * shade + above * (1.1 + 0.6 * shade)) * (1.0 - kept), kept);
-}
-
 // Analytical optical depth of the fog layer from `start` out toward the sky along `dir`.
 fn sky_fog_tau(dir: vec3f, start: f32) -> f32 {
     if (frame.haze.x <= 0.0) { return 0.0; }
@@ -317,13 +278,15 @@ fn sky_fog_tau(dir: vec3f, start: f32) -> f32 {
 /// Paints the sky into a cube, from which all rougher views of it come.
 const SKY_CUBE_WGSL: str = r"
 @group(0) @binding(6) var cube: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(7) var cloud_dome: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(cube).x;
     if (id.x >= size || id.y >= size) { return; }
     let dir = cube_dir(id.z, (vec2f(id.xy) + 0.5) / f32(size) * 2.0 - 1.0);
-    let c = clouds(dir);
-    textureStore(cube, id.xy, id.z, vec4f(min(sky_light(dir) * c.a + c.rgb, vec3f(60000.0)), 1.0));
+    var veil = vec4f(0.0);
+    if (air.clouds.x > 0.0 && dir.y > 0.0) { veil = textureSampleLevel(cloud_dome, smooth_clamped, dome_uv(dir), 0.0); }
+    textureStore(cube, id.xy, id.z, vec4f(min(sky_light(dir) * (1.0 - veil.a) + veil.rgb, vec3f(60000.0)), 1.0));
 }
 "
 
@@ -409,7 +372,24 @@ fn moon(dir: vec3f) -> vec4f {
 const SKY_PASS_WGSL: str = r"
 @group(0) @binding(6) var sky_fog: texture_3d<f32>;
 @group(0) @binding(7) var sky_probes: texture_2d<f32>;
+// The clouds of this picture at half its size, or the dome of them for light probes.
+@group(0) @binding(8) var clouds: texture_2d<f32>;
 struct Corner { @builtin(position) at: vec4f, @location(0) across: vec2f }
+
+// The light of clouds, and the share of the sky they hide.
+fn clouds_at(pixel: vec2f, dir: vec3f) -> vec4f {
+    if (air.clouds.x <= 0.0) { return vec4f(0.0); }
+    if (frame.layers.z != 0u) { return select(vec4f(0.0), textureSampleLevel(clouds, smooth_clamped, dome_uv(dir), 0.0), dir.y > 0.0); }
+    let texel = 1.0 / vec2f(textureDimensions(clouds));
+    let uv = pixel * 0.5 * texel;
+    if (r_has_noise()) { return textureSampleLevel(clouds, smooth_clamped, uv, 0.0); }
+    // Nothing later takes the noise out, so four neighbours share it here.
+    var sum = vec4f(0.0);
+    for (var i = 0; i < 4; i++) {
+        sum += textureSampleLevel(clouds, smooth_clamped, uv + (vec2f(vec2i(i & 1, i >> 1u)) - 0.5) * texel, 0.0);
+    }
+    return sum * 0.25;
+}
 
 fn sky_diffuse(n: vec3f) -> vec3f {
     return textureSampleLevel(sky_probes, smooth_clamped, (vec2f(64.0, 0.0) + 1.0 + r_fold(n) * 14.0) / vec2f(textureDimensions(sky_probes)), 0.0).rgb;
@@ -423,7 +403,7 @@ fn sky_diffuse(n: vec3f) -> vec3f {
 @fragment fn fs(in: Corner) -> @location(0) vec4f {
     let dir = normalize(frame.forward.xyz + frame.right.xyz * (in.across.x - frame.jitter.x) + frame.up.xyz * (in.across.y - frame.jitter.y));
     var out = sky_light(dir);
-    let veil = clouds(dir);
+    let veil = clouds_at(in.at.xy, dir);
     if (air.more.z == 1.0) {
         let clear = clear_up(dir);
         let m = moon(dir);
@@ -438,7 +418,7 @@ fn sky_diffuse(n: vec3f) -> vec3f {
     } else if (air.more.z == 0.0 && frame.layers.z == 0u) {
         out += frame.sun.rgb * smoothstep(0.99994, 0.99998, dot(dir, frame.to_sun.xyz)) * 20.0;
     }
-    var sky = out * veil.a + veil.rgb;
+    var sky = out * (1.0 - veil.a) + veil.rgb;
     let has_fog = (frame.lists.w & R_HAS_FOG) != 0u;
     if (frame.haze.x > 0.0) {
         let start = select(0.0, frame.fog.y, has_fog);
@@ -466,7 +446,9 @@ fn sky_diffuse(n: vec3f) -> vec3f {
 const STARS_PASS_WGSL: str = r"
 @group(0) @binding(6) var now_color: texture_2d<f32>;
 @group(0) @binding(7) var stars_metres: texture_2d<f32>;
+// The picture's size, and that of the scene in it.
 @group(0) @binding(8) var<uniform> how: vec4f;
+@group(0) @binding(9) var clouds: texture_2d<f32>;
 
 @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
     let size = how.xy;
@@ -478,9 +460,10 @@ const STARS_PASS_WGSL: str = r"
     let dir = normalize(frame.forward.xyz + frame.right.xyz * on.x + frame.up.xyz * on.y);
     let m = moon(dir);
     let clear = clear_up(dir);
-    let veil = clouds(dir);
+    var hidden = 0.0;
+    if (air.clouds.x > 0.0) { hidden = textureSampleLevel(clouds, smooth_clamped, pixel.xy / size * how.zw * 0.5 / vec2f(textureDimensions(clouds)), 0.0).a; }
     let fog_kept = exp(-sky_fog_tau(dir, 0.0));
-    let sky_dots = stars(dir, 2.0 * length(frame.up.xyz) / size.y) * (1.0 - m.a) * clear * air.more.x * veil.a * fog_kept;
+    let sky_dots = stars(dir, 2.0 * length(frame.up.xyz) / size.y) * (1.0 - m.a) * clear * air.more.x * (1.0 - hidden) * fog_kept;
     return vec4f(min(base.rgb + sky_dots, vec3f(60000.0)), base.a);
 }
 "

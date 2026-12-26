@@ -81,6 +81,8 @@ pub struct Renderer {
     priv asked: Vec<Asked>
     priv time: f32
     priv seconds: f32
+    /// Where clouds shade the ground in the picture being made.
+    priv shade: Shade
     priv next_check: u32
 }
 
@@ -116,7 +118,7 @@ pub fn Renderer.new(mut gpu: artery.gpu.Stream, quality: Quality = Quality {}) -
         blank_metres: gpu.texture(artery.gpu.TextureSpec { format: .R32Float, width: 1, height: 1 }), frames: []
         frames_buffer: gpu.buffer(artery.gpu.UNIFORM, 64 * FRAME_STEP * 4), frames_space: 64 * FRAME_STEP
         lines_buffer: gpu.buffer(artery.gpu.STORAGE, 4096), lines_space: 1024, boxes_buffer: gpu.buffer(artery.gpu.STORAGE, 4096), boxes_space: 1024
-        picked_buffer: gpu.buffer(artery.gpu.STORAGE, 16), picking: .None, asked: [], time: 0.0, seconds: 0.0, next_check: 1
+        picked_buffer: gpu.buffer(artery.gpu.STORAGE, 16), picking: .None, asked: [], time: 0.0, seconds: 0.0, shade: Shade {}, next_check: 1
     }
     quality.check()
     r.lamps.set_layers(quality.lamp_maps)
@@ -128,6 +130,7 @@ fn Quality.check(q: Quality) {
     assert q.scale > 0.2 && q.scale <= 1.0
     assert q.shadow_size >= 256 && q.shadow_size <= 8192 && q.shadow_size % 256 == 0
     assert q.cascades >= 1 && q.cascades <= 4 && q.lamp_maps <= 8 && q.openness <= 3
+    assert q.cloud_steps >= 8 && q.cloud_steps <= 256
     assert q.fog[0] == 0 || q.fog[1] > 0 && q.fog[2] > 1
 }
 
@@ -274,12 +277,14 @@ fn Renderer.paint_given(mut r: Renderer, mut gpu: artery.gpu.Stream, width: u32,
         layers += 1
     }
 
+    let first: u64 = 0
+    while first + 1 < plans.len() && !(plans[first].into is .Screen { .. }) { first += 1 }
+    r.shade = light.cloud_shade(plans[first].view.eye)
+
     // What each view is told, and what it sees.
     let mirrors_at = r.lamps.write(scene.lamps, r.graph.now, q.shadow_size, scene.mirrors)
     if probing { r.shoot_probes(light, scene, around, around_layer, mirrors_at) }
     for i in 0..plans.len() { r.shoot_picture(i, mut plans[i], scene, mirrors_at) }
-    let first: u64 = 0
-    while first + 1 < plans.len() && !(plans[first].into is .Screen { .. }) { first += 1 }
     let picking = r.shoot_pick(plans[first], light, scene)
 
     // Everything that shaders read from buffers.
@@ -403,6 +408,7 @@ fn Renderer.shoot_probes(mut r: Renderer, light: Light, scene: Given, around: [C
             let (lists, words) = r.lamps.list(scene.lamps, v)
             let told = Told.none((side * 6).to_f32(), side.to_f32())
             told.time = r.time
+            told.shade = r.shade
             told.first_layer = layer
             for a in around { told.cascades.push(a) }
             told.grid = scene.grid
@@ -470,6 +476,7 @@ fn Renderer.shoot_picture(mut r: Renderer, i: u64, mut p: Plan, scene: Given, mi
     told.before_jitter = k.before_jitter
     told.time = r.time
     told.seconds = r.seconds
+    told.shade = r.shade
     told.first_layer = first_layer
     for c in p.cascades { told.cascades.push(c) }
     told.contact = if p.contact { 0.12 } else { 0.0 }
@@ -580,7 +587,7 @@ fn Renderer.add_passes(mut r: Renderer, mut gpu: artery.gpu.Stream, scene: Given
     let sky = r.draw_sky(mut gpu, scene.light, plans[first].view.eye.y, r.frame_take(plans[first].frame), shared.mirrors, shared.probes)
     let sky_pass = r.fx(mut gpu, .SkyPass, .Screen, 1)
     let takes = r.sky_takes(sky, r.frame_take(0))
-    let plain: [Take; 8] = [takes[0], takes[1], takes[2], takes[3], takes[4], takes[5], .Whole { it: shared.blank_volume }, .Whole { it: shared.probes }]
+    let plain: [Take; 9] = [takes[0], takes[1], takes[2], takes[3], takes[4], takes[5], .Whole { it: shared.blank_volume }, .Whole { it: shared.probes }, .Whole { it: sky.dome }]
     r.sky_bind = .Some(r.graph.bind(sky_pass.layout, plain, .Some(0)))
     r.sky_saved = .Some(takes)
     if r.probes.captures.len() > 0 || r.probes.mirror is .Some(_) {

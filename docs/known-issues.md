@@ -30,7 +30,9 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - Smoke casts no shadow, on the ground or itself, and a camera inside it sees sprites fade out. Tails and trails take no light.
 - See-through models cost a draw each. Very different detail models show a stipple until smoothing settles, or with it off.
 - Fine ground detail ends about 100 m away, and softens earlier from very low down (limit: `anisotropy`).
-- Clouds can look flat near the horizon.
+- Clouds drift but never grow, turn or dissolve. Big ones overhead have smooth faces, and low quality blurs them all.
+- Cloud shadows are 32 m texels, 8 km each way, then an even mean. Under a closed sky they fade into one dim light. High thin clouds cast none, and light under water ignores them.
+- The first cloud costs one picture a few milliseconds more, to make the shapes all clouds share.
 - Leaves are flat cards: edges and folds show from a hand's breadth away, and pine needles are coarse.
 - Each of the 18 plant species has one shape, so two oaks with the same turn look alike.
 - Close rock faces show flat blocks of half a metre, like paving where a cliff is even.
