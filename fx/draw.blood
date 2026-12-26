@@ -1,54 +1,148 @@
 /// Draws a simulation and its trails through `artery.render`, batched into a few instanced draws.
 namespace artery.fx
 
-const SPRITE_WGSL: str = r"
+/// What sprites and ribbons share: fading where they meet solid things and near the eye, and
+/// never growing thinner than a pixel can show.
+const SOFT_WGSL: str = r"
+// Metres in front of the eye.
+fn fx_depth(world: vec3f) -> f32 { return dot(world - frame.eye.xyz, frame.forward.xyz); }
+
+// From 0 where the solid scene cuts the sprite to 1 at `soft` metres in front of it.
+fn fx_soft(p: Placed, soft: f32) -> f32 {
+    if (soft <= 0.0) { return 1.0; }
+    let room = saturate((shader_scene_depth(p) - fx_depth(p.world)) / soft);
+    return room * room * (3.0 - 2.0 * room);
+}
+
+// How many times wider a thing `wide` metres across must be drawn to cover a pixel and a half.
+fn fx_widen(world: vec3f, wide: f32) -> f32 {
+    let pixel = 2.0 * length(frame.up.xyz) * max(fx_depth(world), 0.01) / frame.time.w;
+    return max(1.5 * pixel / max(abs(wide), 1e-5), 1.0);
+}
+"
+
+const SPRITE_PLACE_WGSL: str = r"
 struct Vertex {
     @location(0) corner: vec2f,
+    // Place and turn.
     @location(1) a: vec4f,
     @location(2) b: vec4f,
+    // Width, where below 0 is mirrored, height, and the corner of the picture in the atlas.
     @location(3) c: vec4f,
+    // The corner of the next picture, stretch, and how it stands: 0 to the eye, 1 along its way, 2 level.
     @location(4) d: vec4f,
+    // Velocity, and what it is made of plus the share of the next picture.
     @location(5) e: vec4f,
 }
 @group(1) @binding(0) var atlas_tex: texture_2d<f32>;
+const FX_CELL = 127.0 / 1024.0;
 
 fn place(v: Vertex, instance: u32) -> Placed {
     var p = new_placed();
     let pos = v.a.xyz;
-    let angle = v.a.w;
-    let cam_r = normalize(frame.right.xyz);
-    let cam_u = normalize(frame.up.xyz);
-    var along = vec2f(cos(angle), sin(angle));
-    var wide = v.c.x;
-    let tall = v.c.y;
-    if (v.d.w > 0.5) {
-        let vel = v.e.xyz;
-        let flat = vec2f(dot(vel, cam_r), dot(vel, cam_u));
-        let fl = length(flat);
-        if (fl > 1e-4) { along = flat / fl; }
-        wide = v.c.x * (1.0 + length(vel) * v.d.z);
+    var side = normalize(frame.right.xyz);
+    var rise = normalize(frame.up.xyz);
+    if (v.d.w > 1.5) {
+        side = vec3f(1.0, 0.0, 0.0);
+        rise = vec3f(0.0, 0.0, -1.0);
     }
-    let right_axis = cam_r * along.x + cam_u * along.y;
-    let up_axis = cam_r * (-along.y) + cam_u * along.x;
-    let world = pos + right_axis * (v.corner.x * wide * 0.5) + up_axis * (v.corner.y * tall * 0.5);
-    let uv = v.c.zw + vec2f(v.corner.x * 0.5 + 0.5, 0.5 - v.corner.y * 0.5) * v.d.xy;
-    p.world = world;
+    var turn = vec2f(cos(v.a.w), sin(v.a.w));
+    let grow = fx_widen(pos, v.c.y);
+    var wide = v.c.x * grow;
+    let tall = v.c.y * grow;
+    var thinner = 1.0 / (grow * grow);
+    if (v.d.w > 0.5 && v.d.w < 1.5) {
+        let flat = vec2f(dot(v.e.xyz, side), dot(v.e.xyz, rise));
+        let fast = length(flat);
+        if (fast > 1e-4) { turn = flat / fast; }
+        wide = max(v.c.x * (1.0 + fast * v.d.z), wide);
+        thinner = 1.0 / grow;
+    }
+    // Mirroring turns the whole frame, so that relief is lit from the right side.
+    let axis_x = (side * turn.x + rise * turn.y) * select(1.0, -1.0, wide < 0.0);
+    let axis_y = side * -turn.y + rise * turn.x;
+    p.world = pos + axis_x * (v.corner.x * abs(wide) * 0.5) + axis_y * (v.corner.y * tall * 0.5);
     p.before = vec3f(1e30);
-    p.normal = normalize(cross(right_axis, up_axis));
-    p.tangent = vec4f(right_axis, 1.0);
-    p.uv = uv;
-    p.color = v.b;
+    p.normal = normalize(cross(side, rise));
+    p.tangent = vec4f(axis_x, select(1.0, -1.0, wide < 0.0));
+    let on = vec2f(v.corner.x * 0.5 + 0.5, 0.5 - v.corner.y * 0.5) * FX_CELL;
+    p.uv = v.c.zw + on;
+    p.uv2 = v.d.xy + on;
+    let near = saturate((fx_depth(pos) - 0.12) / (0.5 * tall + 0.1));
+    p.color = vec4f(v.b.rgb, v.b.a * thinner * near);
+    // Rings lie on the ground on purpose: nothing to soften.
+    let made = floor(v.e.w);
+    p.data = vec4f(select(tall * 0.4, 0.0, v.d.w > 1.5), v.e.w - made, made, 0.0);
     return p;
 }
 
+fn fx_picture(p: Placed) -> vec4f {
+    let now = textureSampleLevel(atlas_tex, texels_clamped, p.uv, 0.0);
+    if (p.data.y <= 0.0) { return now; }
+    return mix(now, textureSampleLevel(atlas_tex, texels_clamped, p.uv2, 0.0), p.data.y);
+}
+"
+
+const PLAIN_SPRITE_WGSL: str = r"
 fn surface(p: Placed, front: bool) -> Surface {
     var s = new_surface(p, front);
-    let t = textureSampleLevel(atlas_tex, texels_clamped, p.uv, 0.0);
+    let t = fx_picture(p);
+    s.alpha = saturate(p.color.a * t.a);
+    if (s.alpha < 0.002) { discard; }
+    s.alpha *= fx_soft(p, p.data.x);
     s.color = r_fogged(p.color.rgb * t.rgb, p.world, p.at);
-    s.alpha = clamp(p.color.a * t.a, 0.0, 1.0);
     s.emission = vec3f(0.0);
     return s;
 }
+"
+
+/// Smoke, water, leaves and flames, in one sorted draw. Light wraps round smoke and shines through
+/// its thin parts, most of all from behind.
+const LIT_SPRITE_WGSL: str = r"
+const FX_COVER = 0.62;
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let t = fx_picture(p);
+    s.alpha = saturate(p.color.a * t.a);
+    if (s.alpha < 0.003) { discard; }
+    s.alpha *= fx_soft(p, p.data.x);
+    s.roughness = 1.0;
+    s.gleam = 0.0;
+    s.occlusion = 1.0;
+    s.emission = vec3f(0.0);
+    // A sprite has no back: the sun must reach it from wherever it stands.
+    s.shape_normal = frame.to_sun.xyz;
+    let face = normalize(p.normal);
+    s.normal = face;
+    s.thickness = 0.3;
+    if (p.data.z > 1.5) {
+        // A flame lets a part of what is behind it through, and gives as much light all the same.
+        s.color = vec3f(0.0);
+        s.emission = p.color.rgb * t.rgb / FX_COVER;
+        s.alpha *= FX_COVER;
+        s.shape_normal = -frame.to_sun.xyz;
+    } else if (p.data.z > 0.5) {
+        let slope = t.rg * 2.0 - 1.0;
+        let along = normalize(p.tangent.xyz);
+        let up = cross(face, along) * p.tangent.w;
+        s.normal = normalize(along * slope.x + up * slope.y + face * sqrt(max(1.0 - dot(slope, slope), 0.02)));
+        s.color = p.color.rgb;
+        s.thickness = t.b;
+        s.occlusion = 0.72 + 0.28 * s.normal.y;
+    } else {
+        s.color = p.color.rgb * t.rgb;
+    }
+    return s;
+}
+
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    if (p.data.z > 1.5) { return vec3f(0.0); }
+    let wrapped = saturate(dot(s.normal, b.to) * 0.65 + 0.35);
+    let through = pow(saturate(dot(normalize(p.world - frame.eye.xyz), b.to) * 0.5 + 0.5), 7.0) * (1.0 - s.thickness) * 1.7;
+    return s.color * b.color * b.open * (wrapped * (0.45 + 0.55 * wrapped) + through) / 3.14159265;
+}
+
+fn ambient(s: Surface, p: Placed, a: Around) -> vec3f { return s.color * a.diffuse * s.occlusion; }
 "
 
 const RIBBON_WGSL: str = r"
@@ -67,45 +161,48 @@ fn place(v: Vertex, instance: u32) -> Placed {
     let along = v.corner.x;
     let side = v.corner.y;
     let node_pos = mix(v.a.xyz, v.d.xyz, along);
-    let node_tan = normalize(mix(normalize(v.b.xyz), normalize(v.e.xyz), along));
+    let node_tan = normalize(mix(v.b.xyz, v.e.xyz, along) + vec3f(0.0, 1e-6, 0.0));
     let node_width = mix(v.a.w, v.d.w, along);
     let view = normalize(node_pos - frame.eye.xyz);
     let raw = cross(node_tan, view);
     let len = length(raw);
     let side_dir = select(vec3f(0.0, 1.0, 0.0), raw / max(len, 1e-5), len > 1e-5);
-    p.world = node_pos + side_dir * (side * node_width * 0.5);
+    let grow = fx_widen(node_pos, node_width);
+    p.world = node_pos + side_dir * (side * node_width * grow * 0.5);
     p.before = vec3f(1e30);
     p.normal = view;
     p.tangent = vec4f(node_tan, 1.0);
     p.color = mix(v.c, v.f, along);
-    p.data = vec4f(side, mix(v.b.w, v.e.w, along), 0.0, 0.0);
+    p.color.a /= grow;
+    p.data = vec4f(side, node_width, 0.0, 0.0);
     return p;
 }
 
 fn surface(p: Placed, front: bool) -> Surface {
     var s = new_surface(p, front);
-    let side = p.data.x;
-    let fall = max(1.0 - abs(side), 0.0);
-    let core = 0.5 + 0.5 * fall;
-    s.color = r_fogged(p.color.rgb * core, p.world, p.at);
-    s.alpha = clamp(p.color.a * pow(fall, 1.6), 0.0, 1.0);
+    let fall = max(1.0 - abs(p.data.x), 0.0);
+    // Hotter in the middle, with a soft skirt.
+    s.color = r_fogged(p.color.rgb * (0.45 + 0.85 * fall * fall), p.world, p.at);
+    s.alpha = saturate(p.color.a * fall * sqrt(fall)) * fx_soft(p, p.data.y * 0.5);
     s.emission = vec3f(0.0);
     return s;
 }
 "
 
-/// The atlas cell of a sprite at `age` seconds into a life of `life` seconds.
-fn sprite_cell(sprite: Sprite, variant: u16, age: f32, life: f32) -> u64 {
-    let t = (age / life.max(0.001)).max(0.0).min(1.0)
-    let frame: u64 = 0
-    if sprite.frames > 1 {
-        let f: i64 = if sprite.fps > 0.0 { (age * sprite.fps).floor().to_i64() } else { (t * sprite.frames.to_f32()).floor().to_i64() }
-        let span = sprite.frames.to_i64()
-        let g: i64 = if sprite.loops { ((f % span) + span) % span } else if f < 0 { 0 } else if f > span - 1 { span - 1 } else { f }
-        frame = g.to_u64()
-    }
+/// The atlas cell of a sprite at `age` seconds into a life of `life` seconds, the cell that follows
+/// it, and how far it has gone towards that one.
+fn sprite_cells(sprite: Sprite, variant: u16, age: f32, life: f32) -> (u64, u64, f32) {
     let v = if sprite.variants <= 1 { 0u64 } else { variant.to_u64() % sprite.variants.to_u64() }
-    sprite.tile.to_u64() + v * sprite.frames.to_u64() + frame
+    let first = sprite.tile.to_u64() + v * sprite.frames.to_u64()
+    if sprite.frames <= 1 { return (first, first, 0.0) }
+    let t = (age / life.max(0.001)).max(0.0).min(1.0)
+    let at = if sprite.fps > 0.0 { age.max(0.0) * sprite.fps } else { t * sprite.frames.to_f32() }
+    let span = sprite.frames.to_u64()
+    let step = at.min(1.0e9).floor()
+    let f = step.to_u64()
+    if sprite.loops { return (first + f % span, first + (f + 1) % span, at - step) }
+    if f + 1 >= span { return (first + span - 1, first + span - 1, 0.0) }
+    (first + f, first + f + 1, at - step)
 }
 
 const SPRITE_FLOATS: u64 = 20
@@ -131,11 +228,11 @@ fn Bounds.add(mut b: Bounds, at: math.Vec3, extent: f32) {
 fn Bounds.center(b: Bounds) -> math.Vec3 { b.low.add(b.high).scale(0.5) }
 fn Bounds.radius(b: Bounds) -> f32 { b.center().sub(b.low).length().max(0.01) }
 
-/// The GPU pieces of `artery.fx`: one procedural atlas and four instanced surfaces.
+/// The GPU pieces of `artery.fx`: one procedural atlas and five instanced surfaces.
 pub struct Display {
     priv atlas_group: artery.gpu.BindGroup
-    priv soft_sprite: artery.render.SurfaceId
-    priv glow_sprite: artery.render.SurfaceId
+    /// By what a batch holds: flat, glowing, and lit or burning.
+    priv sprites: [artery.render.SurfaceId; 3]
     priv soft_ribbon: artery.render.SurfaceId
     priv glow_ribbon: artery.render.SurfaceId
     priv sprite_quad: artery.gpu.Buffer
@@ -149,6 +246,17 @@ pub struct Display {
     priv ribbon_data: Vec<f32>
 }
 
+fn sprite_surface(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, layout: artery.gpu.Layout, move code: str, lit: artery.render.Lit, blend: artery.gpu.Blend)
+    -> artery.render.SurfaceId
+{
+    r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: code, layouts: [layout], vertices: [
+            artery.gpu.VertexBuffer { parts: [.Float2] },
+            artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
+        ], see: .Through, cull: .None, lit: lit, blend: blend
+    })
+}
+
 pub fn Display.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, capacity: u32) -> Display
     requires capacity > 0 && capacity <= 262144
 {
@@ -156,26 +264,20 @@ pub fn Display.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, ca
     let atlas = atlas_make(mut gpu)
     let layout = gpu.layout([artery.gpu.Slot { kind: .Image, stages: artery.gpu.FRAGMENT }])
     let atlas_group = gpu.bind_group(layout, [.Texture { it: atlas }])
-    let soft_sprite = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: SPRITE_WGSL, layouts: [layout], vertices: [
-            artery.gpu.VertexBuffer { parts: [.Float2] },
-            artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
-        ], see: .Through, cull: .None, lit: .Flat, blend: .Over
-    })
-    let glow_sprite = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: SPRITE_WGSL, layouts: [layout], vertices: [
-            artery.gpu.VertexBuffer { parts: [.Float2] },
-            artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
-        ], see: .Through, cull: .None, lit: .Flat, blend: .Add
-    })
+    let plain = "$SOFT_WGSL$SPRITE_PLACE_WGSL$PLAIN_SPRITE_WGSL"
+    let sprites: [artery.render.SurfaceId; 3] = [
+        sprite_surface(mut r, mut gpu, layout, plain.clone(), .Flat, .Over)
+        sprite_surface(mut r, mut gpu, layout, plain, .Flat, .Add)
+        sprite_surface(mut r, mut gpu, layout, "$SOFT_WGSL$SPRITE_PLACE_WGSL$LIT_SPRITE_WGSL", .Own, .Over)
+    ]
     let soft_ribbon = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: RIBBON_WGSL, layouts: [], vertices: [
+        code: "$SOFT_WGSL$RIBBON_WGSL", layouts: [], vertices: [
             artery.gpu.VertexBuffer { parts: [.Float2] },
             artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
         ], see: .Through, cull: .None, lit: .Flat, blend: .Over
     })
     let glow_ribbon = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: RIBBON_WGSL, layouts: [], vertices: [
+        code: "$SOFT_WGSL$RIBBON_WGSL", layouts: [], vertices: [
             artery.gpu.VertexBuffer { parts: [.Float2] },
             artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
         ], see: .Through, cull: .None, lit: .Flat, blend: .Add
@@ -189,7 +291,7 @@ pub fn Display.new(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, ca
     let sprite_buffer = gpu.buffer(artery.gpu.VERTICES, sprite_space * SPRITE_FLOATS * 4)
     let ribbon_buffer = gpu.buffer(artery.gpu.VERTICES, ribbon_space * RIBBON_FLOATS * 4)
     Display {
-        atlas_group: atlas_group, soft_sprite: soft_sprite, glow_sprite: glow_sprite, soft_ribbon: soft_ribbon, glow_ribbon: glow_ribbon
+        atlas_group: atlas_group, sprites: sprites, soft_ribbon: soft_ribbon, glow_ribbon: glow_ribbon
         sprite_quad: sprite_quad, ribbon_quad: ribbon_quad, sprite_buffer: sprite_buffer, ribbon_buffer: ribbon_buffer, sprite_space: sprite_space
         ribbon_space: ribbon_space, order: Vec.with_capacity(sprite_space), sprite_data: Vec.with_capacity(sprite_space * SPRITE_FLOATS), ribbon_data: Vec.with_capacity(ribbon_space * RIBBON_FLOATS)
     }
@@ -205,6 +307,34 @@ fn push_ribbon(mut data: Vec<f32>, pa: math.Vec3, ta: math.Vec3, wa: f32, ua: f3
     }
 }
 
+/// Draws a tail as a ribbon that narrows and pales with age, and ends exactly where its life does.
+fn push_tail(mut data: Vec<f32>, mut bounds: Bounds, path: TailPath, tail: Tail) {
+    let every = tail_every(tail)
+    let last = path.n.to_u64()
+    let from = path.head
+    let from_age = path.age(0, every)
+    let from_way = if last > 0 { path.points[0].sub(path.head).normalize_or_zero() } else { return }
+    for i in 1..last + 1 {
+        if from_age >= tail.life { return }
+        let to = path.points[i - 1]
+        let to_age = path.age(i, every)
+        let way = if i < last { path.points[i].sub(from).normalize_or_zero() } else { to.sub(from).normalize_or_zero() }
+        if to_age > tail.life {
+            to = from.add(to.sub(from).scale((tail.life - from_age) / (to_age - from_age)))
+            to_age = tail.life
+        }
+        let (a, b) = (1.0 - from_age / tail.life, 1.0 - to_age / tail.life)
+        let c = path.color
+        push_ribbon(mut data, from, from_way, path.width * a, 0.0, math.Vec4 { x: c.x, y: c.y, z: c.z, w: c.w * a * a },
+            to, way, path.width * b, 0.0, math.Vec4 { x: c.x, y: c.y, z: c.z, w: c.w * b * b })
+        bounds.add(from, path.width)
+        bounds.add(to, path.width)
+        from = to
+        from_age = to_age
+        from_way = way
+    }
+}
+
 // Floats in descending order, including centres behind the eye. Use the
 // particle index to keep equal depths in their original order.
 fn sprite_key(depth: f32, index: u64) -> u64 {
@@ -213,32 +343,35 @@ fn sprite_key(depth: f32, index: u64) -> u64 {
     (order.to_u64() << 32) | index
 }
 
-/// Writes the particles and trails as buffers and appends their draws to `out`, one draw per kind.
-/// Give the picture's camera to sort soft sprites from far to near.
+/// Which draw a particle belongs to: 0 flat, 1 glowing, 2 lit or burning.
+fn sprite_batch(kind: Kind) -> u64 { match kind { .Flat => 0, .Glow => 1, .Lit | .Flame => 2 } }
+
+/// Writes the particles and trails as buffers and appends their draws to `out`, one draw per batch.
+/// Give the picture's camera to sort the sprites that hide each other from far to near.
 pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails: Trails, mut out: Vec<artery.render.Draw>, camera: Option<artery.render.Camera> = .None) {
     let sd = std.mem.take(mut d.sprite_data)
     let rd = std.mem.take(mut d.ribbon_data)
     sd.clear()
     rd.clear()
-    let bounds: [Bounds; 4] = [Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty()]
-    let firsts: [u32; 4] = [0, 0, 0, 0]
-    let counts: [u32; 4] = [0, 0, 0, 0]
-    let atlas_step = 1.0 / ATLAS_SIDE.to_f32()
-    let inset = 0.5 * atlas_step
+    let bounds: [Bounds; 5] = [Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty()]
+    let firsts: [u32; 5] = [0, 0, 0, 0, 0]
+    let counts: [u32; 5] = [0, 0, 0, 0, 0]
+    let inset = 0.5 / ATLAS_SIDE.to_f32()
     let cell = 1.0 / 8.0
+    let forward = if camera is .Some(c) { c.target.sub(c.eye).normalize_or_zero() } else { math.Vec3.ZERO }
 
-    for batch in 0..2u64 {
+    for batch in 0..3u64 {
         firsts[batch] = (sd.len() / SPRITE_FLOATS).to_u32()
         let sb = Bounds.empty()
+        let sorted = batch != 1 && camera is .Some(_)
         d.order.clear()
-        let forward = if camera is .Some(c) { c.target.sub(c.eye).normalize_or_zero() } else { math.Vec3.ZERO }
         for i in 0..sim.particles.len() {
             let p = sim.particles[i]
-            if sim.specs[p.spec.to_u64()].look.additive != (batch == 1) { continue }
-            if batch == 0 && camera is .Some(c) { d.order.push(sprite_key(p.pos.sub(c.eye).dot(forward), i)) }
+            if sprite_batch(sim.specs[p.spec.to_u64()].look.kind) != batch { continue }
+            if sorted && camera is .Some(c) { d.order.push(sprite_key(p.pos.sub(c.eye).dot(forward), i)) }
             else { d.order.push(i) }
         }
-        if batch == 0 && camera is .Some(_) { std.slice.sort_u64(mut d.order) }
+        if sorted { std.slice.sort_u64(mut d.order) }
         for key in d.order {
             let p = sim.particles[key & 0xffffffff]
             let look = sim.specs[p.spec.to_u64()].look
@@ -247,22 +380,24 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
             if size <= 0.0001 { continue }
             let c = Ramp.at(look.color, t)
             if c.w <= 0.001 { continue }
-            let sprite = look.sprite
-            let tile = sprite_cell(sprite, p.variant, p.age, p.life)
-            assert tile < 64
-            let u0 = (tile % 8).to_f32() * cell + inset
-            let v0 = (tile / 8).to_f32() * cell + inset
-            let du = cell - 2.0 * inset
-            let dv = cell - 2.0 * inset
-            let mode: f32 = if look.stretch > 0.0 { 1.0 } else { 0.0 }
-            for f in [p.pos.x, p.pos.y, p.pos.z, p.rot, c.x, c.y, c.z, c.w, size, size, u0, v0, du, dv, look.stretch, mode,
-                p.vel.x, p.vel.y, p.vel.z, 0.0]
+            let (now, next, share) = sprite_cells(look.sprite, p.variant, p.age, p.life)
+            let mode: f32 = if look.level { 2.0 } else if look.stretch > 0.0 { 1.0 } else { 0.0 }
+            // Half of them are mirrored, for twice the shapes.
+            let wide = if mode == 0.0 && p.seed & 1 == 1 { -size } else { size }
+            if look.flutter != 0.0 {
+                let turned = (p.age * look.flutter + (p.seed & 1023).to_f32() * 0.00613592).sin()
+                wide = wide * (if turned < 0.0 { turned.min(-0.12) } else { turned.max(0.12) })
+            }
+            let made: f32 = match look.kind { .Flame => 2.0, .Lit => if look.sprite.tile >= TILE_PUFF && look.sprite.tile.to_u64() < TILE_PUFF.to_u64() + PUFFS { 1.0 } else { 0.0 }, _ => 0.0 }
+            for f in [p.pos.x, p.pos.y, p.pos.z, p.rot, c.x, c.y, c.z, c.w,
+                wide, size, (now % 8).to_f32() * cell + inset, (now / 8).to_f32() * cell + inset,
+                (next % 8).to_f32() * cell + inset, (next / 8).to_f32() * cell + inset, look.stretch, mode,
+                p.vel.x, p.vel.y, p.vel.z, made + share.min(0.996)]
             {
                 sd.push(f)
             }
-            let speed = if mode > 0.0 { p.vel.length() } else { 0.0 }
-            sb.add(p.pos, size * 0.5 * (1.0 + speed * look.stretch))
-            counts[batch] += 1
+            let speed = if mode == 1.0 { p.vel.length() } else { 0.0 }
+            sb.add(p.pos, size * 0.71 * (1.0 + speed * look.stretch))
         }
         counts[batch] = (sd.len() / SPRITE_FLOATS).to_u32() - firsts[batch]
         bounds[batch] = sb
@@ -270,7 +405,7 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
 
     for batch in 0..2u64 {
         let glow = batch == 1
-        let slot = 2 + batch
+        let slot = 3 + batch
         let bc = Bounds.empty()
         firsts[slot] = (rd.len() / RIBBON_FLOATS).to_u32()
         for ti in 0..trails.trails.len() {
@@ -294,6 +429,13 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
                 bc.add(a.pos, wa.max(wb))
                 bc.add(b.pos, wa.max(wb))
             }
+        }
+        for path in sim.tails {
+            if !path.used { continue }
+            let look = sim.specs[path.spec.to_u64()].look
+            if (look.kind != Kind.Flat) != glow { continue }
+            let .Some(tail) = look.tail else { continue }
+            push_tail(mut rd, mut bc, path, tail)
         }
         for i in 0..trails.beams.len() {
             let b = trails.beams[i]
@@ -346,17 +488,16 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
     }
     if rd.len() > 0 { gpu.write_floats(d.ribbon_buffer, 0, rd) }
 
-    for batch in 0..2u64 {
+    for batch in 0..3u64 {
         if counts[batch] == 0 { continue }
         let b = bounds[batch]
-        let surface = if batch == 0 { d.soft_sprite } else { d.glow_sprite }
         out.push(artery.render.Draw {
-            surface: surface, groups: [.Some(d.atlas_group), .None, .None], vertices: [.Some(d.sprite_quad), .Some(d.sprite_buffer)]
+            surface: d.sprites[batch], groups: [.Some(d.atlas_group), .None, .None], vertices: [.Some(d.sprite_quad), .Some(d.sprite_buffer)]
             count: 6, first_instance: firsts[batch], instances: counts[batch], center: b.center(), radius: b.radius(), shadows: false
         })
     }
     for batch in 0..2u64 {
-        let slot = 2 + batch
+        let slot = 3 + batch
         if counts[slot] == 0 { continue }
         let b = bounds[slot]
         let surface = if batch == 0 { d.soft_ribbon } else { d.glow_ribbon }

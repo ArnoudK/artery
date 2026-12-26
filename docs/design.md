@@ -141,7 +141,7 @@ and steps give the same bits on desktop and the browser, and `Sim.state_hash` ha
 affects the future for replay checks.
 
 An emitter is `EmitterSpec` data: a `Look` (sprite cell and sheet, life, `Curve`s for size, turning and
-velocity, colour `Ramp`, stretch, blend, bounce, stick), a `Shape` (point, sphere, box, cone, ring or a
+velocity, colour `Ramp`, stretch, `Kind`, `Tail`, bounce, stick, level, flutter), a `Shape` (point, sphere, box, cone, ring or a
 triangle surface added with `Sim.add_surface`), direction and spread as the cosine of its half-angle,
 rate, initial burst, duration, `Forces` (gravity, wind, drag, turbulence) and LOD near and far. `Sim.add`
 takes the spec where the emitter stands and `Sim.place`, `Sim.set_at`, `Sim.set_rate`, `Sim.burst`,
@@ -149,14 +149,23 @@ takes the spec where the emitter stands and `Sim.place`, `Sim.set_at`, `Sim.set_
 `add_vortex` and `add_attractor` add fields that act on every particle. `cap` is the hard array bound and
 `max_alive` the budget; `dropped` counts births refused. `Sim.look_from` turns on LOD by distance. `Sim.snapshot` writes
 all state as words and `Sim.restore` refuses anything that is not a whole, valid snapshot. A steady
-step allocates nothing. `fire`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`,
-`explosion_smoke`, `shockwave`, `dust`, `magic`, `rain`, `snow` and `splash` are ready specs.
+step allocates nothing. `fire`, `fire_glow`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`,
+`explosion_smoke`, `shockwave`, `dust`, `magic`, `rain`, `rain_splash`, `ripple`, `snow`, `splash`, `spray`, `mist`,
+`motes`, `leaves`, `spores`, `fireflies` and `wisps` are ready specs.
+
+A `Look`'s `Kind` says how it meets light. `Flat` shows its colour whatever the light, `Glow` adds light, `Lit` takes
+the sun, the lamps, the sky and shadows, and `Flame` gives off light and partly hides what is behind it. Smoke puffs
+hold relief and thickness in place of colour, so light falls on their near side and shines through their thin parts.
+All sprites and ribbons fade out where they come near solid things and near the eye, and are never drawn thinner than
+a pixel and a half: they pale instead. A `Tail` makes each particle leave a tapering streak that outlives it; tails are
+part of the simulation, so they are in its hash and its snapshot.
 
 `artery.fx.Trails` holds camera-facing ribbons apart from the simulation: `add` a `TrailStyle`,
 `step(dt)` to age, `emit(id, point)` to record a point, `beam` for a straight one and `arc` for a
-seeded jagged lightning stroke. `artery.fx.Display` puts the procedural atlas and the four instanced
+seeded jagged lightning stroke. `Trails.snapshot` and `Trails.restore` keep them in saved games.
+`artery.fx.Display` puts the procedural atlas and the five instanced
 surfaces on the GPU while loading, and `Display.show(gpu, sim, trails, scene.draws)` writes the buffers
-and adds at most four draws: soft and additive sprites, soft and additive ribbons. It builds every
+and adds at most five draws: flat, glowing and lit or burning sprites, soft and additive ribbons. It builds every
 particle and trail segment into those few draws, and clearing and rebuilding the same frame allocates
 nothing. The display only reads `Sim`, `Trails` and `Renderer`; no particle code touches paint, UI or the
 GPU stream.

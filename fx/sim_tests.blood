@@ -409,8 +409,8 @@ test "wind pushes and a velocity curve scales speed over life" {
 test "every ready effect runs, stays finite and makes events" (seed: u64) {
     let s = Sim.new(seed, 4096)
     s.add_collider(Collider.Plane { at: 0.0, normal: math.Vec3.Y })
-    let specs: Vec<EmitterSpec> = [fire(), smoke(), sparks(), embers(), explosion(), explosion_sparks(), explosion_smoke(), dust(), magic(),
-        rain(), snow(), splash(), shockwave()]
+    let specs: Vec<EmitterSpec> = [fire(), fire_glow(), smoke(), sparks(), embers(), explosion(), explosion_sparks(), explosion_smoke(),
+        shockwave(), dust(), magic(), rain(), rain_splash(), ripple(), snow(), splash(), spray(), mist(), motes(), leaves(), spores(), fireflies(), wisps()]
     let i = 0u64
     for spec in move specs {
         s.add_at(spec, v3(i.to_f32() - 3.0, 4.0, -i.to_f32() * 0.4))
@@ -467,6 +467,128 @@ test "a snapshot restores the same next steps" (seed: u64) {
     assert alive(restored) == alive(s) && restored.dropped == s.dropped
 }
 
+/// A scene of everything that leaves a tail, some of it moving with its emitter.
+fn tailed(seed: u64) -> (Sim, u32) {
+    let s = Sim.new(seed, 400)
+    s.add_collider(Collider.Plane { at: 0.0, normal: math.Vec3.Y })
+    s.add_at(sparks(), v3(0.0, 0.5, 0.0))
+    s.add_at(wisps(), v3(1.0, 1.0, 0.0))
+    s.add_at(smoke(), v3(0.0, 0.6, 0.0))
+    s.add_at(explosion_sparks(), v3(0.0, 1.0, 0.0))
+    let carried = magic()
+    carried.world_space = false
+    let id = s.add_at(carried, v3(-1.0, 1.0, 0.0))
+    (move s, id)
+}
+
+fn check_tails(s: Sim) {
+    let (used, live, held) = (0u64, 0u64, 0u64)
+    for t in s.tails {
+        if !t.used { continue }
+        used += 1
+        if t.live { live += 1 }
+        assert t.head.is_finite() && t.n.to_u64() <= TAIL_POINTS && t.width >= 0.0 && s.specs[t.spec.to_u64()].look.tail is .Some(_)
+    }
+    for p in s.particles {
+        if p.tail == NO_TAIL { continue }
+        held += 1
+        let t = s.tails[p.tail.to_u64()]
+        assert t.used && t.live && t.spec == p.spec && t.head == p.pos
+    }
+    assert held == live && used + s.free_tails.len() == s.tails.len() && s.tails.len() <= s.cap.to_u64()
+}
+
+test "tails follow their particles, outlive them and come back into use" (seed: u64) {
+    let (s, id) = tailed(seed)
+    let dice = artery.world.Dice { state: seed }
+    let ghosts = 0u64
+    for i in 0..240 {
+        if i % 50 == 20 { s.place(id, v3(dice.between(-3.0, 3.0), 1.0, dice.between(-3.0, 3.0)), math.Quat.from_rotation_y(dice.between(-3.0, 3.0))) }
+        s.step(dice.between(0.001, 0.08))
+        check_tails(s)
+        for t in s.tails { if t.used && !t.live { ghosts += 1 } }
+    }
+    assert ghosts > 0
+    // Left alone, all of it fades away and every tail is free again.
+    for e in 0..5u32 { s.stop(e) }
+    for _ in 0..200 { s.step(0.05) }
+    assert alive(s) == 0 && s.free_tails.len() == s.tails.len()
+}
+
+test "tails come back from a snapshot at any moment" (seed: u64) {
+    let (s, id) = tailed(seed)
+    let dice = artery.world.Dice { state: seed + 1 }
+    for _ in 0..dice.below(200) { s.step(1.0 / 60.0) }
+    let words = s.snapshot()
+    let .Some(copy) = Sim.restore(words) else { assert false; return }
+    assert copy.snapshot() == words && copy.state_hash() == s.state_hash()
+    for i in 0..120 {
+        if i == 40 { s.set_at(id, v3(0.0, 2.0, 1.0)); copy.set_at(id, v3(0.0, 2.0, 1.0)) }
+        s.step(1.0 / 60.0)
+        copy.step(1.0 / 60.0)
+        assert copy.state_hash() == s.state_hash()
+    }
+    assert copy.snapshot() == s.snapshot()
+}
+
+test "snapshots with a word spoilt are refused or stay sound" (seed: u64) {
+    let (s, _) = tailed(seed)
+    for _ in 0..40 { s.step(1.0 / 60.0) }
+    let words = s.snapshot()
+    let dice = artery.world.Dice { state: seed + 7 }
+    let refused = 0u64
+    for _ in 0..60 {
+        let bad = words.clone()
+        let at = dice.below(words.len().to_u32()).to_u64()
+        bad[at] = match dice.below(4) { 0 => 0u32, 1 => 0xFFFFFFFF, 2 => bad[at] ^ (1u32 << dice.below(32)), _ => dice.roll() }
+        let .Some(copy) = Sim.restore(bad) else { refused += 1; continue }
+        let (used, held) = (0u64, 0u64)
+        for t in copy.tails { if t.used && t.live { used += 1 } }
+        for p in copy.particles { if p.tail != NO_TAIL { held += 1 } }
+        assert used == held
+    }
+    assert refused > 0
+}
+
+fn busy_trails(seed: u64, steps: u32) -> Trails {
+    let t = Trails.new(seed)
+    let style = TrailStyle { life: 0.6, width: Curve.of([0.0, 0.2, 1.0, 0.0]), color: RAMP_WHITE, spacing: 0.02, most_points: 40 }
+    let id = t.add(style.clone())
+    let still = t.add(style)
+    for i in 0..steps { play_trails(mut t, id, i) }
+    t.stop(still)
+    t
+}
+
+fn play_trails(mut t: Trails, id: u32, i: u32) {
+    let f = i.to_f32()
+    t.step(1.0 / 60.0)
+    t.emit(id, v3(f * 0.05, 1.0 + (f * 0.3).sin(), 0.0))
+    if i % 7 == 0 { t.beam(v3(0.0, 0.0, 0.0), v3(f + 1.0, 1.0, 0.0), 0.1, math.Vec4 { x: 1.0, y: 2.0, z: 3.0, w: 1.0 }, 0.2, i % 2 == 0) }
+    if i % 11 == 0 { t.arc(v3(0.0, 0.0, 0.0), v3(3.0, 1.0, f * 0.1), 0.05, math.Vec4 { x: 1.0, y: 2.0, z: 3.0, w: 1.0 }, 0.3, 0.5) }
+}
+
+test "trails, beams and arcs come back from a snapshot" (seed: u64) {
+    let steps = 5 + (seed % 60).to_u32()
+    let t = busy_trails(seed, steps)
+    let words = t.snapshot()
+    let .Some(copy) = Trails.restore(words) else { assert false; return }
+    assert copy.snapshot() == words
+    for i in steps..steps + 50 { play_trails(mut t, 0, i); play_trails(mut copy, 0, i) }
+    assert copy.snapshot() == t.snapshot()
+    for n in 0..words.len() { assert Trails.restore(words[0..n]) is .None }
+    let more = words.clone()
+    more.push(0)
+    assert Trails.restore(more) is .None
+}
+
+test "relief is only for lit sprites, tails only for the rest" {
+    assert sprite_fits(.Lit, Sprite { tile: TILE_PUFF, variants: 8 }) && !sprite_fits(.Glow, Sprite { tile: TILE_PUFF, variants: 8 })
+    assert !sprite_fits(.Lit, Sprite { tile: TILE_PUFF + 1, variants: 8 }) && !sprite_fits(.Flat, Sprite { tile: 60, frames: 5 })
+    assert !sprite_fits(.Lit, Sprite { tile: TILE_SPLASH, variants: 8 }) && sprite_fits(.Flame, Sprite { tile: TILE_FLAME, frames: 8 })
+    assert tail_fits(.Glow, .Some(Tail { life: 0.2 })) && !tail_fits(.Lit, .Some(Tail { life: 0.2 })) && !tail_fits(.Glow, .Some(Tail { life: 0.0 }))
+}
+
 test "broken snapshots are refused without trapping" {
     let s = Sim.new(5, 64)
     s.add_at(explosion(), v3(0.0, 1.0, 0.0))
@@ -490,4 +612,4 @@ test "broken snapshots are refused without trapping" {
     assert Sim.restore(low) is .None
 }
 
-test "the replay agrees across hosts" { assert replay() == 9855978655449556918 }
+test "the replay agrees across hosts" { assert replay() == 3417668754170723740 }

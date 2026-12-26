@@ -5,10 +5,16 @@ pub const ATLAS_SIDE: u32 = 1024
 pub const ATLAS_CELL: u32 = 128
 const CELLS: u32 = 8
 
-/// Soft round smoke puffs, four variants from 0 to 3.
-pub const TILE_PUFF: u16 = 0
-/// Four animation frames of a rising flame, from 4 to 7.
-pub const TILE_FLAME: u16 = 4
+/// Leaves of four shapes, from 0 to 3.
+pub const TILE_LEAF: u16 = 0
+/// Two thin rings on water, one inside the other.
+pub const TILE_RIPPLE: u16 = 4
+/// Eight billowing smoke puffs, from 24 to 31, only for `Kind.Lit`. They hold relief in place of
+/// colour: red and green are the slope and blue is how thick the smoke is.
+pub const TILE_PUFF: u16 = 24
+const PUFFS: u64 = 8
+/// Eight frames of a rising flame that loop, from 32 to 39: a hot heart and cooler edges.
+pub const TILE_FLAME: u16 = 32
 /// A soft round glow.
 pub const TILE_GLOW: u16 = 8
 /// A tight bright spark.
@@ -21,13 +27,11 @@ pub const TILE_FLARE: u16 = 11
 pub const TILE_FLAKE: u16 = 12
 /// A tapered streak along U, for rain.
 pub const TILE_RAIN: u16 = 13
-/// A dusty puff with sharper edges.
-pub const TILE_DUST: u16 = 14
 /// A four-pointed magic star.
 pub const TILE_MAGIC: u16 = 15
 /// A small bright ember.
 pub const TILE_EMBER: u16 = 16
-/// A soft splash crown.
+/// Thin jets of water thrown up from the foot of the picture.
 pub const TILE_SPLASH: u16 = 17
 
 @overflow(wrap)
@@ -37,6 +41,9 @@ fn atlas_hash(x: u32, y: u32, seed: u32) -> u32 {
     h = (h ^ h >> 13) * 0x165667B1u32
     h ^ h >> 16
 }
+
+/// An even number from 0 to 1 for two whole numbers.
+fn atlas_draw(x: u32, y: u32, seed: u32) -> f32 { (atlas_hash(x, y, seed) >> 8).to_f32() / 16777216.0 }
 
 fn atlas_unit(x: f32, y: f32, seed: u32) -> f32 {
     let (fx, fy) = (x.floor(), y.floor())
@@ -73,20 +80,6 @@ fn atlas_pixel(mut px: Vec<u8>, tile: u32, x: u32, y: u32, r: f32, g: f32, b: f3
     px[at + 3] = atlas_byte(a)
 }
 
-/// A filled round shape with a soft edge. `rough` moves its edge with noise, `soft` is edge width.
-fn atlas_blob(mut px: Vec<u8>, tile: u32, seed: u32, rough: f32, soft: f32) {
-    for y in 0..ATLAS_CELL {
-        for x in 0..ATLAS_CELL {
-            let (u, v) = ((x.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0, (y.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0)
-            let d = (u * u + v * v).sqrt()
-            let n = atlas_fbm(u * 2.6 + 4.0, v * 2.6 + 4.0, seed)
-            let edge = d + (n - 0.5) * rough
-            let a = (1.0 - smooth_less(0.16, 0.96, edge / (1.0 - soft * 0.35))) * (0.86 + 0.14 * n)
-            atlas_pixel(mut px, tile, x, y, 1.0, 1.0, 1.0, a * 0.94)
-        }
-    }
-}
-
 /// A radial glow whose alpha falls off by `power`.
 fn atlas_glow(mut px: Vec<u8>, tile: u32, power: f32, radius: f32) {
     for y in 0..ATLAS_CELL {
@@ -99,25 +92,150 @@ fn atlas_glow(mut px: Vec<u8>, tile: u32, power: f32, radius: f32) {
     }
 }
 
-/// A pointed flame column, `frame` of four.
+/// Noise like `atlas_unit` that comes round again every `period` steps down.
+fn atlas_loop(x: f32, y: f32, seed: u32, period: i64) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor())
+    let (tx, ty) = (x - fx, y - fy)
+    let (ux, uy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty))
+    let row = ((fy.to_i64() % period) + period) % period
+    let (ix, iy, iz) = ((fx.to_i64() + 200000).to_u64().to_u32(), row.to_u64().to_u32(), ((row + 1) % period).to_u64().to_u32())
+    let a = (atlas_hash(ix, iy, seed) >> 8).to_f32() / 16777216.0
+    let b = (atlas_hash(ix + 1, iy, seed) >> 8).to_f32() / 16777216.0
+    let c = (atlas_hash(ix, iz, seed) >> 8).to_f32() / 16777216.0
+    let d = (atlas_hash(ix + 1, iz, seed) >> 8).to_f32() / 16777216.0
+    let x0 = a + (b - a) * ux
+    let x1 = c + (d - c) * ux
+    x0 + (x1 - x0) * uy
+}
+
+/// One of eight frames of a flame whose tongues rise, tear off and come round again.
 fn atlas_flame(mut px: Vec<u8>, tile: u32, frame: u32) {
+    let phase = frame.to_f32() / 8.0
     for y in 0..ATLAS_CELL {
         for x in 0..ATLAS_CELL {
             let u = (x.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0
-            let v = (y.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0
-            let h = (0.72 - v) / 1.58
-            if h <= 0.0 || h >= 1.0 { continue }
-            let n1 = atlas_fbm(u * 1.8 + frame.to_f32() * 0.5, v * 2.2 - frame.to_f32() * 0.7, 71)
-            let n2 = atlas_fbm(u * 3.2 + 3.0, v * 4.0 + frame.to_f32() * 0.4, 93)
-            let sway = (n1 - 0.5) * 0.28 * h + (n2 - 0.5) * 0.09
-            let half = 0.68 * (1.0 - h).max(0.0).pow(0.58) * (0.26 + 0.74 * h.sqrt())
-            let d = (u - sway).abs() / half.max(0.0001)
-            let edge = d + (n2 - 0.5) * 0.38
-            let body = 1.0 - smooth_less(0.28, 1.0, edge)
-            let tip = 1.0 - smooth_less(0.72, 1.0, h)
-            let a = body * tip * (0.82 + 0.18 * n1)
-            let bright = (1.0 - d.max(0.0).min(1.0)).pow(1.6) * 0.42 + 0.58
-            atlas_pixel(mut px, tile, x, y, bright, bright, bright, a)
+            let h = 1.0 - (y.to_f32() + 0.5) / ATLAS_CELL.to_f32()
+            // Slow wide sway, then curls that rise twice as fast.
+            let n1 = atlas_loop(u * 1.3 + 7.0, h * 2.2 - phase * 3.0, 71, 3)
+            let n2 = atlas_loop(u * 2.9 + 3.0, h * 4.6 - phase * 7.0, 93, 7)
+            let n3 = atlas_loop(u * 6.1 + 11.0 + n2, h * 8.0 - phase * 13.0, 119, 13)
+            let bent = u + (n1 - 0.5) * 0.95 * h + (n2 - 0.5) * 0.42 * h.sqrt()
+            let half = 0.62 * (h * 5.0).min(1.0).sqrt() * (1.0 - h).max(0.0).pow(0.8) + 0.05
+            let body = 1.0 - bent.abs() / half
+            let torn = body - ((n2 - 0.42) * 0.9 + (n3 - 0.5) * 0.75) * (0.12 + 1.05 * h)
+            let inside = smooth_less(0.0, 0.42, torn) * smooth_less(0.0, 0.1, h) * (1.0 - smooth_less(0.8, 0.97, h)) * (1.0 - smooth_less(0.86, 1.0, u.abs()))
+            let heat = smooth_less(0.1, 1.0, torn * (1.25 - 0.85 * h))
+            atlas_pixel(mut px, tile, x, y, 0.5 + 0.5 * heat, 0.07 + 0.93 * heat.pow(1.25), 0.006 + 0.994 * heat.pow(3.2), inside)
+        }
+    }
+}
+
+/// A smoke puff heaped up from round lumps, with the slope of its front for light to fall on.
+fn atlas_puff(mut px: Vec<u8>, tile: u32, seed: u32) {
+    let side = ATLAS_CELL.to_u64()
+    let lumps: Vec<[f32; 4]> = [[0.0, 0.0, 0.0, 0.52]]
+    let i = 0u32
+    while lumps.len() < 34 {
+        i += 1
+        let (x, y) = (atlas_draw(i, 1, seed) * 2.0 - 1.0, atlas_draw(i, 2, seed) * 2.0 - 1.0)
+        let away = (x * x + y * y).sqrt()
+        if away > 0.62 { continue }
+        let r = (0.14 + 0.2 * atlas_draw(i, 3, seed)) * (1.1 - 0.5 * away)
+        lumps.push([x, y, (0.55 - away * away) * 0.62 * atlas_draw(i, 4, seed), r])
+    }
+    let heights = Vec.filled(side * side, 0.0f32)
+    let thick = Vec.filled(side * side, 0.0f32)
+    for y in 0..side {
+        for x in 0..side {
+            let (u0, v0) = ((x.to_f32() + 0.5) / 64.0 - 1.0, 1.0 - (y.to_f32() + 0.5) / 64.0)
+            // Bend the round lumps a little, so that none shows as a ball.
+            let u = u0 + (atlas_fbm(u0 * 3.1 + 9.0, v0 * 3.1 + 9.0, seed + 5) - 0.5) * 0.24
+            let v = v0 + (atlas_fbm(u0 * 3.1 + 21.0, v0 * 3.1 + 4.0, seed + 9) - 0.5) * 0.24
+            let (top, sum) = (0.0f32, 0.0f32)
+            for l in lumps {
+                let (dx, dy) = (u - l[0], v - l[1])
+                let inside = l[3] * l[3] - dx * dx - dy * dy
+                if inside <= 0.0 { continue }
+                let h = l[2] + inside.sqrt()
+                // A soft maximum: lumps melt into each other.
+                let k = (0.5 + (h - top) * 6.0).max(0.0).min(1.0)
+                top = top + (h - top) * k + k * (1.0 - k) / 12.0
+                let share = inside / (l[3] * l[3])
+                sum += share * share
+            }
+            let at = y * side + x
+            let fine = atlas_fbm(u0 * 7.0 + 2.0, v0 * 7.0 + 2.0, seed + 13)
+            let rim = 1.0 - smooth_less(0.6, 0.97, (u0 * u0 + v0 * v0).sqrt() + (fine - 0.5) * 0.3)
+            heights[at] = top + (fine - 0.5) * 0.09
+            thick[at] = (1.0 - (-sum * (0.55 + 0.9 * fine)).exp()) * rim
+        }
+    }
+    for y in 0..side {
+        for x in 0..side {
+            let (l, r) = (if x > 1 { x - 2 } else { 0 }, std.num.min(x + 2, side - 1))
+            let (up, down) = (if y > 1 { y - 2 } else { 0 }, std.num.min(y + 2, side - 1))
+            let sx = (heights[y * side + l] - heights[y * side + r]) * 16.0
+            let sy = (heights[down * side + x] - heights[up * side + x]) * 16.0
+            // Round off the whole puff too, so that its outside always turns away.
+            let (nx, ny) = (sx * 0.55 + (x.to_f32() / 64.0 - 1.0) * 0.7, sy * 0.55 + (1.0 - y.to_f32() / 64.0) * 0.7)
+            let long = (nx * nx + ny * ny + 1.0).sqrt()
+            let t = thick[y * side + x]
+            atlas_pixel(mut px, tile, x.to_u32(), y.to_u32(), nx / long * 0.5 + 0.5, ny / long * 0.5 + 0.5, t, t)
+        }
+    }
+}
+
+/// A leaf lying along U with a rib and veins. `wide` is its half width.
+fn atlas_leaf(mut px: Vec<u8>, tile: u32, seed: u32, wide: f32, blunt: f32) {
+    for y in 0..ATLAS_CELL {
+        for x in 0..ATLAS_CELL {
+            let u = (x.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0
+            let v = (y.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0 - 0.1 * (u * 2.2 + seed.to_f32()).sin()
+            let along = (u + 0.62) / 1.5
+            let half = if along > 0.0 && along < 1.0 { wide * (4.0 * along * (1.0 - along)).pow(blunt) * (1.18 - 0.36 * along) } else { 0.0 }
+            let toothed = half * (0.93 + 0.07 * (along * 60.0).sin())
+            let blade = if half > 0.0 { 1.0 - smooth_less(-0.02, 0.03, v.abs() - toothed) } else { 0.0 }
+            let stalk = if u < -0.55 && u > -0.95 { 1.0 - smooth_less(0.012, 0.04, v.abs()) } else { 0.0 }
+            let rib = 1.0 - smooth_less(0.0, 0.03, v.abs())
+            let vein = 1.0 - smooth_less(0.0, 0.22, ((along - v.abs() * 0.8) * 7.0 - ((along - v.abs() * 0.8) * 7.0).floor() - 0.5).abs())
+            let tone = 0.72 + 0.24 * atlas_fbm(u * 3.0 + 3.0, v * 3.0 + 3.0, seed) - 0.1 * vein + 0.12 * rib
+            atlas_pixel(mut px, tile, x, y, tone, tone, tone, blade.max(stalk))
+        }
+    }
+}
+
+fn atlas_ripple(mut px: Vec<u8>, tile: u32) {
+    for y in 0..ATLAS_CELL {
+        for x in 0..ATLAS_CELL {
+            let (u, v) = ((x.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0, (y.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0)
+            let d = (u * u + v * v).sqrt()
+            let outer = (1.0 - ((d - 0.84) / 0.13).abs()).max(0.0)
+            let inner = (1.0 - ((d - 0.5) / 0.1).abs()).max(0.0) * 0.55
+            atlas_pixel(mut px, tile, x, y, 1.0, 1.0, 1.0, (outer * outer + inner * inner).min(1.0))
+        }
+    }
+}
+
+/// Seven thin jets from the foot of the picture, each with a drop at its end.
+fn atlas_splash(mut px: Vec<u8>, tile: u32) {
+    for y in 0..ATLAS_CELL {
+        for x in 0..ATLAS_CELL {
+            let u = (x.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0
+            let h = 1.0 - (y.to_f32() + 0.5) / ATLAS_CELL.to_f32()
+            let a = 0.0f32
+            for i in 0..7u32 {
+                let lean = (i.to_f32() - 3.0) / 3.0
+                let tall = 0.5 + 0.42 * atlas_draw(i, 5, 211) - 0.22 * lean.abs()
+                let part = h / tall
+                if part >= 1.0 { continue }
+                let middle = lean * (0.22 + 0.62 * part.pow(1.4))
+                let wide = 0.045 * (1.0 - 0.6 * part)
+                a = a.max((1.0 - ((u - middle) / wide).abs()).max(0.0) * (0.95 - 0.35 * part))
+                let (dx, dy) = (u - lean * 0.8, (h - tall * 0.95) * 2.0)
+                a = a.max(1.0 - smooth_less(0.03, 0.065, (dx * dx + dy * dy).sqrt()))
+            }
+            let foot = (1.0 - ((u * u + (h * 5.0) * (h * 5.0)).sqrt() / 0.5)).max(0.0) * 0.7
+            atlas_pixel(mut px, tile, x, y, 1.0, 1.0, 1.0, a.max(foot))
         }
     }
 }
@@ -162,22 +280,9 @@ fn atlas_streak(mut px: Vec<u8>, tile: u32) {
             let u = (x.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0
             let v = (y.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0
             let along = (1.0 - u.abs().pow(1.7)).max(0.0)
-            let across = (1.0 - v.abs().min(1.0)).max(0.0).pow(0.55)
+            let across = (1.0 - v.abs() * 1.04).max(0.0).pow(0.55)
             let head = 0.55 + 0.45 * smooth_less(-0.1, 0.75, u)
             atlas_pixel(mut px, tile, x, y, 1.0, 1.0, 1.0, along * across * head)
-        }
-    }
-}
-
-fn atlas_splash(mut px: Vec<u8>, tile: u32) {
-    for y in 0..ATLAS_CELL {
-        for x in 0..ATLAS_CELL {
-            let (u, v) = ((x.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0, (y.to_f32() + 0.5) / (ATLAS_CELL.to_f32() * 0.5) - 1.0)
-            let d = (u * u + v * v).sqrt()
-            let ring = (1.0 - ((d - 0.58) / 0.16).abs()).max(0.0)
-            let crown = ring * (0.55 + 0.45 * atlas_fbm(u * 5.0, v * 5.0, 211))
-            let drops = (1.0 - smooth_less(0.72, 0.95, d)) * 0.35 * atlas_fbm(u * 8.0 + 2.0, v * 8.0, 233)
-            atlas_pixel(mut px, tile, x, y, 1.0, 1.0, 1.0, (crown + drops).min(1.0))
         }
     }
 }
@@ -185,8 +290,13 @@ fn atlas_splash(mut px: Vec<u8>, tile: u32) {
 /// Draws all the tiles into RGBA8 texels, with no file behind them.
 fn atlas_pixels() -> Vec<u8> {
     let px = Vec.filled(ATLAS_SIDE.to_u64() * ATLAS_SIDE.to_u64() * 4, 0u8)
-    for v in 0..4u32 { atlas_blob(mut px, TILE_PUFF.to_u32() + v, 137 + v * 31, 0.72, 0.5) }
-    for f in 0..4u32 { atlas_flame(mut px, TILE_FLAME.to_u32() + f, f) }
+    for v in 0..PUFFS.to_u32() { atlas_puff(mut px, TILE_PUFF.to_u32() + v, 137 + v * 31) }
+    atlas_leaf(mut px, TILE_LEAF.to_u32(), 1, 0.36, 0.8)
+    atlas_leaf(mut px, TILE_LEAF.to_u32() + 1, 5, 0.22, 0.7)
+    atlas_leaf(mut px, TILE_LEAF.to_u32() + 2, 9, 0.46, 0.55)
+    atlas_leaf(mut px, TILE_LEAF.to_u32() + 3, 14, 0.3, 1.1)
+    atlas_ripple(mut px, TILE_RIPPLE.to_u32())
+    for f in 0..8u32 { atlas_flame(mut px, TILE_FLAME.to_u32() + f, f) }
     atlas_glow(mut px, TILE_GLOW.to_u32(), 2.0, 1.0)
     atlas_glow(mut px, TILE_SPARK.to_u32(), 4.2, 0.95)
     atlas_glow(mut px, TILE_EMBER.to_u32(), 3.0, 0.85)
@@ -195,7 +305,6 @@ fn atlas_pixels() -> Vec<u8> {
     atlas_star(mut px, TILE_FLAKE.to_u32(), 6, 0.03)
     atlas_star(mut px, TILE_MAGIC.to_u32(), 4, 0.02)
     atlas_streak(mut px, TILE_RAIN.to_u32())
-    atlas_blob(mut px, TILE_DUST.to_u32(), 307, 0.9, 0.35)
     atlas_splash(mut px, TILE_SPLASH.to_u32())
     px
 }

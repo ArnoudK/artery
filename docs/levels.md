@@ -374,7 +374,7 @@ A body of water. `sea` is open water at `level`; `basin` is an ellipse centred o
 
 ## effect
 
-A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`, `explosion_smoke`, `dust`, `magic`, `rain`, `snow`, `splash` or `shockwave`, or `preset` = `custom` with the fields below. It emits at the item's place and turn.
+A particle effect from the ready presets of `artery.fx`: `fire`, `fire_glow`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`, `explosion_smoke`, `shockwave`, `dust`, `magic`, `rain`, `rain_splash`, `ripple`, `snow`, `splash`, `spray`, `mist`, `motes`, `leaves`, `spores`, `fireflies` or `wisps`, or `preset` = `custom` with the fields below. It emits at the item's place and turn.
 
 | Field | Form | Unit | Meaning |
 | --- | --- | --- | --- |
@@ -394,7 +394,7 @@ A particle effect from the ready presets of `artery.fx`: `fire`, `smoke`, `spark
 | `gravity` | number | m/s2 | downward acceleration |
 | `drag` | number | | share of speed lost a second |
 | `turbulence` | number | | strength of wandering acceleration |
-| `blend` | `add` or `alpha` | | how particles mix with what is behind |
+| `blend` | `add`, `alpha`, `lit` or `flame` | | `add` adds light, `alpha` covers with its own colour, `lit` is smoke that takes sun, lamps and shadows, `flame` burns |
 | `max_particles` | whole 0 to 100000 | | most particles this emitter keeps alive at once |
 | `world_space` | true/false | | whether particles stay behind when the emitter moves |
 | `seed` | whole 0 to 16777216 | | seed of this emitter's own particle pattern |
@@ -503,7 +503,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `core.foliage` | `plants`, `terrain` rules | grass/model layer density, scale and draw reach map to scatter `rules` `density`, `low_size`/`high_size` and reach; explicit paint maps become rule `density_map` pictures (red channel 0 to 1) with `density_low`/`density_high`; tree trunks and rock boulders become static colliders near walkers within `collider_reach`; layer colour, foliage collision cylinder shape, model path and seed arrangement have no direct counterpart |
 | `core.scatter` | `plants` rules with `kind` = `prefab` | plant rules cover density, spacing and seeded clusters on the ground; a `prefab` rule names a level `prefab`, copies it on the terrain with height and slope, scales by `low_size`..`high_size`, and keeps and drops chunks near the eye; a scatter prefab pool is one rule per prefab file |
 | `core.water` | `water` | ocean/size/colours/wave length and speed map to `sea`/`basin` and look fields; a `core.water` entity's transform becomes the water item's place |
-| `core.particle_emitter` | `effect` | ready presets replace per-field emitters; with `preset` = `custom`, `shape`, `life`, `speed`, `size`, `start_color`, `end_color`, `glow`, `shape_radius`, `angle` (degrees become the cosine spread), `box_size`, `gravity`, `drag`, `turbulence`, `blend` (`add`/`alpha`) map to `EmitterSpec`; radius 0 becomes 0.001 and gravity pulls down; `max_particles`, `world_space` and `seed` map to `EmitterSpec` fields and limit or seed each emitter |
+| `core.particle_emitter` | `effect` | ready presets replace per-field emitters; with `preset` = `custom`, `shape`, `life`, `speed`, `size`, `start_color`, `end_color`, `glow`, `shape_radius`, `angle` (degrees become the cosine spread), `box_size`, `gravity`, `drag`, `turbulence`, `blend` (`add`/`alpha`/`lit`/`flame`) map to `EmitterSpec`; radius 0 becomes 0.001 and gravity pulls down; `max_particles`, `world_space` and `seed` map to `EmitterSpec` fields and limit or seed each emitter |
 | `core.sound` | `sound` | clip, volume, pitch, looping, spatial and reach map; named channel becomes `channel`; play-on-start is `autoplay` |
 | `core.animator` / `core.appearance` / `core.shape_keys` | `figure` (partly) | `figure.rig` gives clips, parameters and layer state machines; fixed `morphs` weights by name; appearance templates, blendshape animation, and character helper bones are not here yet (see `artery.character`) |
 | `core.motion` | `motion` | `spin` degrees a second becomes radians a second about item X/Y/Z; bob and orbit speeds are cycles a second (`bob_speed`, `orbit_speed` in Hz); `bob_height`, `orbit_radius` metres and `phase` seconds map; phase begins the cycle and edits restart from the authored place |
@@ -897,11 +897,11 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `deep_distance` | number 0.01 to 1000.0 m | `12.0` | Metres at which water takes its deep colour |
 | `detail` | one of low, medium, high | `"high"` | How much work the water takes |
 
-### effect — A particle effect: fire, smoke, sparks, embers, dust, magic, rain, snow, splash or shockwave (Visual)
+### effect — A particle effect: fire, smoke, blasts, weather, spray, mist, leaves, fireflies and more (Visual)
 
 | Field | Form | First | Help |
 | --- | --- | --- | --- |
-| `preset` | one of fire, smoke, sparks, embers, explosion, explosion_sparks, explosion_smoke, dust, magic, rain, snow, splash, shockwave, custom | `"fire"` | The ready-made effect, or custom for the fields below |
+| `preset` | one of fire, fire_glow, smoke, sparks, embers, explosion, explosion_sparks, explosion_smoke, shockwave, dust, magic, rain, rain_splash, ripple, snow, splash, spray, mist, motes, leaves, spores, fireflies, wisps, custom | `"fire"` | The ready-made effect, or custom for the fields below |
 | `rate` | number 0.0 to 100000.0 | `1.0` | Multiplier of the preset's birth rate, or particles a second for custom |
 | `burst` | whole 0 to 100000 | `0` | Extra particles made at once when the effect starts |
 | `duration` | number 0.0 to 100000.0 s | `0.0` | Seconds the emitter lasts; 0 keeps the preset's own |
@@ -918,7 +918,7 @@ Game2's components are `core.*` documents in `crates/world`; this is where each 
 | `gravity` | number -1000.0 to 1000.0 m/s2 | `0.0` | Metres a second squared pulling down; may be left out |
 | `drag` | number 0.0 to 100.0 | `0.0` | Share of speed lost a second; may be left out |
 | `turbulence` | number 0.0 to 100.0 | `0.0` | Strength of wandering acceleration; may be left out |
-| `blend` | one of add, alpha | `"add"` | How particles mix with the picture; may be left out |
+| `blend` | one of add, alpha, lit, flame | `"add"` | How particles mix with the picture: add light, cover it, take the light of the scene as smoke does, or burn; may be left out |
 | `max_particles` | whole 0 to 100000 | `400` | Most particles this emitter keeps alive at once; may be left out |
 | `world_space` | true/false | `true` | Whether particles stay behind when the emitter moves; may be left out |
 | `seed` | whole 0 to 16777216 | `1` | Seed of this emitter's own particle pattern; may be left out |

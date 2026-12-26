@@ -3,39 +3,80 @@ namespace artery.fx
 
 fn dv3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
 
-test "every atlas tile has soft alpha and the rest is empty" {
+fn tile_in_use(tile: u32) -> bool { tile <= 4 || tile >= 8 && tile <= 17 && tile != 14 || tile >= 24 && tile < 40 }
+
+test "every atlas tile has soft alpha, stays off its edge and the rest is empty" {
     let px = atlas_pixels()
-    for tile in 0..18u32 {
+    for tile in 0..64u32 {
         let (cx, cy) = (tile % 8 * ATLAS_CELL, tile / 8 * ATLAS_CELL)
-        let sum = 0u64
+        let (sum, rim) = (0u64, 0u64)
         for y in 0..ATLAS_CELL {
             for x in 0..ATLAS_CELL {
                 let at = ((cy + y).to_u64() * ATLAS_SIDE.to_u64() + (cx + x).to_u64()) * 4
                 sum += px[at + 3].to_u64()
+                if x == 0 || y == 0 || x == ATLAS_CELL - 1 || y == ATLAS_CELL - 1 { rim = std.num.max(rim, px[at + 3].to_u64()) }
             }
         }
+        if !tile_in_use(tile) { assert sum == 0; continue }
         assert sum > 4000
+        // The foot of a splash stands on the lower edge.
+        assert rim < 12 || tile == TILE_SPLASH.to_u32()
     }
-    let at = (ATLAS_SIDE.to_u64() - 1) * 4
-    assert px[at + 3] == 0
 }
 
-test "sprite sheets step, loop and hold their last frame" {
-    let looped = Sprite { tile: TILE_FLAME, frames: 4, variants: 1, fps: 10.0, loops: true }
-    assert sprite_cell(looped, 0, 0.0, 1.0) == 4
-    assert sprite_cell(looped, 0, 0.25, 1.0) == 6
-    assert sprite_cell(looped, 0, 0.45, 1.0) == 4
-    let once = Sprite { tile: TILE_FLAME, frames: 4, variants: 1, fps: 10.0, loops: false }
-    assert sprite_cell(once, 0, 5.0, 10.0) == 7
-    let by_life = Sprite { tile: TILE_FLAME, frames: 4, variants: 1, fps: 0.0, loops: false }
-    assert sprite_cell(by_life, 0, 0.3, 1.0) == 5
-    let varied = Sprite { tile: TILE_PUFF, frames: 1, variants: 4 }
-    assert sprite_cell(varied, 2, 0.3, 1.0) == 2
-    let wrapped = Sprite { tile: TILE_PUFF, frames: 2, variants: 2 }
-    assert sprite_cell(wrapped, 3, 0.0, 1.0) == 2
+test "smoke relief leans outwards on every side" {
+    let px = atlas_pixels()
+    for v in 0..PUFFS {
+        let tile = TILE_PUFF.to_u64() + v
+        // Red is the slope to the right, green the slope upwards: left, right, bottom, top halves.
+        let (sums, counts): ([i64; 4], [i64; 4]) = ([0, 0, 0, 0], [0, 0, 0, 0])
+        for y in 0..128u64 {
+            for x in 0..128u64 {
+                let at = ((tile / 8 * 128 + y) * 1024 + tile % 8 * 128 + x) * 4
+                if px[at + 3] < 40 { continue }
+                let (a, b) = (if x < 64 { 0u64 } else { 1 }, if y >= 64 { 2u64 } else { 3 })
+                sums[a] += px[at].to_i64() - 128
+                sums[b] += px[at + 1].to_i64() - 128
+                counts[a] += 1
+                counts[b] += 1
+            }
+        }
+        assert sums[0] < -5 * counts[0] && sums[1] > 5 * counts[1] && sums[2] < -5 * counts[2] && sums[3] > 5 * counts[3]
+    }
 }
 
-test "the display batches sprites and ribbons into a few draws without allocating" {
+test "sprite sheets step, blend, loop and hold their last frame" {
+    let looped = Sprite { tile: 40, frames: 4, fps: 10.0, loops: true }
+    assert sprite_cells(looped, 0, 0.0, 1.0) == (40, 41, 0.0)
+    let (now, next, share) = sprite_cells(looped, 0, 0.25, 1.0)
+    assert now == 42 && next == 43 && (share - 0.5).abs() < 0.001
+    let (last, first, _) = sprite_cells(looped, 0, 0.35, 1.0)
+    assert last == 43 && first == 40
+    let once = Sprite { tile: 40, frames: 4, fps: 10.0 }
+    assert sprite_cells(once, 0, 5.0, 10.0) == (43, 43, 0.0)
+    let by_life = Sprite { tile: 40, frames: 4 }
+    assert sprite_cells(by_life, 0, 0.3, 1.0).0 == 41
+    let varied = Sprite { tile: 40, variants: 4 }
+    assert sprite_cells(varied, 2, 0.3, 1.0) == (42, 42, 0.0)
+    let wrapped = Sprite { tile: 40, frames: 2, variants: 2 }
+    assert sprite_cells(wrapped, 3, 0.0, 1.0).0 == 42
+}
+
+test "sheets stay inside their cells at any age" (seed: u64) {
+    let dice = artery.world.Dice { state: seed }
+    for _ in 0..200 {
+        let frames = 1 + dice.below(8)
+        let variants = 1 + dice.below(4)
+        let tile = dice.below(64 - frames * variants + 1)
+        let s = Sprite { tile: tile.to_u16(), frames: frames.to_u16(), variants: variants.to_u16(), fps: if dice.below(2) == 0 { 0.0 } else { dice.between(0.0, 90.0) }, loops: dice.below(2) == 0 }
+        let life = dice.between(0.001, 20.0)
+        let (now, next, share) = sprite_cells(s, dice.below(65536).to_u16(), dice.between(0.0, 1.2) * life, life)
+        let end = (tile + frames * variants).to_u64()
+        assert now >= tile.to_u64() && now < end && next >= tile.to_u64() && next < end && share >= 0.0 && share < 1.0
+    }
+}
+
+test "the display batches sprites, tails and ribbons into five draws without allocating" {
     let gpu = artery.gpu.Stream.new()
     let r = artery.render.Renderer.new(mut gpu)
     let d = Display.new(mut r, mut gpu, 256)
@@ -44,6 +85,7 @@ test "the display batches sprites and ribbons into a few draws without allocatin
     s.add_at(fire(), dv3(0.0, 0.5, 0.0))
     s.add_at(smoke(), dv3(0.0, 0.5, 0.0))
     s.add_at(sparks(), dv3(0.0, 0.5, 0.0))
+    s.add_at(EmitterSpec { rate: 30.0, look: make_look((1.0, 1.0), 1.0, 0.0, false) }, dv3(0.0, 1.0, 0.0))
     for _ in 0..120 { s.step(1.0 / 60.0) }
     let t = Trails.new(9)
     let style = TrailStyle {
@@ -59,7 +101,7 @@ test "the display batches sprites and ribbons into a few draws without allocatin
     let out: Vec<artery.render.Draw> = []
     t.step(0.01)
     d.show(mut gpu, s, t, mut out)
-    assert out.len() == 4
+    assert out.len() == 5
     let instances = 0u64
     for draw in out {
         assert draw.instances > 0 && draw.radius > 0.0
@@ -88,6 +130,8 @@ test "the display's GPU stream passes the checker" {
     s.add_at(fire(), dv3(0.0, 0.5, 0.0))
     s.add_at(smoke(), dv3(0.0, 0.5, 0.0))
     s.add_at(sparks(), dv3(0.0, 0.5, 0.0))
+    s.add_at(leaves(), dv3(0.0, 2.0, 0.0))
+    s.add_at(ripple(), dv3(0.0, 0.01, 0.0))
     for _ in 0..30 { s.step(1.0 / 60.0) }
     let t = Trails.new(8)
     let style = TrailStyle {
@@ -132,5 +176,38 @@ test "sprite keys put the farthest first and break ties in emission order"(seed:
         let a = keys[i - 1] & 0xffffffff
         let b = keys[i] & 0xffffffff
         assert depths[a] > depths[b] || (depths[a] == depths[b] && a < b)
+    }
+}
+
+test "a drawn tail narrows, fades and never outlives its time" (seed: u64) {
+    let dice = artery.world.Dice { state: seed }
+    let tail = Tail { life: dice.between(0.05, 2.0), width: 0.5 }
+    let every = tail_every(tail)
+    let path = TailPath { used: true, live: true, color: math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.8 }, width: 0.1, ..EMPTY_TAIL }
+    let at = math.Vec3.ZERO
+    for _ in 0..90 {
+        at = at.add(dv3(dice.between(-0.2, 0.2), dice.between(-0.2, 0.2), dice.between(-0.2, 0.2)))
+        path.follow(at, dice.between(0.001, 0.09), every)
+    }
+    let long = 0.0f32
+    for k in 0..12 {
+        path.gone = if k == 11 { tail.life } else { tail.life * k.to_f32() / 11.0 }
+        let data: Vec<f32> = []
+        let bounds = Bounds.empty()
+        push_tail(mut data, mut bounds, path, tail)
+        let n = data.len() / RIBBON_FLOATS
+        if k == 0 { assert n > 0 }
+        if k == 11 { assert n == 0 }
+        for i in 0..n {
+            let o = i * RIBBON_FLOATS
+            for f in data[o..o + RIBBON_FLOATS] { assert f.is_finite() }
+            // Width and alpha only fall along it, from one piece to the next without a gap.
+            assert data[o + 15] <= data[o + 3] && data[o + 23] <= data[o + 11] && data[o + 15] >= 0.0
+            if i > 0 { assert data[o] == data[o - 12] && data[o + 3] == data[o - 9] && data[o + 11] == data[o - 1] }
+        }
+        // It keeps getting shorter and thinner once its particle is gone.
+        let wide = if n > 0 { data[3] } else { 0.0 }
+        if k > 0 { assert wide <= long }
+        long = wide
     }
 }

@@ -25,7 +25,9 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 ## Drawing
 
 - What cannot be seen behind something near is still drawn (no culling by depth).
-- Soft sprites sort within their batch when given the camera. Ribbons and separate batches still sort as whole draws.
+- Lit and burning particles sort among themselves when given the camera. Ribbons, tails, glowing sprites and water still sort as whole draws, so a game must put particles after water that lies behind them, as `demos/water` does.
+- Small fast drops, such as `splash`, look faint over bright water.
+- Smoke takes the shadows of solid things but casts none, on the ground or on itself, and tails and trails take no light. Smoke is made of sprites: a camera inside it sees them fade out, not a thick cloud.
 - See-through models cost a draw each. Widely different detail models can show a stipple in the transition before temporal smoothing settles or with it off.
 - In low, fast views, ground detail softens at grazing angles. Clouds use five samples through a shallow layer and can still look flat near the horizon.
 - The nets of light on a bed under water and the shafts seen from below are patterns, not traced waves. They know the direct sun but not the shadows of what stands in its way, so they also show on a bed in shade.
@@ -62,7 +64,6 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 ## Effects, sound and animation
 
-- Trails are not kept in a snapshot, and particles cannot leave trails by themselves.
 - Springs of hair and tails do not know the ground or other people.
 - Mouth movement while talking comes from loudness alone, with five shapes.
 

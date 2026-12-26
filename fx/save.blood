@@ -2,7 +2,7 @@
 namespace artery.fx
 
 const SAVE_MAGIC: u32 = 0xF00D5A7E
-const SAVE_VERSION: u32 = 2
+const SAVE_VERSION: u32 = 3
 
 fn put_f32(mut out: Vec<u32>, x: f32) { out.push(x.to_bits()) }
 fn put_v3(mut out: Vec<u32>, v: math.Vec3) { put_f32(mut out, v.x); put_f32(mut out, v.y); put_f32(mut out, v.z) }
@@ -50,7 +50,14 @@ fn put_spec(mut out: Vec<u32>, spec: EmitterSpec) {
     put_f32(mut out, l.size_jitter.0); put_f32(mut out, l.size_jitter.1)
     put_ramp(mut out, l.color)
     for x in [l.speed.0, l.speed.1, l.spin.0, l.spin.1, l.turn.0, l.turn.1, l.stretch] { put_f32(mut out, x) }
-    out.push(if l.additive { 1 } else { 0 }); out.push(if l.stick { 1 } else { 0 })
+    out.push(match l.kind { .Flat => 0u32, .Glow => 1, .Lit => 2, .Flame => 3 })
+    match l.tail {
+        .None => out.push(0)
+        .Some(tail) => { out.push(1); put_f32(mut out, tail.life); put_f32(mut out, tail.width) }
+    }
+    out.push(if l.level { 1 } else { 0 })
+    put_f32(mut out, l.flutter)
+    out.push(if l.stick { 1 } else { 0 })
     put_f32(mut out, l.bounce)
     put_curve(mut out, l.spin_curve)
     put_curve(mut out, l.velocity)
@@ -108,8 +115,21 @@ pub fn Sim.snapshot(s: Sim) -> Vec<u32> {
         for x in [p.spec, p.age.to_bits(), p.life.to_bits()] { out.push(x) }
         put_v3(mut out, p.pos); put_v3(mut out, p.vel)
         for x in [p.rot.to_bits(), p.spin.to_bits(), p.size_jitter.to_bits(), p.seed, p.variant.to_u32(),
-            if p.stuck { 1u32 } else { 0 }] { out.push(x) }
+            if p.stuck { 1u32 } else { 0 }, p.tail] { out.push(x) }
     }
+    out.push(s.tails.len().to_u32())
+    for t in s.tails {
+        out.push(if !t.used { 0u32 } else if t.live { 2 } else { 1 })
+        if !t.used { continue }
+        out.push(t.spec)
+        put_v3(mut out, t.head)
+        put_f32(mut out, t.gone); put_f32(mut out, t.gap)
+        out.push(t.n)
+        for k in 0..t.n.to_u64() { put_v3(mut out, t.points[k]) }
+        put_v4(mut out, t.color)
+        put_f32(mut out, t.width)
+    }
+    for f in s.free_tails { out.push(f) }
     out.push(s.colliders.len().to_u32())
     for c in s.colliders { put_collider(mut out, c) }
     out.push(s.vortices.len().to_u32())
@@ -202,8 +222,7 @@ fn FxReader.sprite(mut r: FxReader) -> Option<Sprite> {
     let .Some(variants) = r.u32() else { return .None }
     let .Some(loops) = r.u32() else { return .None }
     let .Some(fps) = r.f32() else { return .None }
-    if tile >= 64 || frames < 1 || variants < 1 || loops > 1 || fps < 0.0 { return .None }
-    if tile.to_u64() + frames.to_u64() * variants.to_u64() > 64 { return .None }
+    if tile >= 64 || frames < 1 || frames > 64 || variants < 1 || variants > 64 || loops > 1 { return .None }
     .Some(Sprite { tile: tile.to_u16(), frames: frames.to_u16(), variants: variants.to_u16(), fps: fps, loops: loops == 1 })
 }
 
@@ -265,10 +284,21 @@ fn FxReader.spec(mut r: FxReader, meshes: u64) -> Option<EmitterSpec> {
     let .Some(t0) = r.f32() else { return .None }
     let .Some(t1) = r.f32() else { return .None }
     let .Some(stretch) = r.f32() else { return .None }
-    let .Some(additive) = r.u32() else { return .None }
+    let .Some(kind_word) = r.u32() else { return .None }
+    let kind: Kind = match kind_word { 0 => .Flat, 1 => .Glow, 2 => .Lit, 3 => .Flame, _ => return .None }
+    let .Some(has_tail) = r.u32() else { return .None }
+    if has_tail > 1 { return .None }
+    let tail: Option<Tail> = if has_tail == 1 {
+        let .Some(tail_life) = r.f32() else { return .None }
+        let .Some(tail_width) = r.f32() else { return .None }
+        .Some(Tail { life: tail_life, width: tail_width })
+    } else { .None }
+    if !sprite_fits(kind, sprite) || !tail_fits(kind, tail) { return .None }
+    let .Some(level) = r.u32() else { return .None }
+    let .Some(flutter) = r.f32() else { return .None }
     let .Some(stick) = r.u32() else { return .None }
     let .Some(bounce) = r.f32() else { return .None }
-    if additive > 1 || stick > 1 || bounce < 0.0 || bounce > 1.0 { return .None }
+    if level > 1 || stick > 1 || bounce < 0.0 || bounce > 1.0 { return .None }
     let .Some(spin_curve) = r.curve() else { return .None }
     let .Some(velocity) = r.curve() else { return .None }
     let .Some(shape) = r.shape(meshes) else { return .None }
@@ -290,7 +320,7 @@ fn FxReader.spec(mut r: FxReader, meshes: u64) -> Option<EmitterSpec> {
     .Some(EmitterSpec {
         look: Look {
             sprite: sprite, life: (l0, l1), size: size, size_jitter: (j0, j1), color: color, speed: (s0, s1), spin: (p0, p1),
-            turn: (t0, t1), spin_curve: spin_curve, velocity: velocity, stretch: stretch, additive: additive == 1, bounce: bounce, stick: stick == 1
+            turn: (t0, t1), spin_curve: spin_curve, velocity: velocity, stretch: stretch, kind: kind, tail: tail, level: level == 1, flutter: flutter, bounce: bounce, stick: stick == 1
         }
         shape: shape, direction: direction, spread: spread, rate: rate, burst: burst, duration: duration, forces: forces, near: near, far: far
         max_particles: max_particles, world_space: world_space == 1, seed: seed
@@ -407,10 +437,64 @@ pub fn Sim.restore(words: [u32]) -> Option<Sim> {
         let .Some(seed) = r.u32() else { return .None }
         let .Some(variant) = r.u32() else { return .None }
         let .Some(stuck) = r.u32() else { return .None }
+        let .Some(tail) = r.u32() else { return .None }
         if spec >= spec_count || life <= 0.0 || age < 0.0 || variant > 65535 || stuck > 1 { return .None }
         particles.push(Particle { id: id, spec: spec, age: age, life: life, pos: pos, vel: vel, rot: rot, spin: spin, size_jitter: size_jitter,
-            seed: seed, variant: variant.to_u16(), stuck: stuck == 1 })
+            seed: seed, variant: variant.to_u16(), stuck: stuck == 1, tail: tail })
     }
+    let .Some(tail_count) = r.count(cap.to_u64()) else { return .None }
+    if r.at + tail_count > words.len { return .None }
+    let tails: Vec<TailPath> = Vec.with_capacity(tail_count)
+    // How each tail is spoken for: 0 not yet, 1 needs a particle, 2 done.
+    let owed: Vec<u8> = Vec.with_capacity(tail_count)
+    let unused = 0u64
+    for _ in 0..tail_count {
+        let .Some(state) = r.u32() else { return .None }
+        if state > 2 { return .None }
+        if state == 0 {
+            tails.push(EMPTY_TAIL)
+            owed.push(0)
+            unused += 1
+            continue
+        }
+        let t = TailPath { used: true, live: state == 2, ..EMPTY_TAIL }
+        let .Some(spec) = r.u32() else { return .None }
+        let .Some(head) = r.v3() else { return .None }
+        let .Some(gone) = r.f32() else { return .None }
+        let .Some(gap) = r.f32() else { return .None }
+        let .Some(n) = r.u32() else { return .None }
+        if spec >= spec_count || specs[spec.to_u64()].look.tail is .None || gone < 0.0 || gap < 0.0 || n.to_u64() > TAIL_POINTS { return .None }
+        t.spec = spec
+        t.head = head
+        t.gone = gone
+        t.gap = gap
+        t.n = n
+        for k in 0..n.to_u64() {
+            let .Some(at) = r.v3() else { return .None }
+            t.points[k] = at
+        }
+        let .Some(color) = r.v4() else { return .None }
+        let .Some(width) = r.f32() else { return .None }
+        if width < 0.0 { return .None }
+        t.color = color
+        t.width = width
+        tails.push(t)
+        owed.push(if t.live { 1 } else { 2 })
+    }
+    for p in particles {
+        if p.tail == NO_TAIL { continue }
+        let k = p.tail.to_u64()
+        if k >= tail_count || owed[k] != 1 || tails[k].spec != p.spec { return .None }
+        owed[k] = 2
+    }
+    let free_tails: Vec<u32> = Vec.with_capacity(tail_count)
+    for _ in 0..unused {
+        let .Some(f) = r.u32() else { return .None }
+        if f.to_u64() >= tail_count || owed[f.to_u64()] != 0 { return .None }
+        owed[f.to_u64()] = 2
+        free_tails.push(f)
+    }
+    for o in owed { if o != 2 { return .None } }
     let .Some(collider_count) = r.count(65536) else { return .None }
     let colliders: Vec<Collider> = []
     for _ in 0..collider_count {
@@ -439,7 +523,110 @@ pub fn Sim.restore(words: [u32]) -> Option<Sim> {
     if r.at != words.len { return .None }
     .Some(Sim {
         seed: seed, time: time, cap: cap, max_alive: max_alive, dropped: dropped, dice: artery.world.Dice { state: dice }
-        particles: move particles, specs: move specs, emitters: move emitters, live: Vec.filled(emitter_count, 0u32), events: Vec.with_capacity(64), colliders: move colliders
+        particles: move particles, tails: move tails, free_tails: move free_tails, specs: move specs, emitters: move emitters, live: Vec.filled(emitter_count, 0u32), events: Vec.with_capacity(64), colliders: move colliders
         vortices: move vortices, attractors: move attractors, meshes: move meshes, next_particle: next_particle, view: view
     })
+}
+
+const TRAILS_MAGIC: u32 = 0xF00D7A11
+const TRAILS_VERSION: u32 = 1
+
+/// All trails, beams and arcs as plain words, for saved games and replays. Floating values are their bits.
+pub fn Trails.snapshot(t: Trails) -> Vec<u32> {
+    let out: Vec<u32> = [TRAILS_MAGIC, TRAILS_VERSION]
+    put_f32(mut out, t.time)
+    put_u64(mut out, t.dice.state)
+    out.push(t.trails.len().to_u32())
+    for trail in t.trails {
+        let s = trail.style
+        put_f32(mut out, s.life)
+        put_curve(mut out, s.width)
+        put_ramp(mut out, s.color)
+        put_f32(mut out, s.spacing)
+        out.push(s.most_points)
+        out.push(if s.additive { 1 } else { 0 })
+        out.push(if trail.alive { 1 } else { 0 })
+        out.push(trail.points.len().to_u32())
+        for p in trail.points { put_v3(mut out, p.pos); put_f32(mut out, p.age) }
+    }
+    out.push(t.beams.len().to_u32())
+    for b in t.beams {
+        put_v3(mut out, b.from); put_v3(mut out, b.to); put_f32(mut out, b.width); put_v4(mut out, b.color)
+        put_f32(mut out, b.age); put_f32(mut out, b.life)
+        out.push(if b.additive { 1 } else { 0 })
+    }
+    out.push(t.arcs.len().to_u32())
+    for a in t.arcs {
+        out.push(a.points.len().to_u32())
+        for p in a.points { put_v3(mut out, p) }
+        put_f32(mut out, a.width); put_v4(mut out, a.color); put_f32(mut out, a.age); put_f32(mut out, a.life)
+        out.push(if a.additive { 1 } else { 0 })
+    }
+    out
+}
+
+/// Restores what `Trails.snapshot` wrote, or answers nothing when the words are not a whole snapshot.
+pub fn Trails.restore(words: [u32]) -> Option<Trails> {
+    let r = FxReader { words: words, at: 0 }
+    let .Some(magic) = r.u32() else { return .None }
+    let .Some(version) = r.u32() else { return .None }
+    if magic != TRAILS_MAGIC || version != TRAILS_VERSION { return .None }
+    let .Some(time) = r.f32() else { return .None }
+    let .Some(dice) = r.u64() else { return .None }
+    let out = Trails.new(dice)
+    out.time = time
+    let .Some(trail_count) = r.count(65536) else { return .None }
+    for _ in 0..trail_count {
+        let .Some(life) = r.f32() else { return .None }
+        let .Some(width) = r.curve() else { return .None }
+        let .Some(color) = r.ramp() else { return .None }
+        let .Some(spacing) = r.f32() else { return .None }
+        let .Some(most_points) = r.u32() else { return .None }
+        let .Some(additive) = r.u32() else { return .None }
+        let .Some(alive) = r.u32() else { return .None }
+        let .Some(n) = r.count(most_points.to_u64()) else { return .None }
+        if life <= 0.0 || spacing <= 0.0 || most_points < 2 || additive > 1 || alive > 1 || r.at + n * 4 > words.len { return .None }
+        let points: Vec<TrailPoint> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let .Some(pos) = r.v3() else { return .None }
+            let .Some(age) = r.f32() else { return .None }
+            if age < 0.0 || age >= life { return .None }
+            points.push(TrailPoint { pos: pos, age: age })
+        }
+        out.trails.push(Trail {
+            style: TrailStyle { life: life, width: width, color: color, spacing: spacing, most_points: most_points, additive: additive == 1 }
+            points: move points, alive: alive == 1
+        })
+    }
+    let .Some(beam_count) = r.count(1048576) else { return .None }
+    for _ in 0..beam_count {
+        let .Some(from) = r.v3() else { return .None }
+        let .Some(to) = r.v3() else { return .None }
+        let .Some(width) = r.f32() else { return .None }
+        let .Some(color) = r.v4() else { return .None }
+        let .Some(age) = r.f32() else { return .None }
+        let .Some(life) = r.f32() else { return .None }
+        let .Some(additive) = r.u32() else { return .None }
+        if width <= 0.0 || age < 0.0 || age >= life || additive > 1 { return .None }
+        out.beams.push(Beam { from: from, to: to, width: width, color: color, age: age, life: life, additive: additive == 1 })
+    }
+    let .Some(arc_count) = r.count(1048576) else { return .None }
+    for _ in 0..arc_count {
+        let .Some(n) = r.count(4096) else { return .None }
+        if n < 2 || r.at + n * 3 > words.len { return .None }
+        let points: Vec<math.Vec3> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let .Some(p) = r.v3() else { return .None }
+            points.push(p)
+        }
+        let .Some(width) = r.f32() else { return .None }
+        let .Some(color) = r.v4() else { return .None }
+        let .Some(age) = r.f32() else { return .None }
+        let .Some(life) = r.f32() else { return .None }
+        let .Some(additive) = r.u32() else { return .None }
+        if width <= 0.0 || age < 0.0 || age >= life || additive > 1 { return .None }
+        out.arcs.push(Arc { points: move points, width: width, color: color, age: age, life: life, additive: additive == 1 })
+    }
+    if r.at != words.len { return .None }
+    .Some(out)
 }
