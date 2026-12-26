@@ -197,6 +197,11 @@ the ground. How much ground a round covers depends on the figure's size and on c
 legs; `Character.pace` works it out. `speed` multiplies this. A rig sets its own rates for the body as it was made; on a
 walker whose shapes give it longer or shorter legs it plays that much slower or faster while the walker goes.
 
+A game calls `Set.look_at(item, .Some(place))` for a person to look at a place in the world, as often as that moves, and
+`.None` to stop. The eyes are there first, up to 25° to the sides, 18° up and 20° down, and head, neck and chest follow;
+the lids go along downwards. The model needs the joints `Chest`, `Neck`, `Head`, `Eye.L` and `Eye.R`, else the figure gets
+a fault that names what is missing.
+
 For a body with character extras, each model needs its matching `.shapes` file.
 The `morphs` list can name creator shapes too. For example, `"soft_stacks": [["Heavy", "Broad"]]`
 lets the two shapes move the same vertex. Where their sum is longer than either move,

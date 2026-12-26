@@ -1,0 +1,107 @@
+/// Eyes that lead a look. They are on what is looked at in a moment, as far as they turn, and stay on it while the
+/// head comes after.
+namespace artery.animate
+
+/// The two eyes of a head, and the morphs that close its lids.
+pub struct Eyes {
+    priv joints: Vec<u32>
+    priv ahead: Vec<math.Vec3>
+    priv head: u32
+    priv lids: Vec<u64>
+    /// How far they turn in the head, in radians: some 25° to the sides, 18° up and 20° down.
+    pub side: f32 = 0.436
+    pub up: f32 = 0.314
+    pub down: f32 = 0.349
+    /// Seconds to get to something else.
+    pub seconds: f32 = 0.1
+    /// How far the lids close when the eyes look down as far as they go.
+    pub lower: f32 = 0.3
+}
+
+/// The most that one eye turns more than the other towards something near, in radians.
+const SQUINT: f32 = 0.12
+
+/// `eyes` are joints that hang from `head`, which all look along `ahead` at rest, in model space. `lids` are morphs that
+/// close them, or none.
+pub fn Skeleton.eyes(s: Skeleton, head: str, eyes: [str], lids: [str], ahead: math.Vec3) -> Eyes fails { Broken } {
+    let out = Eyes { joints: [], ahead: [], head: s.joint(head)?, lids: [] }
+    if eyes.len() == 0 { fail Broken { reason: "there are no eyes in $head" } }
+    let way = ahead.normalize_or_zero()
+    if !(way.length() > 0.5) { fail Broken { reason: "the eyes of $head are not told where they look" } }
+    for name in eyes {
+        let j = s.joint(name)?
+        if !s.within(j, out.head) { fail Broken { reason: "$name does not hang from $head" } }
+        out.joints.push(j)
+        out.ahead.push(s.model_pose(s.rest, j).turn.conjugate().mul_vec3(way))
+    }
+    // The same morph may be on several meshes.
+    for name in lids {
+        let _ = s.morph(name)?
+        for i in 0..s.morph_names.len() { if s.morph_names[i] == name { out.lids.push(i) } }
+    }
+    out
+}
+
+/// The joint that carries the eyes.
+pub fn Eyes.head_joint(e: Eyes) -> u32 { e.head }
+
+/// The point between the eyes, in model space.
+pub fn Eyes.middle(e: Eyes, s: Skeleton, poses: [artery.world.Pose]) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for j in e.joints { sum = sum.add(s.model_pose(poses, j).at) }
+    sum.scale(1.0 / e.joints.len().to_f32())
+}
+
+/// Angles that eyes can take, the nearest to the asked ones on the way back to straight ahead.
+fn Eyes.within(e: Eyes, side: f32, rise: f32) -> (f32, f32) {
+    let (x, y) = (side / e.side, rise / (if rise > 0.0 { e.up } else { e.down }))
+    let far = (x * x + y * y).sqrt()
+    if far <= 1.0 { (side, rise) } else { (side / far, rise / far) }
+}
+
+/// Turns the eyes to a target in model space, or back to where the clip looks without one. It goes after `Look.aim` and
+/// all else that moves the head, and gives up a target when that does.
+pub fn Look.turn_eyes(mut l: Look, s: Skeleton, e: Eyes, mut poses: [artery.world.Pose], target: Option<math.Vec3>, seconds: f32) {
+    let head = s.model_pose(poses, e.head).turn.mul(s.model_pose(s.rest, e.head).turn.conjugate())
+    let back = head.conjugate()
+    let to: Option<math.Vec3> = if l.seen { target } else { .None }
+    let (own, now, last): (Vec<(f32, f32)>, Vec<(f32, f32)>, Vec<(f32, f32)>) = ([], [], [])
+    for i in 0..e.joints.len() {
+        let eye = s.model_pose(poses, e.joints[i])
+        let clip = ways(back.mul_vec3(eye.turn.mul_vec3(e.ahead[i])).normalize_or_zero())
+        own.push(clip)
+        now.push(if to is .Some(t) { ways(back.mul_vec3(t.sub(eye.at)).normalize_or_zero()) } else { clip })
+        last.push(if l.eyes_on is .Some(t) { ways(back.mul_vec3(t.sub(eye.at)).normalize_or_zero()) } else { clip })
+    }
+    let (middle, before) = (mean(now), mean(last))
+    let (wanted, left) = (e.within(middle.0, middle.1), e.within(before.0, before.1))
+    // What lags is only the step from one target to the next: on the same one the eyes stay while the head turns.
+    l.eye_side.at += left.0 - wanted.0
+    l.eye_rise.at += left.1 - wanted.1
+    l.eye_side.toward(0.0, e.seconds, seconds)
+    l.eye_rise.toward(0.0, e.seconds, seconds)
+    l.eyes_on = to
+    let (side, rise) = e.within(wanted.0 + l.eye_side.at, wanted.1 + l.eye_rise.at)
+    l.down = (-rise / e.down).max(0.0).min(1.0)
+    for i in 0..e.joints.len() {
+        // Both eyes meet on something near.
+        let (x, y) = e.within(side + (now[i].0 - middle.0).max(-SQUINT).min(SQUINT), rise + (now[i].1 - middle.1).max(-SQUINT).min(SQUINT))
+        if x == own[i].0 && y == own[i].1 { continue }
+        let turn = math.Quat.from_rotation_arc(ahead_of(own[i].0, own[i].1), ahead_of(x, y))
+        s.turn_by(mut poses, e.joints[i], head.mul(turn).mul(back))
+    }
+}
+
+/// Lets the upper lids go down with eyes that look down, over what a clip or a blink closes them. The weights are of
+/// the picture before, so it goes ahead of all that takes them.
+pub fn Look.lower_lids(l: Look, e: Eyes, mut weights: [f32]) {
+    if l.down <= 0.0 { return }
+    for k in e.lids { weights[k] = 1.0 - (1.0 - weights[k]) * (1.0 - e.lower * l.down) }
+}
+
+fn mean(all: [(f32, f32)]) -> (f32, f32) {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for a in all { x += a.0; y += a.1 }
+    let share = 1.0 / all.len().to_f32()
+    (x * share, y * share)
+}
