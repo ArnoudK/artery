@@ -885,9 +885,9 @@ test "faults read plainly, mark their part and show only unmatched ones under it
     l.put(artery.level.Item { id: 1, name: "Actor", parts: [bad] }, 0)
     s.core.load(l)
     let fs = all_faults(s)
-    assert fs.len() == 1 && fs[0].part == "figure" && fs[0].why == ".springs is not known"
-    assert plain_why(fs[0].why) == "springs is not known"
-    assert problem_text(s, Problem { item: 1, part: "figure", why: fs[0].why.clone() }) == "Actor · figure: springs is not known"
+    assert fs.len() == 1 && fs[0].part == "figure" && fs[0].why.starts_with(".springs is not known")
+    assert plain_why(fs[0].why).starts_with("springs is not known")
+    assert problem_text(s, Problem { item: 1, part: "figure", why: fs[0].why.clone() }).starts_with("Actor · figure: springs is not known")
     let .Some(ki) = k.find("figure") else { assert false; return }
     let fields = k.list[ki].fields
     assert !fault_is_for_field(fs[0].why, fields)
@@ -900,7 +900,7 @@ test "faults read plainly, mark their part and show only unmatched ones under it
     l2.put(artery.level.Item { id: 1, name: "Actor", parts: [wrong] }, 0)
     s.core.load(l2)
     let fs2 = all_faults(s)
-    assert fs2.len() == 1 && plain_why(fs2[0].why) == "clip must be text"
+    assert fs2.len() == 1 && plain_why(fs2[0].why).starts_with("clip must be text")
     assert fault_is_for_field(fs2[0].why, fields)
     assert shown_part_faults(fs2, ids, "figure", fields).len() == 0
 }
@@ -1833,4 +1833,555 @@ test "a long folder path is cut at its beginning, and always comes to an end" (s
     }
     assert path_end("/one/two/three", { x => x.len <= 9 }) == "…/three"
     assert path_end("/one/two/three", { x => x.len <= 1 }) == "…/three"
+}
+
+/// An item of a level file, with its place and its parts as JSON.
+fn item_words(id: u64, name: str, at: str, parts: str) -> str {
+    "{\"id\":\"${artery.level.id_text(id)}\",\"name\":\"$name\",\"parent\":null,\"at\":[$at],\"turn\":[0,0,0,1],\"scale\":[1,1,1],\"parts\":{$parts}}"
+}
+
+fn level_words(items: [str]) -> str { "{\"version\":1,\"items\":[${lined(items, ",")}]}" }
+
+/// A part of a level file as a new one is, with one field set to something else.
+fn part_words(kind: str, field: str, value: std.json.Value) -> str {
+    let p = refreshing_part(test_kinds(), kind)
+    if field.len > 0 { p.value = artery.store.put(p.value, field, value.clone()) }
+    "\"$kind\":${p.value.encode()}"
+}
+
+/// A crate, id 1, and a camera called Eye, id 2.
+fn good_level() -> str {
+    level_words([item_words(1, "Crate", "0,0,0", part_words("shape", "", .Null)), item_words(2, "Eye", "1,2,3", part_words("camera", "", .Null))])
+}
+
+/// A studio with a project of one level that is open.
+fn open_studio(mut out: artery.app.Output, mut input: artery.app.Input, text: str) -> Studio needs { std.sys.Fs } fails { artery.text.BadFont, std.sys.IoError } {
+    let s = studio_for_test(mut out)?
+    let project = "{\"version\":1,\"name\":\"One\",\"start\":\"a.level.json\",\"levels\":[\"a.level.json\"]}"
+    asking_frame(mut s, mut out, mut input, frame_event(), [answer(read_request_for_path(out.ask.words, "project.json"), project)])
+    asking_frame(mut s, mut out, mut input, frame_event(), [answer(read_request_for_path(out.ask.words, "a.level.json"), text)])
+    input.files.clear()
+    s
+}
+
+/// Another program writes the open level's file: the host tells of it, and the file is read again.
+fn write_outside(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, text: str) {
+    out.begin()
+    input.read(frame_event())
+    input.files.clear()
+    input.changed.clear()
+    input.changed.push(s.files.watch_req)
+    s.prepare(input, mut out)
+    let id = read_request_for_path(out.ask.words, s.files.watch_path)
+    assert id != 0
+    input.changed.clear()
+    asking_frame(mut s, mut out, mut input, frame_event(), [answer(id, text)])
+    input.files.clear()
+}
+
+/// Moves the pointer to a place and presses a button there: 0 left, 2 right.
+fn press_at(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, x: f32, y: f32, button: u32) {
+    let ev = frame_event()
+    push_pointer(mut ev, x, y, 0.0, 0.0)
+    asking_frame(mut s, mut out, mut input, ev, [])
+    asking_frame(mut s, mut out, mut input, frame_event(), [])
+    ev = frame_event(); push_side_button(mut ev, button, true)
+    asking_frame(mut s, mut out, mut input, ev, [])
+    ev = frame_event(); push_side_button(mut ev, button, false)
+    asking_frame(mut s, mut out, mut input, ev, [])
+}
+
+fn press_key(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, usage: u32) {
+    let ev = frame_event(); push_key(mut ev, usage, true)
+    asking_frame(mut s, mut out, mut input, ev, [])
+    ev = frame_event(); push_key(mut ev, usage, false)
+    asking_frame(mut s, mut out, mut input, ev, [])
+}
+
+/// Presses the row of the open menu that runs a command.
+fn press_row(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, cmd: Command) {
+    let rows = menu_rows(s, s.popup.group)
+    let at: Option<u64> = .None
+    for i in 0..rows.len() { if rows[i].cmd == cmd { at = .Some(i) } }
+    let .Some(i) = at else { assert false; return }
+    let h = rows.len().to_f32() * MENU_ROW + 10.0
+    let top = s.popup.at.y.min(s.ui.height - h - 4.0).max(4.0)
+    press_at(mut s, mut out, mut input, s.popup.at.x.min(s.ui.width - 268.0).max(4.0) + 60.0, top + 5.0 + (i.to_f32() + 0.5) * MENU_ROW, 0)
+}
+
+/// The text that the last frame gave to the clipboard, or nothing.
+fn copied(out: artery.app.Output) -> str {
+    let .Some(w) = asked_of(out.ask.words, artery.app.ASK_COPY) else { return "" }
+    std.text.from_utf8_lossy(artery.app.unpack_bytes(w[1..w.len()], w[0].to_u64()))
+}
+
+/// Runs a command that copies, and gives what it copied.
+fn copy_by(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, cmd: Command) -> str {
+    out.begin()
+    input.read(frame_event())
+    s.prepare(input, mut out)
+    execute(mut s, cmd, mut out)
+    s.draw_ui(input, mut out)
+    s.ui.finish(mut out, .None)
+    copied(out)
+}
+
+test "every template puts one faultless item before the view, chosen, and undo takes it back" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let out = artery.app.Output.new()
+    let s = Studio.new(artery.app.Host.read(0, 48000), mut out)
+    s.core.load(random_level(mut d, d.below(12).to_u64()))
+    let all = templates_for(s.core.kinds)
+    assert all.len() == 14
+    for _ in 0..12 {
+        s.core.camera = CameraRig {}
+        for _ in 0..3 { s.core.camera.look(d.between(-900.0, 900.0), d.between(-900.0, 900.0)); s.core.camera.fly(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0), 2.0, true) }
+        let before = s.core.editing.look().text()
+        let faults = s.core.editing.look().faults(s.core.kinds).len()
+        let (count, steps) = (s.core.editing.look().items().len(), s.core.history_len())
+        let what = all[d.below(all.len().to_u32()).to_u64()].what
+        execute(mut s, .Add { what: what }, mut out)
+        let l = s.core.editing.look()
+        assert l.items().len() == count + 1 && s.core.history_len() == steps + 1 && s.core.selected.len() == 1
+        let .Some(item) = s.core.item(s.core.selected[0]) else { assert false; return }
+        for x in l.items() { assert x.id == item.id || x.name != item.name }
+        // Only a file that is still to be chosen may be wanting.
+        let now = l.faults(s.core.kinds)
+        for f in now[faults..now.len()] { assert f.item == item.id && (f.why.contains("file") || f.why.contains("character")) }
+        let far = item.pose.at.distance(s.core.camera.eye)
+        assert far.is_finite() && (what == .Terrain || what == .Water || far < FARTHEST_ADD + 12.0)
+        if what == .Camera { assert far < 0.001 }
+        assert s.core.undo() && s.core.editing.look().text() == before
+        let _ = s.core.redo()
+        s.core.prune()
+    }
+}
+
+test "a game without a kind is not offered what needs it" {
+    let k = artery.level.Kinds.new()
+    let empty = templates_for(k)
+    assert empty.len() == 1 && empty[0].what == .Empty
+    for r in key_table(k) { if r.cmd is .Add { what } { assert what == .Empty } }
+    // No two commands go by the same keys, and every one is in a menu.
+    let rows = key_table(test_kinds())
+    for i in 0..rows.len() {
+        let there = false
+        for m in MENUS { if m == rows[i].group { there = true } }
+        assert there
+        for j in i + 1..rows.len() {
+            assert rows[i].cmd != rows[j].cmd
+            assert rows[i].key == 0 || rows[i].key != rows[j].key || rows[i].ctrl != rows[j].ctrl || rows[i].shift != rows[j].shift
+        }
+    }
+}
+
+test "a camera aligned to the view and looked through gives the same view, under any parent" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let out = artery.app.Output.new()
+    let s = Studio.new(artery.app.Host.read(0, 48000), mut out)
+    let l = artery.level.Level.new()
+    let turn = math.Quat.from_axis_angle(tv3(d.between(-1.0, 1.0), 1.0, d.between(-1.0, 1.0)).normalize_or_zero(), d.between(-3.0, 3.0))
+    let size = d.between(0.2, 4.0)
+    l.put(artery.level.Item { id: 1, name: "Arm", pose: artery.world.Pose { at: tv3(d.between(-9.0, 9.0), 2.0, d.between(-9.0, 9.0)), turn: turn, scale: tv3(size, size, size) } }, 0)
+    l.put(artery.level.Item { id: 2, name: "Eye", parent: 1, parts: [refreshing_part(s.core.kinds, "camera")] }, 1)
+    s.core.load(l)
+    for step in 0..6 {
+        s.core.camera = CameraRig {}
+        if step == 5 { s.core.camera.look_axis(.Top) } else { s.core.camera.look(d.between(-2000.0, 2000.0), d.between(-900.0, 900.0)) }
+        let want = s.core.camera
+        s.core.select_only(2)
+        execute(mut s, .AlignCamera, mut out)
+        assert s.status == "Aligned Eye to the view"
+        s.core.camera = CameraRig {}
+        execute(mut s, .LookThrough, mut out)
+        let got = s.core.camera
+        assert got.eye.distance(want.eye) < 0.01 && got.forward().dot(want.forward()) > 0.9999
+        assert right_of(got.forward(), got.up).dot(right_of(want.forward(), want.up)) > 0.999
+    }
+    // Without a camera chosen the only one is meant, but none is changed.
+    s.core.clear_selection()
+    execute(mut s, .LookThrough, mut out)
+    assert s.status == "Looking through Eye"
+    let before = s.core.editing.look().text()
+    execute(mut s, .AlignCamera, mut out)
+    assert s.status == "Cannot align: Select a camera first" && s.core.editing.look().text() == before
+    s.core.select_only(1)
+    execute(mut s, .LookThrough, mut out)
+    assert s.status == "Cannot look through: Arm has no camera part"
+    s.core.select_only(2)
+    s.core.toggle_locked(2)
+    execute(mut s, .AlignCamera, mut out)
+    assert s.status == "Cannot align: Eye is locked" && s.core.editing.look().text() == before
+    execute(mut s, .ResetView, mut out)
+    assert s.core.camera.eye == CameraRig {}.eye && s.core.camera.target == CameraRig {}.target
+}
+
+test "the copied camera brings back the same view, and items, summary and schema copy as what they are" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.core.camera.look(123.0, 45.0)
+        let words = copy_by(mut s, mut out, mut input, .CopyCamera)
+        assert s.status == "Copied $words"
+        let n: [f32; 7] = [0.0; 7]
+        let i = 0u64
+        for w in words.split(" ") { n[i] = parse_f32(w, std.f32.NAN); i += 1 }
+        assert i == 7
+        let back = CameraRig {}
+        back.take_numbers(n)
+        assert back.eye == s.core.camera.eye && back.target == s.core.camera.target && back.fov == s.core.camera.fov
+        assert copy_by(mut s, mut out, mut input, .CopyCameraWeb) == "camera=${camera_words(s.core.camera, ",")}"
+        // With nothing chosen there is nothing to copy, and the clipboard is left as it is.
+        assert copy_by(mut s, mut out, mut input, .CopyId) == "" && copy_by(mut s, mut out, mut input, .CopyItem) == "" && s.status == "Select an item to copy its JSON"
+        s.core.select_only(2)
+        assert copy_by(mut s, mut out, mut input, .CopyId) == "0000000000000002"
+        let one = std.json.Value.parse(copy_by(mut s, mut out, mut input, .CopyItem))?
+        assert one.get_view("name") is .Some(x) && x.as_str() == .Some("Eye")
+        s.core.select_all()
+        // Several copied items make a level as they are.
+        let several = copy_by(mut s, mut out, mut input, .CopyItem)
+        let level = artery.level.Level.read("{\"version\":1,\"items\":$several}")?
+        assert level.text() == s.core.editing.look().text()
+        let told = copy_by(mut s, mut out, mut input, .CopySummary)
+        assert told.starts_with("level: a.level.json\ncamera: $words\n") && told.contains("items: 2 ") && told.ends_with("faults: none\n")
+        assert told.contains("- 0000000000000001 \"Crate\" [shape] at 0 0 0\n") && told.contains("- 0000000000000002 \"Eye\" [camera] at 1.0 2.0 3.0\n")
+        assert copy_by(mut s, mut out, mut input, .CopySchema) == s.core.kinds.schema_json()
+    }
+}
+
+test "a right click in the tree opens the item's menu, whose rows act on it" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        asking_frame(mut s, mut out, mut input, frame_event(), [])
+        let row = s.tree.list_rect.y + 14.0
+        press_at(mut s, mut out, mut input, 60.0, row, 2)
+        assert s.popup.group == ITEM_MENU && s.core.selected == [1u64]
+        // A camera has two rows more.
+        assert menu_rows(s, ITEM_MENU).len() == 10
+        press_row(mut s, mut out, mut input, .CopyId)
+        assert s.popup.group == "" && copied(out) == "0000000000000001"
+        press_at(mut s, mut out, mut input, 60.0, row, 2)
+        press_row(mut s, mut out, mut input, .ToggleHidden)
+        assert s.core.is_hidden(1) && s.core.selected == [1u64]
+        assert menu_rows(s, ITEM_MENU)[5].name == "Show"
+        press_at(mut s, mut out, mut input, 60.0, row + 28.0, 2)
+        assert s.core.selected == [2u64] && menu_rows(s, ITEM_MENU).len() == 12
+        press_row(mut s, mut out, mut input, .Duplicate)
+        assert s.core.editing.look().items().len() == 3
+        // A click beside the menu and Escape close it, and neither changes the selection.
+        let chosen = s.core.selected.clone()
+        press_at(mut s, mut out, mut input, 60.0, row, 2)
+        chosen = s.core.selected.clone()
+        press_at(mut s, mut out, mut input, 620.0, 600.0, 0)
+        assert s.popup.group == "" && s.core.selected == chosen
+        press_at(mut s, mut out, mut input, 60.0, row, 2)
+        assert s.popup.group == ITEM_MENU
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        assert s.popup.group == "" && s.core.selected == chosen
+        press_at(mut s, mut out, mut input, 60.0, row, 2)
+        press_row(mut s, mut out, mut input, .Delete)
+        assert s.core.item(1) is .None && s.core.editing.look().items().len() == 2
+        // The + of the tree offers what can be added.
+        press_at(mut s, mut out, mut input, s.tree.list_rect.w - 46.0, s.tree.list_rect.y - 49.0, 0)
+        assert s.popup.group == "Add"
+        press_row(mut s, mut out, mut input, .Add { what: .Lamp })
+        assert s.status == "Added Lamp" && s.core.selected.len() == 1
+    }
+}
+
+test "part headers close and open their part, and a cross takes away only its own" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.core.select_only(1)
+        assert s.core.add_part([1u64], refreshing_part(s.core.kinds, "paint"))
+        toggle_part(mut s, "shape")
+        for _ in 0..3 { asking_frame(mut s, mut out, mut input, frame_event(), []) }
+        let r = layout_rects(s).right
+        // Name and id, then place, turn and scale, then one closed header after another.
+        let first = r.y + 40.0 + 52.0 + TRANSFORM_H
+        let hit = 0.0f32
+        for step in 0..40 {
+            press_at(mut s, mut out, mut input, r.x + 60.0, first - 20.0 + step.to_f32() * 4.0, 0)
+            if !is_part_closed(s, "shape") { hit = first - 20.0 + step.to_f32() * 4.0; break }
+        }
+        assert hit > 0.0
+        hit += 8.0
+        press_at(mut s, mut out, mut input, r.x + 60.0, hit, 0)
+        assert is_part_closed(s, "shape") && !is_part_closed(s, "paint")
+        press_at(mut s, mut out, mut input, r.x + 60.0, hit + 34.0, 0)
+        assert is_part_closed(s, "shape") && is_part_closed(s, "paint")
+        // The cross of the second.
+        press_at(mut s, mut out, mut input, r.x + r.w - 38.0, hit + 34.0, 0)
+        let .Some(item) = s.core.item(1) else { assert false; return }
+        assert item.parts.len() == 1 && item.parts[0].kind == "shape"
+        // Finding a part and giving it opens it.
+        s.closed_parts.push("paint")
+        execute(mut s, .AddPart, mut out)
+        assert s.palette_open && s.palette_parts
+        s.palette_query = "paint"
+        refresh_palette(mut s)
+        assert s.palette_hits[0].title == "paint"
+        for h in s.palette_hits { assert h.title != "shape" }
+        execute_palette(mut s, mut out)
+        assert s.core.item(1) is .Some(x) && x.find("paint") is .Some(_) && !is_part_closed(s, "paint")
+    }
+}
+
+test "reset gives place, turn or scale back alone, for all that is chosen, in one step" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let c = Core.new(random_level(mut d, 8), test_kinds())
+    let all = [x.clone() for x in c.editing.look().items()]
+    for x in all { let y = x.clone(); y.pose.scale = tv3(d.between(0.2, 3.0), 2.0, 1.5); assert c.put_item("Scale", y, 0) }
+    c.select_all()
+    let held = c.selected[d.below(8).to_u64()]
+    c.toggle_locked(held)
+    let text = c.editing.look().text()
+    let before = artery.level.Level.read(text)?
+    let which = d.below(3).to_u64()
+    let steps = c.history_len()
+    assert c.reset_pose(which) && c.history_len() == steps + 1
+    for x in before.items() {
+        let .Some(y) = c.item(x.id) else { assert false; return }
+        if x.id == held { assert y.text() == x.text(); continue }
+        assert if which == 0 { y.pose.at == math.Vec3.ZERO } else { y.pose.at == x.pose.at }
+        assert if which == 1 { y.pose.turn == math.Quat.IDENTITY } else { y.pose.turn == x.pose.turn }
+        assert if which == 2 { y.pose.scale == math.Vec3.ONE } else { y.pose.scale == x.pose.scale }
+    }
+    assert c.undo() && c.editing.look().text() == text
+}
+
+test "a level written outside shows at once with the view and selection kept, and a broken one never replaces a good one" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.core.select_all()
+        s.core.camera.look(200.0, 30.0)
+        let view = s.core.camera
+        let next = level_words([item_words(2, "Eye", "4,5,6", ""), item_words(3, "New", "0,0,0", "")])
+        write_outside(mut s, mut out, mut input, next)
+        assert s.status == "Reloaded a.level.json" && s.core.selected == [2u64] && s.core.editing.look().items().len() == 2
+        assert s.core.camera.eye == view.eye && s.core.camera.target == view.target && !is_dirty(s) && s.dialog == .None
+        let good = s.core.editing.look().text()
+        // Broken in its JSON, in its form, in its fields, and not there for a moment.
+        let bad = [
+            ("{\"version\":1,\"items\":[", "")
+            ("{\"version\":1,\"items\":[{\"id\":\"12\"}]}", "name")
+            (level_words([item_words(9, "Lamp", "0,0,0", "\"lmp\":{}")]), "did you mean 'lamp'?")
+            (level_words([item_words(9, "Lamp", "0,0,0", part_words("lamp", "lumens", artery.store.text("many")))]), "lumens")
+        ]
+        for b in bad {
+            write_outside(mut s, mut out, mut input, b.0)
+            assert s.core.editing.look().text() == good && s.core.selected == [2u64] && s.core.camera.eye == view.eye
+            assert s.status.starts_with("Kept the last good level. a.level.json: ")
+            assert s.status.contains(b.1)
+            assert s.problems_open
+            let told = all_problems(s)
+            assert told.len() == 1 && told[0].path == "a.level.json" && told[0].why.contains(b.1)
+        }
+        // The same file as before makes it good again without a step, another one is taken in.
+        write_outside(mut s, mut out, mut input, next)
+        assert s.status == "a.level.json is good again" && all_problems(s).is_empty()
+        write_outside(mut s, mut out, mut input, bad[0].0)
+        write_outside(mut s, mut out, mut input, good_level())
+        assert s.status == "Reloaded a.level.json" && all_problems(s).is_empty() && s.core.selected == [2u64]
+        asking_frame(mut s, mut out, mut input, frame_event(), [])
+        assert !s.problems_open
+        // Work that is not saved is asked about, and stays until then.
+        assert s.core.rename(1, "Mine")
+        write_outside(mut s, mut out, mut input, next)
+        assert s.dialog == .Disk && s.core.item(1) is .Some(x) && x.name == "Mine"
+    }
+}
+
+test "a storm of files written outside never loses the last good level" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let d = artery.world.Dice { state: seed | 1 }
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, random_level(mut d, 5).text())?
+        for _ in 0..12 {
+            let good = s.core.editing.look().text()
+            let next = random_level(mut d, 1 + d.below(6).to_u64()).text()
+            let whole = d.below(2) == 0
+            let bytes = bytes_of(next)
+            // Cut short, or with one byte become another.
+            if !whole {
+                if d.below(2) == 0 { bytes = bytes[0..d.below(bytes.len().to_u32() - 2).to_u64()].to_vec() }
+                else { bytes[d.below(bytes.len().to_u32()).to_u64()] = 0xFF }
+            }
+            out.begin()
+            input.read(frame_event())
+            input.changed.push(s.files.watch_req)
+            s.prepare(input, mut out)
+            input.changed.clear()
+            let id = read_request_for_path(out.ask.words, "a.level.json")
+            asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: id, bytes: .Some(bytes) }])
+            input.files.clear()
+            if whole { assert s.core.editing.look().text() == next && s.disk_faults.is_empty() }
+            else { assert s.core.editing.look().text() == good && s.disk_faults.len() > 0 }
+            assert !is_dirty(s) && s.dialog == .None
+        }
+    }
+}
+
+test "a level that is broken when first opened opens once its file is good" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, "{\"version\":1,\"items\":[{\"id\":1}]}")?
+        assert s.status.starts_with("Could not open a.level.json: ") && s.problems_open && all_problems(s).len() == 1 && s.files.path == ""
+        write_outside(mut s, mut out, mut input, "{")
+        assert s.files.path == "" && all_problems(s).len() == 1
+        write_outside(mut s, mut out, mut input, good_level())
+        let again = read_request_for_path(out.ask.words, "a.level.json")
+        assert again != 0
+        asking_frame(mut s, mut out, mut input, frame_event(), [answer(again, good_level())])
+        assert s.files.path == "a.level.json" && all_problems(s).is_empty() && s.core.editing.look().items().len() == 2
+    }
+}
+
+/// What a shot of a level with these options says when it fails, or nothing.
+fn shot_fault(options: str, level: str) -> str needs { std.sys.Fs } fails { artery.text.BadFont, std.sys.IoError } {
+    let out = artery.app.Output.new()
+    let s = studio_for_test(mut out)?
+    let input = artery.app.Input.new()
+    input.read(frame_event())
+    input.option = options.clone()
+    s.prepare(input, mut out)
+    let id = read_request_for_path(out.ask.words, "a.level.json")
+    input.option.clear()
+    asking_frame(mut s, mut out, mut input, frame_event(), [answer(id, level)])
+    asking_frame(mut s, mut out, mut input, frame_event(), [])
+    if s.shot_cfg.failed { s.status.clone() } else { "" }
+}
+
+test "a shot of a missing item names those there are, and one of a faulty level names every fault" {
+    provide { std.sys.SystemFs } {
+        assert shot_fault("{\"level\":\"a.level.json\",\"frame\":\"Crate\"}", good_level())? == ""
+        let missing = shot_fault("{\"level\":\"a.level.json\",\"frame\":\"Crat\"}", good_level())?
+        assert missing == "no item named 'Crat' is in a.level.json; did you mean 'Crate'? its items are Crate, Eye"
+        let bad = level_words([item_words(9, "Lamp", "0,0,0", "${part_words("lamp", "lumens", artery.store.text("many"))},\"shap\":{}")])
+        let told = shot_fault("{\"level\":\"a.level.json\"}", bad)?
+        assert told.contains("has 2 faults") && told.contains("Lamp") && told.contains("0000000000000009") && told.contains("lumens") && told.contains("did you mean 'shape'?")
+        let l = artery.level.Level.new()
+        assert no_item_text(l, "x", "e.level.json") == "no item named 'x' is in e.level.json: it has no items"
+        for i in 0..50u64 { l.put(artery.level.Item { id: i + 1, name: "Thing ${i}" }, i) }
+        assert no_item_text(l, "zzzzzzzz", "e.level.json").ends_with("Thing 39 and 10 more")
+    }
+}
+
+test "dropped files that cannot be read are refused with their reason, and the next one still comes in" {
+    let out = artery.app.Output.new()
+    let s = Studio.new(artery.app.Host.read(0, 48000), mut out)
+    out.begin()
+    let junk: Vec<u8> = [0x67, 0x6C, 0x54, 0x46, 9, 9]
+    s.files.drop_queue.push(("a.glb", junk.clone()))
+    s.files.drop_queue.push(("b.png", [1u8, 2, 3]))
+    s.files.drop_queue.push(("c.level.json", bytes_of("{\"version\":1,\"itms\":[]}")))
+    s.files.drop_queue.push(("d.json", bytes_of("{\"a\":")))
+    s.files.drop_queue.push(("e.wav", []))
+    s.files.drop_queue.push(("notes.txt", [65u8]))
+    pump_imports(mut s, mut out)
+    assert s.files.imports.len() == 1 && s.files.imports[0].1 == "notes.txt" && s.problems_open
+    let told = all_problems(s)
+    assert told.len() == 5
+    for i in 0..5u64 { assert told[i].path == ["a.glb", "b.png", "c.level.json", "d.json", "e.wav"][i] && told[i].why.starts_with("not imported: ") && told[i].why.len > 24 }
+    let notes = s.files.take_notes()
+    assert notes.len() == 5 && notes[4] == "Did not import e.wav: the file is empty, or could not be read"
+}
+
+test "no broken bytes stop the look at a file that comes in" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    for name in ["a.glb", "a.png", "a.jpg", "a.level.json", "a.json", "a.bin"] {
+        let heads: [Vec<u8>; 4] = [[], [0x67, 0x6C, 0x54, 0x46, 2, 0, 0, 0], [0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10], [0xFF, 0xD8, 0xFF]]
+        let bytes = heads[d.below(4).to_u64()].clone()
+        for _ in 0..d.below(90) { bytes.push(d.below(256).to_u8()) }
+        let why = import_fault(name, bytes)
+        if why is .Some(w) { assert w.len > 0 }
+        // A few digits are JSON too.
+        if name == "a.json" { continue }
+        if name != "a.bin" || bytes.is_empty() { assert why is .Some(_) } else { assert why is .None }
+    }
+}
+
+test "checking the project reads every level and tells what is wrong in each, and what files are missing" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.files.known = ["a.level.json", "b.level.json", "c.level.json", "models/fox.glb"]
+        execute(mut s, .CheckProject, mut out)
+        assert s.check.active && s.check.levels == 3
+        let b = s.check.pending[0].0
+        let c = s.check.pending[1].0
+        let model = level_words([item_words(1, "Fox", "0,0,0", "${part_words("model", "file", artery.store.text("models/fxo.glb"))},${part_words("lamp", "lumens", artery.store.number_f(-4.0))}")])
+        asking_frame(mut s, mut out, mut input, frame_event(), [answer(b, model)])
+        input.files.clear()
+        assert s.check.active
+        let entries = "{\"path\":\"a.level.json\",\"folder\":false},{\"path\":\"b.level.json\",\"folder\":false},{\"path\":\"models/fox.glb\",\"folder\":false}"
+        let listing = "{\"mode\":\"folder\",\"root\":\"/games/One\",\"entries\":[$entries]}"
+        asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: c, bytes: .None }, artery.app.Arrival { request: s.check.list_req, bytes: .Some(artery.app.result_ok(listing)) }])
+        input.files.clear()
+        let told = all_problems(s)
+        assert !s.check.active && told.len() == 3 && s.problems_open && s.status == "Checked 3 levels: 3 problems"
+        assert told[0].path == "b.level.json" && told[0].why.contains("lumens")
+        assert told[1].path == "c.level.json" && told[1].why.contains("not there")
+        assert told[2].why == "needs the file models/fxo.glb, which is not there; did you mean 'models/fox.glb'?"
+        assert s.scene_summary().contains("faults: 3\n- b.level.json: ")
+        // With all well it says so and shows no list.
+        s.files.known = ["a.level.json"]
+        s.check = ProjectCheck {}
+        execute(mut s, .CheckProject, mut out)
+        asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: s.check.list_req, bytes: .Some(artery.app.result_ok("{\"mode\":\"folder\",\"root\":\"/games/One\",\"entries\":[]}")) }])
+        assert s.status == "Checked 1 level: nothing is wrong" && !s.problems_open
+    }
+}
+
+test "a drag tells how far it went and in what steps" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let l = artery.level.Level.new()
+    let paint = refreshing_part(test_kinds(), "shape")
+    l.put(artery.level.Item { id: 1, name: "Block", parts: [paint] }, 0)
+    let c = Core.new(l, test_kinds())
+    c.select_only(1)
+    let cam = CameraRig {}
+    for tool in [Tool.Move, .Rotate, .Scale] {
+        c.tool = tool
+        c.set_snap(d.below(2) == 0)
+        let g = gizmo_of(c, test_boxes(c))
+        let from = math.Vec2.new(450.0, 300.0)
+        let handle = 1u8 + d.below(3).to_u8()
+        assert begin_gizmo(mut c, g, handle, from, cam, 900.0, 600.0)
+        let _ = apply_gizmo(mut c, cam, 900.0, 600.0, math.Vec2.new(from.x + d.between(-90.0, 90.0), from.y + d.between(-90.0, 90.0)), false, "")
+        let told = c.drag.told.clone()
+        let axis = ["X", "Y", "Z"][(handle - 1).to_u64()]
+        assert told.starts_with(match tool { .Move => "Move $axis ", .Rotate => "Turn $axis ", _ => "Scale $axis ×" })
+        assert told.contains(if c.snap { " · snap " } else { " · no snap" })
+        let .Some(item) = c.item(1) else { assert false; return }
+        if tool == .Move { let at = [item.pose.at.x, item.pose.at.y, item.pose.at.z][(handle - 1).to_u64()]; assert told.contains(" ${signed(at)} m") }
+        end_drag(mut c)
+        assert c.drag.told == ""
+        c.reset_pose(0); c.reset_pose(1); c.reset_pose(2)
+    }
+}
+
+test "a fault that the level names is not told again by the stage" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let bad = level_words([item_words(9, "Lamp", "0,0,0", "${part_words("lamp", "lumens", artery.store.text("many"))},\"shap\":{}")])
+        let s = open_studio(mut out, mut input, bad)?
+        for _ in 0..4 { asking_frame(mut s, mut out, mut input, frame_event(), []) }
+        assert s.view_set.problems().len() > 0 && all_problems(s).len() == 2
+        // A click on a fault chooses its item and opens its part.
+        s.closed_parts.push("lamp")
+        s.go_to_problem(all_problems(s)[0])
+        assert s.core.selected == [9u64] && !is_part_closed(s, "lamp")
+    }
 }

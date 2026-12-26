@@ -43,6 +43,7 @@
 - A missing, unknown, repeated or out-of-range field is refused. Fields marked "may be left out" then hold their first value.
 - An empty file field means none chosen. `Set.problems` gives the reason, such as `no model chosen`, and the item shows a marker. So does a file that is missing or broken.
 - A game adds its own kinds to the same `artery.level.Kinds`.
+- **Faults & schema:** every fault names item name + id, part, field, value found and allowed range/choices, with `"did you mean '…'?"` for near-matches. `Kinds.schema_json()` dumps all kinds, fields, types, units, bounds, choices and defaults as deterministic JSON (`Tools › Copy Part Schema` in the editor).
 
 ## What the tables leave out
 

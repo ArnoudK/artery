@@ -1,0 +1,130 @@
+/// Keeping up with the open level's file as other programs write it, looking through all levels of the
+/// project for faults, and saying why a file cannot be used.
+namespace artery.editor
+
+/// A look through the project's levels: what is still to come, and what was found.
+struct ProjectCheck {
+    active: bool = false,
+    /// Levels that were asked for, by request.
+    pending: Vec<(u32, str)> = [],
+    list_req: u32 = 0,
+    levels: u64 = 0,
+    /// Which level needs which file, to be looked up once all that is there is known.
+    needs: Vec<(str, str)> = [],
+    found: Vec<Problem> = [],
+}
+
+/// Shows the level as another program left it: the view and what is selected stay.
+fn Studio.take_disk(mut s: Studio, move level: artery.level.Level, mark: u64) {
+    s.core.reload(move level)
+    s.color_pick.active = false
+    s.pick.active = false
+    s.tree.renaming = .None
+    s.files.mark = mark
+    s.files.has_mark = true
+    s.never_saved = false
+    s.pending_all = true
+    s.tree.dirty = true
+    s.autosave_wait = 0.0
+    s.disk_faults.clear()
+    note(mut s, "Reloaded ${s.files.path}")
+}
+
+/// Keeps showing the last good level, and tells why the file cannot take its place.
+fn Studio.refuse_disk(mut s: Studio, path: str, whys: [str]) {
+    s.disk_faults = [Problem { path: path.clone(), item: 0, part: "", why: x.clone() } for x in whys]
+    s.problems_open = true
+    let more = if whys.len > 1 { " (and ${whys.len - 1} more)" } else { "" }
+    note(mut s, "Kept the last good level. $path: ${whys[0]}$more")
+}
+
+/// Takes in what a read of the open level's file brought after another program wrote it.
+fn Studio.take_external(mut s: Studio, move op: Opened) {
+    let path = op.path.clone()
+    if path != s.files.path { return }
+    let read = std.mem.take(mut op.level)
+    let .Some(level) = read else { s.refuse_disk(path, [op.why.clone()]); return }
+    if s.files.has_mark && op.mark == s.files.mark {
+        // The editor's own save, or a file that was only touched: nothing to take, no steps to lose.
+        if s.disk_faults.len() > 0 { s.disk_faults.clear(); note(mut s, "$path is good again") }
+        return
+    }
+    let faults = level.faults(s.core.kinds)
+    if faults.len() > 0 && s.core.editing.look().faults(s.core.kinds).is_empty() {
+        s.refuse_disk(path, [level.tell(f) for f in faults])
+        return
+    }
+    s.disk_faults.clear()
+    if !is_dirty(s) { s.take_disk(level.clone(), op.mark); return }
+    s.disk_change = .Some(Opened { path: path, level: .Some(level.clone()), why: "", mark: op.mark, external: true, request: op.request })
+    s.dialog = .Disk
+}
+
+/// Reads every level of the project but the open one, which is known as it is here.
+fn Studio.check_project(mut s: Studio, mut out: artery.app.Output) {
+    if s.check.active { note(mut s, "The project is still being checked"); return }
+    let paths: Vec<str> = if s.project.now is .Some(p) { p.levels.clone() } else { [] }
+    for p in s.files.known { if artery.level.is_level_path(p) && !paths.contains(p) { paths.push(p.clone()) } }
+    s.check = ProjectCheck { active: true, levels: paths.len() }
+    if s.files.path.len > 0 && !paths.contains(s.files.path) { s.check.levels += 1 }
+    if s.project.why.len > 0 { s.check.found.push(Problem { path: artery.app.PROJECT_FILE, item: 0, part: "", why: s.project.why.clone() }) }
+    for p in paths { if p != s.files.path { s.check.pending.push((out.ask.read(p), p.clone())) } }
+    s.files.refresh_list(mut out)
+    s.check.list_req = s.files.list_req
+    s.status = "Checking ${s.check.levels} levels…"
+}
+
+fn Studio.take_check_arrivals(mut s: Studio, input: artery.app.Input) {
+    if !s.check.active { return }
+    for arr in input.files {
+        if arr.request == s.check.list_req { s.check.list_req = 0; continue }
+        let path = ""
+        for p in s.check.pending { if p.0 == arr.request { path = p.1.clone() } }
+        if path.len == 0 { continue }
+        s.check.pending.retain({ p => p.0 != arr.request })
+        let whys: Vec<str> = []
+        if arr.bytes is .Some(b) {
+            if utf8(b) is .Some(text) {
+                try {
+                    let level = artery.level.Level.read(text)?
+                    for f in level.faults(s.core.kinds) { whys.push(level.tell(f)) }
+                    for f in level.files(s.core.kinds) { s.check.needs.push((path.clone(), f.clone())) }
+                } catch { artery.level.Bad { why } => whys.push(why) }
+            } else { whys.push("it is not text") }
+        } else { whys.push("the project lists this level, but the file is not there") }
+        for why in whys { s.check.found.push(Problem { path: path.clone(), item: 0, part: "", why: why.clone() }) }
+    }
+    if s.check.pending.len() > 0 || s.check.list_req != 0 { return }
+    s.check.active = false
+    if s.files.list_note.len > 0 {
+        s.check.found.push(Problem { path: "", item: 0, part: "", why: "Whether the levels' files are there is not known: ${s.files.list_note}" })
+    } else {
+        for need in s.check.needs {
+            if s.files.known.contains(need.1) { continue }
+            let near = if artery.level.nearest(need.1, s.files.known) is .Some(x) { "; did you mean '$x'?" } else { "" }
+            s.check.found.push(Problem { path: need.0.clone(), item: 0, part: "", why: "needs the file ${need.1}, which is not there$near" })
+        }
+    }
+    s.check.needs.clear()
+    let count = all_problems(s).len()
+    let levels = if s.check.levels == 1 { "1 level" } else { "${s.check.levels} levels" }
+    s.problems_open = count > 0
+    note(mut s, "Checked $levels: ${if count == 0 { "nothing is wrong" } else if count == 1 { "1 problem" } else { "$count problems" }}")
+}
+
+/// Why a file that is brought in cannot be used, as far as its beginning and its form tell.
+fn import_fault(name: str, bytes: [u8]) -> Option<str> {
+    if bytes.len == 0 { return .Some("the file is empty, or could not be read") }
+    if is_image_file(name) {
+        return try { let _ = artery.model.Decoding.open(bytes.to_vec())?; .None } catch { artery.model.Unreadable { what } => .Some("the picture $what") }
+    }
+    if name.ends_with(".glb") {
+        return try { let _ = artery.gltf.Import.open(bytes.to_vec())?; .None } catch { artery.gltf.Fault { what } => .Some("the model cannot be read: $what") }
+    }
+    if !name.ends_with(".json") && !name.ends_with(".gltf") { return .None }
+    let .Some(text) = utf8(bytes) else { return .Some("it is not text") }
+    if artery.level.is_level_path(name) {
+        return try { let _ = artery.level.Level.read(text)?; .None } catch { artery.level.Bad { why } => .Some(why) }
+    }
+    try { let _ = std.json.Value.parse(text)?; .None } catch { b => .Some(b.format_in(bytes)) }
+}

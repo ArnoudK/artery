@@ -67,6 +67,8 @@ A game without a stage writes its own world: `Entities`, `Places` and a `Table` 
 - It holds the level in `artery.level.Editing` and draws through its own `Stage`. Play copies the level onto a second `Stage` and runs `G` there; Stop gives back level, camera and selection untouched.
 - A project is a folder with a `project.json`, read and written by `artery.level.Project`. `Requests.folders` lists the computer's folders. `Requests.open_project` ends the program and begins it anew on another folder, so nothing of the old one is left; in the browser it opens the folder chooser.
 - Its `Files` part reads by path, and keeps saves, recovery copies (for each project), the listing and the layout through `Requests`.
+- `key_table` drives every menu, shortcut, help line and search entry. `templates_for(kinds)` builds the `Add` menu from the game's own kinds; each template inserts fresh parts as one `Core.apply` step.
+- When the open level changes on disk, `take_external` reads and checks it whole before touching the scene: a valid file loads through `Core.reload` (keeping camera and surviving selection), while a faulty one fills `disk_faults` without replacing the good level. `all_problems` gathers level, stage, import and `check_project` faults for the bar, list, summary and clipboard.
 - `artery.creator` is the [creator panel](characters.md#the-creator), for the editor and games alike.
 
 ## Files that change while a program runs

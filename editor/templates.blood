@@ -1,0 +1,128 @@
+/// Things a level is made of, ready to put in: what the Add menu, the tree's + and the search offer.
+namespace artery.editor
+
+@derive(Copy, Eq) enum Template { Empty, Block, Lamp, Spot, Sun, Sky, Camera, Model, Figure, Character, Terrain, Water, Effect, Sound }
+
+/// A template's name, the kinds of part it is made of, and what it is for.
+struct TemplateRow { what: Template, name: str, kinds: Vec<str>, help: str }
+
+fn template_row(what: Template) -> TemplateRow {
+    let (name, kinds, help): (str, Vec<str>, str) = match what {
+        .Empty => ("Empty", [], "An item without parts, to hold others or to be given parts")
+        .Block => ("Block", ["shape", "paint"], "A painted block of a metre; change its form in Parts")
+        .Lamp => ("Lamp", ["lamp"], "A light that shines all round, 2 m up")
+        .Spot => ("Spot Lamp", ["lamp"], "A light that shines down in a cone, 3 m up")
+        .Sun => ("Sun", ["sun"], "The sun of the scene")
+        .Sky => ("Sky and Air", ["surroundings"], "Sky, fog, exposure and film of the scene")
+        .Camera => ("Camera", ["camera"], "A camera where you look from now")
+        .Model => ("Model", ["model"], "The model chosen in the files panel, or one to choose in Parts")
+        .Figure => ("Figure", ["figure"], "A model that moves: the one chosen in the files panel, or one to choose in Parts")
+        .Character => ("Character", ["appearance"], "A person from a character file, to shape in Creator")
+        .Terrain => ("Terrain", ["terrain"], "Ground round the world's origin")
+        .Water => ("Water", ["water"], "A sea; choose a basin or a river in Parts")
+        .Effect => ("Effect", ["effect"], "A fire; choose smoke, rain, sparks and more in Parts")
+        .Sound => ("Sound", ["sound"], "A sound at a place: the one chosen in the files panel, or one to choose in Parts")
+    }
+    TemplateRow { what: what, name: name, kinds: kinds, help: help }
+}
+
+/// The templates that a game with these kinds can use.
+fn templates_for(kinds: artery.level.Kinds) -> Vec<TemplateRow> {
+    let out: Vec<TemplateRow> = []
+    for what in [Template.Empty, .Block, .Lamp, .Spot, .Sun, .Sky, .Camera, .Model, .Figure, .Character, .Terrain, .Water, .Effect, .Sound] {
+        let t = template_row(what)
+        let there = true
+        for k in t.kinds { if kinds.find(k) is .None { there = false } }
+        if there { out.push(t) }
+    }
+    out
+}
+
+/// A name that no item has yet: the word itself, or the word and the next free number.
+fn free_name(l: artery.level.Level, word: str) -> str {
+    let taken: Map<str, bool> = Map.new()
+    for x in l.items() { let _ = taken.insert(x.name.clone(), true) }
+    if !taken.contains(word) { return word.clone() }
+    let n = 2u64
+    while taken.contains("$word $n") { n += 1 }
+    "$word $n"
+}
+
+/// Beyond this many metres from the eye nothing is put, however far away the ground under the middle of the view is.
+const FARTHEST_ADD: f32 = 60.0
+
+/// Where something new stands: on what the middle of the view shows if that faces up, on the ground
+/// at y = 0 there, or before the eye when the view shows neither near by.
+fn Studio.stand_point(s: Studio) -> math.Vec3 {
+    let c = s.core.camera
+    let ahead = c.forward()
+    let (at, far) = (c.eye.add(ahead.scale(c.eye.distance(c.target).max(1.0).min(12.0))), FARTHEST_ADD)
+    if ray_plane(c.eye, ahead, math.Vec3.ZERO, math.Vec3.Y) is .Some(t) && t < far { at = c.eye.add(ahead.scale(t)); at.y = 0.0; far = t }
+    if s.view_set.pick(s.stage, c.eye, ahead) is .Some(h) && h.1 < far && h.2.y > 0.7 && !s.core.is_hidden(h.0) { at = c.eye.add(ahead.scale(h.1)) }
+    if s.core.snap { at.x = snap_to(at.x, s.core.snap_move); at.z = snap_to(at.z, s.core.snap_move) }
+    at
+}
+
+/// The turn that makes an item's -Z look along `ahead` with its Y as near to `up` as that allows.
+fn look_turn(ahead: math.Vec3, up: math.Vec3) -> math.Quat {
+    let back = ahead.scale(-1.0).normalize_or_zero()
+    let right = up.cross(back)
+    if right.length_sq() < 1e-8 { right = any_perp(back) }
+    let right = right.normalize_or_zero()
+    quat_from_mat3(math.Mat3.from_cols(right, back.cross(right).normalize_or_zero(), back))
+}
+
+/// The file chosen in the files panel, if it is one that this kind can hold.
+fn Studio.chosen_for(s: Studio, kind: str, field: str) -> str {
+    let .Some(ki) = s.core.kinds.find(kind) else { return "" }
+    for f in s.core.kinds.list[ki].fields {
+        if f.name != field { continue }
+        if f.form is .File { ends } { for e in ends { if s.files.chosen.ends_with(e) { return s.files.chosen.clone() } } }
+    }
+    ""
+}
+
+/// Puts a template before the camera and selects it. One undo step.
+fn Studio.add_template(mut s: Studio, what: Template) {
+    let row = template_row(what)
+    let parts: Vec<artery.level.Part> = []
+    for name in row.kinds {
+        let .Some(ki) = s.core.kinds.find(name) else { note(mut s, "This game has no kind of part '$name'"); return }
+        parts.push(s.core.kinds.list[ki].fresh())
+    }
+    let at = s.stand_point()
+    let turn = math.Quat.IDENTITY
+    let told = ""
+    match what {
+        .Block => at.y += 0.5
+        .Lamp => at.y += 2.0
+        .Spot => {
+            at.y += 3.0
+            parts[0].value = artery.store.put(parts[0].value.clone(), "kind", artery.store.text("spot"))
+        }
+        .Camera => {
+            at = s.core.camera.eye
+            turn = look_turn(s.core.camera.forward(), s.core.camera.up)
+        }
+        // These are of the whole world, so their place says nothing but where their mark is.
+        .Terrain | .Water => at = math.Vec3.ZERO
+        .Sun => at.y += 6.0
+        .Sky => at.y += 5.0
+        .Model | .Figure | .Sound | .Character => {
+            let (kind, field) = (row.kinds[0].clone(), if what == .Character { "character" } else { "file" })
+            let file = s.chosen_for(kind, field)
+            if file.len > 0 { parts[0].value = artery.store.put(parts[0].value.clone(), field, artery.store.text(file)) }
+            told = if file.len > 0 { " of $file" } else { ": choose its $field in Parts" }
+            if what == .Sound { at.y += 1.0 }
+        }
+        .Empty | .Effect => {}
+    }
+    let id = s.core.fresh_id()
+    let name = free_name(s.core.editing.look(), row.name)
+    let item = artery.level.Item { id: id, name: name.clone(), parent: artery.level.NOTHING, pose: artery.world.Pose { at: at, turn: turn }, parts: parts }
+    if !s.core.apply("Add $name", [item], [], 0) { note(mut s, "Could not add $name: ${s.core.last_error}"); return }
+    s.core.select_only(id)
+    s.layout.tab = if what == .Character { 2 } else { 0 }
+    s.tree.dirty = true
+    note(mut s, "Added $name$told")
+}

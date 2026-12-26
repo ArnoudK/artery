@@ -104,8 +104,10 @@ Every command is in the menus, in the `F1` help and in the `Ctrl+Shift+P` search
 | `Esc` | Clear selection, cancel a drag, or close a dialog or field |
 | `F2` | Rename the selected item |
 | `Q`, `W`, `E`, `R` | Select, Move, Rotate, Scale tool |
-| `F` | Frame the selection |
+| `F`, `Home` | Frame the selection, reset view |
+| `0`, `Ctrl+Shift+F` | Look through camera, align camera to view |
 | `1`, `3`, `5`, `7` | Front, Side, Perspective, Top view |
+| `H`, `Shift+L` | Hide/show, lock/unlock the selection |
 | `G`, `Shift+G`, `L` | Toggle grid, snapping, local axes |
 | `Ctrl+S`, `Ctrl+Shift+S` | Save, Save As |
 | `Ctrl+N`, `Ctrl+O`, `Ctrl+Shift+O` | New level, Levels of the project, Open another project |

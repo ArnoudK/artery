@@ -17,7 +17,7 @@
 
 ## The window
 
-- **Top bar**: menus, the file's name with an `Unsaved` mark, snapping, local axes, grid, `Level light`, the four tools, and Play, Pause, Step and Stop.
+- **Top bar**: menus (`File`, `Edit`, `Add`, `View`, `Tools`, `Play`, `Help`), the file's name with a `*` when unsaved (at every width), snapping, local axes, grid, `Level light`, the four tools, and Play, Pause, Step and Stop.
 - **`Level light`** (`Light` on a narrow window) is off by default: a calm neutral light for work. On, the level has its own `surroundings`, `sun` and `camera` or `follow` view, as in play. Off returns to the same working camera.
 - **Left**: the tree over the project files. **Right**: `Parts`, `History` and `Creator`. Drag dividers to resize, fold panels with their arrows; the layout is remembered.
 - **Status bar**: selection count, camera, last message and faults. Click the fault count for a list that jumps to the item. `Ready` means that nothing is still loading.
@@ -27,18 +27,19 @@
 - **Select** (`Q`): click, drag a box round several, or click empty space to clear. `Shift` adds and `Ctrl` toggles.
 - **Fly**: hold the right mouse button and move; `W` `A` `S` `D` fly, `Q` and `E` go down and up, `Shift` goes faster, the wheel changes the speed.
 - **Orbit**: drag with the middle button, or `Alt` and the left one; with `Shift` it pans. The wheel zooms toward the pointer.
-- **Handles**: drag an axis, a ring or the centre. `Ctrl` ignores snapping for that drag, and `Esc` puts everything back. A drag is one undo step.
+- **Handles**: drag an axis, a ring or the centre. `Ctrl` ignores snapping for that drag, and `Esc` puts everything back. While dragging, the view and status bar show the delta (metres, degrees or factor) and snap step. A drag is one undo step.
+- **Cameras**: `0` looks through the selected camera (or the level's only one), `Ctrl+Shift+F` aligns the selected camera to the current view, and `Home` returns to the opening view.
 
 ## Tree
 
-- Drag a row onto another item to make it a child; it keeps its place in the world. `Shift` and `Ctrl` clicks extend and toggle the selection.
-- The eye hides an item from view and picking. The lock keeps it from being moved or edited.
-- Search finds by name, kind or id. `+` adds a default item.
+- `+` and the `Add` menu insert ready-made templates (Empty, Block, Lamp, Spot Lamp, Sun, Sky and Air, Camera, Model, Figure, Character, Terrain, Water, Effect, Sound, Light Grid — only kinds the game has) at the middle of the view and select them; the same entries are in `Ctrl+Shift+P`.
+- Right-click an item for its menu (Rename, Duplicate, Frame, Drop to Ground, Group, Hide, Lock, Copy ID, Copy Item JSON, Delete). Drag a row onto another item to reparent it while keeping its world place. `Shift` and `Ctrl` clicks extend and toggle the selection.
+- The eye (`H`) hides an item from view and picking; the lock (`Shift+L`) keeps it from being moved or edited. Search finds by name, kind or id.
 
 ## Parts and history
 
-- The pose comes first: `Place`, `Turn` in degrees and `Scale`. Drag a number to scrub it, or type one and press `Enter`.
-- `Add part…` adds one of the game's kinds. A header has `Copy`, and `×` to remove the part.
+- The pose comes first: `Place`, `Turn` in degrees and `Scale`, each with a `Reset` button. Drag a number to scrub it, or type one and press `Enter`.
+- Each part header collapses/expands on click, has `Copy` and `×` to remove it, and turns red with inline fault text when invalid. `Add part…` searches the game's kinds.
 - A value that is not in a list shows as it is, with `(missing)`. Colour channels go above 1 for HDR light. Edits reach every selected item.
 - `History` lists every step and marks the saved one.
 
@@ -56,7 +57,7 @@ Select one item with an `appearance` part. The panel is [`artery.creator`](chara
 - Drag a `.glb` or `.gltf` from the files into the view. A rigged one offers `Model` or `Figure`. `Real size` asks for a height in metres and sets an even scale.
 - A figure has a clip list, morph sliders with a search field, and a bar to preview clips: `Play` or `Pause`, a time slider, and `Bones`. A preview never changes the level.
 - A selected lamp or sun shows its shape, reach or direction as lines. A sun follows its hour, day and latitude while `by_time` is on; editing those turns it on, and editing its direction or light turns it off.
-- `Tools › Add Light Grid` fits light probes round the selection, or solid things near the view.
+- `Add › Light Grid` fits light probes round the selection, or solid things near the view.
 - `demos/studio/assets/portrait.level.json` is a portrait set to place in a level: backdrop, floor, key, fill and rim lamps, and a camera.
 
 ## Files
@@ -73,7 +74,8 @@ Select one item with an `appearance` part. The panel is [`artery.creator`](chara
 
 - A save writes a whole new file and renames it into place. Undoing every step gives back the first text bit for bit.
 - Unsaved changes are copied to the host's store every ten seconds. The next start offers `Recover unsaved edits`, with `Restore` or `Discard`.
-- The editor watches the open level and its models and rigs. **To change a level from a script or agent, write the file atomically.** Without unsaved edits the editor reloads it at once; with them it asks `Keep mine` or `Take theirs`. A save over a file that changed since it was read is refused, with an offer to overwrite. Ids are 16 hex digits and never 0; see [levels.md](levels.md#the-file).
+- The editor watches the open level and its models and rigs. **To change a level from a script or agent, write the file atomically.** Without unsaved edits it reloads at once keeping camera and surviving selection (`Reloaded <path>`); with unsaved edits it asks `Keep mine` or `Take theirs`. A faulty file leaves the last good level in place and lists its faults until mended (and a broken first level opens once fixed). A save over a file that changed since it was read is refused, with an offer to overwrite. Ids are 16 hex digits and never 0; see [levels.md](levels.md#the-file).
+- **For agents and scripts**: `Tools › Copy Camera` copies `EX EY EZ TX TY TZ FOV` for `--camera` (`Copy Camera for Browser` copies `camera=...`); `Copy Scene Summary` copies path, camera, item tree and faults; `Edit › Copy ID` and `Copy Item JSON` copy the selection; `Tools › Copy Part Schema` copies `Kinds.schema_json()`; `Tools › Check Project` checks every level in the project and lists faults in Problems.
 - A changed model reloads in place and keeps the preview's clip, time, morphs, bones and camera.
 
 ## Pictures without a window
@@ -96,7 +98,7 @@ index.html?shot=3&width=1280&height=720&level=level.json&frame=Pillar&camera=6,4
 - `--camera EX EY EZ TX TY TZ [FOV]` is eye, target and field of view in radians, between 0 and pi, 0.75 if left out.
 - `--frame ITEM` selects and fits an item, by name or id. Without `--camera` it keeps the direction of the view.
 - `--level-light`, or `level_light=1`, draws with the level's own light and film, and its own camera unless `--camera` is given.
-- A missing level or item, or a wrong camera, ends the shot with a reason: a nonzero code on the desktop, words in the page in the browser.
+- A missing or faulty level, an unknown `--frame` item (the error lists available item names), or a wrong camera ends the shot with a reason: a nonzero code on the desktop, words in the page in the browser.
 
 ## Your own game
 

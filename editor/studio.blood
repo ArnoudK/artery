@@ -41,9 +41,12 @@ struct TreeState {
     drop_on: u64 = 0
     list_rect: artery.paint.Rect = artery.paint.Rect.empty()
     scroll_off: f32 = 0.0
+    /// An item to bring into sight in the next frame, or 0.
+    reveal: u64 = 0
 }
 
 struct PaletteHit {
+    /// 0 a command, 1 an item, 2 a file, 3 a kind of part.
     kind: u8
     cmd: Command
     id: u64
@@ -51,7 +54,8 @@ struct PaletteHit {
     sub: str
 }
 
-struct Problem { item: u64, part: str, why: str }
+/// Something wrong. `path` is the file it is about, or empty for the open level.
+struct Problem { path: str = "", item: u64, part: str, why: str }
 
 struct Rects {
     top: artery.paint.Rect
@@ -147,7 +151,17 @@ struct Studio {
     palette_sel: u32 = 0
     palette_hits: Vec<PaletteHit> = []
     help_open: bool = false
-    menu: i32 = -1
+    popup: Popup = Popup {}
+    /// Whether the search is one for a kind of part to add.
+    palette_parts: bool = false
+    palette_seen: u32 = 0
+    /// Kinds of part whose sections are closed in the inspector.
+    closed_parts: Vec<str> = []
+    /// Why the open level's file cannot be shown as it is now, while the last good level is.
+    disk_faults: Vec<Problem> = []
+    /// Files that could not be read or brought in.
+    file_problems: Vec<Problem> = []
+    check: ProjectCheck = ProjectCheck {}
     typing: bool = false
     notes: Vec<str> = []
     status: str = ""
@@ -254,6 +268,7 @@ fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
     stage.work = 1_000_000
     play_stage.work = 1_000_000
     let kinds = artery.play.kinds()
+    let rows = key_table(kinds)
     let core = Core.new(artery.level.Level.new(), move kinds)
     let files = Files.new()
     files.start(mut out)
@@ -262,10 +277,10 @@ fn Studio.new(host: artery.app.Host, mut out: artery.app.Output) -> Studio {
     let theme = studio_theme(artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 })
     Studio {
         core: core, ui: ui, stage: move stage, play_stage: move play_stage, view_set: artery.play.Set.new(), play_set: artery.play.Set.new()
-        play_level: .None, files: files, rows: key_table(), fonts: [artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }]
+        play_level: .None, files: files, rows: rows, fonts: [artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }, artery.text.FontId { at: 0 }]
         font_reqs: [f0, f1, f2], fonts_got: [false, false, false], fonts_ready: false, theme: theme, layout: Layout {}, layout_loaded: false
-        tree: TreeState { rows: [], query: "", dirty: true, renaming: .None, rename_focus: false, drag_from: 0, dragging: false, drag_start: math.Vec2.ZERO, drop_on: 0, list_rect: artery.paint.Rect.empty(), scroll_off: 0.0 }, dialog: .None, dialog_buf: "", real_height: "1.0", pending_action: 0, pending_path: "", recover_offered: false
-        palette_open: false, palette_query: "", palette_sel: 0, palette_hits: [], help_open: false, menu: -1, typing: false
+        tree: TreeState { rows: [], query: "", dirty: true, renaming: .None, rename_focus: false }, dialog: .None, dialog_buf: "", real_height: "1.0", pending_action: 0, pending_path: "", recover_offered: false
+        palette_open: false, palette_query: "", palette_sel: 0, palette_hits: [], help_open: false, typing: false
         notes: [], status: "", pending_all: true, pending_sync: [], never_saved: false, autosave_wait: 0.0, view_rect: artery.paint.Rect.empty()
         playing: 0, play_request: false, play_step: false, play_problems: [], problems_open: false, file_drag: "", file_dragging: false
         tour: host.shot, tour_time: 0.0, shot_cfg: Shot {}, host: host, shot: host.shot, left_down: false, history_show_all: false, tour_seg: 999,
@@ -361,32 +376,65 @@ fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
     }
 }
 
-fn refresh_palette(mut s: Studio) {
-    let hits: Vec<PaletteHit> = []
-    let q = s.palette_query.clone()
-    for r in s.rows {
-        if command_matches(q, r) {
+/// Kinds of part that the selection does not have yet, those found by name first.
+fn part_hits(s: Studio, q: str) -> Vec<PaletteHit> {
+    let (named, told): (Vec<PaletteHit>, Vec<PaletteHit>) = ([], [])
+    let there = part_kinds_of_selection(s)
+    for k in s.core.kinds.list {
+        if there.contains(k.name) && fill_parts(s, k.name).len() == s.core.selected.len() { continue }
+        let hit = PaletteHit { kind: 3, cmd: .AddPart, id: 0, title: k.name.clone(), sub: k.help.clone() }
+        if contains_fold(k.name, q) { named.push(hit) } else if contains_fold(k.help, q) || contains_fold(k.group, q) { told.push(hit) }
+    }
+    for h in told { named.push(h.clone()) }
+    named
+}
+
+/// The commands that a search finds with a rank in `low..=high`, the best first.
+fn push_commands(s: Studio, q: str, low: u32, high: u32, mut hits: Vec<PaletteHit>) {
+    for want in low..=high {
+        for r in s.rows {
+            if command_rank(q, r) != .Some(want) { continue }
             let sub = if r.label.len > 0 { "${r.group} · ${r.label}" } else { r.group.clone() }
-            hits.push(PaletteHit { kind: 0, cmd: r.cmd, id: 0, title: r.name.clone(), sub: sub })
+            hits.push(PaletteHit { kind: 0, cmd: r.cmd, id: 0, title: if r.group == "Add" { "Add ${r.name}" } else { r.name.clone() }, sub: sub })
         }
     }
-    if q.len > 0 {
-        let l = s.core.editing.look()
-        for x in l.items() {
-            if hits.len() >= 80 { break }
-            let kinds = ""
-            for p in x.parts { kinds = if kinds.len == 0 { p.kind.clone() } else { "${kinds}, ${p.kind}" } }
-            let idt = artery.level.id_text(x.id)
-            if contains_fold(x.name, q) || contains_fold(kinds, q) || contains_fold(idt, q) {
-                hits.push(PaletteHit { kind: 1, cmd: .EditName, id: x.id, title: if x.name.len > 0 { x.name.clone() } else { "(unnamed)" }, sub: "Item ${idt} · ${kinds}" })
+}
+
+fn open_palette(mut s: Studio, parts: bool) {
+    s.palette_open = true
+    s.palette_parts = parts
+    s.palette_query.clear()
+    s.palette_sel = 0
+    s.palette_seen = 0
+    s.ui.scroll_to(0xEDC003, 0.0)
+    s.ui.focus[0] = 0xEDC002
+    refresh_palette(mut s)
+}
+
+fn refresh_palette(mut s: Studio) {
+    let hits: Vec<PaletteHit> = []
+    let q = s.palette_query.trim().clone()
+    if s.palette_parts { hits = part_hits(s, q) } else {
+        push_commands(s, q, 0, 1, mut hits)
+        if q.len > 0 {
+            let l = s.core.editing.look()
+            for x in l.items() {
+                if hits.len() >= 80 { break }
+                let kinds = ""
+                for p in x.parts { kinds = if kinds.len == 0 { p.kind.clone() } else { "${kinds}, ${p.kind}" } }
+                let idt = artery.level.id_text(x.id)
+                if contains_fold(x.name, q) || contains_fold(kinds, q) || contains_fold(idt, q) {
+                    hits.push(PaletteHit { kind: 1, cmd: .EditName, id: x.id, title: if x.name.len > 0 { x.name.clone() } else { "(unnamed)" }, sub: "Item ${idt} · ${kinds}" })
+                }
+            }
+            for p in s.files.known {
+                if hits.len() >= 120 { break }
+                if contains_fold(p, q) {
+                    hits.push(PaletteHit { kind: 2, cmd: .Open, id: 0, title: p.clone(), sub: "File" })
+                }
             }
         }
-        for p in s.files.known {
-            if hits.len() >= 120 { break }
-            if contains_fold(p, q) {
-                hits.push(PaletteHit { kind: 2, cmd: .Open, id: 0, title: p.clone(), sub: "File" })
-            }
-        }
+        push_commands(s, q, 2, 3, mut hits)
     }
     s.palette_hits = hits
     let n = s.palette_hits.len().to_u32()
@@ -396,14 +444,18 @@ fn refresh_palette(mut s: Studio) {
 fn execute_palette(mut s: Studio, mut out: artery.app.Output) {
     if s.palette_hits.len() == 0 { s.palette_open = false; return }
     let hit = s.palette_hits[s.palette_sel.to_u64()]
-    let (kind, cmd, id, path) = (hit.kind, hit.cmd, hit.id, if hit.kind == 2 { hit.title.clone() } else { "" })
+    let (kind, cmd, id, path) = (hit.kind, hit.cmd, hit.id, if hit.kind >= 2 { hit.title.clone() } else { "" })
     s.palette_open = false
     s.palette_query.clear()
     if kind == 0 {
         execute(mut s, cmd, mut out)
     } else if kind == 1 {
         s.core.select_only(id)
+        s.tree.reveal = id
+        s.take_view()
         frame_selection(mut s)
+    } else if kind == 3 {
+        s.add_part_kind(path)
     } else if kind == 2 && !artery.level.is_level_path(path) {
         s.files.chosen = path
         s.layout.files_fold = false
@@ -411,6 +463,18 @@ fn execute_palette(mut s: Studio, mut out: artery.app.Output) {
     } else if kind == 2 {
         request_open(mut s, mut out, path)
     }
+}
+
+/// Gives the selected items a new part of a kind and opens it in the inspector.
+fn Studio.add_part_kind(mut s: Studio, kind: str) {
+    let .Some(ki) = s.core.kinds.find(kind) else { return }
+    let lacking: Vec<u64> = []
+    for id in s.core.selected { if s.core.item(id) is .Some(x) && x.find(kind) is .None { lacking.push(id) } }
+    if !s.core.add_part(lacking, s.core.kinds.list[ki].fresh()) { note(mut s, "Could not add $kind: ${if s.core.last_error.len > 0 { s.core.last_error.clone() } else { "the selection is locked" }}"); return }
+    s.closed_parts.retain({ x => x != kind })
+    s.layout.tab = 0
+    s.layout.right_fold = false
+    note(mut s, "Added $kind")
 }
 
 fn bounds_of(s: Studio, id: u64) -> Option<(math.Vec3, math.Vec3)> {
@@ -582,6 +646,8 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
         .Rename => {
             if s.core.selected.len() > 0 {
                 let id = s.core.selected[s.core.selected.len() - 1]
+                s.layout.left_fold = false
+                s.tree.reveal = id
                 if s.core.item(id) is .Some(item) {
                     s.tree.renaming = .Some((id, item.name.clone()))
                     s.tree.rename_focus = true
@@ -589,15 +655,30 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
                 }
             }
         }
-        .CommandSearch => {
-            s.palette_open = true
-            s.palette_query.clear()
-            s.palette_sel = 0
-            refresh_palette(mut s)
-        }
+        .CommandSearch => open_palette(mut s, false)
+        .AddPart => { if s.core.selected.is_empty() { note(mut s, "Select an item to give it a part") } else { open_palette(mut s, true) } }
         .Help => s.help_open = !s.help_open
-        .EditName => {}
+        .EditName => {
+            if s.core.selected.len() != 1 { note(mut s, "Select one item to name it"); return }
+            s.layout.tab = 0
+            s.layout.right_fold = false
+            s.ui.focus[0] = NAME_FIELD
+        }
         .AddLightGrid => { let _ = add_light_grid(mut s) }
+        .ResetView => s.reset_view()
+        .LookThrough => s.look_through()
+        .AlignCamera => s.align_camera()
+        .ToggleHidden => s.mark_selected(true)
+        .ToggleLocked => s.mark_selected(false)
+        .CopyId => s.copy_ids()
+        .CopyItem => s.copy_items()
+        .CopyCamera => s.copy_camera(false)
+        .CopyCameraWeb => s.copy_camera(true)
+        .CopySummary => s.copy_summary()
+        .CopySchema => s.copy_schema()
+        .CheckProject => s.check_project(mut out)
+        .ShowProblems => { if all_problems(s).is_empty() { note(mut s, "Nothing is wrong") } else { s.problems_open = true } }
+        .Add { what } => { s.add_template(what); s.tree.reveal = if s.core.selected.len() > 0 { s.core.selected[0] } else { 0 } }
     }
 }
 
@@ -705,14 +786,23 @@ fn Studio.handle_option(mut s: Studio, input: artery.app.Input, mut out: artery.
     }
 }
 
+/// The most items that a message names.
+const MOST_NAMED: u64 = 40
+
+/// Says that no item goes by a name or id, and which there are.
+fn no_item_text(l: artery.level.Level, wanted: str, path: str) -> str {
+    let names = [if x.name.len > 0 { x.name.clone() } else { artery.level.id_text(x.id) } for x in l.items()]
+    if names.is_empty() { return "no item named '$wanted' is in $path: it has no items" }
+    let near = if artery.level.nearest(wanted, names) is .Some(x) { " did you mean '$x'?" } else { "" }
+    let some = names[0..std.num.min(names.len(), MOST_NAMED)]
+    let more = if names.len() > MOST_NAMED { " and ${names.len() - MOST_NAMED} more" } else { "" }
+    "no item named '$wanted' is in $path;$near its items are ${lined(some, ", ")}$more"
+}
+
 fn Studio.apply_shot(mut s: Studio, mut out: artery.app.Output) {
     if !s.shot_cfg.active || s.shot_cfg.failed || s.playing > 0 || s.dialog != .None { return }
     if s.shot_cfg.has_camera && !s.shot_cfg.applied_camera {
-        s.core.camera.eye = v3(s.shot_cfg.camera[0], s.shot_cfg.camera[1], s.shot_cfg.camera[2])
-        s.core.camera.target = v3(s.shot_cfg.camera[3], s.shot_cfg.camera[4], s.shot_cfg.camera[5])
-        s.core.camera.fov = s.shot_cfg.camera[6].max(0.01).min(3.1)
-        s.core.camera.up = math.Vec3.Y
-        s.core.camera.axis = .Free
+        s.core.camera.take_numbers(s.shot_cfg.camera)
         s.shot_cfg.applied_camera = true
     }
     if s.shot_cfg.frame.len > 0 {
@@ -725,9 +815,26 @@ fn Studio.apply_shot(mut s: Studio, mut out: artery.app.Output) {
             if s.core.selected.len() != 1 || s.core.selected[0] != want { s.core.select_only(want) }
             if !s.shot_cfg.has_camera { frame_selection(mut s) }
         } else if s.shot_cfg.level_loaded {
-            s.fail_shot(mut out, "no item named '${s.shot_cfg.frame}' is in ${s.files.path}")
+            s.fail_shot(mut out, no_item_text(l, s.shot_cfg.frame, s.files.path))
         }
     }
+}
+
+/// Tells why a level cannot be opened. With no level open yet its file is watched, to open it once it is good.
+fn Studio.refuse_open(mut s: Studio, mut out: artery.app.Output, op: Opened) {
+    if s.shot_cfg.active { s.fail_shot(mut out, "the level ${op.path} could not be opened: ${op.why}"); return }
+    if s.files.path.len == 0 {
+        if s.files.watch_path != op.path {
+            s.files.watch_req = op.request
+            s.files.watched_req = op.request
+            s.files.watch_path = op.path.clone()
+            s.files.watched = true
+            out.ask.watch(op.request, op.path)
+        }
+        s.disk_faults = [Problem { path: op.path.clone(), item: 0, part: "", why: op.why.clone() }]
+    } else { s.file_problem(op.path, op.why) }
+    s.problems_open = true
+    note(mut s, "Could not open ${op.path}: ${op.why}")
 }
 
 fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
@@ -739,6 +846,7 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     s.files.arrive(input, mut out)
     s.take_project_arrivals(input, mut out)
     s.take_file_scan_arrivals(input)
+    s.take_check_arrivals(input)
     if s.files.take_moved() is .Some(mv) {
         if mv.2 { s.apply_reference_updates(mut out, mv.0, mv.1) }
         if mv.0 == s.files.path { s.files.follow_move(mut out, mv.1) }
@@ -772,41 +880,29 @@ fn Studio.prepare(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
                 s.files.watched = true
             }
             if s.tour { s.tour_seg = 999 }
-            if s.shot_cfg.active { s.shot_cfg.level_loaded = true }
+            s.disk_faults.clear()
             note(mut s, "Opened ${op.path}")
+            if s.shot_cfg.active {
+                s.shot_cfg.level_loaded = true
+                let l = s.core.editing.look()
+                let faults = [l.tell(f) for f in l.faults(s.core.kinds)]
+                if faults.len() > 0 { s.fail_shot(mut out, "the level ${op.path} has ${faults.len()} faults:\n  ${lined(faults, "\n  ")}") }
+            }
         } else {
-            note(mut s, op.why)
-            if s.shot_cfg.active { s.fail_shot(mut out, "the level ${op.path} could not be opened: ${op.why}") }
+            s.refuse_open(mut out, op)
         }
     }
     if s.files.take_external() is .Some(op) {
-        let ext_level = std.mem.take(mut op.level)
-        if ext_level is .Some(level) {
-            if op.path == s.files.path && s.files.has_mark && op.mark == s.files.mark {
-                // The editor's own save, or a file that was only touched: nothing to take, no steps to lose.
-            } else if !is_dirty(s) {
-                s.core.load(level.clone())
-                s.files.path = op.path.clone()
-                s.files.mark = op.mark
-                s.files.has_mark = true
-                s.never_saved = false
-                s.pending_all = true
-                s.tree.dirty = true
-                s.autosave_wait = 0.0
-                note(mut s, "Reloaded ${op.path} from disk")
-            } else {
-                op.level = move ext_level
-                s.disk_change = .Some(op)
-                s.dialog = .Disk
-            }
-        } else {
-            note(mut s, "On disk: ${op.why}")
-        }
+        // A level that could not be opened at first opens once its file is good.
+        if s.files.path.len == 0 && op.path == s.files.watch_path {
+            if op.level is .Some(_) { s.files.open(mut out, op.path) } else { s.refuse_open(mut out, op) }
+        } else { s.take_external(op) }
     }
     if s.files.take_wrote() is .Some(w) {
         let (path, ok, why) = w
         if ok {
             s.core.editing.mark_saved()
+            s.disk_faults.clear()
             s.never_saved = false
             s.autosave_wait = 0.0
             s.files.forget_autosave(mut out)
@@ -999,6 +1095,8 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
         s.pick.active = false
         return
     }
+    // The menu closes itself on the key.
+    if s.popup.group.len > 0 && input.key_down(artery.app.KEY_ESCAPE) { return }
     if s.color_pick.active && input.key_down(artery.app.KEY_ESCAPE) {
         s.color_pick.active = false
         return
@@ -1164,6 +1262,7 @@ fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.ap
             }
             if picked is .Some(id) {
                 if !s.core.is_hidden(id) && !s.core.is_locked(id) {
+                    s.tree.reveal = id
                     if shift_down(input) { s.core.select_add(id) }
                     else if ctrl_down(input) { s.core.select_toggle(id) }
                     else { s.core.select_only(id) }
@@ -1185,6 +1284,7 @@ fn Studio.handle_view(mut s: Studio, input: artery.app.Input, mut out: artery.ap
         if released { s.finish_box_select(input, vw, vh) }
     } else if s.core.drag.active && s.core.drag.kind >= 2 && s.core.drag.kind <= 4 {
         if released {
+            if s.core.drag.told.len > 0 { s.status = s.core.drag.told.clone() }
             end_drag(mut s.core)
             s.tree.dirty = true
         } else {
@@ -1343,6 +1443,13 @@ fn Studio.handle_place_probe(mut s: Studio, input: artery.app.Input, mut out: ar
         s.place_req = 0
         let path = s.place_path.clone()
         let at = s.place_at
+        let why: Option<str> = if a.bytes is .Some(b) { if path.ends_with(".glb") { import_fault(path, b) } else { .None } } else { .Some("the file is not there") }
+        if why is .Some(w) {
+            s.file_problem(path, w)
+            s.problems_open = true
+            note(mut s, "Cannot place $path: $w")
+            return
+        }
         let rigged = if a.bytes is .Some(b) { model_rigged(b) } else { false }
         if rigged && s.core.kinds.find("figure") is .Some(_) {
             s.dialog = .PlaceKind
