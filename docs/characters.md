@@ -544,7 +544,9 @@ grazing edges, while leather and silk or satin stay clean there. Cloth reads its
 from the material's own maps with mips and grows broader where the normal turns quickly, so the
 weave stays calm at a distance.
 
-Eyes use `sclera`, `limbus`, `iris`, `pupil` and a clear `cornea` dome. The sclera is a calm warm
+Eyes use `sclera`, `limbus`, `iris`, `pupil` and a clear `cornea` dome. Lids and socket throw light of
+their own colour back on the white, so it is darker and warmer in dark skin than in pale skin: the
+figure's skin material with the most triangles gives that colour, as chosen by `set_materials`. The sclera is a calm warm
 off-white that darkens and turns pinker with faint capillaries toward the inner and outer corners,
 shades softly under the upper lid and lashes, and carries a thin wet line along the lower lid. The
 limbus is a dark smoky outer ring and the iris carries warped radial fibres, a warm collarette and a
