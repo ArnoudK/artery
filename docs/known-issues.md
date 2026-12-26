@@ -6,6 +6,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 
 - The lower lid rim and inner eye corner of the V5 heads other than the lean woman have one fixed pink. On dark skin they glow like a painted line until the models take the skin colour there.
 - In toon, hair that turns away from the eye goes white where the rim is wide, as on a combed-back head seen from the front.
+- The `under_eyes` mark has one violet pink, which looks painted on dark skin.
 - Hair cards are cut at half their alpha, so their edges are hard. Lashes and brows cast no shadow; the shade on the eyeball comes from the eye shader.
 - Cloth weave uses the model’s UV scale. Coarse silhouettes still show through silk highlights.
 - Unlit veils use display colour for alpha-over blending. Additive effects and canvases that store raw light stay in scene units.
