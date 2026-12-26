@@ -21,7 +21,7 @@ What is wrong, weak or missing and known. Whoever finds something adds a line; w
 - Contact shadows see a margin 75% wider than the picture; a caster further past the edge still fades.
 - Fog shafts are carried on the fog volume, so very narrow openings still blur through its cells, and low quality draws no fog volume.
 - Very bright emission behind semi-opaque smoke still desaturates where smoke covers the flame before film, and extreme exposed cores (> 500×) still roll to warm white.
-- Wide soft lamp shadows on rigid surfaces (such as a studio backdrop) still rotate their disc with spatial dither and can show faint grain in still views.
+- The soft edge of a shadow is at most 24 texels of its map wide for a lamp and 20 for the sun, so a big close lamp casts a harder edge than it should.
 
 ## Drawing
 

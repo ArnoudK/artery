@@ -2,10 +2,10 @@
 namespace artery.render
 
 const SHADOW_WGSL: str = r"
-// Where the nth of `count` taps lies on a disc, turned by `turn`, after Vogel.
-fn r_on_disc(n: i32, count: i32, turn: f32) -> vec2f {
+// Where the nth of `count` taps lies on a disc, after Vogel.
+fn r_on_disc(n: i32, count: i32) -> vec2f {
     let r = sqrt((f32(n) + 0.5) / f32(count));
-    let a = f32(n) * 2.39996323 + turn * 6.2831853;
+    let a = f32(n) * 2.39996323;
     return vec2f(cos(a), sin(a)) * r;
 }
 
@@ -29,31 +29,59 @@ fn r_tent_shadow(uv: vec2f, layer: i32, depth: f32, low: vec2f, high: vec2f) -> 
     return lit / 144.0;
 }
 
-// The same over a disc of `radius`, for wide soft edges.
-fn r_disc_shadow(uv: vec2f, layer: i32, depth: f32, radius: f32, turn: f32, low: vec2f, high: vec2f) -> f32 {
+// How the depth of a flat surface changes along a shadow map, so that wide taps follow the surface
+// and it does not shade itself. `p` is its place before the division by `w`, and `tall` how much of
+// the map the matrix fills.
+fn r_lean(m: mat4x4f, p: vec4f, normal: vec3f, to: vec3f, tall: f32) -> vec2f {
+    let side = normalize(cross(normal, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(normal.y) < 0.7)));
+    let a = m * vec4f(side, 0.0);
+    let b = m * vec4f(cross(normal, side), 0.0);
+    let on = p.xyz / p.w;
+    let up = cross(a.xyz - on * a.w, b.xyz - on * b.w);
+    if (up.z == 0.0) { return vec2f(0.0); }
+    // Light that grazes the surface would lean without end.
+    let c = saturate(dot(normal, to));
+    let steep = min(4.0 * c / sqrt(max(1.0 - c * c, 1e-6)), 1.0);
+    return up.xy / up.z * vec2f(-2.0, 2.0) / tall * steep;
+}
+
+// The same as the tent over a disc of `radius`, for wide soft edges. The taps lie the same for every pixel, which
+// leaves no grain, and as close as the texels of the widest disc, which leaves no steps.
+fn r_disc_shadow(uv: vec2f, layer: i32, depth: f32, lean: vec2f, radius: f32, low: vec2f, high: vec2f) -> f32 {
+    if (R_DISC_TAPS == 1) { return textureSampleCompareLevel(r_shadows, r_shadow_test, clamp(uv, low, high), layer, depth); }
     var lit = 0.0;
     for (var i = 0; i < R_DISC_TAPS; i++) {
-        lit += textureSampleCompareLevel(r_shadows, r_shadow_test, clamp(uv + r_on_disc(i, R_DISC_TAPS, turn) * radius, low, high), layer, depth);
+        let off = r_on_disc(i, R_DISC_TAPS) * radius;
+        lit += textureSampleCompareLevel(r_shadows, r_shadow_test, clamp(uv + off, low, high), layer, depth + dot(off, lean));
     }
     return lit / f32(R_DISC_TAPS);
 }
 
-// The mean depth of what stands before `depth` near a point, or -1 when nothing does.
-// The point itself comes first, so a thin caster right along the ray is never missed.
-fn r_blockers(uv: vec2f, layer: i32, depth: f32, radius: f32, turn: f32, low: vec2f, high: vec2f) -> f32 {
+// The mean depth of what stands before `depth` near a point, and the share of taps that it stops.
+// The point itself comes first, so a thin caster right along the ray is never missed. Two thirds of
+// the taps lie evenly on the rim, so no shadow comes into reach between them and starts with a step.
+fn r_blockers(uv: vec2f, layer: i32, depth: f32, lean: vec2f, radius: f32, low: vec2f, high: vec2f) -> vec2f {
     let size = f32(textureDimensions(r_shadows).x);
+    let inner = (R_SEARCH_TAPS - 1) / 3;
+    let outer = R_SEARCH_TAPS - 1 - inner;
     var sum = 0.0;
     var count = 0.0;
     for (var i = 0; i < R_SEARCH_TAPS; i++) {
-        var at = uv;
-        if (i > 0) { at += r_on_disc(i - 1, max(R_SEARCH_TAPS - 1, 1), turn) * radius; }
-        let d = textureLoad(r_shadows, vec2i(clamp(at, low, high) * size), layer, 0);
-        if (d < depth) {
+        var off = vec2f(0.0);
+        if (i > inner) {
+            let a = f32(i - inner) / f32(outer) * 6.2831853;
+            off = vec2f(cos(a), sin(a)) * radius;
+        } else if (i > 0) {
+            let a = (f32(i) + 0.5) / f32(inner) * 6.2831853;
+            off = vec2f(cos(a), sin(a)) * radius * 0.5;
+        }
+        let d = textureLoad(r_shadows, vec2i(clamp(uv + off, low, high) * size), layer, 0);
+        if (d < depth + dot(off, lean)) {
             sum += d;
             count += 1.0;
         }
     }
-    return select(-1.0, sum / count, count > 0.0);
+    return vec2f(sum / max(count, 1.0), count / f32(R_SEARCH_TAPS));
 }
 
 // How many metres into a soft thing light still comes through, for the surface at hand, or 0.
@@ -89,7 +117,7 @@ fn r_through_behind(at: vec2f, layer: i32, own: f32, near: f32, far: f32, radius
     var count = 0.0;
     for (var i = 0; i < R_SEARCH_TAPS; i++) {
         var tc = at;
-        if (i > 0) { tc += r_on_disc(i - 1, max(R_SEARCH_TAPS - 1, 1), 0.0) * radius_px; }
+        if (i > 0) { tc += r_on_disc(i - 1, max(R_SEARCH_TAPS - 1, 1)) * radius_px; }
         tc = clamp(tc, lo_f, hi_f);
         let base = vec2i(floor(tc));
         let f = tc - vec2f(base);
@@ -149,7 +177,7 @@ fn r_through(uv: vec2f, layer: i32, own: f32, near: f32, far: f32, texel: f32, l
     var lit = 0.0;
     var sum = 0.0;
     for (var i = 0; i < 25; i++) {
-        let off = r_on_disc(i, 25, 0.0);
+        let off = r_on_disc(i, 25);
         let weight = exp(-dot(off, off) * 1.8);
         let tc = clamp(at + off * radius_px, lo_f, hi_f);
         lit += weight * r_through_tap(tc, layer, own, near, far, least, most);
@@ -160,7 +188,7 @@ fn r_through(uv: vec2f, layer: i32, own: f32, near: f32, far: f32, texel: f32, l
 
 // The share of the sun one cascade lets by, and how much it has to say, fading out over the last
 // tenth of its sides and its depth.
-fn r_cascade(i: i32, world: vec3f, normal: vec3f, slope: f32, turn: f32) -> vec2f {
+fn r_cascade(i: i32, world: vec3f, normal: vec3f, slope: f32) -> vec2f {
     let layer = i32(frame.layers.x) + i;
     let texel = frame.texel[i];
     // Stepping off the surface keeps it from shading itself.
@@ -173,22 +201,22 @@ fn r_cascade(i: i32, world: vec3f, normal: vec3f, slope: f32, turn: f32) -> vec2
     if (weight <= 0.0) { return vec2f(1.0, 0.0); }
     let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
     if (r_seep > texel) { return vec2f(r_through(uv, layer, p.z, frame.shadow_deep[i], 0.0, texel, 0.0, vec2f(0.0), vec2f(1.0)), weight); }
-    let open = r_sun_open(uv, layer, p.z, slope, texel, frame.shadow_deep[i], turn);
+    let open = r_sun_open(uv, layer, p.z, r_lean(frame.shadow[i], p, normal, frame.to_sun.xyz, 1.0), texel, frame.shadow_deep[i]);
     return vec2f(open, weight);
 }
 
-fn r_sun_open(uv: vec2f, layer: i32, deep: f32, slope: f32, texel: f32, metres: f32, turn: f32) -> f32 {
+fn r_sun_open(uv: vec2f, layer: i32, deep: f32, lean: vec2f, texel: f32, metres: f32) -> f32 {
     if (!r_has(R_HAS_SOFT_SUN)) { return r_tent_shadow(uv, layer, deep, vec2f(0.0), vec2f(1.0)); }
     // The further what stands before the sun, the softer the edge of its shadow.
     let size = f32(textureDimensions(r_shadows).x);
     let widest = min(40.0 * frame.soft.x / texel, 20.0) / size;
-    let before = r_blockers(uv, layer, deep - 2.0 * slope * widest * size * texel / metres, widest, turn, vec2f(0.0), vec2f(1.0));
+    let before = r_blockers(uv, layer, deep, lean, widest, vec2f(0.0), vec2f(1.0));
     // No blocker in reach still tests the map, so thin things and shallow contact keep their shadow.
-    if (before < 0.0) { return r_tent_shadow(uv, layer, deep, vec2f(0.0), vec2f(1.0)); }
-    let radius = min((deep - before) * metres * frame.soft.x / texel, 20.0);
+    if (before.y == 0.0) { return r_tent_shadow(uv, layer, deep, vec2f(0.0), vec2f(1.0)); }
+    let radius = min((deep - before.x) * metres * frame.soft.x / texel, 20.0);
     if (radius < 1.5) { return r_tent_shadow(uv, layer, deep, vec2f(0.0), vec2f(1.0)); }
-    let depth = deep - radius * slope * texel / metres;
-    return r_disc_shadow(uv, layer, depth, radius / size, turn, vec2f(0.0), vec2f(1.0));
+    if (before.y == 1.0) { return 0.0; }
+    return r_disc_shadow(uv, layer, deep, lean, radius / size, vec2f(0.0), vec2f(1.0));
 }
 
 // Small gaps that no shadow map holds, found by walking over the depths on the screen towards the light.
@@ -252,13 +280,12 @@ fn r_contact(world: vec3f, normal: vec3f, to: vec3f, skinned: bool) -> f32 {
 }
 
 // The share of the sun that reaches a point.
-fn r_sunlight(world: vec3f, normal: vec3f, at: vec2f, skinned: bool) -> f32 {
+fn r_sunlight(world: vec3f, normal: vec3f, skinned: bool) -> f32 {
     let slope = 1.0 - saturate(dot(normal, frame.to_sun.xyz));
-    let turn = select(r_dither(at + 17.0), 0.0, skinned);
     var lit = 0.0;
     var left = 1.0;
     for (var i = 0; i < i32(frame.layers.y) && left > 0.0; i++) {
-        let c = r_cascade(i, world, normal, slope, turn);
+        let c = r_cascade(i, world, normal, slope);
         lit += left * c.y * c.x;
         left *= 1.0 - c.y;
     }
@@ -283,7 +310,7 @@ fn r_nearest_of(l: vec3f, r: vec3f, size: f32) -> vec3f {
 }
 
 // The share of a lamp that reaches a point, by the face of its shadows that looks that way.
-fn r_lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, at: vec2f, skinned: bool) -> f32 {
+fn r_lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, skinned: bool) -> f32 {
     let head = r_lamps[lamp * 4u];
     let more = r_lamps[lamp * 4u + 3u];
     if (more.z < 0.0) { return 1.0; }
@@ -313,19 +340,21 @@ fn r_lamp_shadow(lamp: u32, world: vec3f, normal: vec3f, to: vec3f, away: f32, a
     let near = min(max(reach * 0.002, wide), reach * 0.5);
     let a = reach / (reach - near);
     let b = near * a;
-    let turn = select(r_dither(at + 5.0), 0.0, skinned);
     var transmitted = 0.0;
     if (r_seep > 0.0) { transmitted = r_through(uv, layer, p.w, a, b, texel, wide, low, high); }
     if (r_seep > texel) { return transmitted; }
     if (wide <= 0.0 || !r_has(R_HAS_SOFT_SUN)) { return max(transmitted, r_tent_shadow(uv, layer, depth, low, high)); }
     let share = 2.0 * half_texel / (texel);
-    let widest = min(wide * share, 24.0 * 2.0 * half_texel);
-    let before = r_blockers(uv, layer, depth - b / (p.w * p.w) * widest / share * slope * 2.0, widest, turn, low, high);
-    if (before < 0.0) { return max(transmitted, r_tent_shadow(uv, layer, depth, low, high)); }
-    let blocker = b / (a - before);
-    let radius = min(wide * max(p.w - blocker, 0.0) / max(blocker, near) * share, 24.0 * 2.0 * half_texel);
+    let lean = r_lean(m, p, normal, to, place.z);
+    // As wide as the edge under what stands at a third of the way.
+    let widest = min(2.0 * wide * share, 24.0 * 2.0 * half_texel);
+    let before = r_blockers(uv, layer, depth, lean, widest, low, high);
+    if (before.y == 0.0) { return max(transmitted, r_tent_shadow(uv, layer, depth, low, high)); }
+    let blocker = b / (a - before.x);
+    let radius = min(wide * max(p.w - blocker, 0.0) / max(blocker, near) * share, widest);
     if (radius < 3.0 * half_texel) { return max(transmitted, r_tent_shadow(uv, layer, depth, low, high)); }
-    return max(transmitted, r_disc_shadow(uv, layer, depth - b / (p.w * p.w) * radius / share * slope, radius, turn, low, high));
+    if (before.y == 1.0) { return transmitted; }
+    return max(transmitted, r_disc_shadow(uv, layer, depth, lean, radius, low, high));
 }
 
 // What a lamp gives a point with the mirror ray `r`. Without `both`, what faces away gets nothing.
@@ -366,7 +395,7 @@ fn r_lamp_beam(lamp: u32, p: Placed, r: vec3f, normal: vec3f, both: bool, skinne
     var open = 1.0;
     let facing_it = select(-1.0, 1.0, r_seep > 0.0 || dot(normal, l) > 0.0);
     if (any(light > vec3f(0.0))) {
-        open = r_lamp_shadow(lamp, p.world, normal * facing_it, l, sqrt(away2), p.at, skinned);
+        open = r_lamp_shadow(lamp, p.world, normal * facing_it, l, sqrt(away2), skinned);
         if (!R_SEE_THROUGH && more.z >= 0.0 && frame.soft.y > 0.0 && open > 0.0) {
             let contact = r_contact(p.world, normal * facing_it, l, skinned);
             let soften = saturate(smoothstep(0.0, 0.035, r_seep) * 0.65 + size * 1.1);
