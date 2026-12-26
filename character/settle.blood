@@ -1,0 +1,167 @@
+/// Keeping a changed body in touch with what the clip had it touch: ground, seat and thighs.
+///
+/// A leg that is longer by a share makes steps that are longer by as much, so what stands still under the made body
+/// stands still under the changed one, and the foot rolls over its own sole. Seat and hands go by the skin itself.
+namespace artery.character
+
+/// Skin of a sole within this height of the lowest counts as what the foot stands on.
+const ROLL: f32 = 0.006
+/// A standing leg stretches to this share of its length, or as far as the clip stretches it, before the hips give by
+/// `GIVE_MOST` at most. Less so for a foot that is lifted, and not at all from `STANDS` up.
+const LEG_STRETCH: f32 = 0.975
+const GIVE_MOST: f32 = 0.05
+const GIVE_SOFT: f32 = 0.016
+const STANDS: f32 = 0.03
+/// Moves everything that is held to its place, and with a `Stance` puts it down on the changed skin.
+fn settle_all(c: Character, k: Contacts, keys: [ShapeKey], plain: [artery.world.Pose], weights: [f32], now: Option<Stance>, mut poses: [artery.world.Pose]) {
+    let s = c.skeleton
+    let .Some(new) = now else { hold_all(c.holds, s, keys, plain, weights, mut poses); return }
+    let was: Vec<artery.world.Pose> = []
+    s.to_model(plain, mut was)
+    let all: Vec<artery.world.Pose> = was.clone()
+    let sits = weights[k.seat].max(0.0).min(1.0)
+    for h in c.holds { if h.limb is .None { hold(h, s, keys, plain, weights, mut poses) } }
+    let low = if sits > 0.0 { lowest(k, k.plain, k.group(.Seat, 0), was) - k.plain.floor } else { 0.0 }
+    let goals: Vec<artery.animate.Reach> = []
+    let give: f32 = 0.0
+    for h in c.holds {
+        if !(h.limb is .Some(_)) || h.on is .Some(_) { continue }
+        let (goal, lacks) = step_down(k, new, goals.len(), h, s, keys, was, sits, mut poses, mut all)
+        goals.push(goal)
+        give = give.max(lacks)
+    }
+    shift_up(s, k.hips, -give * (1.0 - sits), mut poses)
+    // Legs carry some of the seat's skin, so both are found together.
+    for round in 0..(if sits > 0.0 { 3u64 } else { 1u64 }) {
+        for i in 0..goals.len() { s.reach(mut poses, k.feet[i], goals[i]) }
+        if sits <= 0.0 || round == 2 || k.group(.Seat, 0).end == k.group(.Seat, 0).first { continue }
+        join(s, poses, k.group(.Seat, 0).joints.view_of(), mut all)
+        let off = low - (lowest(k, new, k.group(.Seat, 0), all) - new.floor)
+        shift_up(s, k.hips, off * sits, mut poses)
+    }
+    for h in c.holds {
+        if !(h.on is .Some(_)) { continue }
+        hold(h, s, keys, plain, weights, mut poses)
+        if h.limb is .Some(limb) && weights[h.weight] > 0.0 {
+            let hand = for i in 0..k.hands.len() { if k.hands[i].limb.end == limb.end { break i } } else { 0 }
+            lay(k, new, hand, s, was, weights[h.weight].min(1.0), mut poses)
+        }
+    }
+}
+
+/// Moves a joint up in model space.
+fn shift_up(s: artery.animate.Skeleton, joint: u32, by: f32, mut poses: [artery.world.Pose]) {
+    if by == 0.0 { return }
+    let up = s.parent_pose(poses, joint)
+    let i = joint.to_u64()
+    poses[i].at = poses[i].at.add(up.turn.conjugate().mul_vec3(math.Vec3.Y.scale(by)).div(up.scale))
+}
+
+/// Where these joints are in model space now.
+fn join(s: artery.animate.Skeleton, poses: [artery.world.Pose], joints: [u32], mut all: [artery.world.Pose]) {
+    for j in joints { all[j.to_u64()] = s.model_pose(poses, j) }
+}
+
+/// How low the lowest pad of a group is.
+fn lowest(k: Contacts, st: Stance, g: Group, all: [artery.world.Pose]) -> f32 {
+    let low: f32 = 1000.0
+    for i in g.first..g.end { low = low.min(st.spots[i].placed(k.pads[i], all).0.y) }
+    if g.end == g.first { 0.0 } else { low }
+}
+
+/// The turn about the upright that is in a turn.
+fn heading(q: math.Quat) -> math.Quat { math.Quat.from_xyzw(0.0, q.y, 0.0, q.w).normalize_or_identity() }
+
+/// How low a sole is, and how far what it stands on is from where that is while the foot lies flat: how far a foot has
+/// rolled over its own sole, from one end to the other.
+fn rolled(k: Contacts, st: Stance, g: Group, all: [artery.world.Pose], ankle: math.Vec3, yaw: math.Quat) -> (f32, math.Vec3) {
+    let at: Vec<math.Vec3> = Vec.with_capacity(g.end - g.first)
+    let low: f32 = 1000.0
+    for i in g.first..g.end {
+        let p = st.spots[i].placed(k.pads[i], all).0
+        low = low.min(p.y)
+        at.push(p)
+    }
+    let (out, sum): (math.Vec3, f32) = (math.Vec3.ZERO, 0.0)
+    for i in 0..at.len() {
+        let share: f32 = 1.0 - (at[i].y - low) / ROLL
+        if share <= 0.0 { continue }
+        let w = share * share
+        sum += w
+        out = out.add(at[i].sub(ankle).sub(yaw.mul_vec3(st.from_ankle[g.first + i])).scale(w))
+    }
+    (low, out.scale(1.0 / sum))
+}
+
+/// Where a leg of this length has its foot, and how far the hips must come down for the leg to get there while the
+/// foot stands: a small foot under a long leg lets go of the ground too early otherwise.
+fn step_down(k: Contacts, new: Stance, foot: u64, h: Hold, s: artery.animate.Skeleton, keys: [ShapeKey], was: [artery.world.Pose], sits: f32, mut poses: [artery.world.Pose], mut all: [artery.world.Pose]) -> (artery.animate.Reach, f32) {
+    let limb = k.feet[foot]
+    let g = k.group(.Sole, foot)
+    let r = new.legs / k.plain.legs
+    let own = was[limb.end.to_u64()]
+    let (rest, rest_new) = (k.plain.ankles[foot], new.ankles[foot])
+    let turned = own.turn.mul(rest.turn.conjugate())
+    let yaw = heading(turned)
+    // The foot turns as in the clip, and its sole is looked at as it is then.
+    s.turn_by(mut poses, limb.end, turned.mul(rest_new.turn).mul(s.model_pose(poses, limb.end).turn.conjugate()))
+    join(s, poses, g.joints.view_of(), mut all)
+    let ankle = s.model_pose(poses, limb.end).at
+    let (low, rolls_own) = rolled(k, k.plain, g, was, own.at, yaw)
+    let (low_new, rolls_new) = rolled(k, new, g, all, ankle, yaw)
+    let rolls = rolls_own.scale(r).sub(rolls_new)
+    let aside = yaw.mul_vec3(math.Vec3.new(rest_new.at.x - r * rest.at.x, 0.0, rest_new.at.z - r * rest.at.z))
+    let goal = own.at.scale(r).add(rolls).add(aside)
+    if sits > 0.0 { goal = goal.lerp(own.at.add(hold_step(h, keys)), sits) }
+    goal.y = new.floor + r * (low - k.plain.floor) - (low_new - ankle.y)
+    if sits > 0.0 { goal.y += (1.0 - r) * (low - k.plain.floor) * sits }
+    let (hip, knee, hip_was, knee_was) = (s.model_pose(poses, limb.upper).at, s.model_pose(poses, limb.lower).at, was[limb.upper.to_u64()].at, was[limb.lower.to_u64()].at)
+    let straight: f32 = (hip_was.distance(own.at) / (hip_was.distance(knee_was) + knee_was.distance(own.at))).max(LEG_STRETCH)
+    let most: f32 = straight * (hip.distance(knee) + knee.distance(ankle))
+    let way = hip.sub(goal)
+    let beside: f32 = way.x * way.x + way.z * way.z
+    let stands: f32 = (1.0 - (low - k.plain.floor) / STANDS).max(0.0).min(1.0)
+    let lacks: f32 = (way.y - (most * most - beside).max(0.0).sqrt()).max(0.0).min(GIVE_MOST) * stands
+    // It begins without a jolt.
+    let give = if lacks < GIVE_SOFT { lacks * lacks / (2.0 * GIVE_SOFT) } else { lacks - GIVE_SOFT * 0.5 }
+    (artery.animate.Reach { at: goal, turn: .Some(turned.mul(rest_new.turn)) }, give)
+}
+
+/// How the hand of a sitting clip comes to lie on the changed body. `at` is where the clip has it, and `moved` how far
+/// it goes from there, both as the joint sees them on which it lies; `elbow` is how far the elbow goes out about the
+/// line from shoulder to hand.
+@derive(Copy) struct Lay { hand: u64, at: math.Vec3, moved: math.Vec3, elbow: f32 }
+
+/// A hand this near to where a sitting clip has it lies as there, and one this far off no longer does.
+const SAME_LAY: f32 = 0.04
+const OTHER_LAY: f32 = 0.16
+
+/// Lays a hand as the nearest sitting clips do.
+fn lay(k: Contacts, new: Stance, hand: u64, s: artery.animate.Skeleton, was: [artery.world.Pose], weight: f32, mut poses: [artery.world.Pose]) {
+    let Lying { limb, on, .. } = k.hands[hand]
+    let at = artery.animate.under(was[on.to_u64()], was[limb.end.to_u64()]).at
+    let (moved, elbow, sum): (math.Vec3, f32, f32) = (math.Vec3.ZERO, 0.0, 0.0)
+    for l in new.lays {
+        if l.hand != hand { continue }
+        let near: f32 = ((OTHER_LAY - at.distance(l.at)) / (OTHER_LAY - SAME_LAY)).max(0.0).min(1.0)
+        let w = near * near * (3.0 - 2.0 * near)
+        moved = moved.add(l.moved.scale(w))
+        elbow += l.elbow * w
+        sum += w
+    }
+    if sum <= 0.0 { return }
+    let share = weight / sum.max(1.0)
+    let end = s.model_pose(poses, limb.end)
+    let goal = end.at.add(s.model_pose(poses, on).turn.mul_vec3(moved).scale(share))
+    swivel(s, limb, goal, end.turn, elbow * share, mut poses)
+}
+
+/// Brings a hand to a place with its elbow turned out by an angle about the line from the shoulder.
+fn swivel(s: artery.animate.Skeleton, limb: artery.animate.Limb, goal: math.Vec3, turn: math.Quat, angle: f32, mut poses: [artery.world.Pose]) {
+    s.reach(mut poses, limb, artery.animate.Reach { at: goal, turn: .Some(turn) })
+    if angle == 0.0 { return }
+    let (shoulder, elbow) = (s.model_pose(poses, limb.upper).at, s.model_pose(poses, limb.lower).at)
+    let axis = goal.sub(shoulder).normalize_or_zero()
+    let pole = shoulder.add(math.Quat.from_axis_angle(axis, angle).mul_vec3(elbow.sub(shoulder)))
+    s.reach(mut poses, limb, artery.animate.Reach { at: goal, turn: .Some(turn), pole: .Some(pole) })
+}

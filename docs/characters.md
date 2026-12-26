@@ -439,6 +439,22 @@ size: the `speed` in the clip's extras, times how much farther its standing feet
 looks at the posed joints, so it needs no names. The figure must face +Z and one joint of each foot must
 stand on the ground. A walker's clip plays by it.
 
+A changed body has other legs, soles, thighs and hands than the one its clips were made for. A body with `hold`
+on its hips and feet, as below, is therefore set down again on its own skin:
+
+- `Character.settle(mut c, baking)`, called when the bake is done and before `take`, tells the character where
+  its skin came to lie. It picks its points itself: soles, seat, lap, hands and forearms.
+- From then on `Character.pose` makes steps longer or shorter by as much as the legs are (`Character.stride`), so
+  that a planted foot stays planted, rolls each foot over its own sole from heel to toe, and keeps soles on the
+  ground. Where a long leg over a small foot cannot reach the ground, the hips give softly, 5 cm at most.
+- Sitting, the seat is as high as on the body the clip was made for. Hands lie on the thighs as they did there, and
+  elbows go out for a thick belly. This is found once for each clip that sits, about 20 ms for a body, and applied
+  after. A pose costs about 0.03 ms more, and 0.05 ms more when sitting.
+- A body that no shape changed is posed exactly as without all this.
+
+`Character.stand(c, model)` gives the box of the baked model as it stands, with the joints where its shapes put them.
+A mesh in its file is no measure of that: its legs may be 20 cm longer or shorter. Levels size people by it.
+
 Every member but `key` may be left out. `shape_transform` accepts the list or
 `{"entries": [...]}`. Both run on every posed joint before `driven`.
 
@@ -456,7 +472,8 @@ rest, whatever `shape_transform` did to the joints above it, and is turned the s
 
 - `bones` are the two joints that turn to bring it there, and `bend` the way their middle goes, in the
   model's axes. Without them the joint moves itself, as hips do.
-- `on` names a joint on which it lies: it keeps its place and turn on that one, not in the model.
+- `on` names a joint on which it lies: it keeps its place and turn on that one, not in the model. What has `bones` and
+  no `on` is a foot: it stands on the ground.
 - `slide` is a way, in the same axes as `by`, along which the joint gives when the limb is too short for its
   place, only as far as it must: hands of short arms lie farther back on the thigh.
 - `tip` is the far end of the joint, in its own axes. If sliding leaves the limb short of its goal, the

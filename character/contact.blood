@@ -1,0 +1,385 @@
+/// Points of a body's skin on which it stands, sits and lays its hands, on the body as it was made and as its shapes
+/// changed it, so that a changed body touches things where the clip had the made one touch them.
+namespace artery.character
+
+@derive(Copy, Eq) enum Touch { Sole, Seat, Lap, Hand, Fore }
+
+/// A vertex that was chosen, with the joints that carry it. `limb` counts the feet or the hands.
+@derive(Copy) struct Pad { mesh: u32, part: u32, vertex: u32, touch: Touch, limb: u32, joints: [u32; 4], weights: [f32; 4] }
+
+/// A pad's place and the way its skin faces, as each of its joints sees them.
+@derive(Copy) struct Spot { at: [math.Vec3; 4], face: math.Vec3 }
+
+/// A hand that lies on a joint, and the way along that joint on which it may give.
+@derive(Copy) struct Lying { limb: artery.animate.Limb, on: u32, slide: math.Vec3 }
+/// Pads that lie side by side in the list, and all joints that carry them.
+struct Group { first: u64, end: u64, joints: Vec<u32> }
+
+/// The pads of a body and where they are on it as made, and on it as changed once that is known.
+struct Contacts {
+    hips: u32
+    /// The live morph whose weight says how much the body sits.
+    seat: u64
+    feet: Vec<artery.animate.Limb>
+    hands: Vec<Lying>
+    /// The clips in which the body sits, as they pose it halfway.
+    seated: Vec<artery.animate.Still>
+    pads: Vec<Pad>
+    /// By kind, and for feet, hands and forearms by limb: see `group_at`.
+    groups: Vec<Group>
+    /// Places and faces of the pads in their meshes, without the joints.
+    made: Vec<(math.Vec3, math.Vec3)>
+    /// What the sitting clip's live morphs add to them.
+    sat: Vec<math.Vec3>
+    /// By joint: the way from the mesh into its space.
+    inverse: Vec<math.Transform>
+    plain: Stance
+    now: Option<Stance>
+}
+
+/// One body: its pads, and how it stands at rest.
+struct Stance {
+    places: Vec<(math.Vec3, math.Vec3)>
+    spots: Vec<Spot>
+    /// How low its soles are, and how long its legs.
+    floor: f32
+    legs: f32
+    /// The way from the ankle to each pad of the soles.
+    from_ankle: Vec<math.Vec3>
+    ankles: Vec<artery.world.Pose>
+    /// How the hands lie in the clips in which it sits.
+    lays: Vec<Lay>
+}
+
+/// Pads are about this far apart, on soles and hands and on what is sat on and lain on.
+const FINE: f32 = 0.016
+const COARSE: f32 = 0.03
+/// Skin of hands and forearms farther than this from the lap in the sitting clip does not come to touch it.
+const HAND_FAR: f32 = 0.05
+const FORE_FAR: f32 = 0.12
+/// Skin this near to a hand or an elbow of the sitting clip can be touched by an arm.
+const LAP_REACH: f32 = 0.3
+
+/// Chooses the pads of a body that can sit, or nothing where the model does not say how its limbs are held.
+fn contacts_of(c: Character) -> Option<Contacts> fails { Broken } {
+    let (hips, seat): (u32, u64) = (artery.animate.NO_JOINT, 0)
+    let (feet, hands): (Vec<artery.animate.Limb>, Vec<Lying>) = ([], [])
+    for h in c.holds {
+        if h.limb is .Some(limb) {
+            if h.on is .Some(on) { hands.push(Lying { limb: limb, on: on, slide: h.slide }) } else { feet.push(limb) }
+        } else if h.on is .None && hips == artery.animate.NO_JOINT { hips = h.node; seat = h.weight }
+    }
+    if hips == artery.animate.NO_JOINT || feet.len() == 0 || c.model.skins.len() == 0 { return .None }
+    let inverse: Vec<math.Transform> = Vec.filled(c.skeleton.len(), math.Transform.IDENTITY)
+    for skin in c.model.skins { for i in 0..skin.joints.len() { inverse[skin.joints[i].to_u64()] = skin.inverse_rest[i] } }
+    let none = Stance { places: [], spots: [], floor: 0.0, legs: 1.0, from_ankle: [], ankles: [], lays: [] }
+    let out = Contacts { hips: hips, seat: seat, feet: move feet, hands: move hands, seated: [], pads: [], groups: [], made: [], sat: [], inverse: move inverse, plain: move none, now: .None }
+    let (poses, weights) = (c.skeleton.rest.clone(), c.skeleton.morph_rest.clone())
+    let sits = out.sitting_pose(c, mut poses, mut weights)?
+    out.choose(c, poses, weights, sits)
+    out.sort()
+    out.thin(c, poses)
+    for i in 0..out.feet.len() { if out.group(.Sole, i).end == out.group(.Sole, i).first { return .None } }
+    let plain: Vec<ShapeKey> = []
+    for k in c.keys { plain.push(ShapeKey { name: k.name.clone(), value: 0.0 }) }
+    out.plain = out.stance(c, plain.view_of(), out.made.view_of())
+    .Some(move out)
+}
+
+/// Where the groups of a kind lie in the list: seat, lap, then soles, hands and forearms by limb.
+fn Contacts.group_at(k: Contacts, touch: Touch, limb: u64) -> u64 {
+    match touch { .Seat => 0, .Lap => 1, .Sole => 2 + limb, .Hand => 2 + k.feet.len() + limb, .Fore => 2 + k.feet.len() + k.hands.len() + limb }
+}
+
+fn Contacts.group(k: Contacts, touch: Touch, limb: u64) -> view Group from { k } { k.groups[k.group_at(touch, limb)] }
+
+/// Lays the pads of each group side by side.
+fn Contacts.sort(mut k: Contacts) {
+    let (pads, made, sat): (Vec<Pad>, Vec<(math.Vec3, math.Vec3)>, Vec<math.Vec3>) = ([], [], [])
+    for g in 0..2 + k.feet.len() + 2 * k.hands.len() {
+        let group = Group { first: pads.len(), end: 0, joints: [] }
+        for i in 0..k.pads.len() {
+            let pad = k.pads[i]
+            if k.group_at(pad.touch, pad.limb.to_u64()) != g { continue }
+            pads.push(pad); made.push(k.made[i]); sat.push(k.sat[i])
+            for j in 0..4u64 { if pad.weights[j] > 0.0 && !group.joints.contains(pad.joints[j]) { group.joints.push(pad.joints[j]) } }
+        }
+        group.end = pads.len()
+        k.groups.push(move group)
+    }
+    k.pads = move pads
+    k.made = move made
+    k.sat = move sat
+}
+
+/// Drops the skin of hands and forearms that is turned away from the lap in the sitting clip.
+fn Contacts.thin(mut k: Contacts, c: Character, poses: [artery.world.Pose]) {
+    let all: Vec<artery.world.Pose> = []
+    c.skeleton.to_model(poses, mut all)
+    let placed: Vec<(math.Vec3, math.Vec3)> = []
+    for i in 0..k.pads.len() { placed.push(k.spot(k.pads[i], k.made[i].0.add(k.sat[i]), k.made[i].1).placed(k.pads[i], all)) }
+    let lap: Vec<(math.Vec3, math.Vec3)> = []
+    for i in k.group(.Lap, 0).first..k.group(.Lap, 0).end { lap.push(placed[i]) }
+    let (pads, made, sat): (Vec<Pad>, Vec<(math.Vec3, math.Vec3)>, Vec<math.Vec3>) = ([], [], [])
+    for i in 0..k.pads.len() {
+        let touch = k.pads[i].touch
+        if (touch == .Hand || touch == .Fore) && (lap.len() == 0 || over_lap(placed[i].0, lap).0 > (if touch == .Hand { HAND_FAR } else { FORE_FAR })) { continue }
+        pads.push(k.pads[i]); made.push(k.made[i]); sat.push(k.sat[i])
+    }
+    k.pads = move pads
+    k.made = move made
+    k.sat = move sat
+    k.groups = []
+    k.sort()
+}
+
+/// The middle of the clip in which the body sits with its hands nearest to its thighs, with all that its extras do.
+fn Contacts.sitting_pose(mut k: Contacts, c: Character, mut poses: [artery.world.Pose], mut weights: [f32]) -> bool fails { Broken } {
+    let s = c.skeleton
+    let least: f32 = 1000.0
+    for clip in c.model.clips {
+        for t in clip.tracks {
+            if !(t.channel is .Morphs) { continue }
+            for r in s.morphs {
+                if r.node != t.node || k.seat < r.first.to_u64() || k.seat >= (r.first + r.count).to_u64() { continue }
+                let still = try { artery.animate.Still.of(clip, s, clip.seconds * 0.5)? } catch { artery.animate.Broken { reason } => fail bad(reason) }
+                if still.weights[k.seat] < 0.99 { continue }
+                k.seated.push(still.clone())
+                let off: f32 = 0.0
+                for h in k.hands {
+                    let near: f32 = 1000.0
+                    for f in k.feet { near = near.min(s.model_pose(still.poses, h.limb.end).at.distance(s.model_pose(still.poses, f.upper).at.lerp(s.model_pose(still.poses, f.lower).at, 0.5))) }
+                    off += near
+                }
+                if off >= least { continue }
+                least = off
+                c.pose(mut still.poses, mut still.weights)
+                for i in 0..poses.len() { poses[i] = still.poses[i] }
+                for i in 0..weights.len() { weights[i] = still.weights[i] }
+            }
+        }
+    }
+    least < 1000.0
+}
+
+/// Goes over the body's skin once and keeps one vertex for each small cube of it that can be touched.
+fn Contacts.choose(mut k: Contacts, c: Character, poses: [artery.world.Pose], weights: [f32], sits: bool) {
+    let s = c.skeleton
+    let all: Vec<artery.world.Pose> = []
+    s.to_model(poses, mut all)
+    // What each joint belongs to: 0 the trunk and thighs, then feet, hands and forearms, and what is none of these.
+    let (kinds, limbs): (Vec<Option<Touch>>, Vec<u32>) = (Vec.filled(s.len(), .Some(.Lap)), Vec.filled(s.len(), 0u32))
+    for j in 0..s.len() {
+        let n = j.to_u32()
+        if !s.within(n, k.hips) { kinds[j] = .None }
+        for i in 0..k.feet.len() {
+            if s.within(n, k.feet[i].end) { kinds[j] = .Some(.Sole); limbs[j] = i.to_u32() } else if s.within(n, k.feet[i].lower) { kinds[j] = .None }
+        }
+        for i in 0..k.hands.len() {
+            let limb = k.hands[i].limb
+            if s.within(n, limb.end) { kinds[j] = .Some(.Hand); limbs[j] = i.to_u32() } else if s.within(n, limb.lower) { kinds[j] = .Some(.Fore); limbs[j] = i.to_u32() } else if s.within(n, limb.upper) { kinds[j] = .None }
+        }
+    }
+    let taken: Map<u64, u64> = Map.new()
+    let hips = all[k.hips.to_u64()].at
+    let rest: Vec<artery.world.Pose> = []
+    s.to_model(s.rest, mut rest)
+    for n in c.model.nodes {
+        let .Some(mesh) = n.mesh else { continue }
+        let .Some(skin) = n.skin else { continue }
+        if mesh.to_u64() >= c.mesh_groups.len() || c.mesh_groups[mesh.to_u64()] != 0 { continue }
+        let joints = c.model.skins[skin.to_u64()].joints.view_of()
+        for p in 0..c.model.meshes[mesh.to_u64()].parts.len() {
+            let part = c.model.meshes[mesh.to_u64()].parts[p]
+            if part.normals.len() != part.positions.len() || part.joints.len() != part.positions.len() { continue }
+            for v in 0..part.positions.len() {
+                let (most, main): (f32, u64) = (0.0, 0)
+                for i in 0..4u64 { if part.weights[v][i] > most { most = part.weights[v][i]; main = joints[part.joints[v][i].to_u64()].to_u64() } }
+                let .Some(touch) = kinds[main] else { continue }
+                if most <= 0.0 || (touch != .Sole && !sits) { continue }
+                let pad = Pad { mesh: mesh, part: p.to_u32(), vertex: v.to_u32(), touch: touch, limb: limbs[main], joints: [0, 0, 0, 0], weights: part.weights[v] }
+                for i in 0..4u64 { pad.joints[i] = joints[part.joints[v][i].to_u64()] }
+                let (at, face) = (part.positions[v], part.normals[v])
+                if touch == .Sole {
+                    // Only what is near the ground at rest can stand on it.
+                    if at.y > rest[k.feet[pad.limb.to_u64()].end.to_u64()].at.y * 0.45 || face.y > 0.5 { continue }
+                    // Of each cube the lowest, since that is what stands.
+                    let key = cube(0, at, FINE)
+                    if taken.lookup(key) is .Some(old) {
+                        if at.y < k.made[old].0.y { k.pads[old] = pad; k.made[old] = (at, face) }
+                        continue
+                    }
+                    let _ = taken.insert(key, k.pads.len())
+                    k.add(pad, at, face, math.Vec3.ZERO)
+                    continue
+                }
+                let sat = morphed(s, c.model, n, mesh, p, v, weights)
+                let spot = k.spot(pad, at.add(sat), face)
+                let (there, faces) = spot.placed(pad, all)
+                if touch == .Lap {
+                    let near: f32 = 1000.0
+                    for h in k.hands { near = near.min(all[h.limb.end.to_u64()].at.distance(there)).min(all[h.limb.lower.to_u64()].at.distance(there)) }
+                    // The seat is what faces down behind the middle of the thighs.
+                    if there.y < hips.y && faces.y < -0.3 && there.z < hips.z + 0.14 { pad.touch = .Seat } else if near > LAP_REACH || faces.y < -0.6 { continue }
+                }
+                let key = cube(1 + k.group_at(pad.touch, pad.limb.to_u64()), there, if pad.touch == .Hand || pad.touch == .Seat { FINE * 1.5 } else { COARSE })
+                if taken.lookup(key) is .Some(_) { continue }
+                let _ = taken.insert(key, k.pads.len())
+                k.add(pad, at, face, sat)
+            }
+        }
+    }
+}
+
+/// What live morphs at these weights add to a vertex.
+fn morphed(s: artery.animate.Skeleton, m: artery.model.Model, n: artery.model.Node, mesh: u32, part: u64, vertex: u64, weights: [f32]) -> math.Vec3 {
+    let out = math.Vec3.ZERO
+    let morphs = m.meshes[mesh.to_u64()].parts[part].morphs.view_of()
+    for r in s.morphs {
+        if !(m.nodes[r.node.to_u64()].mesh is .Some(x) && x == mesh) { continue }
+        for i in 0..std.num.min(r.count.to_u64(), morphs.len()) {
+            let w = weights[r.first.to_u64() + i]
+            if w != 0.0 && vertex < morphs[i].positions.len() { out = out.add(morphs[i].positions[vertex].scale(w)) }
+        }
+    }
+    out
+}
+
+/// A number for the small cube of this size in which a point of this kind lies.
+fn cube(kind: u64, at: math.Vec3, size: f32) -> u64 {
+    let key = kind
+    for x in [at.x, at.y, at.z] { key = key * 4096 + ((x / size).floor() + 2048.0).max(0.0).min(4095.0).to_u64() }
+    key
+}
+
+fn Contacts.add(mut k: Contacts, pad: Pad, at: math.Vec3, face: math.Vec3, sat: math.Vec3) {
+    k.pads.push(pad)
+    k.made.push((at, face))
+    k.sat.push(sat)
+}
+
+fn Contacts.spot(k: Contacts, pad: Pad, at: math.Vec3, face: math.Vec3) -> Spot {
+    let out = Spot { at: [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO], face: math.Vec3.ZERO }
+    let most: f32 = 0.0
+    for i in 0..4u64 {
+        if pad.weights[i] <= 0.0 { continue }
+        let inv = k.inverse[pad.joints[i].to_u64()]
+        out.at[i] = inv.transform_point3(at)
+        if pad.weights[i] > most { most = pad.weights[i]; out.face = inv.transform_vector3(face).normalize_or_zero() }
+    }
+    out
+}
+
+/// Where a pad is and faces, with every joint in model space.
+fn Spot.placed(p: Spot, pad: Pad, all: [artery.world.Pose]) -> (math.Vec3, math.Vec3) {
+    let (at, face, most): (math.Vec3, math.Vec3, f32) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0)
+    for i in 0..4u64 {
+        let w = pad.weights[i]
+        if w <= 0.0 { continue }
+        let j = all[pad.joints[i].to_u64()]
+        at = at.add(j.at.add(j.turn.mul_vec3(j.scale.mul(p.at[i]))).scale(w))
+        if w > most { most = w; face = j.turn.mul_vec3(p.face) }
+    }
+    (at, face)
+}
+
+/// How a body of these shape keys stands, from its pads' places and faces in the mesh.
+fn Contacts.stance(k: Contacts, c: Character, keys: [ShapeKey], places: [(math.Vec3, math.Vec3)]) -> Stance {
+    let s = c.skeleton
+    let poses = s.rest.clone()
+    move_shape_joints(c.moves, keys, s.rest.view_of(), mut poses)
+    let all: Vec<artery.world.Pose> = []
+    s.to_model(poses, mut all)
+    let out = Stance { places: places.to_vec(), spots: Vec.with_capacity(k.pads.len()), floor: 1000.0, legs: 0.0, from_ankle: [], ankles: [], lays: [] }
+    for f in k.feet {
+        let (a, b, e) = (all[f.upper.to_u64()], all[f.lower.to_u64()], all[f.end.to_u64()])
+        out.legs += (a.at.distance(b.at) + b.at.distance(e.at)) / k.feet.len().to_f32()
+        out.ankles.push(e)
+    }
+    for i in 0..k.pads.len() {
+        let pad = k.pads[i]
+        let spot = k.spot(pad, places[i].0.add(k.sat[i]), places[i].1)
+        let from = math.Vec3.ZERO
+        if pad.touch == .Sole {
+            let at = spot.placed(pad, all).0
+            out.floor = out.floor.min(at.y)
+            from = at.sub(out.ankles[pad.limb.to_u64()].at)
+        }
+        out.spots.push(spot)
+        out.from_ankle.push(from)
+    }
+    for i in 0..k.feet.len() { let g = k.group(.Sole, i); unroll(mut out.from_ankle, g.first, g.end) }
+    out
+}
+
+/// Lays a sole out flat: how far ahead each of its points is, along the curve on which the foot rolls from heel to toe.
+fn unroll(mut points: [math.Vec3], first: u64, end: u64) {
+    let along: Vec<math.Vec3> = []
+    for i in first..end { along.push(points[i]) }
+    along.sort_by { a, b => if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal } }
+    // The lower side of the smallest outline without hollows, as a foot does not roll into its arch.
+    let line: Vec<math.Vec3> = []
+    for p in along {
+        while line.len() > 1 {
+            let (a, b) = (line[line.len() - 2], line[line.len() - 1])
+            if (b.z - a.z) * (p.y - a.y) - (b.y - a.y) * (p.z - a.z) > 0.0 { break }
+            line.truncate(line.len() - 1)
+        }
+        line.push(p)
+    }
+    let way: Vec<f32> = [0.0]
+    for i in 1..line.len() { way.push(way[i - 1] + math.Vec2.new(line[i].z - line[i - 1].z, line[i].y - line[i - 1].y).length()) }
+    // Counted from the lowest point, which stays.
+    let still: u64 = 0
+    for i in 0..line.len() { if line[i].y < line[still].y { still = i } }
+    for i in first..end {
+        let at: u64 = 0
+        while at + 2 < line.len() && line[at + 1].z < points[i].z { at += 1 }
+        if at + 1 >= line.len() { continue }
+        let wide = line[at + 1].z - line[at].z
+        let share = if wide > 0.0 { (points[i].z - line[at].z) / wide } else { 1.0 }
+        points[i].z = line[still].z + way[at] + (way[at + 1] - way[at]) * share - way[still]
+    }
+}
+
+/// Tells a character where shapes put the skin it stands, sits and lays its hands on, as its finished bake has it.
+/// From then on `Character.pose` keeps soles on the ground and as still there as the clip has them, the seat at its
+/// height, and hands on the thighs. A body that shapes did not change goes on as the clip has it.
+pub fn Character.settle(mut c: Character, b: Baking) { assert b.done(); c.settle_at(b.pads.view_of()) }
+
+/// The vertices whose places `settle_at` wants, as mesh, part and vertex of the model.
+pub fn Character.pads(c: Character) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    if c.contacts is .Some(k) { for p in k.pads { out.push((p.mesh, p.part, p.vertex)) } }
+    out
+}
+
+/// Like `settle`, from the places and normals of `pads` after shapes, before any joint moves them.
+pub fn Character.settle_at(mut c: Character, places: [(math.Vec3, math.Vec3)]) {
+    let .Some(k0) = std.mem.replace(mut c.contacts, .None) else { return }
+    let k = k0
+    if k.changed(c, c.keys.view_of(), places) is .Some(now) {
+        let found = now
+        found.lays = lays_of(c, k, found, c.keys.view_of())
+        k.now = .Some(move found)
+    } else { k.now = .None }
+    c.contacts = .Some(move k)
+}
+
+/// The body as changed, still without its `lays`, or nothing where neither skin nor joints differ from how it was made.
+fn Contacts.changed(k: Contacts, c: Character, keys: [ShapeKey], places: [(math.Vec3, math.Vec3)]) -> Option<Stance> {
+    assert places.len() == k.pads.len()
+    let same = for i in 0..places.len() { if places[i].0 != k.made[i].0 { break false } } else { true }
+    if same {
+        let poses = c.skeleton.rest.clone()
+        move_shape_joints(c.moves, keys, c.skeleton.rest.view_of(), mut poses)
+        for i in 0..poses.len() { if poses[i].at != c.skeleton.rest[i].at || poses[i].turn != c.skeleton.rest[i].turn { same = false; break } }
+    }
+    if same { .None } else { .Some(k.stance(c, keys, places)) }
+}
+
+/// How much longer the legs are than those of the body as made: its steps are longer by as much. 1 for a body that did
+/// not change, or that has not been told so by `settle`.
+pub fn Character.stride(c: Character) -> f32 {
+    if c.contacts is .Some(k) && k.now is .Some(now) { now.legs / k.plain.legs } else { 1.0 }
+}

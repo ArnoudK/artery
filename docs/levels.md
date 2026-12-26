@@ -194,7 +194,8 @@ A model posed by clips and a state machine, with morph weights and clothing mode
 On an item with a `walker` part, a `clip` that says how fast it goes (a number `speed` above 0 in the extras of the
 glTF animation, metres a second) plays as fast as the walker really goes, so that its feet stand still on
 the ground. How much ground a round covers depends on the figure's size and on creator shapes such as long
-legs; `Character.pace` works it out. `speed` multiplies this. A rig sets its own rates.
+legs; `Character.pace` works it out. `speed` multiplies this. A rig sets its own rates for the body as it was made; on a
+walker whose shapes give it longer or shorter legs it plays that much slower or faster while the walker goes.
 
 For a body with character extras, each model needs its matching `.shapes` file.
 The `morphs` list can name creator shapes too. For example, `"soft_stacks": [["Heavy", "Broad"]]`

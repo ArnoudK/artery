@@ -1,0 +1,149 @@
+/// Finding out, once for each changed body, how its hands come to lie on its lap and its forearms beside its belly.
+///
+/// This looks at the skin itself, which takes milliseconds, so it is done for the sitting clips when a body is baked.
+/// What comes out moves with the thigh, and a pose only applies it.
+namespace artery.character
+
+/// A hand nearer than this to the skin under it lies on it.
+const LIES: f32 = 0.012
+/// How near to skin the clip may not have it may come.
+const CLEAR: f32 = 0.003
+/// Square metres by which skin may be farther off than the nearest and still count for how the lap runs there.
+const BLEND: f32 = 0.003
+/// Shares of its length to which an arm stretches to lie down, tried in this order.
+const ARM_STRETCH: [f32; 5] = [0.985, 0.95, 0.91, 0.87, 0.83]
+/// The most that a hand moves to lie well, and the most, in radians, that an elbow goes out.
+const HAND_MOST: f32 = 0.16
+const ELBOW_MOST: f32 = 1.0
+
+/// A place on the skin and the way it faces.
+fn placed_group(k: Contacts, st: Stance, g: Group, all: [artery.world.Pose]) -> Vec<(math.Vec3, math.Vec3)> {
+    let out: Vec<(math.Vec3, math.Vec3)> = Vec.with_capacity(g.end - g.first)
+    for i in g.first..g.end { out.push(st.spots[i].placed(k.pads[i], all)) }
+    out
+}
+
+/// How far a point is over the skin of the lap, and the way out of it there.
+fn over_lap(at: math.Vec3, lap: [(math.Vec3, math.Vec3)]) -> (f32, math.Vec3) {
+    let near: f32 = 1000.0
+    for p in lap { near = near.min(at.distance_sq(p.0)) }
+    let (far, out, sum): (f32, math.Vec3, f32) = (0.0, math.Vec3.ZERO, 0.0)
+    for p in lap {
+        let way = at.sub(p.0)
+        let share: f32 = 1.0 - (way.dot(way) - near) / BLEND
+        if share <= 0.0 { continue }
+        let w = share * share
+        far += way.dot(p.1) * w
+        out = out.add(p.1.scale(w))
+        sum += w
+    }
+    (far / sum, out.normalize_or_zero())
+}
+
+fn over_all(pads: [(math.Vec3, math.Vec3)], moved: math.Vec3, lap: [(math.Vec3, math.Vec3)]) -> Vec<(f32, math.Vec3)> {
+    let out: Vec<(f32, math.Vec3)> = Vec.with_capacity(pads.len())
+    for p in pads { out.push(over_lap(p.0.add(moved), lap)) }
+    out
+}
+
+/// How much farther out pads must go to be as far over the lap as they were, after a small step from where they were
+/// looked at, and the way: the most that any of them asks for, handed over softly from one to the next.
+fn asked(now: [(f32, math.Vec3)], were: [(f32, math.Vec3)], step: math.Vec3) -> (f32, math.Vec3) {
+    let most: f32 = -1000.0
+    for i in 0..now.len() { most = most.max(were[i].0.min(CLEAR) - now[i].0 - now[i].1.dot(step)) }
+    let way = math.Vec3.ZERO
+    for i in 0..now.len() {
+        let share: f32 = 1.0 - (most - (were[i].0.min(CLEAR) - now[i].0 - now[i].1.dot(step))) / 0.012
+        if share > 0.0 { way = way.add(now[i].1.scale(share * share)) }
+    }
+    (most, way.normalize_or_zero())
+}
+
+/// How the hands lie in every clip in which the body sits.
+fn lays_of(c: Character, k: Contacts, new: Stance, keys: [ShapeKey]) -> Vec<Lay> {
+    let out: Vec<Lay> = []
+    let s = c.skeleton
+    let lap = k.group(.Lap, 0)
+    if lap.end == lap.first { return out }
+    for still in k.seated {
+        let poses = still.poses.clone()
+        move_shape_joints(c.moves, keys, s.rest.view_of(), mut poses)
+        settle_all(c, k, keys, still.poses, still.weights, .Some(new.clone()), mut poses)
+        let (was, now): (Vec<artery.world.Pose>, Vec<artery.world.Pose>) = ([], [])
+        s.to_model(still.poses, mut was)
+        s.to_model(poses, mut now)
+        let (lap_was, lap_now) = (placed_group(k, k.plain, lap, was), placed_group(k, new, lap, now))
+        for hand in 0..k.hands.len() {
+            let Lying { limb, on, slide } = k.hands[hand]
+            let end = now[limb.end.to_u64()]
+            let g = k.group(.Hand, hand)
+            let (pads_was, pads) = (placed_group(k, k.plain, g, was), placed_group(k, new, g, now))
+            let (shoulder, elbow) = (now[limb.upper.to_u64()].at, now[limb.lower.to_u64()].at)
+            let whole = shoulder.distance(elbow) + elbow.distance(end.at)
+            let slide = now[on.to_u64()].turn.mul_vec3(slide)
+            // A straight arm cannot go round a belly, so then the hand lies nearer to the hip.
+            let (moved, turned, least): (math.Vec3, f32, f32) = (math.Vec3.ZERO, 0.0, 1000.0)
+            for stretch in ARM_STRETCH {
+                let to = if g.end == g.first { math.Vec3.ZERO } else { hand_lies(pads_was, pads, lap_was, lap_now, end.at.sub(shoulder), slide, whole * stretch) }
+                let tried = poses.clone()
+                let (angle, left) = elbow_clears(k, new, hand, s, was, lap_was, lap_now, end.at.add(to), end.turn, mut tried)
+                if left < least - 0.002 { moved = to; turned = angle; least = left }
+                if least < 0.004 { break }
+            }
+            out.push(Lay { hand: hand, at: artery.animate.under(was[on.to_u64()], was[limb.end.to_u64()]).at, moved: now[on.to_u64()].turn.conjugate().mul_vec3(moved), elbow: turned })
+        }
+    }
+    out
+}
+
+/// How far a hand moves to be over the changed lap as it was over the made one. The wrist, `way` from the shoulder,
+/// keeps within `most` of it by giving along `slide`.
+fn hand_lies(pads_was: [(math.Vec3, math.Vec3)], pads: [(math.Vec3, math.Vec3)], lap_was: [(math.Vec3, math.Vec3)], lap: [(math.Vec3, math.Vec3)], way: math.Vec3, slide: math.Vec3, most: f32) -> math.Vec3 {
+    let were = over_all(pads_was, math.Vec3.ZERO, lap_was)
+    let touches: f32 = 1000.0
+    for p in were { touches = touches.min(p.0) }
+    // What lies on the lap comes down to it too; what was over it only keeps out.
+    let falls = ((LIES * 2.0 - touches) / LIES).max(0.0).min(1.0)
+    let moved = math.Vec3.ZERO
+    for _ in 0..16u64 {
+        let now = over_all(pads, moved, lap)
+        let (need, out) = asked(now, were, math.Vec3.ZERO)
+        let step = if need > 0.0 { need } else { need * falls }
+        moved = moved.add(out.scale(step))
+        if moved.length() > HAND_MOST { moved = moved.normalize_or_zero().scale(HAND_MOST) }
+        let gives = slide.scale(slid(way.add(moved), slide, most))
+        moved = moved.add(gives)
+        if step.abs() < 0.0005 && gives.length() < 0.0005 { break }
+    }
+    moved
+}
+
+/// By which angle the elbow goes out for the forearm to come out of the belly, and how deep it is in it then.
+fn elbow_clears(k: Contacts, new: Stance, hand: u64, s: artery.animate.Skeleton, was: [artery.world.Pose], lap_was: [(math.Vec3, math.Vec3)], lap: [(math.Vec3, math.Vec3)], goal: math.Vec3, turn: math.Quat, mut poses: [artery.world.Pose]) -> (f32, f32) {
+    let (limb, g) = (k.hands[hand].limb, k.group(.Fore, hand))
+    swivel(s, limb, goal, turn, 0.0, mut poses)
+    if g.end == g.first { return (0.0, 0.0) }
+    let were = over_all(placed_group(k, k.plain, g, was), math.Vec3.ZERO, lap_was)
+    let all: Vec<artery.world.Pose> = []
+    let (spent, left): (f32, f32) = (0.0, 0.0)
+    for _ in 0..8u64 {
+        s.to_model(poses, mut all)
+        let (need, way) = asked(over_all(placed_group(k, new, g, all), math.Vec3.ZERO, lap), were, math.Vec3.ZERO)
+        left = need.max(0.0)
+        if need <= 0.001 { break }
+        let (shoulder, elbow) = (all[limb.upper.to_u64()].at, all[limb.lower.to_u64()].at)
+        let axis = goal.sub(shoulder).normalize_or_zero()
+        let arm = elbow.sub(shoulder)
+        let side = arm.sub(axis.scale(arm.dot(axis)))
+        let wide: f32 = side.length()
+        if wide < 0.01 { break }
+        // The forearm's middle goes about half as far as the elbow.
+        let angle = (need * 1.6 / wide).min(0.4)
+        let out = if axis.cross(side).dot(way) >= 0.0 { angle } else { -angle }
+        let next = (spent + out).max(-ELBOW_MOST).min(ELBOW_MOST)
+        if next == spent { break }
+        swivel(s, limb, goal, turn, next - spent, mut poses)
+        spent = next
+    }
+    (spent, left)
+}
