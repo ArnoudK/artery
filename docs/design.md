@@ -204,8 +204,10 @@ Species: 0 oak, 1 pine, 2 birch, 3 leafy bush, 4 tundra shrub, 5 and 12 to 14 bo
 `artery.water.Water` holds bodies made from plain data: `Body.sea(level, waves)`, `Body.basin(center, radius, level, waves)`, `Body.river(control, half, flow, waves)` or `Body.river_points`.
 
 - `Waves.sea`, `lake` and `river` make deterministic spectra, and `Waves.of` takes plain `Wave`s: Gerstner waves with deep-water dispersion, whose slopes add to less than one, so the surface never folds.
-- `Water.step(seconds)` moves only the clock. `Water.at(x, z)` gives the highest `Found` (height, normal, velocity, body), and `Water.at_time` asks another time. The shader runs the same waves, so buoyancy and picture agree.
-- `Water.new(renderer, gpu, bodies, look, detail)` makes one `.Through`, `.Own` surface that tests depth and traces reflections itself. Waves shorter than two cells of the mesh stay in the normal only.
+- `Water.step(seconds)` moves only the clock. `Water.at(x, z)` gives the highest `Found` (height, normal, velocity, body), and `Water.at_time` asks another time. The shader runs the same waves and rapids, so buoyancy and picture agree, but for a mesh too coarse for a wave.
+- `Water.new(renderer, gpu, bodies, look, detail)` makes one `.Through`, `.Own` surface that tests depth and traces reflections itself. Waves shorter than two cells of the mesh stay in the normal only. Those too fine for a pixel become roughness, so far water mirrors a wide, higher part of the sky instead of being a flat mirror.
+- Where a river falls or races its surface heaves: ridges that stand and lumps that ride down, as `Rapids` says, sized by the river's width and flow. They only lift it, by a slope of at most 0.75, and end before the banks. `Found.normal` holds their slope and the river's fall.
+- Caustics, shafts and the glow of the water ask the shadow maps and the clouds how much sun there is. Under a closed sky there are no caustics and no hard glints.
 - `Detail` turns refraction, reflection, caustics, foam and fine ripples off. `Look` sets colours, `murk`, roughness, foam, distortion and `shore_depth`, the depth over which shore foam rolls.
 - `Water.draws(gpu, out)` adds a draw for each body and, for a sea or basin, a sheet for an eye under the surface.
 

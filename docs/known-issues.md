@@ -31,15 +31,18 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - See-through models cost a draw each. Very different detail models show a stipple until smoothing settles, or with it off.
 - Fine ground detail ends about 100 m away, and softens earlier from very low down (limit: `anisotropy`).
 - Clouds drift but never grow, turn or dissolve. Big ones overhead have smooth faces, and low quality blurs them all.
-- Cloud shadows are 32 m texels, 8 km each way, then an even mean. Under a closed sky they fade into one dim light. High thin clouds cast none, and light under water ignores them.
+- Cloud shadows are 32 m texels, 8 km each way, then an even mean. Under a closed sky they fade into one dim light. High thin clouds cast none.
 - The first cloud costs one picture a few milliseconds more, to make the shapes all clouds share.
 - Leaves are flat cards: edges and folds show from a hand's breadth away, and pine needles are coarse.
 - Tundra shrubs, crags, dead trees, dwarf birches, ferns, crystals, logs, stumps and reeds have one shape each.
 - From above, dense woods show the rows their plants are spaced in.
 - `artery.play` draws terrain before grass and plants, so levels pay for ground that leaves hide. `demos/land` does not.
 - Grass casts no shadow. Trees and bushes always sway the same way; only grass follows veering gusts.
-- Caustics and shafts under water are patterns. They ignore shadows, so they also show in shade.
-- A stone's wake in a river ends where the stone leaves the picture. Rapids are slope, foam and roughness on a smooth surface.
+- Caustics and shafts under water are patterns, not the light of the waves above them. Shade falls on them along the straight way to the sun, not bent as in water, like the shade on the bed.
+- A stone's wake in a river fades out beyond the 75% that contact shadows see past the picture. Without them, as at low quality, it fades towards the picture's edge. Stones that something nearer hides leave none.
+- Rapids lift the surface but never curl over, and none form where the river is quiet. Foam nets look coarse from a hand's breadth away.
+- Far haze takes its colour from one sharp point of sky for each column (`r_fog_of` and `r_fog_skylight` in `render/wgsl/around.blood`), so clouds at the horizon draw faint upright streaks over far land. Water undoes this for itself in `w_soft_haze`; once the haze is mended, that goes.
+- Wide open sea is greyish at noon under broken cloud, and the sun's glints on near waves are large patches rather than sparkles.
 
 ## People
 

@@ -60,8 +60,8 @@ pub enum Shape {
     Sea { level: f32 }
     /// A lake or pond, an ellipse in X and Z with a level.
     Basin { center: math.Vec2, radius: math.Vec2, level: f32 }
-    /// A ribbon along a path of points.
-    River { points: Vec<RiverPoint> }
+    /// A ribbon along a path of points, what the path is like at each, and its rapids.
+    River { points: Vec<RiverPoint>, course: Vec<Course>, rapids: Rapids }
 }
 
 /// One body of water: its shape and its waves.
@@ -101,7 +101,13 @@ pub fn Body.river_points(points: [RiverPoint], move waves: Waves) -> Body {
     }
     let list: Vec<RiverPoint> = []
     for p in points { list.push(p) }
-    Body { shape: .River { points: move list }, waves: move waves }
+    river_of(move list, move waves)
+}
+
+fn river_of(move points: Vec<RiverPoint>, move waves: Waves) -> Body {
+    let course = course_of(points)
+    let rapids = Rapids.of(points)
+    Body { shape: .River { points: move points, course: move course, rapids: rapids }, waves: move waves }
 }
 
 /// The curve through four points of a spline.
@@ -140,7 +146,7 @@ pub fn Body.river(control: [math.Vec3], half: f32, flow: f32, move waves: Waves)
         points.push(RiverPoint { x: end.x, z: end.z, level: end.y, half: half, flow: flow })
     }
     assert points.len() >= 2
-    Body { shape: .River { points: move points }, waves: move waves }
+    river_of(move points, move waves)
 }
 
 /// The level of a body's still water, wherever it applies.
@@ -148,13 +154,13 @@ pub fn Body.level(b: Body) -> Option<f32> {
     match b.shape {
         .Sea { level } => .Some(level)
         .Basin { level, .. } => .Some(level)
-        .River { points } => .Some(points[0].level)
+        .River { points, .. } => .Some(points[0].level)
     }
 }
 
-/// Where the nearest point of a river's path is, and how far along it is.
-fn nearest_on_river(points: [RiverPoint], x: f32, z: f32) -> (f32, f32, f32, f32, math.Vec2) {
-    // Distance squared, `t` along the nearest segment, its index, and the flow speed there.
+/// The nearest point of a river's path: its distance squared, `t` along its segment, the segment's
+/// index, the flow speed there and the way the path goes.
+fn nearest_on_river(points: [RiverPoint], x: f32, z: f32) -> (f32, f32, u64, f32, math.Vec2) {
     let best: f32 = 100000000000000000000.0
     let best_t: f32 = 0.0
     let best_at: u64 = 0
@@ -178,7 +184,7 @@ fn nearest_on_river(points: [RiverPoint], x: f32, z: f32) -> (f32, f32, f32, f32
             best_tangent = math.Vec2.new(ex, ez).normalize_or_zero()
         }
     }
-    (best, best_t, best_at.to_f32(), best_flow, best_tangent)
+    (best, best_t, best_at, best_flow, best_tangent)
 }
 
 /// What the body is like above `(x, z)` at `time`, or nothing where it does not reach.
@@ -195,17 +201,27 @@ pub fn Body.at(b: Body, x: f32, z: f32, time: f32) -> Option<WavePoint> {
             let w = b.waves.at(x, z, time)
             .Some(WavePoint { height: level + w.height, normal: w.normal, velocity: w.velocity })
         }
-        .River { points } => {
-            let (d2, t, at, flow, tangent) = nearest_on_river(points, x, z)
-            let i = at.to_u64()
+        .River { points, course, rapids } => {
+            // The ribbon is laid out over rest places, which the waves then carry aside.
+            let rest = b.waves.rest(x, z, time)
+            let (d2, t, i, flow, tangent) = nearest_on_river(points, rest.x, rest.y)
             let a = points[i]
             let c = points[i + 1]
             let half: f32 = mix(a.half, c.half, t)
             if d2 > half * half { return .None }
             let level: f32 = mix(a.level, c.level, t)
-            let w = b.waves.at(x, z, time)
-            let along = math.Vec3.new(tangent.x * flow, 0.0, tangent.y * flow)
-            .Some(WavePoint { height: level + w.height, normal: w.normal, velocity: w.velocity.add(along) })
+            let fall: f32 = mix(course[i].fall, course[i + 1].fall, t)
+            let side = math.Vec2.new(-tangent.y, tangent.x)
+            let off = side.x * (rest.x - mix(a.x, c.x, t)) + side.y * (rest.y - mix(a.z, c.z, t))
+            let lane = math.Vec2.new(mix(course[i].along, course[i + 1].along, t), off)
+            let r = rapids.at(lane, off / half, wildness(fall, flow.abs()), time)
+            let w = b.waves.at_rest(rest, time)
+            let n = w.normal
+            // The slopes of waves, of the bed's fall and of the rapids add up.
+            let lean = math.Vec2.new(tangent.x * (fall - r.along) - side.x * r.across, tangent.y * (fall - r.along) - side.y * r.across)
+            let normal = math.Vec3.new(n.x + lean.x * n.y, n.y, n.z + lean.y * n.y).normalize_or_zero()
+            let run = math.Vec3.new(tangent.x * flow, r.rise - fall * flow, tangent.y * flow)
+            .Some(WavePoint { height: level + w.height + r.height, normal: normal, velocity: w.velocity.add(run) })
         }
     }
 }
@@ -231,7 +247,7 @@ fn Body.write_gpu(b: Body, kind: f32, mut out: Vec<f32>) {
     match b.shape {
         .Sea { .. } => { for c in [0.0f32, 0.0, 0.0, 0.0] { out.push(c) } }
         .Basin { center, radius, .. } => { for c in [center.x, center.y, radius.x, radius.y] { out.push(c) } }
-        .River { points } => {
+        .River { points, .. } => {
             let low = math.Vec2.new(points[0].x, points[0].z)
             let high = low
             let most: f32 = 0.0
@@ -246,7 +262,8 @@ fn Body.write_gpu(b: Body, kind: f32, mut out: Vec<f32>) {
         }
     }
     b.waves.write_gpu(mut out)
-    for _ in 0..4 { out.push(0.0) }
+    let r = if b.shape is .River { rapids, .. } { rapids } else { Rapids {} }
+    for c in [r.drift, r.height, r.grain, 0.0] { out.push(c) }
 }
 
 @inline fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }

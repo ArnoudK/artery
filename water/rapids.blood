@@ -1,0 +1,120 @@
+/// Rapids: how a river's surface heaves where it falls or races, with the same answer on the processor
+/// and in the shader.
+///
+/// They are smooth noise in metres along and across the channel. Broad ridges stand across the current
+/// while the water runs through them, and smaller lumps ride down with it. They only lift the surface,
+/// never carry it aside, and their slopes are bounded, so they cannot fold it.
+namespace artery.water
+
+/// What a river's path is like at one of its points.
+@derive(Copy)
+pub struct Course {
+    /// Metres along the path from its source.
+    pub along: f32
+    /// How much the water falls in a metre.
+    pub fall: f32
+}
+
+/// The rapids of one river. Without `height` it has none.
+@derive(Copy)
+pub struct Rapids {
+    /// Metres a second at which the lumps ride down.
+    pub drift: f32 = 0.0
+    /// Metres that the wildest water rises above its level or sinks below it, at most.
+    pub height: f32 = 0.0
+    /// Metres from a ridge to the hollow behind it.
+    pub grain: f32 = 1.0
+}
+
+/// How far rapids lift a point, how that changes in a metre along and across, and in a second.
+@derive(Copy)
+struct Heave {
+    height: f32 = 0.0
+    along: f32 = 0.0
+    across: f32 = 0.0
+    rise: f32 = 0.0
+}
+
+/// The height of rapids for each metre of their grain. `Rapids.steepest` tells what slope that allows.
+const RAPIDS_HEIGHT: f32 = 0.17
+
+/// The steepest that rapids can be, along or across the river: noise from -1 to 1 changes by at most
+/// 3.75 from one point of its lattice to the next.
+fn Rapids.steepest(r: Rapids) -> f32 { r.height * 3.75 * (0.62 + 0.38 / 0.7) / r.grain }
+
+fn Rapids.of(points: [RiverPoint]) -> Rapids {
+    let flow: f32 = 0.0
+    let widest: f32 = 0.0
+    for p in points { flow += p.flow.abs(); widest = widest.max(p.half) }
+    let mean = flow / points.len().to_f32()
+    let grain: f32 = (widest * 0.30).max(0.4).min(4.0)
+    Rapids { drift: mean * 1.5, height: grain * RAPIDS_HEIGHT * (mean / 1.2).min(1.0), grain: grain }
+}
+
+/// How far along each point is, and how steeply the water falls there: over a few points, so that no step shows.
+fn course_of(points: [RiverPoint]) -> Vec<Course> {
+    let count = points.len()
+    let out: Vec<Course> = Vec.with_capacity(count)
+    let along: f32 = 0.0
+    for i in 0..count {
+        if i > 0 { along += between(points[i - 1], points[i]) }
+        let from = points[if i > 3 { i - 3 } else { 0 }]
+        let to = points[std.num.min(i + 3, count - 1)]
+        out.push(Course { along: along, fall: ((from.level - to.level) / between(from, to).max(0.01)).max(0.0) })
+    }
+    out
+}
+
+fn between(a: RiverPoint, b: RiverPoint) -> f32 { math.Vec2.new(b.x - a.x, b.z - a.z).length() }
+
+/// How troubled water is that falls `fall` metres in a metre at `speed`: 0 on a quiet stretch, 1 in rapids.
+fn wildness(fall: f32, speed: f32) -> f32 { (fall * 9.0 + (speed - 1.5).max(0.0) * 0.20).max(0.0).min(1.0) }
+
+fn ramp(from: f32, to: f32, x: f32) -> f32 {
+    let t: f32 = ((x - from) / (to - from)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The rapids at `lane`, metres along and across, `bank` of the way to a bank. The same as `w_rapids` in the shader.
+fn Rapids.at(r: Rapids, lane: math.Vec2, bank: f32, wild: f32, time: f32) -> Heave {
+    let much: f32 = r.height * ramp(0.12, 0.75, wild) * (1.0 - ramp(0.55, 1.0, bank.abs()))
+    if much <= 0.0 { return Heave {} }
+    let g = r.grain
+    let lump: f32 = g * 0.7
+    let stand = noise(math.Vec2.new(lane.x / g - time * 0.12, lane.y * 0.6 / g + time * 0.31))
+    let ride = noise(math.Vec2.new((lane.x - r.drift * time) / lump + 17.3, lane.y / lump - time * 0.23))
+    Heave {
+        height: much * (0.62 * stand.x + 0.38 * ride.x)
+        along: much * (0.62 * stand.y / g + 0.38 * ride.y / lump)
+        across: much * (0.62 * 0.6 * stand.z / g + 0.38 * ride.z / lump)
+        rise: much * (0.62 * (0.31 * stand.z - 0.12 * stand.y) - 0.38 * (r.drift / lump * ride.y + 0.23 * ride.z))
+    }
+}
+
+/// A number from -1 to 1 for a point of the lattice, as `w_chance` gives it.
+@overflow(wrap)
+fn chance(x: i32, z: i32) -> f32 {
+    let h: u32 = x.to_u32() * 0x9E3779B1 ^ z.to_u32() * 0x85EBCA77
+    h = (h ^ h >> 15) * 0x2C1B3C6D
+    h = (h ^ h >> 12) * 0x297A2D39
+    ((h ^ h >> 15) >> 8).to_i32().to_f32() / 8388608.0 - 1.0
+}
+
+/// Smooth noise from -1 to 1, then its slopes along both axes.
+fn noise(p: math.Vec2) -> math.Vec3 {
+    let (cx, cz) = (p.x.floor(), p.y.floor())
+    let (fx, fz) = (p.x - cx, p.y - cz)
+    let (x, z) = (cx.to_i32(), cz.to_i32())
+    let k00 = chance(x, z)
+    let k10 = chance(x + 1, z)
+    let k01 = chance(x, z + 1)
+    let k11 = chance(x + 1, z + 1)
+    let ux: f32 = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let uz: f32 = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+    let k = k00 - k10 - k01 + k11
+    math.Vec3.new(
+        mix(mix(k00, k10, ux), mix(k01, k11, ux), uz)
+        30.0 * fx * fx * (fx * (fx - 2.0) + 1.0) * (k10 - k00 + k * uz)
+        30.0 * fz * fz * (fz * (fz - 2.0) + 1.0) * (k01 - k00 + k * ux)
+    )
+}

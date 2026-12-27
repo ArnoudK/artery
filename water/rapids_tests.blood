@@ -1,0 +1,110 @@
+/// What rapids must hold: they never fold, stay off banks and quiet water, and rise and lean on the
+/// processor as they are drawn.
+namespace artery.water
+
+fn any_river(mut t: artery.world.Dice) -> Body {
+    let points: Vec<RiverPoint> = []
+    let at = math.Vec3.new(t.between(-500.0, 500.0), t.between(-20.0, 200.0), t.between(-500.0, 500.0))
+    let way: f32 = t.between(0.0, 6.28)
+    let count = 2 + t.below(60)
+    let half: f32 = t.between(0.3, 14.0)
+    for _ in 0..count {
+        points.push(RiverPoint { x: at.x, z: at.z, level: at.y, half: half * t.between(0.85, 1.15), flow: t.between(0.0, 5.0) })
+        way += t.between(-0.12, 0.12)
+        let far = t.between(0.2, 1.2)
+        at = math.Vec3.new(at.x + way.cos() * far, at.y - far * t.between(0.0, 0.5), at.z + way.sin() * far)
+    }
+    Body.river_points(points, Waves.river(t.below(100000).to_u64(), t.between(0.02, 0.4)))
+}
+
+test "rapids of any river stay within their height and slope and cannot fold it"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    for _ in 0..12u32 {
+        let b = any_river(mut t)
+        let .River { rapids, .. } = b.shape else { assert false; return }
+        // A lift alone cannot fold; the waves below carry points aside by less than their own bound.
+        assert rapids.steepest() < 0.75 && Waves.fit(b.waves.waves)
+        for _ in 0..60u32 {
+            let lane = math.Vec2.new(t.between(-3000.0, 3000.0), t.between(-15.0, 15.0))
+            let h = rapids.at(lane, t.between(-1.0, 1.0), t.between(0.0, 1.0), t.between(0.0, 5000.0))
+            assert h.height.is_finite() && h.rise.is_finite()
+            assert h.height.abs() <= rapids.height * 1.00001
+            assert h.along.abs() <= rapids.steepest() * 1.0001 && h.across.abs() <= rapids.steepest() * 1.0001
+        }
+    }
+}
+
+test "the slopes and the rise of rapids are those of their height"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let r = Rapids { drift: t.between(0.0, 4.0), height: 0.25, grain: t.between(1.0, 3.0) }
+    for _ in 0..50u32 {
+        let (x, y, time) = (t.between(-60.0, 60.0), t.between(-6.0, 6.0), t.between(0.0, 30.0))
+        let bank = t.between(-0.5, 0.5)
+        let e: f32 = 0.01
+        let h = r.at(math.Vec2.new(x, y), bank, 1.0, time)
+        let along = (r.at(math.Vec2.new(x + e, y), bank, 1.0, time).height - r.at(math.Vec2.new(x - e, y), bank, 1.0, time).height) / (2.0 * e)
+        let across = (r.at(math.Vec2.new(x, y + e), bank, 1.0, time).height - r.at(math.Vec2.new(x, y - e), bank, 1.0, time).height) / (2.0 * e)
+        let rise = (r.at(math.Vec2.new(x, y), bank, 1.0, time + e).height - r.at(math.Vec2.new(x, y), bank, 1.0, time - e).height) / (2.0 * e)
+        assert near(h.along, along, 0.01) && near(h.across, across, 0.01) && near(h.rise, rise, 0.03)
+    }
+}
+
+test "rapids leave banks and quiet water alone"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let r = Rapids { drift: 2.0, height: 0.3, grain: 1.5 }
+    for _ in 0..50u32 {
+        let lane = math.Vec2.new(t.between(-100.0, 100.0), t.between(-5.0, 5.0))
+        let time = t.between(0.0, 100.0)
+        assert r.at(lane, 1.0, 1.0, time).height == 0.0 && r.at(lane, -1.0, 1.0, time).height == 0.0
+        assert r.at(lane, 0.0, wildness(0.0, 1.5), time).height == 0.0
+        assert r.at(lane, 0.0, wildness(0.01, t.between(0.0, 1.5)), time).height == 0.0
+    }
+    // Still water has none however steep its bed.
+    let pool = Rapids.of([RiverPoint { x: 0.0, z: 0.0, level: 5.0, half: 2.0, flow: 0.0 }, RiverPoint { x: 1.0, z: 0.0, level: 0.0, half: 2.0, flow: 0.0 }])
+    assert pool.height == 0.0 && pool.steepest() == 0.0
+}
+
+/// What `place` in the shader does to a vertex of the ribbon with cells that hold all, step by step.
+fn drawn_river(b: Body, i: u64, u: f32, time: f32) -> Option<math.Vec3> {
+    let .River { points, course, rapids } = b.shape else { return .None }
+    let (p, before, after) = (points[i], points[i - 1], points[i + 1])
+    let tangent = math.Vec2.new(after.x - before.x, after.z - before.z).normalize_or_zero()
+    let rest = math.Vec2.new(p.x - tangent.y * p.half * u, p.z + tangent.x * p.half * u)
+    let moved = shift(b.waves, rest, time)
+    let much = rapids.height * ramp(0.12, 0.75, wildness(course[i].fall, p.flow)) * (1.0 - ramp(0.55, 1.0, u.abs()))
+    let (g, lump) = (rapids.grain, rapids.grain * 0.7)
+    let lane = math.Vec2.new(course[i].along, u * p.half)
+    let stand = noise(math.Vec2.new(lane.x / g - time * 0.12, lane.y * 0.6 / g + time * 0.31)).x
+    let ride = noise(math.Vec2.new((lane.x - rapids.drift * time) / lump + 17.3, lane.y / lump - time * 0.23)).x
+    let high = drawn_rest_height(b.waves, rest, time, 0.02) + much * (0.62 * stand + 0.38 * ride)
+    .Some(math.Vec3.new(rest.x + moved.x, p.level + high, rest.y + moved.y))
+}
+
+test "a drawn river and Water.at give the same height in rapids"(seed: u64) {
+    let t = artery.world.Dice { state: seed }
+    let half: f32 = t.between(1.0, 8.0)
+    let fall: f32 = t.between(0.05, 0.3)
+    let bend: f32 = t.between(-0.01, 0.01)
+    let points: Vec<RiverPoint> = []
+    let at = math.Vec2.ZERO
+    let way: f32 = t.between(0.0, 6.28)
+    for i in 0..80u32 {
+        points.push(RiverPoint { x: at.x, z: at.y, level: 40.0 - i.to_f32() * 0.5 * fall, half: half, flow: 2.2 })
+        way += bend
+        at = at.add(math.Vec2.new(way.cos(), way.sin()).scale(0.5))
+    }
+    let b = Body.river_points(points, Waves.river(seed, t.between(0.03, 0.2)))
+    let highest: f32 = 0.0
+    for _ in 0..40u32 {
+        let time = t.between(0.0, 60.0)
+        let i = 10 + t.below(60).to_u64()
+        let u = t.between(-0.8, 0.8)
+        let .Some(drawn) = drawn_river(b, i, u, time) else { assert false; return }
+        let .Some(asked) = b.at(drawn.x, drawn.z, time) else { assert false; return }
+        assert near(asked.height, drawn.y, 0.03)
+        assert asked.normal.is_finite() && asked.normal.y > 0.5 && asked.velocity.is_finite()
+        let .River { points: ps, .. } = b.shape else { assert false; return }
+        highest = highest.max((asked.height - ps[i].level).abs())
+    }
+    assert highest > 0.01
+}
