@@ -72,7 +72,6 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 ## Editor
 
 - Something new stands on what the middle of the view shows, so it may stand in another item.
-- Rows of a scroll area that are out of sight still take clicks in `artery.ui`; the editor draws what lies round them later, so that it wins.
 - `Check Project` checks levels against the kinds and whether their files are there. It does not read the models and pictures themselves.
 - While a level opens, a frame may take 0.15 s, or 0.35 s on one core, and the browser has only one: whole images and parts of models are made at once so that it is ready sooner.
 - The editor and its Play do not hand out a game's own `Game.pieces`.
