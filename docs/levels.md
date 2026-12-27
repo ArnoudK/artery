@@ -144,7 +144,7 @@
 | `density_map`, `density_low`, `density_high` | picture whose red scales growth, from none at low to full at high |
 | `prefab` | level file copied on the ground and tilted with it, for `kind` = `prefab`; follows `plant_reach`, `plant_chunk`, `plant_budget` |
 
-- Trunks and boulders become solid within `collider_reach` of walkers.
+- Trunks, boulders and the woody cores of bushes (species 3, 4 and 9) become solid within `collider_reach` of walkers. Ferns, reeds, and bushes low enough to step over do not.
 - **water**: `sea` lies at `level`, `basin` is an ellipse of `size` round the item, `river` runs through 2 to 1024 world `points`. The same `seed` gives the same waves.
 - **effect**: plays at the item's place and turn. Fields from `shape` on count only for `preset` = `custom`. `blend`: `add` gives light, `alpha` covers, `lit` takes sun, lamps and shadows, `flame` burns.
 - **sound**: loudness halves with each doubling of distance beyond `reach`.
@@ -637,9 +637,9 @@ game2 uses degrees for cameras, motion and lights, radians for physics, and sRGB
 | `plant_reach` | number 0.0 to 100000.0 m | `620.0` | Metres from the eye that plants grow |
 | `plant_chunk` | number 1.0 to 10000.0 m | `96.0` | Metres along a plant chunk |
 | `plant_budget` | whole 0 to 1000 | `4` | Plant chunks grown in a picture |
-| `wind` | number 0.0 to 10.0 | `1.0` | How strongly grass bends in the wind |
+| `wind` | number 0.0 to 10.0 | `1.0` | How strongly grass, bushes and trees bend in the wind |
 | `rules` | list of group { kind variant layer height slope flow curve density spacing cluster_scale cluster_cover low_size high_size density_map density_low density_high prefab } | `[]` | What grows where |
-| `collider_reach` | number 0.0 to 1000.0 m | `48.0` | Metres from a walker that trunks and boulders become solid; 0 makes none; may be left out |
+| `collider_reach` | number 0.0 to 1000.0 m | `48.0` | Metres from a walker that trunks, boulders and bushes become solid; 0 makes none; may be left out |
 | `collider_chunk` | number 1.0 to 1000.0 m | `24.0` | Metres along a collider chunk; may be left out |
 | `collider_budget` | whole 0 to 1000 | `2` | Collider chunks built in a picture; may be left out |
 

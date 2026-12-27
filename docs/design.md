@@ -197,6 +197,7 @@ Species: 0 oak, 1 pine, 2 birch, 3 leafy bush, 4 tundra shrub, 5 and 12 to 14 bo
 - `Plants.draws` goes from near to far. Add plants first, then grass, then terrain: what is hidden behind leaves is then never shaded.
 - The middle mesh casts the close one's shadow, and the picture casts it farther off. Pictures keep colour, normals and openness, so the sun lights them as it lights the mesh.
 - A trunk is one tube that begins under the ground. Bark, moss and broken stone faces are made in the shader; leaves are cut from one picture of sixteen sprigs.
+- `bush_core` says how much of a bush is solid: a leafy bush, tundra shrub or dwarf birch has a woody core narrower than its leaves, and one wades through ferns and reeds. `artery.play` makes bodies of cores, trunks and boulders near walkers.
 - `Grass` grows tufts, flowers and broad-leaf `HERB`s: eight blades near the eye, four farther off, one wide one before it fades. `Sphere`s such as players bend it. Blades darken towards the ground.
 - One wind moves grass, bushes and trees. Gusts roll over the land in bent fronts, and their way veers with place and time (`wind.blood`). `Grass.wind` and `Plants.wind` say how strong it is, from 0 for a dead calm; a level's `plants` part gives both the same `wind`, so a wood and the meadow before it bend and rest together. Meshes and far pictures bend alike, bushes more than trees.
 
@@ -236,6 +237,6 @@ Species: 0 oak, 1 pine, 2 birch, 3 leafy bush, 4 tundra shrub, 5 and 12 to 14 bo
 ## Paths, crowds, minds and stores
 
 - **`artery.navigate`** turns triangles and height grids into walked tiles and ways. A `Link` crosses what is not walked.
-- **`artery.crowd`** holds walkers on one mesh. Written wishes drive a steering step, and `Gait.carried` lets something else own the motion. Gates are found as walkers meet narrow places, so no game declares doors. `Steer` is reciprocal avoidance; who does not avoid leaves all the room to the other.
+- **`artery.crowd`** holds walkers on one mesh. Written wishes drive a steering step, and `Gait.carried` lets something else own the motion. Gates are found as walkers meet narrow places, so no game declares doors. `Steer` is reciprocal avoidance; who does not avoid leaves all the room to the other. In both, only those whose heights meet mind each other, so floors and bridges keep walkers apart.
 - **`artery.mind`**: `Machine`, `Tree`, `Menu`, `Planner` and `Run` take callbacks as arguments and keep their state in numbers, so they save and inspect without a world. `Field` and `Search` query and never own.
 - **`artery.store`** reads and writes `std.json.Value` trees, as JSON or tagged binary with checked lengths and depth. A world document carries a version, the `Entities` snapshot and named tables; a `Policy` says whether unknown sections and missing tables are refused. `Patch` states only changed leaves. `Prefabs` merge bases and bake nested `prefab` references.

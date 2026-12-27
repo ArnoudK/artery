@@ -78,10 +78,11 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 
 ## World and walkers
 
-- Walkers on different floors, or on and under a bridge, dodge each other through the floor.
 - A level larger than memory cannot be loaded in parts.
 - Land views take 1.5–15 s to load.
-- A plants rule names one prefab file, and copies do not open levels nested in them. Bushes are not solid.
+- A plants rule names one prefab file, and copies do not open levels nested in them.
+- Navigation knows nothing of trunks, boulders and bushes: walkers slide along them, and one that meets one head on may stay there.
+- A walker that slides round something upright, such as a trunk, rides up by its `stair` until it is past. One that is lifted so also stops at a passage lower than its height and `stair` together.
 
 ## Effects, sound and animation
 

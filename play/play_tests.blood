@@ -1381,6 +1381,106 @@ test "a trunk over a walker is held back while its chunk grows and appears once 
     }
 }
 
+/// Makes one rule of a level that scatters grow bushes of a species.
+fn bush_rule(l: artery.level.Level, at: u64, species: u32, density: f32, spacing: f32) -> std.json.Value {
+    let rule = l.items()[1].parts[0].value.get_view("rules") ?? assert false
+    let v = (rule.at_view(at) ?? assert false).to_owned()
+    v = artery.store.put(v, "kind", artery.store.text("bush"))
+    v = artery.store.put(v, "variant", artery.store.number_i(species.to_i64()))
+    v = artery.store.put(v, "density", artery.store.number_f(density.to_f64()))
+    v = artery.store.put(v, "spacing", artery.store.number_f(spacing.to_f64()))
+    v = artery.store.put(v, "low_size", artery.store.number_f(0.9))
+    artery.store.put(v, "high_size", artery.store.number_f(2.0))
+}
+
+test "walkers go round the cores of bushes and straight through ferns and reeds" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let d = artery.world.Dice { state: seed }
+        let (woody, soft): (u32, u32) = ([3u32, 4, 9][d.below(3).to_u64()], [10u32, 17][d.below(2).to_u64()])
+        let out = artery.app.Output.new()
+        let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+        stage.work = 100000000
+        let k = kinds()
+        let l = collider_scatter_level(k, (seed & 0xFFFF).to_i64() + 67)
+        let wild = l.items()[1].clone()
+        wild.parts[0].value = artery.store.put(wild.parts[0].value.clone(), "rules", artery.store.list([bush_rule(l, 0, woody, 0.05, 3.0), bush_rule(l, 1, soft, 0.2, 1.0)]))
+        wild.parts[0].value = artery.store.put(wild.parts[0].value.clone(), "collider_budget", artery.store.number_i(100))
+        l.put(wild, 1)
+        let set = Set.new()
+        set.want(l, k, [], mut stage, mut out)
+        set.follow(l, [], mut stage, mut out)
+        let ts0 = std.mem.replace(mut set.records[0].terrain, .None) ?? assert false
+        ts0.ground = prefab_ground(1.0, 0.0)
+        let found: Vec<artery.scatter.Plant> = []
+        {
+            let ps = set.records[1].plants ?? assert false
+            artery.scatter.gather(ts0.ground, ps.rules, ps.maps, ps.seed, -14.0, -14.0, 14.0, 14.0, mut found)
+        }
+        set.records[0].terrain = .Some(move ts0)
+        let camera = artery.render.Camera { eye: v3(0.0, 8.0, 5.0), target: math.Vec3.ZERO }
+        for _ in 0..4 { set.draw(mut stage, camera, 0.016, mut out) }
+        assert set.problems().len() == 0
+        // Every bush has its core, narrower than its leaves, and nothing else is solid but the ground.
+        let ps = set.records[1].plants ?? assert false
+        let (cores, bushes) = (0u64, 0u64)
+        for c in ps.collider_chunks {
+            assert c.pending.len() == 0 || woody != soft
+            for b in c.bodies {
+                for p in found {
+                    if p.at.x != b.at.x || p.at.z != b.at.z { continue }
+                    assert p.variant == woody && b.radius < p.size * 0.3 && b.height < p.size + 0.3
+                    cores += 1
+                }
+            }
+        }
+        for p in found { if p.variant == woody { bushes += 1 } }
+        assert bushes > 5 && cores + 1 >= bushes
+        let e = set.entity(33) ?? artery.world.NOBODY
+        let (bumped, waded) = (0u64, 0u64)
+        for p in found {
+            // Only where nothing else that is solid stands by the way.
+            let clear = for q in found { if q.variant == woody && q.at != p.at && (q.at.x - p.at.x).abs() < 3.5 && (q.at.z - p.at.z).abs() < 2.0 { break false } } else { true }
+            if !clear || p.at.x.abs() > 9.0 || p.at.z.abs() > 9.0 { continue }
+            let side = d.between(0.06, 0.12) * if d.below(2) == 0 { -1.0 } else { 1.0f32 }
+            stage.jump_to(e, artery.world.Pose { at: p.at.add(v3(-1.6, 0.02, side)) })
+            // The bush it stood in at first is solid once it is out.
+            set.draw(mut stage, camera, 0.016, mut out)
+            let row = stage.walkers.row(e) ?? assert false
+            let (near, strayed): (f32, f32) = (1000.0, 0.0)
+            for _ in 0..150 {
+                stage.walkers.rows[row].wish = v3(1.6, 0.0, 0.0)
+                stage.move_all()
+                let at = stage.pose(e).at
+                near = near.min(math.Vec2.new(at.x - p.at.x, at.z - p.at.z).length())
+                strayed = strayed.max((at.z - p.at.z - side).abs())
+                // A walker may ride up by its own stair where it slides along something upright, but no higher.
+                assert at.y - p.at.y < 0.31 && at.y - p.at.y > -0.05
+            }
+            if p.variant == woody {
+                let (radius, _) = artery.scatter.bush_core(woody, p.size) ?? assert false
+                assert near > radius + 0.3 - 0.02
+                bumped += 1
+            } else {
+                assert (stage.pose(e).at.y - p.at.y).abs() < 0.05 && near < 0.13 && strayed < 0.001 && stage.pose(e).at.x > p.at.x + 1.5
+                waded += 1
+            }
+        }
+        assert bumped + waded > 0
+    }
+}
+
+test "only bushes too high to step over have a core" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for species in 0..artery.scatter.SPECIES.to_u32() {
+        let size = d.between(0.05, 4.0)
+        let plant = artery.scatter.Plant { at: math.Vec3.ZERO, normal: math.Vec3.Y, yaw: 0.0, size: size, kind: artery.scatter.BUSH, variant: species, layer: 0, tone: 0.5, wet: 0.0 }
+        let core = plant_core(plant)
+        if species != 3 && species != 4 && species != 9 { assert core is .None; continue }
+        assert (core is .Some(_)) == (size * match species { 3 => 0.80f32, 4 => 0.60, _ => 0.85 } >= 0.5)
+        if core is .Some(c) { assert c.height >= 0.5 && c.height < size + 0.3 && c.radius < size * 0.3 && c.up == c.height * 0.5 }
+    }
+}
+
 fn walker_part() -> artery.level.Part fails { std.json.Bad } {
     nav_part("walker", r#"{"radius":0.3,"standing":1.8,"crouched":1.1,"stair":0.28,"snap":0.15,"max_slope":49.5,"push":300,"layers":4294967295,"water":0}"#)?
 }

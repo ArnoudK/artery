@@ -5,7 +5,9 @@
 /// Walkers with neighbours keep slightly to the right, so walkers meeting head on pass. Only one
 /// brought to a stop turns hard right, which breaks standstills; turning while merely held back
 /// makes walkers circle in front of a doorway and block it. Velocities come from one snapshot of
-/// every walker, so the same snapshot always gives the same velocities.
+/// every walker, so the same snapshot always gives the same velocities. Only walkers whose
+/// heights meet where their ways do see each other, so one who goes up onto a bridge and one who goes
+/// through under it both go straight on.
 namespace artery.crowd
 
 /// Neighbours each walker considers, nearest first.
@@ -18,11 +20,15 @@ const STEER_STOPPED_RIGHT: f32 = 1.0
 const STEER_STOPPED: f32 = 0.02
 const STEER_EPSILON: f32 = 0.00001
 
-/// One walker in a snapshot, on the ground plane. `position` and `preferred` are (x, z).
+/// One walker in a snapshot, on the ground plane. `position` and `preferred` are (x, z). It takes the
+/// heights from `feet` to `feet + height`, and `climb` is how fast it goes up, in metres a second.
 @derive(Copy) pub struct SteerWalker {
     pub position: math.Vec2
     pub velocity: math.Vec2
     pub radius: f32
+    pub feet: f32
+    pub height: f32
+    pub climb: f32
     pub preferred: math.Vec2
     pub max_speed: f32
     pub avoids: bool
@@ -53,6 +59,21 @@ fn steer_keep_near(mut near: Vec<SteerNear>, distance: f32, index: u32) {
 }
 
 @derive(Copy) struct SteerSlot { x: i64, z: i64, position: math.Vec2, index: u32 }
+
+/// Whether the heights of two meet when they come to touch as seen from above, or come nearest, if both go on as they do.
+fn steer_meets(a: SteerWalker, b: SteerWalker) -> bool {
+    let closing = a.velocity.sub(b.velocity)
+    let offset = b.position.sub(a.position)
+    let both = a.radius + b.radius
+    let room: f32 = offset.length_sq() - both * both
+    let nearing: f32 = offset.dot(closing)
+    let t: f32 = if room <= 0.0 || nearing <= 0.0 { 0.0 } else {
+        let speed = closing.length_sq()
+        let depth: f32 = nearing * nearing - speed * room
+        if depth >= 0.0 { room / (nearing + depth.sqrt()) } else { nearing / speed }
+    }
+    share_height(a.feet + a.climb * t, a.height, b.feet + b.climb * t, b.height)
+}
 
 /// Walkers sorted into cells sized to walkers rather than to the avoidance reach, so each one finds
 /// its nearest neighbours in a few rings of cells. The buffers are reused from tick to tick.
@@ -111,20 +132,20 @@ fn Steer.index(mut s: Steer, walkers: [SteerWalker], horizon: f32) {
     }
 }
 
-fn Steer.visit(s: Steer, x: i64, z: i64, me: u64, at: math.Vec2, limit: f32, mut near: Vec<SteerNear>) {
+fn Steer.visit(s: Steer, walkers: [SteerWalker], x: i64, z: i64, me: u64, limit: f32, mut near: Vec<SteerNear>) {
     let b = steer_bucket(x, z, s.starts.len() - 2)
     for k in s.starts[b].to_u64()..s.starts[b + 1].to_u64() {
         let slot = s.slots[k]
         if slot.x != x || slot.z != z || slot.index.to_u64() == me { continue }
-        let distance = slot.position.sub(at).length_sq()
-        if distance < limit { steer_keep_near(mut near, distance, slot.index) }
+        let distance = slot.position.sub(walkers[me].position).length_sq()
+        if distance < limit && steer_meets(walkers[me], walkers[slot.index.to_u64()]) { steer_keep_near(mut near, distance, slot.index) }
     }
 }
 
 /// Fills `near` with the nearest neighbours within `range`, one square ring of cells at a time.
-fn Steer.nearest(s: Steer, me: u64, at: math.Vec2, range: f32, mut near: Vec<SteerNear>) {
-    let x = steer_coordinate(at.x, s.cell)
-    let z = steer_coordinate(at.y, s.cell)
+fn Steer.nearest(s: Steer, walkers: [SteerWalker], me: u64, range: f32, mut near: Vec<SteerNear>) {
+    let x = steer_coordinate(walkers[me].position.x, s.cell)
+    let z = steer_coordinate(walkers[me].position.y, s.cell)
     let ring: i64 = 0
     near.clear()
     loop {
@@ -135,7 +156,7 @@ fn Steer.nearest(s: Steer, me: u64, at: math.Vec2, range: f32, mut near: Vec<Ste
         while dx <= ring {
             let dz = -ring
             while dz <= ring {
-                s.visit(x + dx, z + dz, me, at, range * range, mut near)
+                s.visit(walkers, x + dx, z + dz, me, range * range, mut near)
                 dz += if dx == -ring || dx == ring || ring == 0 { 1 } else { ring * 2 }
             }
             dx += 1
@@ -152,7 +173,7 @@ fn Steer.choose(s: Steer, walkers: [SteerWalker], horizon: f32, step: f32, mut o
         let walker = walkers[i]
         out[i] = walker.preferred
         if !walker.avoids { continue }
-        s.nearest(i, walker.position, s.reach + walker.max_speed * horizon + walker.radius, mut near)
+        s.nearest(walkers, i, s.reach + walker.max_speed * horizon + walker.radius, mut near)
         lines.clear()
         for n in near { lines.push(steer_avoidance_line(walker, walkers[n.index.to_u64()], horizon, step)) }
         let preferred = walker.preferred
