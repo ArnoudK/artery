@@ -1,0 +1,232 @@
+/// From a distance to a closed mesh.
+///
+/// ```blood
+/// let grid = Grid { low: low, high: high, cell: 0.05, steepness: 1.5, style: .Nets }
+/// let mesh = mesh(field, grid)?           // at once, or
+/// let plan = plan(field, grid)?           // find the bricks that the surface goes through,
+/// let piece = Piece.new()
+/// plan.fill(field, 0, plan.bricks(), mut piece)?  // mesh them, in one go or in ranges on any cores,
+/// let mesh = plan.join([piece])?          // and join the pieces in the order of their bricks.
+/// ```
+///
+/// However the bricks are cut into pieces, the mesh has the same bits.
+namespace artery.sdf
+
+/// Why there is no mesh.
+pub struct Refused { pub why: str }
+
+/// A shape: how far a place is from its surface, below zero inside.
+pub trait Field { fn distance(f: Self, p: math.Vec3) -> f32 }
+
+@derive(Copy, Eq) pub enum Style {
+    /// A corner in each cell that the surface goes through: even triangles, and soft edges a cell wide. Two sheets that
+    /// touch within one cell share its corner.
+    Nets
+    /// Corners on the lines between samples: every edge belongs to two triangles, though many are slivers.
+    Cubes
+}
+
+/// Where a shape is sampled. All of it must lie inside.
+@derive(Copy) pub struct Grid {
+    pub low: math.Vec3
+    pub high: math.Vec3
+    /// Metres from one sample to the next. The last may lie up to this far beyond `high`.
+    pub cell: f32
+    /// The most that the distance changes in a metre: 1 for a true one, and more for one that is bent or worn. What is
+    /// too low leaves holes, and what is too high only takes time.
+    pub steepness: f32
+    pub style: Style
+}
+
+/// Cells along each side of a brick, and samples with a cell more before it.
+const BRICK: u64 = 8
+const SIDE: u64 = 10
+const SAMPLES: u64 = 1000
+
+/// The most cells along a side of a grid.
+pub const MOST_CELLS: u64 = 1024
+
+/// The cells at which a brick begins.
+@derive(Copy, Eq) struct Brick { x: u32, y: u32, z: u32 }
+
+/// A grid that was found good, and the bricks of it that the surface may go through, from low to high.
+pub struct Plan {
+    priv grid: Grid
+    priv cells: [u64; 3]
+    priv bricks: Vec<Brick>
+}
+
+pub fn Plan.bricks(p: Plan) -> u64 { p.bricks.len() }
+
+/// How many cells of a size go into a length.
+fn cells_in(long: f32, cell: f32, axis: str) -> u64 fails { Refused } {
+    if !(long > 0.0) { fail Refused { why: "the grid's low $axis must be below its high $axis" } }
+    let n: f32 = (long / cell).ceil()
+    if n > MOST_CELLS.to_f32() { fail Refused { why: "the grid has $n cells along $axis, but only $MOST_CELLS fit" } }
+    std.num.max(n.to_u64(), 1)
+}
+
+fn place_of(g: Grid, x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(g.low.x + x * g.cell, g.low.y + y * g.cell, g.low.z + z * g.cell) }
+
+fn told(p: math.Vec3) -> str { "${p.x} ${p.y} ${p.z}" }
+
+/// Finds the bricks that the surface may go through. It asks the field once or a few times in each.
+pub fn plan<F: Field>(field: F, grid: Grid) -> Plan fails { Refused } {
+    if !grid.low.is_finite() || !grid.high.is_finite() { fail Refused { why: "the grid's bounds must be finite" } }
+    if !(grid.cell > 0.0) || !grid.cell.is_finite() { fail Refused { why: "the grid's cell must be above 0, not ${grid.cell}" } }
+    if !(grid.steepness > 0.0) || !grid.steepness.is_finite() { fail Refused { why: "steepness must be above 0, not ${grid.steepness}" } }
+    let size = grid.high.sub(grid.low)
+    if !size.is_finite() { fail Refused { why: "the grid's bounds are too far apart" } }
+    let cells: [u64; 3] = [cells_in(size.x, grid.cell, "x")?, cells_in(size.y, grid.cell, "y")?, cells_in(size.z, grid.cell, "z")?]
+    let bricks: Vec<Brick> = []
+    let half: f32 = BRICK.to_f32() * 0.5
+    let reach: f32 = grid.steepness * grid.cell * half * 1.7320509
+    let (z, y, x) = (0u64, 0u64, 0u64)
+    while z < cells[2] {
+        y = 0
+        while y < cells[1] {
+            x = 0
+            while x < cells[0] {
+                let (mx, my, mz): (f32, f32, f32) = (x.to_f32() + half, y.to_f32() + half, z.to_f32() + half)
+                let at = place_of(grid, mx, my, mz)
+                let d: f32 = field.distance(at)
+                if !d.is_finite() { fail Refused { why: "the distance at ${told(at)} is not a number" } }
+                if d.abs() <= reach && (d.abs() <= reach * 0.25 || near_an_eighth(field, grid, math.Vec3.new(mx, my, mz), reach * 0.5)) {
+                    bricks.push(Brick { x: x.to_u32(), y: y.to_u32(), z: z.to_u32() })
+                } else if d < 0.0 && (x == 0 || y == 0 || z == 0 || x + BRICK >= cells[0] || y + BRICK >= cells[1] || z + BRICK >= cells[2]) {
+                    fail Refused { why: "the shape reaches the edge of its grid near ${told(at)}" }
+                }
+                x += BRICK
+            }
+            y += BRICK
+        }
+        z += BRICK
+    }
+    Plan { grid: grid, cells: cells, bricks: move bricks }
+}
+
+/// Whether the surface may go through any eighth of a brick round `m`, which is given in cells.
+fn near_an_eighth<F: Field>(field: F, g: Grid, m: math.Vec3, reach: f32) -> bool {
+    let q: f32 = BRICK.to_f32() * 0.25
+    for i in 0..8u32 {
+        let d: f32 = field.distance(place_of(g, if i & 1 == 0 { m.x - q } else { m.x + q }, if i & 2 == 0 { m.y - q } else { m.y + q }, if i & 4 == 0 { m.z - q } else { m.z + q }))
+        // What is no number is kept, and refused when the brick is meshed.
+        if !(d.abs() > reach) { return true }
+    }
+    false
+}
+
+/// The mesh of some bricks. A corner that other bricks may have too has a key.
+pub struct Piece {
+    priv positions: Vec<math.Vec3> = []
+    priv normals: Vec<math.Vec3> = []
+    priv keys: Vec<u64> = []
+    priv indices: Vec<u32> = []
+}
+
+pub fn Piece.new() -> Piece { Piece {} }
+
+const NO_KEY: u64 = 0xFFFFFFFFFFFFFFFF
+const NO_CORNER: u32 = 0xFFFFFFFF
+
+/// Adds the mesh of the bricks from `first` up to `end` to a piece.
+pub fn Plan.fill<F: Field>(plan: Plan, field: F, first: u64, end: u64, mut out: Piece) fails { Refused } {
+    if first > end || end > plan.bricks.len() { fail Refused { why: "there are no bricks $first to $end in a plan of ${plan.bricks.len()}" } }
+    let samples: [f32; 1000] = [0.0; 1000]
+    for i in first..end {
+        let w = window(plan, plan.bricks[i])
+        if !sample(field, plan, w, mut samples)? { continue }
+        match plan.grid.style { .Nets => nets(field, plan.grid, w, samples, mut out)?, .Cubes => cubes(field, plan.grid, w, samples, mut out)? }
+    }
+}
+
+/// The samples of a brick: the cell of the first, where the brick begins in them, and how many cells it has.
+struct Window { from: [u64; 3], skip: [u64; 3], cells: [u64; 3] }
+
+fn window(plan: Plan, b: Brick) -> Window {
+    let begin: [u64; 3] = [b.x.to_u64(), b.y.to_u64(), b.z.to_u64()]
+    let w = Window { from: begin, skip: [0, 0, 0], cells: [0, 0, 0] }
+    for a in 0..3u64 {
+        w.cells[a] = std.num.min(plan.cells[a] - begin[a], BRICK)
+        // Nets reach into the cells before the brick, so that each line between samples belongs to one brick.
+        if plan.grid.style is .Nets && begin[a] > 0 { w.skip[a] = 1; w.from[a] = begin[a] - 1 }
+    }
+    w
+}
+
+@inline fn slot(x: u64, y: u64, z: u64) -> u64 { (z * SIDE + y) * SIDE + x }
+
+/// Reads the distances that a brick needs. Tells whether the surface goes through them.
+fn sample<F: Field>(field: F, plan: Plan, w: Window, mut out: [f32; 1000]) -> bool fails { Refused } {
+    let g = plan.grid
+    let (inside, outside) = (false, false)
+    for k in 0..w.skip[2] + w.cells[2] + 1 {
+        for j in 0..w.skip[1] + w.cells[1] + 1 {
+            let (y, z) = (w.from[1] + j, w.from[2] + k)
+            let rim = y == 0 || z == 0 || y == plan.cells[1] || z == plan.cells[2]
+            for i in 0..w.skip[0] + w.cells[0] + 1 {
+                let x = w.from[0] + i
+                let at = place_of(g, x.to_f32(), y.to_f32(), z.to_f32())
+                let d: f32 = field.distance(at)
+                if !d.is_finite() { fail Refused { why: "the distance at ${told(at)} is not a number" } }
+                out[slot(i, j, k)] = d
+                if d > 0.0 { outside = true; continue }
+                inside = true
+                if rim || x == 0 || x == plan.cells[0] { fail Refused { why: "the shape reaches the edge of its grid at ${told(at)}" } }
+            }
+        }
+    }
+    inside && outside
+}
+
+/// Which way the distance grows, over `reach` to each side.
+pub fn slope<F: Field>(field: F, p: math.Vec3, reach: f32) -> math.Vec3 {
+    let a: f32 = field.distance(math.Vec3.new(p.x + reach, p.y - reach, p.z - reach))
+    let b: f32 = field.distance(math.Vec3.new(p.x - reach, p.y - reach, p.z + reach))
+    let c: f32 = field.distance(math.Vec3.new(p.x - reach, p.y + reach, p.z - reach))
+    let d: f32 = field.distance(math.Vec3.new(p.x + reach, p.y + reach, p.z + reach))
+    math.Vec3.new(a - b - c + d, -a - b + c + d, -a + b - c + d).normalize_or_zero()
+}
+
+/// Adds a corner. Its normal is the slope of the field itself, which knows more than the samples do.
+fn Piece.corner<F: Field>(mut out: Piece, field: F, g: Grid, p: math.Vec3, key: u64) -> u32 fails { Refused } {
+    let n = slope(field, p, g.cell * 0.25)
+    if n.length_sq() < 0.5 { fail Refused { why: "the distance has no slope at ${told(p)}" } }
+    out.positions.push(p)
+    out.normals.push(n)
+    out.keys.push(key)
+    out.positions.len().to_u32() - 1
+}
+
+/// Joins the pieces of all bricks, in their order, into one mesh.
+pub fn Plan.join(plan: Plan, pieces: [Piece]) -> Mesh fails { Refused } {
+    let (corners, long): (u64, u64) = (0, 0)
+    for x in pieces { corners += x.positions.len(); long += x.indices.len() }
+    if long == 0 { fail Refused { why: "no surface goes through the ${plan.cells[0]} by ${plan.cells[1]} by ${plan.cells[2]} cells of the grid" } }
+    let out = Mesh { positions: Vec.with_capacity(corners), normals: Vec.with_capacity(corners), indices: Vec.with_capacity(long) }
+    let shared: Map<u64, u32> = Map.new()
+    let moved: Vec<u32> = Vec.with_capacity(corners)
+    for x in pieces {
+        moved.clear()
+        for i in 0..x.positions.len() {
+            let (key, next) = (x.keys[i], out.positions.len().to_u32())
+            if key != NO_KEY {
+                if shared.get_cloned(key) is .Some(at) { moved.push(at); continue }
+                shared.insert(key, next)
+            }
+            moved.push(next)
+            out.positions.push(x.positions[i])
+            out.normals.push(x.normals[i])
+        }
+        for i in x.indices { out.indices.push(moved[i.to_u64()]) }
+    }
+    out
+}
+
+/// The mesh of a field at once.
+pub fn mesh<F: Field>(field: F, grid: Grid) -> Mesh fails { Refused } {
+    let p = plan(field, grid)?
+    let piece = Piece {}
+    p.fill(field, 0, p.bricks.len(), mut piece)?
+    p.join([move piece])?
+}

@@ -1,0 +1,261 @@
+namespace artery.sdf
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// A place at most `far` from the middle along each axis.
+fn strewn(mut d: artery.world.Dice, far: f32) -> math.Vec3 { v3(d.between(-far, far), d.between(-far, far), d.between(-far, far)) }
+
+@derive(Copy, Eq) enum Form { Ball, Egg, Box, Rod, Drum, Ring }
+
+/// A plain shape of any size, set down anywhere near the middle.
+@derive(Copy) struct Solid { form: Form, at: math.Vec3, size: math.Vec3 }
+
+impl Field for Solid {
+    fn distance(f: Solid, p: math.Vec3) -> f32 {
+        let (q, s) = (p.sub(f.at), f.size)
+        match f.form {
+            .Ball => sphere(q, s.x), .Egg => ellipsoid(q, s), .Box => rounded_box(q, s, s.x.min(s.y).min(s.z) * 0.4)
+            .Rod => capsule(q, s.neg(), s, s.x), .Drum => cylinder(q, s.y, s.x), .Ring => torus(q, s.x + s.y, s.y)
+        }
+    }
+}
+
+fn any_solid(mut d: artery.world.Dice) -> Solid {
+    let forms: [Form; 6] = [.Ball, .Egg, .Box, .Rod, .Drum, .Ring]
+    Solid { form: forms[d.below(6).to_u64()], at: strewn(mut d, 0.3), size: v3(d.between(0.15, 0.5), d.between(0.15, 0.5), d.between(0.15, 0.5)) }
+}
+
+/// Three shapes joined in any way, then warped, dented and maybe cut.
+struct Tangle { a: Solid, b: Solid, c: Solid, first: u32, second: u32, blend: f32, bent: f32, dents: f32, seed: u32 }
+
+fn joined(way: u32, a: f32, b: f32, blend: f32) -> f32 { if way == 0 { smooth_subtract(a, b, blend) } else if way == 1 { smooth_intersect(a, b, blend) } else { smooth_union(a, b, blend) } }
+
+impl Field for Tangle {
+    fn distance(f: Tangle, p: math.Vec3) -> f32 {
+        let q = warped(p, 0.7, f.bent, f.seed)
+        joined(f.second, joined(f.first, f.a.distance(q), f.b.distance(q), f.blend), f.c.distance(q), f.blend) + f.dents * layered(p.scale(3.0), 2, f.seed)
+    }
+}
+
+fn any_tangle(mut d: artery.world.Dice) -> Tangle {
+    Tangle {
+        a: any_solid(mut d), b: any_solid(mut d), c: any_solid(mut d), first: d.below(4), second: d.below(5), blend: d.between(-0.05, 0.3)
+        bent: d.between(0.0, 0.12), dents: d.between(0.0, 0.05), seed: d.roll()
+    }
+}
+
+/// Holds every tangle. The cells do not fit its sides.
+fn around(d: f32, cell: f32, style: Style) -> Grid { Grid { low: math.Vec3.splat(-d), high: math.Vec3.splat(d), cell: cell, steepness: 3.0, style: style } }
+
+fn same(a: Mesh, b: Mesh) -> bool { a.positions == b.positions && a.normals == b.normals && a.indices == b.indices }
+
+fn why_not<F: Field>(field: F, g: Grid) -> str { try { let _ = mesh(field, g)?; "" } catch { Refused { why } => why } }
+
+/// Cubic metres inside, below zero for a mesh that is inside out.
+fn volume(m: Mesh) -> f32 {
+    let sum: f32 = 0.0
+    for t in 0..m.triangles() {
+        let (a, b, c) = (m.positions[m.indices[t * 3].to_u64()], m.positions[m.indices[t * 3 + 1].to_u64()], m.positions[m.indices[t * 3 + 2].to_u64()])
+        sum += a.dot(b.cross(c)) / 6.0
+    }
+    sum
+}
+
+/// Every edge runs once each way, so no more than two triangles meet at it.
+fn is_manifold(m: Mesh) -> bool {
+    let runs: Vec<u64> = []
+    for t in 0..m.triangles() { for k in 0..3u64 { runs.push(m.indices[t * 3 + k].to_u64() << 32 | m.indices[t * 3 + (k + 1) % 3].to_u64()) } }
+    runs.sort()
+    for i in 1..runs.len() { if runs[i] == runs[i - 1] { return false } }
+    m.open_edges() == 0
+}
+
+test "plain shapes are exact on their surfaces" {
+    assert sphere(v3(0.0, 3.0, 4.0), 5.0).abs() < 0.00001 && sphere(math.Vec3.ZERO, 2.0) == -2.0
+    assert ellipsoid(v3(0.0, 0.5, 0.0), v3(1.0, 0.5, 2.0)).abs() < 0.00001 && ellipsoid(math.Vec3.ZERO, v3(1.0, 0.5, 2.0)) == -0.5
+    assert rounded_box(v3(1.0, 0.0, 0.0), v3(1.0, 2.0, 3.0), 0.2).abs() < 0.00001 && (rounded_box(v3(4.0, 6.0, 3.0), v3(1.0, 2.0, 3.0), 0.0) - 5.0).abs() < 0.00001
+    assert (capsule(v3(2.0, 0.5, 0.0), math.Vec3.ZERO, math.Vec3.Y, 0.5) - 1.5).abs() < 0.00001
+    // A line without length is a ball.
+    assert (capsule(v3(2.0, 0.0, 0.0), math.Vec3.ZERO, math.Vec3.ZERO, 0.5) - 1.5).abs() < 0.00001
+    assert cylinder(v3(0.0, 1.5, 0.0), 1.0, 2.0) == 0.5 && (cylinder(v3(5.0, 5.0, 0.0), 1.0, 2.0) - 5.0).abs() < 0.00001
+    assert torus(v3(0.0, 0.0, 2.25), 2.0, 0.25).abs() < 0.00001 && plane(v3(1.0, 5.0, 1.0), math.Vec3.Y, 3.0) == 2.0
+    assert shell(-0.5, 0.1) == 0.4
+}
+
+test "blends keep to the harder joint far off, and round it by no more than a quarter of the blend"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (a, b, blend): (f32, f32, f32) = (d.between(-2.0, 2.0), d.between(-2.0, 2.0), d.between(0.001, 1.0))
+    let u: f32 = smooth_union(a, b, blend)
+    assert u <= a.min(b) && u >= a.min(b) - blend * 0.2501 && u == smooth_union(b, a, blend)
+    if (a - b).abs() >= blend { assert u == a.min(b) }
+    let i: f32 = smooth_intersect(a, b, blend)
+    assert i >= a.max(b) && i <= a.max(b) + blend * 0.2501
+    assert smooth_subtract(a, b, blend) == smooth_intersect(a, -b, blend)
+    for none in [0.0f32, -1.0] { assert smooth_union(a, b, none) == a.min(b) && smooth_intersect(a, b, none) == a.max(b) && smooth_subtract(a, b, none) == a.max(-b) }
+}
+
+test "noise is smooth, bounded, and other with another seed"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let own = d.roll()
+    for far in [1.0f32, 300.0, 5000.0] {
+        let p = strewn(mut d, far)
+        let n: f32 = noise(p, own)
+        assert n.abs() <= 1.5 && n.to_bits() == noise(p, own).to_bits()
+        let step: f32 = far / 1000.0
+        assert (noise(p.add(v3(step, 0.0, 0.0)), own) - n).abs() < 6.0 * step + 0.001
+        // Nothing jumps where one cell of the lattice ends.
+        let edge = v3(p.x.floor(), p.y, p.z)
+        assert (noise(edge.add(v3(far * 0.000001, 0.0, 0.0)), own) - noise(edge.sub(v3(far * 0.000001, 0.0, 0.0)), own)).abs() < 0.01
+        assert layered(p, 4, own).abs() < 3.0
+        assert warped(p, 0.5, 0.0, own) == p && warped(p, 0.5, 0.1, own).distance(p) < 0.27
+    }
+    let (q, other) = (strewn(mut d, 50.0), 0u32)
+    for i in 1..9u32 { if noise(q.add(v3(0.37, 0.21, 0.63)), own ^ i) != noise(q.add(v3(0.37, 0.21, 0.63)), own) { other += 1 } }
+    assert other > 5
+}
+
+test "a ball has the volume, the place and the normals of a ball in both styles" {
+    let ball = Solid { form: .Ball, at: v3(0.1, -0.2, 0.05), size: math.Vec3.splat(0.9) }
+    for style in [Style.Nets, .Cubes] {
+        let m = mesh(ball, around(1.3, 0.05, style))?
+        assert is_manifold(m) && (volume(m) - 3.0536).abs() < 0.03
+        for i in 0..m.positions.len() {
+            let out = m.positions[i].sub(ball.at)
+            assert (out.length() - 0.9).abs() < 0.003 && out.normalize_or_zero().dot(m.normals[i]) > 0.999
+        }
+    }
+}
+
+test "any tangle of shapes is closed, whole and looks outwards"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let field = any_tangle(mut d)
+    let cell: f32 = d.between(0.06, 0.14)
+    for style in [Style.Nets, .Cubes] {
+        let g = around(2.2, cell, style)
+        let why = why_not(field, g)
+        // Shapes that miss each other leave nothing, and that is said.
+        if why != "" { assert why.contains("no surface"); continue }
+        let m = mesh(field, g)?
+        let n = m.positions.len()
+        assert m.normals.len() == n && m.indices.len() % 3 == 0 && m.open_edges() == 0 && volume(m) > 0.0
+        if style is .Cubes { assert is_manifold(m) }
+        let used: Vec<bool> = Vec.filled(n, false)
+        for i in m.indices { used[i.to_u64()] = true }
+        for i in 0..n {
+            assert used[i] && m.positions[i].is_finite() && (m.normals[i].length() - 1.0).abs() < 0.001
+            assert field.distance(m.positions[i]).abs() < cell * 3.0
+        }
+    }
+}
+
+test "leaving out bricks leaves out nothing of the mesh"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let field = any_solid(mut d)
+    let g = around(1.9, d.between(0.05, 0.12), if d.below(2) == 0 { Style.Nets } else { Style.Cubes })
+    // The ellipsoid's distance is not quite true.
+    let few = plan(field, Grid { steepness: if field.form is .Egg { 3.5 } else { 1.0 }, ..g })?
+    let all = plan(field, Grid { steepness: 1000.0, ..g })?
+    assert few.bricks() < all.bricks()
+    assert same(mesh(field, few.grid)?, mesh(field, all.grid)?)
+}
+
+test "a mesh has the same bits however its bricks are cut, on one core or many"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let (a, b) = (any_solid(mut d), any_solid(mut d))
+    let field = Tangle { a: a, b: b, c: a, first: 2, second: 2, blend: 0.2, bent: 0.08, dents: 0.04, seed: d.roll() }
+    let g = around(2.2, d.between(0.05, 0.1), if d.below(2) == 0 { Style.Nets } else { Style.Cubes })
+    let whole = mesh(field, g)?
+    let p = plan(field, g)?
+    // Pieces of any length, some of them filled in more than one go, and some empty.
+    let pieces: Vec<Piece> = []
+    let at: u64 = 0
+    while at < p.bricks() {
+        let piece = Piece {}
+        for _ in 0..d.below(3) + 1 {
+            let next = std.num.min(at + d.below(9).to_u64(), p.bricks())
+            p.fill(field, at, next, mut piece)?
+            at = next
+        }
+        pieces.push(move piece)
+    }
+    assert same(whole, p.join(pieces)?)
+    let long = 1 + d.below(20).to_u64()
+    let lanes: Vec<(Piece, str)> = []
+    for _ in 0..(p.bricks() + long - 1) / long { lanes.push((Piece {}, "")) }
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut(mut lanes[0..lanes.len()], 1) { at, mut run =>
+            try { p.fill(field, at * long, std.num.min((at + 1) * long, p.bricks()), mut run[0].0)? } catch { Refused { why } => { run[0].1 = why.clone() } }
+        }
+    }
+    let many: Vec<Piece> = []
+    for x in move lanes { assert x.1 == ""; many.push(x.0) }
+    assert same(whole, p.join(many)?)
+}
+
+test "bad grids and fields are refused with a reason" {
+    let ball = Solid { form: .Ball, at: math.Vec3.ZERO, size: math.Vec3.ONE }
+    let g = around(1.5, 0.1, .Nets)
+    let (none, endless): (f32, f32) = (0.0 / 0.0, 1.0 / 0.0)
+    assert why_not(ball, g) == ""
+    let bad: [(Grid, str); 13] = [
+        (Grid { cell: 0.0, ..g }, "cell"), (Grid { cell: -0.1, ..g }, "cell"), (Grid { cell: none, ..g }, "cell"), (Grid { cell: endless, ..g }, "cell")
+        (Grid { steepness: 0.0, ..g }, "steepness"), (Grid { steepness: none, ..g }, "steepness")
+        (Grid { high: g.low, ..g }, "low x"), (Grid { high: v3(1.5, -2.0, 1.5), ..g }, "low y"), (Grid { low: v3(0.0, 0.0, none), ..g }, "finite"), (Grid { high: v3(0.0, endless, 0.0), ..g }, "finite")
+        (Grid { low: math.Vec3.splat(-3e38), high: math.Vec3.splat(3e38), ..g }, "too far"), (Grid { cell: 0.001, ..g }, "only 1024"), (around(0.9, 0.1, .Nets), "edge of its grid")
+    ]
+    for x in bad { assert why_not(ball, x.0).contains(x.1) }
+    // Inside at every sample, outside at every sample, and too small for any.
+    assert why_not(ball, around(0.3, 0.1, .Cubes)).contains("edge of its grid")
+    assert why_not(Solid { at: v3(9.0, 0.0, 0.0), ..ball }, g).contains("no surface")
+    assert why_not(Solid { at: v3(0.05, 0.05, 0.05), size: math.Vec3.splat(0.01), ..ball }, g).contains("no surface")
+    assert why_not(Solid { size: math.Vec3.splat(none), ..ball }, g).contains("not a number")
+    let p = plan(ball, g)?
+    let piece = Piece {}
+    for x in [(3u64, 2u64), (0, p.bricks() + 1)] { assert try { p.fill(ball, x.0, x.1, mut piece)?; "" } catch { Refused { why } => why }.contains("no bricks") }
+}
+
+@derive(Copy) struct Broken { from: f32 }
+impl Field for Broken { fn distance(f: Broken, p: math.Vec3) -> f32 { if p.x > f.from { 0.0 / 0.0 } else { sphere(p, 1.0) } } }
+
+test "a field that gives no number anywhere near its surface is refused"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    for style in [Style.Nets, .Cubes] { assert why_not(Broken { from: d.between(-0.9, 0.9) }, around(1.5, 0.1, style)).contains("not a number") }
+}
+
+test "sharp edges are creased, round ones are not, and no corner is left over"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let ball = mesh(Solid { form: .Ball, at: strewn(mut d, 0.2), size: math.Vec3.ONE }, around(1.6, 0.1, .Nets))?
+    let corners = ball.positions.len()
+    assert ball.crease(0.8).len() == 0 && ball.positions.len() == corners
+    // A drum's rims are sharp.
+    let drum = Solid { form: .Drum, at: strewn(mut d, 0.2), size: v3(d.between(0.4, 0.9), d.between(0.3, 0.9), 1.0) }
+    let m = mesh(drum, around(1.6, 0.08, .Nets))?
+    let (before, sides) = (m.positions.len(), m.triangles())
+    let origins = m.crease(0.9)
+    assert m.positions.len() == before + origins.len()
+    for i in 0..origins.len() { assert m.positions[before + i] == m.positions[origins[i].to_u64()] }
+    assert m.positions.len() > before && m.normals.len() == m.positions.len() && m.triangles() == sides
+    let used: Vec<bool> = Vec.filled(m.positions.len(), false)
+    for t in 0..sides {
+        let (a, b, c) = (m.indices[t * 3].to_u64(), m.indices[t * 3 + 1].to_u64(), m.indices[t * 3 + 2].to_u64())
+        let out = m.positions[b].sub(m.positions[a]).cross(m.positions[c].sub(m.positions[a])).normalize_or_zero()
+        for i in [a, b, c] { used[i] = true; assert (m.normals[i].length() - 1.0).abs() < 0.001; if out.length_sq() > 0.5 { assert out.dot(m.normals[i]) > 0.7 } }
+    }
+    for u in used { assert u }
+}
+
+test "crumbs in the air are dropped, and what reaches the ground stays as it was"(seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let ground = Solid { form: .Ball, at: v3(d.between(-0.3, 0.3), -0.6, 0.0), size: math.Vec3.splat(0.7) }
+    let crumb = Solid { form: .Ball, at: v3(d.between(-0.6, 0.6), 1.0, d.between(-0.6, 0.6)), size: math.Vec3.splat(d.between(0.2, 0.4)) }
+    let both = Tangle { a: ground, b: crumb, c: ground, first: 2, second: 2, blend: 0.0, bent: 0.0, dents: 0.0, seed: 1 }
+    let g = around(1.8, 0.09, if d.below(2) == 0 { Style.Nets } else { Style.Cubes })
+    let (m, alone) = (mesh(both, g)?, mesh(ground, g)?)
+    let whole = m.positions.len()
+    m.drop_above(5.0)
+    assert m.positions.len() == whole
+    m.drop_above(-1.0)
+    assert m.triangles() == alone.triangles() && m.positions == alone.positions && m.open_edges() == 0
+    m.drop_above(-3.0)
+    assert m.positions.len() == 0 && m.indices.len() == 0
+}

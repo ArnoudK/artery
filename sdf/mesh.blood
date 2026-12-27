@@ -1,0 +1,120 @@
+/// A mesh as it comes from a field, and what can be done to it.
+namespace artery.sdf
+
+/// Triangles that run anticlockwise seen from outside.
+pub struct Mesh {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub indices: Vec<u32>
+}
+
+pub fn Mesh.triangles(m: Mesh) -> u64 { m.indices.len() / 3 }
+
+/// How many edges do not run as often one way as the other. A closed mesh has none.
+pub fn Mesh.open_edges(m: Mesh) -> u64 {
+    let runs: Vec<u64> = Vec.with_capacity(m.indices.len())
+    for t in 0..m.triangles() {
+        for k in 0..3u64 {
+            let (a, b) = (m.indices[t * 3 + k].to_u64(), m.indices[t * 3 + (k + 1) % 3].to_u64())
+            runs.push(std.num.min(a, b) << 33 | std.num.max(a, b) << 1 | (if a < b { 1u64 } else { 0u64 }))
+        }
+    }
+    runs.sort()
+    let (open, i): (u64, u64) = (0, 0)
+    while i < runs.len() {
+        let (edge, balance): (u64, i64) = (runs[i] >> 1, 0)
+        while i < runs.len() && runs[i] >> 1 == edge { balance += if runs[i] & 1 == 1 { 1i64 } else { -1i64 }; i += 1 }
+        if balance != 0 { open += 1 }
+    }
+    open
+}
+
+/// The first of all corners that hang together with one. Shortens the way there for the next to ask.
+fn first_of(mut before: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while before[at.to_u64()] != at {
+        before[at.to_u64()] = before[before[at.to_u64()].to_u64()]
+        at = before[at.to_u64()]
+    }
+    at
+}
+
+/// Drops every piece that hangs together and lies wholly above the height `y`: crumbs that cuts and wear left in the air.
+pub fn Mesh.drop_above(mut m: Mesh, y: f32) {
+    let count = m.positions.len()
+    let before: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { before.push(i.to_u32()) }
+    for t in 0..m.triangles() {
+        for k in 1..3u64 {
+            let (a, b) = (first_of(mut before, m.indices[t * 3]), first_of(mut before, m.indices[t * 3 + k]))
+            before[std.num.max(a, b).to_u64()] = std.num.min(a, b)
+        }
+    }
+    let stands: Vec<bool> = Vec.filled(count, false)
+    for i in 0..count { if m.positions[i].y <= y { let f = first_of(mut before, i.to_u32()); stands[f.to_u64()] = true } }
+    let moved: Vec<u32> = Vec.with_capacity(count)
+    let kept: u64 = 0
+    for i in 0..count {
+        let stays = stands[first_of(mut before, i.to_u32()).to_u64()]
+        moved.push(if stays { kept.to_u32() } else { NO_CORNER })
+        if stays { m.positions[kept] = m.positions[i]; m.normals[kept] = m.normals[i]; kept += 1 }
+    }
+    if kept == count { return }
+    m.positions.truncate(kept)
+    m.normals.truncate(kept)
+    let long: u64 = 0
+    for i in 0..m.indices.len() {
+        let c = moved[m.indices[i].to_u64()]
+        if c != NO_CORNER { m.indices[long] = c; long += 1 }
+    }
+    m.indices.truncate(long)
+}
+
+/// Splits corners where the sides that meet lean away from the corner's normal by more than the angle with the cosine
+/// `least`, so that sharp edges look sharp. The rest stays smooth. New corners come at the end, and for each of them the
+/// one that it was split from is returned.
+pub fn Mesh.crease(mut m: Mesh, least: f32) -> Vec<u32> {
+    let origins: Vec<u32> = []
+    let count = m.positions.len()
+    // The sides round corner `c` are `round[begins[c]..begins[c + 1]]`.
+    let begins: Vec<u32> = Vec.filled(count + 2, 0)
+    for i in m.indices { begins[i.to_u64() + 2] = begins[i.to_u64() + 2] + 1 }
+    for c in 2..count + 2 { begins[c] = begins[c] + begins[c - 1] }
+    let round: Vec<u32> = Vec.filled(m.indices.len(), 0)
+    for i in 0..m.indices.len() {
+        let c = m.indices[i].to_u64() + 1
+        round[begins[c].to_u64()] = i.to_u32()
+        begins[c] = begins[c] + 1
+    }
+    let sides: Vec<math.Vec3> = Vec.with_capacity(m.triangles())
+    for t in 0..m.triangles() {
+        let a = m.positions[m.indices[t * 3].to_u64()]
+        sides.push(m.positions[m.indices[t * 3 + 1].to_u64()].sub(a).cross(m.positions[m.indices[t * 3 + 2].to_u64()].sub(a)))
+    }
+    for c in 0..count {
+        let (from, to) = (begins[c].to_u64(), begins[c + 1].to_u64())
+        let own = m.normals[c]
+        let sharp = for k in from..to { let s = sides[round[k].to_u64() / 3]; if s.dot(own) < least * s.length() { break true } } else { false }
+        if !sharp { continue }
+        // The first normal takes the corner's own place, and others come at the end.
+        let (first, p, taken) = (m.positions.len(), m.positions[c], false)
+        for k in from..to {
+            let s = sides[round[k].to_u64() / 3]
+            let n = math.Vec3.ZERO
+            for j in from..to {
+                let other = sides[round[j].to_u64() / 3]
+                if s.dot(other) >= least * s.length() * other.length() { n = n.add(other) }
+            }
+            n = n.normalize_or_zero()
+            // A side without any area keeps the smooth normal.
+            if n.length_sq() < 0.5 { continue }
+            if !taken { m.normals[c] = n; taken = true; continue }
+            if m.normals[c].dot(n) >= 0.9995 { continue }
+            let at = first
+            while at < m.positions.len() && m.normals[at].dot(n) < 0.9995 { at += 1 }
+            if at == m.positions.len() { m.positions.push(p); m.normals.push(n); origins.push(c.to_u32()) }
+            m.indices[round[k].to_u64()] = at.to_u32()
+        }
+    }
+    origins
+}

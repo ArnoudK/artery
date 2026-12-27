@@ -1,0 +1,108 @@
+/// Meshing the samples of one brick.
+namespace artery.sdf
+
+/// Names a cell, or one of the lines from a sample along X, Y and Z, in the whole grid.
+@inline fn key_of(x: u64, y: u64, z: u64, what: u64) -> u64 { what << 36 | z << 24 | y << 12 | x }
+
+const CELL: u64 = 3
+
+/// The share of the way between two samples at which the surface lies.
+@inline fn crossing(a: f32, b: f32) -> f32 { (a / (a - b)).max(0.00001).min(0.99999) }
+
+/// Puts a corner in each cell that the surface goes through, and a square round each line that crosses it.
+fn nets<F: Field>(field: F, g: Grid, w: Window, d: [f32; 1000], mut out: Piece) fails { Refused } {
+    let corners: [u32; 1000] = [NO_CORNER; 1000]
+    for k in w.skip[2]..w.skip[2] + w.cells[2] {
+        for j in w.skip[1]..w.skip[1] + w.cells[1] {
+            for i in w.skip[0]..w.skip[0] + w.cells[0] {
+                let inside = d[slot(i, j, k)] <= 0.0
+                // No line on the grid's own edge crosses the surface, so there is always a cell before.
+                if (d[slot(i + 1, j, k)] <= 0.0) != inside {
+                    let square = [cell_corner(field, g, w, d, mut corners, i, j - 1, k - 1, mut out)?, cell_corner(field, g, w, d, mut corners, i, j, k - 1, mut out)?, cell_corner(field, g, w, d, mut corners, i, j, k, mut out)?, cell_corner(field, g, w, d, mut corners, i, j - 1, k, mut out)?]
+                    out.square(square, inside)
+                }
+                if (d[slot(i, j + 1, k)] <= 0.0) != inside {
+                    let square = [cell_corner(field, g, w, d, mut corners, i - 1, j, k - 1, mut out)?, cell_corner(field, g, w, d, mut corners, i - 1, j, k, mut out)?, cell_corner(field, g, w, d, mut corners, i, j, k, mut out)?, cell_corner(field, g, w, d, mut corners, i, j, k - 1, mut out)?]
+                    out.square(square, inside)
+                }
+                if (d[slot(i, j, k + 1)] <= 0.0) != inside {
+                    let square = [cell_corner(field, g, w, d, mut corners, i - 1, j - 1, k, mut out)?, cell_corner(field, g, w, d, mut corners, i, j - 1, k, mut out)?, cell_corner(field, g, w, d, mut corners, i, j, k, mut out)?, cell_corner(field, g, w, d, mut corners, i - 1, j, k, mut out)?]
+                    out.square(square, inside)
+                }
+            }
+        }
+    }
+}
+
+/// The corner of a cell, in the middle of where its twelve lines cross the surface.
+fn cell_corner<F: Field>(field: F, g: Grid, w: Window, d: [f32; 1000], mut corners: [u32; 1000], i: u64, j: u64, k: u64, mut out: Piece) -> u32 fails { Refused } {
+    let own = slot(i, j, k)
+    if corners[own] != NO_CORNER { return corners[own] }
+    let (sum, crossed) = (math.Vec3.ZERO, 0.0f32)
+    for e in 0..12u64 {
+        let (a, b) = (LINE_FROM[e], LINE_TO[e])
+        let (da, db): (f32, f32) = (d[own + corner_slot(a)], d[own + corner_slot(b)])
+        if (da <= 0.0) == (db <= 0.0) { continue }
+        sum = sum.add(corner_place(a).lerp(corner_place(b), crossing(da, db)))
+        crossed += 1.0
+    }
+    let (x, y, z) = (w.from[0] + i, w.from[1] + j, w.from[2] + k)
+    let middle = sum.scale(1.0 / crossed)
+    let p = place_of(g, x.to_f32() + middle.x, y.to_f32() + middle.y, z.to_f32() + middle.z)
+    // A cell inside its brick is asked for by no other.
+    let shared = i < w.skip[0] || j < w.skip[1] || k < w.skip[2] || i + 1 == w.skip[0] + w.cells[0] || j + 1 == w.skip[1] + w.cells[1] || k + 1 == w.skip[2] + w.cells[2]
+    corners[own] = out.corner(field, g, p, if shared { key_of(x, y, z, CELL) } else { NO_KEY })?
+    corners[own]
+}
+
+/// Two triangles over four corners, cut along the shorter way.
+fn Piece.square(mut out: Piece, c: [u32; 4], outwards: bool) {
+    let (a, b, e, f) = if outwards { (c[0], c[1], c[2], c[3]) } else { (c[3], c[2], c[1], c[0]) }
+    let one: f32 = out.positions[a.to_u64()].distance_sq(out.positions[e.to_u64()])
+    let two: f32 = out.positions[b.to_u64()].distance_sq(out.positions[f.to_u64()])
+    for i in if one <= two { [a, b, e, a, e, f] } else { [a, b, f, b, e, f] } { out.indices.push(i) }
+}
+
+/// The corners of a cell are numbered by X, Y and Z as its bits 1, 2 and 4.
+@inline fn corner_slot(c: u8) -> u64 { slot((c & 1).to_u64(), (c >> 1 & 1).to_u64(), (c >> 2 & 1).to_u64()) }
+@inline fn corner_place(c: u8) -> math.Vec3 { math.Vec3.new((c & 1).to_f32(), (c >> 1 & 1).to_f32(), (c >> 2 & 1).to_f32()) }
+
+/// The corners that the lines of a cell join: four along X, four along Y, and four along Z.
+const LINE_FROM: [u8; 12] = [0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3]
+const LINE_TO: [u8; 12] = [1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7]
+
+/// Puts corners on the lines that cross the surface, and up to five triangles in each cell.
+fn cubes<F: Field>(field: F, g: Grid, w: Window, d: [f32; 1000], mut out: Piece) fails { Refused } {
+    // Three lines go out from each sample.
+    let corners: [u32; 3000] = [NO_CORNER; 3000]
+    for k in 0..w.cells[2] {
+        for j in 0..w.cells[1] {
+            for i in 0..w.cells[0] {
+                let own = slot(i, j, k)
+                let which: u64 = 0
+                for c in 0..8u8 { if d[own + corner_slot(c)] <= 0.0 { which |= 1u64 << c } }
+                let packed = TRIANGLES[which]
+                for t in 0..(packed >> 60) * 3 {
+                    let e = packed >> t * 4 & 15
+                    let from = LINE_FROM[e]
+                    let at = [i + (from & 1).to_u64(), j + (from >> 1 & 1).to_u64(), k + (from >> 2 & 1).to_u64()]
+                    out.indices.push(line_corner(field, g, w, d, mut corners, at, e / 4, mut out)?)
+                }
+            }
+        }
+    }
+}
+
+/// The corner on the line that goes out from a sample along an axis.
+fn line_corner<F: Field>(field: F, g: Grid, w: Window, d: [f32; 1000], mut corners: [u32; 3000], at: [u64; 3], axis: u64, mut out: Piece) -> u32 fails { Refused } {
+    let from = slot(at[0], at[1], at[2])
+    let own = from * 3 + axis
+    if corners[own] != NO_CORNER { return corners[own] }
+    let t: f32 = crossing(d[from], d[from + [1u64, SIDE, SIDE * SIDE][axis]])
+    let (x, y, z) = (w.from[0] + at[0], w.from[1] + at[1], w.from[2] + at[2])
+    let p = place_of(g, x.to_f32() + (if axis == 0 { t } else { 0.0f32 }), y.to_f32() + (if axis == 1 { t } else { 0.0f32 }), z.to_f32() + (if axis == 2 { t } else { 0.0f32 }))
+    let shared = false
+    for a in 0..3u64 { if a != axis && (at[a] == 0 || at[a] == w.cells[a]) { shared = true } }
+    corners[own] = out.corner(field, g, p, if shared { key_of(x, y, z, axis) } else { NO_KEY })?
+    corners[own]
+}
