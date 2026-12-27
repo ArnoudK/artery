@@ -171,10 +171,11 @@ Eyes reach their target within a tenth of a second and stay on it while the head
 - `max_particles` bounds an emitter's own. `world_space` particles stay in the world while others follow the emitter. A `seed` gives an emitter its own stream.
 - Drive with `Sim.add`, `place`, `set_at`, `set_rate`, `burst`, `stop` and `remove`. `add_collider` takes planes, spheres and boxes; `add_vortex` and `add_attractor` act on all. `Sim.look_from` turns on LOD.
 - `cap` is the hard bound, `max_alive` the budget, and `dropped` counts births refused. `Sim.snapshot` writes all state, and `Sim.restore` refuses what is not whole.
-- `Kind`: `Flat` shows its colour whatever the light, `Glow` adds light, `Lit` takes light and shadow, `Flame` gives off light and partly hides what is behind. Sprites fade near solid things and the eye, and pale rather than get thinner than 1.5 pixels. A `Tail` is a streak that outlives its particle, and part of the hash and snapshot.
+- `Kind`: `Flat` shows its colour whatever the light, `Glow` adds light, `Lit` takes light and shadow, `Flame` gives off light and partly hides what is behind. Sprites fade near solid things and the eye, and pale rather than get thinner than 1.5 pixels. A `Tail` is a streak that outlives its particle, and part of the hash and snapshot. It meets light as its particle does, so tails of `Flat` ones stay flat.
+- Smoke puffs count as balls: one that the eye is in stays in view until most of it lies behind. The puffs of an emitter together dim the light on their way through the cloud, dark smoke more than white spray. Sprites of `TILE_DROP` and `TILE_SPLASH` are water: at least 2.5 pixels wide, and lit from any side.
 - Ready specs: `fire`, `fire_glow`, `smoke`, `sparks`, `embers`, `explosion`, `explosion_sparks`, `explosion_smoke`, `shockwave`, `dust`, `magic`, `rain`, `rain_splash`, `ripple`, `snow`, `splash`, `spray`, `mist`, `motes`, `leaves`, `spores`, `fireflies`, `wisps`.
-- `artery.fx.Trails` holds ribbons: `add` a `TrailStyle`, `step(dt)`, `emit(id, point)`, `beam`, and `arc` for lightning; `snapshot` and `restore` save them.
-- `artery.fx.Display` goes on the GPU while loading. `Display.show(gpu, sim, trails, scene.draws)` adds at most five draws: flat, glowing, and lit or burning sprites, soft and additive ribbons.
+- `artery.fx.Trails` holds ribbons: `add` a `TrailStyle`, `step(dt)`, `emit(id, point)`, `beam`, and `arc` for lightning. Those that are not `additive` take light and shadow. `snapshot` and `restore` save them.
+- `artery.fx.Display` goes on the GPU while loading. `Display.show(gpu, sim, trails, scene.draws)` adds at most six draws: flat, glowing, and lit or burning sprites, and flat, lit and glowing ribbons.
 
 ## Terrain
 

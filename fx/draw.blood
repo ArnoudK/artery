@@ -14,10 +14,10 @@ fn fx_soft(p: Placed, soft: f32) -> f32 {
     return room * room * (3.0 - 2.0 * room);
 }
 
-// How many times wider a thing `wide` metres across must be drawn to cover a pixel and a half.
-fn fx_widen(world: vec3f, wide: f32) -> f32 {
+// How many times wider a thing `wide` metres across must be drawn to cover so many pixels.
+fn fx_widen(world: vec3f, wide: f32, pixels: f32) -> f32 {
     let pixel = 2.0 * length(frame.up.xyz) * max(fx_depth(world), 0.01) / frame.time.w;
-    return max(1.5 * pixel / max(abs(wide), 1e-5), 1.0);
+    return max(pixels * pixel / max(abs(wide), 1e-5), 1.0);
 }
 "
 
@@ -34,12 +34,32 @@ struct Vertex {
     // Velocity, and what it is made of plus the share of the next picture.
     @location(5) e: vec4f,
 }
+// What `e.w` says a sprite is made of.
+const FX_PLAIN = 0.0;
+const FX_SMOKE = 1.0;
+const FX_FLAME = 2.0;
+const FX_WATER = 3.0;
+// Smoke that needs none of its way, stretch and next picture. It has the middle of its cloud in `e`, how
+// far that reaches in `d`, and `t / (1 + t)` for its thickness `t` as the share.
+const FX_CLOUD = 4.0;
 @group(1) @binding(0) var atlas_tex: texture_2d<f32>;
 const FX_CELL = 127.0 / 1024.0;
 
 fn place(v: Vertex, instance: u32) -> Placed {
     var p = new_placed();
-    let pos = v.a.xyz;
+    var made = floor(v.e.w);
+    var share = v.e.w - made;
+    let on = vec2f(v.corner.x * 0.5 + 0.5, 0.5 - v.corner.y * 0.5) * FX_CELL;
+    p.uv = v.c.zw + on;
+    p.uv2 = v.d.xy + on;
+    if (made == FX_CLOUD) {
+        p.data2 = vec4f(v.e.xyz, share / (1.0 - share));
+        p.data3 = vec4f(v.d.xyz, 0.0);
+        p.uv2 = p.uv;
+        made = FX_SMOKE;
+        share = 0.0;
+    }
+    var pos = v.a.xyz;
     var side = normalize(frame.right.xyz);
     var rise = normalize(frame.up.xyz);
     if (v.d.w > 1.5) {
@@ -47,16 +67,32 @@ fn place(v: Vertex, instance: u32) -> Placed {
         rise = vec3f(0.0, 0.0, -1.0);
     }
     var turn = vec2f(cos(v.a.w), sin(v.a.w));
-    let grow = fx_widen(pos, v.c.y);
+    // Drops stay wide enough to be made out, and pale only from where others do.
+    let grow = fx_widen(pos, v.c.y, select(1.5, 2.5, made == FX_WATER));
     var wide = v.c.x * grow;
-    let tall = v.c.y * grow;
-    var thinner = 1.0 / (grow * grow);
+    var tall = v.c.y * grow;
+    let pale = select(grow, max(grow * 0.6, 1.0), made == FX_WATER);
+    var thinner = 1.0 / (pale * pale);
     if (v.d.w > 0.5 && v.d.w < 1.5) {
         let flat = vec2f(dot(v.e.xyz, side), dot(v.e.xyz, rise));
         let fast = length(flat);
         if (fast > 1e-4) { turn = flat / fast; }
         wide = max(v.c.x * (1.0 + fast * v.d.z), wide);
-        thinner = 1.0 / grow;
+        thinner = 1.0 / pale;
+    }
+    let deep = fx_depth(pos);
+    var near = saturate((deep - 0.12) / (0.5 * tall + 0.1));
+    if (made == FX_SMOKE) {
+        // Smoke is a ball that the eye may be in. What is left of it before the eye stays in view, held
+        // a little in front, until most of the ball lies behind.
+        let reach = 0.5 * tall;
+        near = smoothstep(-0.6 * reach, reach, deep);
+        pos += normalize(frame.forward.xyz) * max(0.6 * reach + 0.15 - deep, 0.0);
+        // What the eye has left behind would still cost a whole picture of nothing.
+        if (near < 0.01) {
+            wide = 0.0;
+            tall = 0.0;
+        }
     }
     // Mirroring turns the whole frame, so that relief is lit from the right side.
     let axis_x = (side * turn.x + rise * turn.y) * select(1.0, -1.0, wide < 0.0);
@@ -65,14 +101,9 @@ fn place(v: Vertex, instance: u32) -> Placed {
     p.before = vec3f(1e30);
     p.normal = normalize(cross(side, rise));
     p.tangent = vec4f(axis_x, select(1.0, -1.0, wide < 0.0));
-    let on = vec2f(v.corner.x * 0.5 + 0.5, 0.5 - v.corner.y * 0.5) * FX_CELL;
-    p.uv = v.c.zw + on;
-    p.uv2 = v.d.xy + on;
-    let near = saturate((fx_depth(pos) - 0.12) / (0.5 * tall + 0.1));
     p.color = vec4f(v.b.rgb, v.b.a * thinner * near);
     // Rings lie on the ground on purpose: nothing to soften.
-    let made = floor(v.e.w);
-    p.data = vec4f(select(tall * 0.4, 0.0, v.d.w > 1.5), v.e.w - made, made, 0.0);
+    p.data = vec4f(select(tall * 0.4, 0.0, v.d.w > 1.5), share, made, 0.0);
     return p;
 }
 
@@ -96,8 +127,46 @@ fn surface(p: Placed, front: bool) -> Surface {
 }
 "
 
-/// Smoke, water, leaves and flames, in one sorted draw. Light wraps round smoke and shines through
-/// its thin parts, most of all from behind.
+/// What light does to sprites and ribbons. It wraps round them and shines through their thin parts,
+/// most of all from behind. Smoke also shades itself: its cloud counts as thinning out evenly from its
+/// middle, for which the way that light takes through it has a formula.
+const FX_LIGHT_WGSL: str = r"
+fn fx_through_cloud(p: Placed, to: vec3f, bounce: f32) -> f32 {
+    if (p.data2.w <= 0.0) { return 1.0; }
+    let at = (p.world - p.data2.xyz) / p.data3.xyz;
+    let way = to / p.data3.xyz;
+    let long = length(way);
+    let along = dot(at, way) / long;
+    let aside = max(dot(at, at) - along * along, 0.0);
+    let thick = p.data2.w * exp(-0.5 * aside) / long * 2.5066 / (1.0 + exp(1.702 * along));
+    return mix(exp(-0.6 * thick), 1.0, bounce);
+}
+
+// The share of the light a cloud stops that it hands on from puff to puff: little in dark smoke, nearly
+// all in white spray and mist, which have no dark side for it.
+fn fx_bounce(s: Surface) -> f32 {
+    let most = saturate(max(s.color.r, max(s.color.g, s.color.b)));
+    return most * most;
+}
+
+fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
+    if (p.data.z == 2.0) { return vec3f(0.0); }
+    let forward = pow(saturate(dot(normalize(p.world - frame.eye.xyz), b.to) * 0.5 + 0.5), 7.0);
+    let shine = s.color * b.color * b.open / 3.14159265;
+    // A drop gathers light from any side and sends it to every side.
+    if (p.data.z == 3.0) { return shine * (0.85 + 1.2 * forward); }
+    let wrapped = saturate(dot(s.normal, b.to) * 0.65 + 0.35);
+    let bounce = select(0.0, fx_bounce(s), p.data.z == 1.0);
+    let front = mix(wrapped * (0.45 + 0.55 * wrapped), 0.75, 0.7 * bounce);
+    return shine * (front + forward * (1.0 - s.thickness) * 1.7) * fx_through_cloud(p, b.to, bounce);
+}
+
+fn ambient(s: Surface, p: Placed, a: Around) -> vec3f {
+    return s.color * a.diffuse * s.occlusion * (0.4 + 0.6 * fx_through_cloud(p, vec3f(0.0, 1.0, 0.0), fx_bounce(s)));
+}
+"
+
+/// Smoke, water, leaves and flames, in one sorted draw.
 const LIT_SPRITE_WGSL: str = r"
 const FX_COVER = 0.62;
 fn surface(p: Placed, front: bool) -> Surface {
@@ -115,13 +184,13 @@ fn surface(p: Placed, front: bool) -> Surface {
     let face = normalize(p.normal);
     s.normal = face;
     s.thickness = 0.3;
-    if (p.data.z > 1.5) {
+    if (p.data.z == FX_FLAME) {
         // A flame lets a part of what is behind it through, and gives as much light all the same.
         s.color = vec3f(0.0);
         s.emission = p.color.rgb * t.rgb / FX_COVER;
         s.alpha *= FX_COVER;
         s.shape_normal = -frame.to_sun.xyz;
-    } else if (p.data.z > 0.5) {
+    } else if (p.data.z == FX_SMOKE) {
         let slope = t.rg * 2.0 - 1.0;
         let along = normalize(p.tangent.xyz);
         let up = cross(face, along) * p.tangent.w;
@@ -134,15 +203,6 @@ fn surface(p: Placed, front: bool) -> Surface {
     }
     return s;
 }
-
-fn light(s: Surface, p: Placed, b: Beam) -> vec3f {
-    if (p.data.z > 1.5) { return vec3f(0.0); }
-    let wrapped = saturate(dot(s.normal, b.to) * 0.65 + 0.35);
-    let through = pow(saturate(dot(normalize(p.world - frame.eye.xyz), b.to) * 0.5 + 0.5), 7.0) * (1.0 - s.thickness) * 1.7;
-    return s.color * b.color * b.open * (wrapped * (0.45 + 0.55 * wrapped) + through) / 3.14159265;
-}
-
-fn ambient(s: Surface, p: Placed, a: Around) -> vec3f { return s.color * a.diffuse * s.occlusion; }
 "
 
 const RIBBON_WGSL: str = r"
@@ -167,7 +227,7 @@ fn place(v: Vertex, instance: u32) -> Placed {
     let raw = cross(node_tan, view);
     let len = length(raw);
     let side_dir = select(vec3f(0.0, 1.0, 0.0), raw / max(len, 1e-5), len > 1e-5);
-    let grow = fx_widen(node_pos, node_width);
+    let grow = fx_widen(node_pos, node_width, 1.5);
     p.world = node_pos + side_dir * (side * node_width * grow * 0.5);
     p.before = vec3f(1e30);
     p.normal = view;
@@ -177,7 +237,9 @@ fn place(v: Vertex, instance: u32) -> Placed {
     p.data = vec4f(side, node_width, 0.0, 0.0);
     return p;
 }
+"
 
+const PLAIN_RIBBON_WGSL: str = r"
 fn surface(p: Placed, front: bool) -> Surface {
     var s = new_surface(p, front);
     let fall = max(1.0 - abs(p.data.x), 0.0);
@@ -185,6 +247,27 @@ fn surface(p: Placed, front: bool) -> Surface {
     s.color = r_fogged(p.color.rgb * (0.45 + 0.85 * fall * fall), p.world, p.at);
     s.alpha = saturate(p.color.a * fall * sqrt(fall)) * fx_soft(p, p.data.y * 0.5);
     s.emission = vec3f(0.0);
+    return s;
+}
+"
+
+/// Smoke or dust drawn out into a round string, which light meets as it does lit sprites.
+const LIT_RIBBON_WGSL: str = r"
+fn surface(p: Placed, front: bool) -> Surface {
+    var s = new_surface(p, front);
+    let fall = max(1.0 - abs(p.data.x), 0.0);
+    s.color = p.color.rgb;
+    s.alpha = saturate(p.color.a * fall * sqrt(fall) * 1.3) * fx_soft(p, p.data.y * 0.5);
+    if (s.alpha < 0.003) { discard; }
+    s.roughness = 1.0;
+    s.gleam = 0.0;
+    s.emission = vec3f(0.0);
+    s.shape_normal = frame.to_sun.xyz;
+    let across = cross(normalize(p.tangent.xyz), p.normal);
+    let side = p.data.x * 0.9;
+    s.normal = normalize(across * side / max(length(across), 1e-4) - normalize(p.normal) * sqrt(1.0 - side * side));
+    s.occlusion = 0.8 + 0.2 * s.normal.y;
+    s.thickness = 0.3 + 0.5 * p.color.a * fall;
     return s;
 }
 "
@@ -228,7 +311,32 @@ fn Bounds.add(mut b: Bounds, at: math.Vec3, extent: f32) {
 fn Bounds.center(b: Bounds) -> math.Vec3 { b.low.add(b.high).scale(0.5) }
 fn Bounds.radius(b: Bounds) -> f32 { b.center().sub(b.low).length().max(0.01) }
 
-/// The GPU pieces of `artery.fx`: one procedural atlas and five instanced surfaces.
+/// The smoke of one emitter, gathered as sums over its puffs about the first of them.
+@derive(Copy) struct Cloud { from: math.Vec3, mass: f32, sum: math.Vec3, squares: math.Vec3 }
+
+const NO_CLOUD: Cloud = Cloud { from: math.Vec3.ZERO, mass: 0.0, sum: math.Vec3.ZERO, squares: math.Vec3.ZERO }
+
+/// Square metres that a puff wholly hides: its share of the picture is thick by about 0.45.
+fn puff_mass(size: f32, alpha: f32) -> f32 { 0.45 * size * size * alpha }
+
+fn Cloud.add(mut c: Cloud, at: math.Vec3, size: f32, alpha: f32) {
+    if c.mass == 0.0 { c.from = at }
+    let (mass, d) = (puff_mass(size, alpha), at.sub(c.from))
+    // A puff itself reaches about a quarter of its width.
+    let own = size * size * 0.0625
+    c.mass += mass
+    c.sum = c.sum.add(d.scale(mass))
+    c.squares = c.squares.add(d.mul(d).add(math.Vec3.splat(own)).scale(mass))
+}
+
+/// The middle of the cloud and how far it reaches along each axis, as standard deviations.
+fn Cloud.shape(c: Cloud) -> (math.Vec3, math.Vec3) requires c.mass > 0.0 {
+    let mean = c.sum.scale(1.0 / c.mass)
+    let spread = c.squares.scale(1.0 / c.mass).sub(mean.mul(mean))
+    (c.from.add(mean), math.Vec3.new(spread.x.max(0.0001).sqrt(), spread.y.max(0.0001).sqrt(), spread.z.max(0.0001).sqrt()))
+}
+
+/// The GPU pieces of `artery.fx`: one procedural atlas and six instanced surfaces.
 ///
 /// `new` draws the atlas at once, some 40 milliseconds of work. A game that runs already takes `begin`, and calls
 /// `prepare` in each picture until `is_ready`.
@@ -239,8 +347,8 @@ pub struct Display {
     priv atlas_group: artery.gpu.BindGroup
     /// By what a batch holds: flat, glowing, and lit or burning.
     priv sprites: [artery.render.SurfaceId; 3]
-    priv soft_ribbon: artery.render.SurfaceId
-    priv glow_ribbon: artery.render.SurfaceId
+    /// By what a batch holds: flat, lit and glowing.
+    priv ribbons: [artery.render.SurfaceId; 3]
     priv sprite_quad: artery.gpu.Buffer
     priv ribbon_quad: artery.gpu.Buffer
     priv sprite_buffer: artery.gpu.Buffer
@@ -248,6 +356,8 @@ pub struct Display {
     priv sprite_space: u64
     priv ribbon_space: u64
     priv order: Vec<u64>
+    /// The smoke of each emitter.
+    priv clouds: Vec<Cloud>
     priv sprite_data: Vec<f32>
     priv ribbon_data: Vec<f32>
 }
@@ -259,6 +369,15 @@ fn sprite_surface(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, lay
         code: code, layouts: [layout], vertices: [
             artery.gpu.VertexBuffer { parts: [.Float2] },
             artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
+        ], see: .Through, cull: .None, lit: lit, blend: blend
+    })
+}
+
+fn ribbon_surface(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, move code: str, lit: artery.render.Lit, blend: artery.gpu.Blend) -> artery.render.SurfaceId {
+    r.add_surface(mut gpu, artery.render.SurfaceSpec {
+        code: code, layouts: [], vertices: [
+            artery.gpu.VertexBuffer { parts: [.Float2] },
+            artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
         ], see: .Through, cull: .None, lit: lit, blend: blend
     })
 }
@@ -283,20 +402,14 @@ pub fn Display.begin(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, 
     let sprites: [artery.render.SurfaceId; 3] = [
         sprite_surface(mut r, mut gpu, layout, plain.clone(), .Flat, .Over)
         sprite_surface(mut r, mut gpu, layout, plain, .Flat, .Add)
-        sprite_surface(mut r, mut gpu, layout, "$SOFT_WGSL$SPRITE_PLACE_WGSL$LIT_SPRITE_WGSL", .Own, .Over)
+        sprite_surface(mut r, mut gpu, layout, "$SOFT_WGSL$SPRITE_PLACE_WGSL$LIT_SPRITE_WGSL$FX_LIGHT_WGSL", .Own, .Over)
     ]
-    let soft_ribbon = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: "$SOFT_WGSL$RIBBON_WGSL", layouts: [], vertices: [
-            artery.gpu.VertexBuffer { parts: [.Float2] },
-            artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
-        ], see: .Through, cull: .None, lit: .Flat, blend: .Over
-    })
-    let glow_ribbon = r.add_surface(mut gpu, artery.render.SurfaceSpec {
-        code: "$SOFT_WGSL$RIBBON_WGSL", layouts: [], vertices: [
-            artery.gpu.VertexBuffer { parts: [.Float2] },
-            artery.gpu.VertexBuffer { parts: [.Float4, .Float4, .Float4, .Float4, .Float4, .Float4], per_instance: true }
-        ], see: .Through, cull: .None, lit: .Flat, blend: .Add
-    })
+    let plain_ribbon = "$SOFT_WGSL$RIBBON_WGSL$PLAIN_RIBBON_WGSL"
+    let ribbons: [artery.render.SurfaceId; 3] = [
+        ribbon_surface(mut r, mut gpu, plain_ribbon.clone(), .Flat, .Over)
+        ribbon_surface(mut r, mut gpu, "$SOFT_WGSL$RIBBON_WGSL$LIT_RIBBON_WGSL$FX_LIGHT_WGSL", .Own, .Over)
+        ribbon_surface(mut r, mut gpu, plain_ribbon, .Flat, .Add)
+    ]
     let sprite_quad = gpu.buffer(artery.gpu.VERTICES, 12 * 4)
     gpu.write_floats(sprite_quad, 0, [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0])
     let ribbon_quad = gpu.buffer(artery.gpu.VERTICES, 12 * 4)
@@ -306,9 +419,9 @@ pub fn Display.begin(mut r: artery.render.Renderer, mut gpu: artery.gpu.Stream, 
     let sprite_buffer = gpu.buffer(artery.gpu.VERTICES, sprite_space * SPRITE_FLOATS * 4)
     let ribbon_buffer = gpu.buffer(artery.gpu.VERTICES, ribbon_space * RIBBON_FLOATS * 4)
     Display {
-        atlas: atlas, making: .Some(AtlasMaker.new()), atlas_group: atlas_group, sprites: sprites, soft_ribbon: soft_ribbon, glow_ribbon: glow_ribbon
+        atlas: atlas, making: .Some(AtlasMaker.new()), atlas_group: atlas_group, sprites: sprites, ribbons: ribbons
         sprite_quad: sprite_quad, ribbon_quad: ribbon_quad, sprite_buffer: sprite_buffer, ribbon_buffer: ribbon_buffer, sprite_space: sprite_space
-        ribbon_space: ribbon_space, order: Vec.with_capacity(sprite_space), sprite_data: Vec.with_capacity(sprite_space * SPRITE_FLOATS), ribbon_data: Vec.with_capacity(ribbon_space * RIBBON_FLOATS)
+        ribbon_space: ribbon_space, order: Vec.with_capacity(sprite_space), clouds: [], sprite_data: Vec.with_capacity(sprite_space * SPRITE_FLOATS), ribbon_data: Vec.with_capacity(ribbon_space * RIBBON_FLOATS)
     }
 }
 
@@ -383,6 +496,42 @@ fn sprite_key(depth: f32, index: u64) -> u64 {
 /// Which draw a particle belongs to: 0 flat, 1 glowing, 2 lit or burning.
 fn sprite_batch(kind: Kind) -> u64 { match kind { .Flat => 0, .Glow => 1, .Lit | .Flame => 2 } }
 
+/// Which draw a tail belongs to, so that it meets light as its particle does: 0 flat, 1 lit, 2 glowing.
+fn tail_batch(kind: Kind) -> u64 { match kind { .Flat => 0, .Lit => 1, .Glow | .Flame => 2 } }
+
+fn ribbon_batch(additive: bool) -> u64 { if additive { 2 } else { 1 } }
+
+/// What a sprite is made of, as `SPRITE_PLACE_WGSL` numbers it.
+fn made_of(kind: Kind, sprite: Sprite) -> f32 {
+    match kind {
+        .Flame => 2.0
+        .Lit => {
+            if sprite.tile >= TILE_PUFF && sprite.tile.to_u64() < TILE_PUFF.to_u64() + PUFFS { 1.0 }
+            else if sprite.tile == TILE_DROP || sprite.tile == TILE_SPLASH { 3.0 }
+            else { 0.0 }
+        }
+        _ => 0.0
+    }
+}
+
+/// Gathers how much smoke each emitter has in the air, and where.
+fn gather_clouds(mut clouds: Vec<Cloud>, sim: Sim) {
+    clouds.clear()
+    let any = false
+    for spec in sim.specs {
+        clouds.push(NO_CLOUD)
+        any = any || made_of(spec.look.kind, spec.look.sprite) == 1.0
+    }
+    if !any { return }
+    for p in sim.particles {
+        let look = sim.specs[p.spec.to_u64()].look
+        if made_of(look.kind, look.sprite) != 1.0 { continue }
+        let t = (p.age / p.life).max(0.0).min(1.0)
+        let (size, alpha) = (Curve.at(look.size, t) * p.size_jitter, Ramp.at(look.color, t).w)
+        if size > 0.0001 && alpha > 0.001 { clouds[p.spec.to_u64()].add(p.pos, size, alpha) }
+    }
+}
+
 /// Writes the particles and trails as buffers and appends their draws to `out`, one draw per batch.
 /// Give the picture's camera to sort the sprites that hide each other from far to near.
 pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails: Trails, mut out: Vec<artery.render.Draw>, camera: Option<artery.render.Camera> = .None)
@@ -392,13 +541,14 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
     let rd = std.mem.take(mut d.ribbon_data)
     sd.clear()
     rd.clear()
-    let bounds: [Bounds; 5] = [Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty()]
-    let firsts: [u32; 5] = [0, 0, 0, 0, 0]
-    let counts: [u32; 5] = [0, 0, 0, 0, 0]
+    let bounds: [Bounds; 6] = [Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty(), Bounds.empty()]
+    let firsts: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    let counts: [u32; 6] = [0, 0, 0, 0, 0, 0]
     let inset = 0.5 / ATLAS_SIDE.to_f32()
     let cell = 1.0 / 8.0
     let forward = if camera is .Some(c) { c.target.sub(c.eye).normalize_or_zero() } else { math.Vec3.ZERO }
 
+    gather_clouds(mut d.clouds, sim)
     for batch in 0..3u64 {
         firsts[batch] = (sd.len() / SPRITE_FLOATS).to_u32()
         let sb = Bounds.empty()
@@ -427,11 +577,22 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
                 let turned = (p.age * look.flutter + (p.seed & 1023).to_f32() * 0.00613592).sin()
                 wide = wide * (if turned < 0.0 { turned.min(-0.12) } else { turned.max(0.12) })
             }
-            let made: f32 = match look.kind { .Flame => 2.0, .Lit => if look.sprite.tile >= TILE_PUFF && look.sprite.tile.to_u64() < TILE_PUFF.to_u64() + PUFFS { 1.0 } else { 0.0 }, _ => 0.0 }
+            let made = made_of(look.kind, look.sprite) + share.min(0.996)
+            let (next_u, next_v) = ((next % 8).to_f32() * cell + inset, (next / 8).to_f32() * cell + inset)
+            let (from, way) = (math.Vec3.new(next_u, next_v, look.stretch), p.vel)
+            // Smoke that shows one picture and does not stretch tells of its cloud instead.
+            if made == 1.0 && mode != 1.0 && look.sprite.frames <= 1 {
+                let cloud = d.clouds[p.spec.to_u64()]
+                let (middle, reach) = cloud.shape()
+                from = reach
+                way = middle
+                // Light that reaches a puff has the rest of the cloud behind it, not that puff.
+                let thick = (cloud.mass - puff_mass(size, c.w)).max(0.0) / (15.7496 * reach.x * reach.y * reach.z)
+                made = 4.0 + (thick / (1.0 + thick)).min(0.996)
+            }
             for f in [p.pos.x, p.pos.y, p.pos.z, p.rot, c.x, c.y, c.z, c.w,
                 wide, size, (now % 8).to_f32() * cell + inset, (now / 8).to_f32() * cell + inset,
-                (next % 8).to_f32() * cell + inset, (next / 8).to_f32() * cell + inset, look.stretch, mode,
-                p.vel.x, p.vel.y, p.vel.z, made + share.min(0.996)]
+                from.x, from.y, from.z, mode, way.x, way.y, way.z, made]
             {
                 sd.push(f)
             }
@@ -442,15 +603,15 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
         bounds[batch] = sb
     }
 
-    for batch in 0..2u64 {
-        let glow = batch == 1
+    // Beams, arcs and trails glow or are lit; only tails can be flat.
+    for batch in 0..3u64 {
         let slot = 3 + batch
         let bc = Bounds.empty()
         firsts[slot] = (rd.len() / RIBBON_FLOATS).to_u32()
         for ti in 0..trails.trails.len() {
             let trail = trails.trails[ti]
             let style = trail.style
-            if style.additive != glow { continue }
+            if ribbon_batch(style.additive) != batch { continue }
             let pts = trail.points
             if pts.len() < 2 { continue }
             for i in 0..pts.len() - 1 {
@@ -472,13 +633,13 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
         for path in sim.tails {
             if !path.used { continue }
             let look = sim.specs[path.spec.to_u64()].look
-            if (look.kind != Kind.Flat) != glow { continue }
+            if tail_batch(look.kind) != batch { continue }
             let .Some(tail) = look.tail else { continue }
             push_tail(mut rd, mut bc, path, tail)
         }
         for i in 0..trails.beams.len() {
             let b = trails.beams[i]
-            if b.additive != glow { continue }
+            if ribbon_batch(b.additive) != batch { continue }
             let fade = (1.0 - b.age / b.life).max(0.0).min(1.0)
             let c = math.Vec4 { x: b.color.x, y: b.color.y, z: b.color.z, w: b.color.w * fade }
             let tan = b.to.sub(b.from).normalize_or_zero()
@@ -488,7 +649,7 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
         }
         for ai in 0..trails.arcs.len() {
             let arc = trails.arcs[ai]
-            if arc.additive != glow { continue }
+            if ribbon_batch(arc.additive) != batch { continue }
             let pts = arc.points
             if pts.len() < 2 { continue }
             let fade = (1.0 - arc.age / arc.life).max(0.0).min(1.0)
@@ -535,13 +696,12 @@ pub fn Display.show(mut d: Display, mut gpu: artery.gpu.Stream, sim: Sim, trails
             count: 6, first_instance: firsts[batch], instances: counts[batch], center: b.center(), radius: b.radius(), shadows: false
         })
     }
-    for batch in 0..2u64 {
+    for batch in 0..3u64 {
         let slot = 3 + batch
         if counts[slot] == 0 { continue }
         let b = bounds[slot]
-        let surface = if batch == 0 { d.soft_ribbon } else { d.glow_ribbon }
         out.push(artery.render.Draw {
-            surface: surface, groups: [.None, .None, .None], vertices: [.Some(d.ribbon_quad), .Some(d.ribbon_buffer)]
+            surface: d.ribbons[batch], groups: [.None, .None, .None], vertices: [.Some(d.ribbon_quad), .Some(d.ribbon_buffer)]
             count: 6, first_instance: firsts[slot], instances: counts[slot], center: b.center(), radius: b.radius(), shadows: false
         })
     }

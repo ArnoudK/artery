@@ -26,8 +26,8 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 
 - What is hidden behind something near is still drawn.
 - Only lit and burning particles sort among themselves. Ribbons, tails, glowing sprites and water sort as whole draws, so put particles after water behind them, as `demos/water` does.
-- Small fast drops, such as `splash`, look faint over bright water.
-- Smoke casts no shadow, on the ground or itself, and a camera inside it sees sprites fade out. Tails and trails take no light.
+- Smoke casts no shadow on the ground or on other things: only what is solid or has holes is drawn into shadow maps. It shades itself as one soft cloud for each emitter, so gaps and separate plumes of one emitter do not show in that shade, and emitters do not shade each other.
+- Standing inside thick smoke costs more GPU time than looking at it: 1 to 2 ms more at 1080p in a cloud of 160 puffs.
 - See-through models cost a draw each. Very different detail models show a stipple until smoothing settles, or with it off.
 - Fine ground detail ends about 100 m away, and softens earlier from very low down (limit: `anisotropy`).
 - Clouds drift but never grow, turn or dissolve. Big ones overhead have smooth faces, and low quality blurs them all.
