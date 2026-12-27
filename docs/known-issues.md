@@ -40,7 +40,6 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - Caustics and shafts under water are patterns, not the light of the waves above them. Shade falls on them along the straight way to the sun, not bent as in water, like the shade on the bed.
 - A stone's wake in a river fades out beyond the 75% that contact shadows see past the picture. Without them, as at low quality, it fades towards the picture's edge. Stones that something nearer hides leave none.
 - Rapids lift the surface but never curl over, and none form where the river is quiet. Foam nets look coarse from a hand's breadth away.
-- Far haze takes its colour from one sharp point of sky for each column (`r_fog_of` and `r_fog_skylight` in `render/wgsl/around.blood`), so clouds at the horizon draw faint upright streaks over far land. Water undoes this for itself in `w_soft_haze`; once the haze is mended, that goes.
 - Wide open sea is greyish at noon under broken cloud, and the sun's glints on near waves are large patches rather than sparkles.
 
 ## People
