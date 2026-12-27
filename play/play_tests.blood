@@ -1559,6 +1559,130 @@ test "a path walker steps around someone standing in its way" (seed: u64) {
     assert stage.pose(ea).at.distance(v3(2.5, 0.0, 0.0)) < 0.6
 }
 
+/// Puts a row of solid plants on the ground as a level's rules would, without waiting for them to grow.
+fn plant_row(mut s: Set, mut stage: artery.engine.Stage, plants: [artery.scatter.Plant]) {
+    let row = s.plant_rows[0]
+    let ps = std.mem.replace(mut s.records[row].plants, .None) ?? assert false
+    for c in ps.collider_chunks { drop_collider_chunk(mut stage, c) }
+    ps.collider_chunks.clear()
+    let widest: f32 = 0.0
+    let chunks: Vec<(i64, i64)> = []
+    for p in plants {
+        widest = widest.max((plant_core(p) ?? assert false).radius)
+        let at = ((p.at.x / ps.collider_chunk).floor().to_i64(), (p.at.z / ps.collider_chunk).floor().to_i64())
+        if !chunks.contains(at) { chunks.push(at) }
+    }
+    for at in chunks {
+        let (bodies, held): (Vec<PlantCollider>, Vec<artery.scatter.Plant>) = ([], [])
+        for p in plants {
+            if (p.at.x / ps.collider_chunk).floor().to_i64() == at.0 && (p.at.z / ps.collider_chunk).floor().to_i64() == at.1 { grow_collider(mut stage, p, mut bodies, mut held) }
+        }
+        assert held.len() == 0
+        ps.collider_chunks.push(ColliderChunk { cx: at.0, cz: at.1, bodies: move bodies, widest: widest })
+    }
+    s.records[row].plants = .Some(move ps)
+}
+
+/// A flat level with solid plants, and someone at -10 who has the parts given.
+fn planted(plants: [artery.scatter.Plant], move part: artery.level.Part, mut stage: artery.engine.Stage, mut out: artery.app.Output) -> Set fails { std.json.Bad } {
+    let k = kinds()
+    let l = artery.level.Level.new()
+    l.put(artery.level.Item { id: 1, name: "ground", parts: [k.list[k.find("terrain") ?? 0].fresh()] }, 0)
+    l.put(artery.level.Item { id: 2, name: "a", parts: [walker_part()?, part], pose: artery.world.Pose { at: v3(-10.0, 0.0, 0.0) } }, 1)
+    let wild = k.list[k.find("plants") ?? 0].fresh()
+    wild.value = artery.store.put(wild.value, "rules", artery.store.list([]))
+    wild.value = artery.store.put(wild.value, "grass_reach", artery.store.number_f(0.0))
+    wild.value = artery.store.put(wild.value, "plant_reach", artery.store.number_f(0.0))
+    l.put(artery.level.Item { id: 3, name: "wild", parts: [wild] }, 2)
+    let s = Set.new()
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    flat_ground_into(mut s, 0, mut stage, mut out)
+    plant_row(mut s, mut stage, plants)
+    s
+}
+
+fn solid_plant(mut d: artery.world.Dice, x: f32) -> artery.scatter.Plant {
+    let (kind, variant, size): (u32, u32, f32) = [
+        (artery.scatter.TREE, 0u32, 9.0f32), (artery.scatter.TREE, 8, 6.0), (artery.scatter.ROCK, 5, 2.5), (artery.scatter.ROCK, 14, 1.0), (artery.scatter.ROCK, 11, 2.0)
+        (artery.scatter.BUSH, 3, 1.8), (artery.scatter.BUSH, 4, 1.6), (artery.scatter.BUSH, 9, 2.4)
+    ][d.below(8).to_u64()]
+    // Dead in the way, or off it by next to nothing.
+    let aside: f32 = if d.below(2) == 0 { 0.0 } else { d.between(-0.02, 0.02) }
+    artery.scatter.Plant { at: v3(x, 0.0, aside), normal: math.Vec3.Y, yaw: 0.0, size: size * d.between(0.8, 1.2), kind: kind, variant: variant, layer: 0, tone: 0.5, wet: 0.0 }
+}
+
+test "a walker goes straight through a line of trunks, boulders and bushes, touches none, and arrives" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let plants: Vec<artery.scatter.Plant> = []
+    for i in 0..6u32 { plants.push(solid_plant(mut d, i.to_f32() * 3.3 - 7.5 + d.between(-0.3, 0.3))) }
+    // One time it finds its way by the mesh, which knows nothing of plants, and one time it follows points.
+    let agent = seed % 2 == 0
+    let part = if agent { nav_part("nav_agent", r#"{"profile":"humanoid","speed":1.5,"stopping_distance":0.3}"#)? }
+        else { nav_part("path_walker", r#"{"points":[[0.0,0.0,0.0],[12.0,0.0,0.0]],"speed":1.5,"turn_rate":12.0,"loop":false,"reach":0.3}"#)? }
+    part.value = artery.store.put(part.value, "speed", artery.store.number_f(d.between(1.0, 2.5).to_f64()))
+    let s = planted(plants, move part, mut stage, mut out)?
+    let e = s.entity(2) ?? artery.world.NOBODY
+    if agent { assert s.navigate(mut stage, 2, v3(12.0, 0.0, 0.0)) }
+    let (row, nearest, highest, time) = (stage.walkers.row(e) ?? assert false, 1000.0f32, 0.0f32, 0.0f32)
+    while stage.pose(e).at.x < 11.5 && time < 40.0 {
+        s.step(mut stage, 1.0 / 60.0)
+        stage.move_all()
+        time += 1.0 / 60.0
+        let at = stage.pose(e).at
+        highest = highest.max(at.y)
+        for p in plants { nearest = nearest.min(math.Vec2.new(at.x - p.at.x, at.z - p.at.z).length() - (plant_core(p) ?? assert false).radius - 0.3) }
+    }
+    for _ in 0..60 { s.step(mut stage, 1.0 / 60.0); stage.move_all() }
+    assert stage.pose(e).at.distance(v3(12.0, 0.0, 0.0)) < 0.5
+    if agent { assert s.navigation(2) == "arrived" }
+    // It keeps off them, so it does not ride up by its stair either.
+    assert nearest > 0.0 && highest < 0.05
+    assert stage.walkers.rows[row].wish == math.Vec3.ZERO || !agent
+}
+
+test "a walker whose goal a plant stands on arrives beside the plant" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let (corner, last) = (solid_plant(mut d, -4.0), solid_plant(mut d, 5.0))
+    let agent = seed % 2 == 0
+    let part = if agent { nav_part("nav_agent", r#"{"profile":"humanoid","speed":1.5,"stopping_distance":0.1}"#)? }
+        else { nav_part("path_walker", r#"{"points":[[-4.0,0.0,0.0],[5.0,0.0,0.0]],"speed":1.5,"turn_rate":12.0,"loop":false,"reach":0.1}"#)? }
+    let s = planted([corner, last], move part, mut stage, mut out)?
+    let e = s.entity(2) ?? artery.world.NOBODY
+    if agent { assert s.navigate(mut stage, 2, v3(5.0, 0.0, 0.0)) }
+    for _ in 0..900 { s.step(mut stage, 1.0 / 60.0); stage.move_all() }
+    let away = math.Vec2.new(stage.pose(e).at.x - last.at.x, stage.pose(e).at.z - last.at.z).length() - (plant_core(last) ?? assert false).radius
+    assert away > 0.29 && away < 0.3 + artery.crowd.POST_ROOM + BESIDE + 0.05
+    assert stage.walkers.rows[stage.walkers.row(e) ?? assert false].wish == math.Vec3.ZERO
+    if agent { assert s.navigation(2) == "arrived" }
+}
+
+test "once warm, steering round plants and other walkers takes no memory" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let out = artery.app.Output.new()
+    let stage = artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out)
+    let plants: Vec<artery.scatter.Plant> = []
+    for i in 0..6u32 { plants.push(solid_plant(mut d, i.to_f32() * 3.0 - 7.5)) }
+    let s = planted(plants, nav_part("path_walker", r#"{"points":[[12.0,0.0,0.0]],"speed":1.5,"turn_rate":12.0,"loop":false,"reach":0.3}"#)?, mut stage, mut out)?
+    let e = s.entity(2) ?? artery.world.NOBODY
+    let row = stage.walkers.row(e) ?? assert false
+    let allocated: u64 = 0
+    for i in 0..400u32 {
+        s.step(mut stage, 1.0 / 60.0)
+        stage.walkers.rows[row].wish = v3(1.5, 0.0, 0.0)
+        // `step` has said how far its goal is, so this steers it once more.
+        let before = std.perf.heap_allocs()
+        avoid_walkers(mut s, mut stage, 1.0 / 60.0)
+        if i > 60 { allocated += std.perf.heap_allocs() - before }
+        stage.move_all()
+    }
+    assert allocated == 0
+}
+
 test "navigation agents going opposite ways avoid each other and arrive" (seed: u64) {
     let d = artery.world.Dice { state: seed }
     let speed = 1.2 + d.between(0.0, 0.4)

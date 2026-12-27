@@ -7,7 +7,8 @@
 /// makes walkers circle in front of a doorway and block it. Velocities come from one snapshot of
 /// every walker, so the same snapshot always gives the same velocities. Only walkers whose
 /// heights meet where their ways do see each other, so one who goes up onto a bridge and one who goes
-/// through under it both go straight on.
+/// through under it both go straight on. What stands still is a `SteerPost`: walkers go round posts first, and then keep
+/// clear of each other.
 namespace artery.crowd
 
 /// Neighbours each walker considers, nearest first.
@@ -21,7 +22,9 @@ const STEER_STOPPED: f32 = 0.02
 const STEER_EPSILON: f32 = 0.00001
 
 /// One walker in a snapshot, on the ground plane. `position` and `preferred` are (x, z). It takes the
-/// heights from `feet` to `feet + height`, and `climb` is how fast it goes up, in metres a second.
+/// heights from `feet` to `feet + height`, and `climb` is how fast it goes up, in metres a second. `far` is how many
+/// metres it means to go on this way, for it need not go round what stands beyond. The posts near it are `posts` of those
+/// given to `Steer.solve`, from `first_post` on.
 @derive(Copy) pub struct SteerWalker {
     pub position: math.Vec2
     pub velocity: math.Vec2
@@ -32,6 +35,9 @@ const STEER_EPSILON: f32 = 0.00001
     pub preferred: math.Vec2
     pub max_speed: f32
     pub avoids: bool
+    pub far: f32 = 1000.0
+    pub first_post: u32 = 0
+    pub posts: u32 = 0
 }
 
 @derive(Copy) struct SteerLine { point: math.Vec2, direction: math.Vec2 }
@@ -82,9 +88,13 @@ pub struct Steer {
     slots: Vec<SteerSlot>
     cell: f32
     reach: f32
+    arcs: Vec<SteerArc>
+    near: Vec<SteerNear>
+    lines: Vec<SteerLine>
+    projected: Vec<SteerLine>
 }
 
-pub fn Steer.new() -> Steer { Steer { starts: [], slots: [], cell: 1.0, reach: 0.0 } }
+pub fn Steer.new() -> Steer { Steer { starts: [], slots: [], cell: 1.0, reach: 0.0, arcs: [], near: [], lines: [], projected: [] } }
 
 @overflow(wrap)
 fn steer_bucket(x: i64, z: i64, mask: u64) -> u64 {
@@ -165,37 +175,47 @@ fn Steer.nearest(s: Steer, walkers: [SteerWalker], me: u64, range: f32, mut near
     }
 }
 
-fn Steer.choose(s: Steer, walkers: [SteerWalker], horizon: f32, step: f32, mut out: [math.Vec2]) {
-    let near: Vec<SteerNear> = Vec.with_capacity(STEER_MAX_NEIGHBOURS)
-    let lines: Vec<SteerLine> = Vec.with_capacity(STEER_MAX_NEIGHBOURS)
-    let projected: Vec<SteerLine> = Vec.with_capacity(STEER_MAX_NEIGHBOURS)
+fn Steer.choose(mut s: Steer, walkers: [SteerWalker], posts: [SteerPost], horizon: f32, step: f32, mut out: [math.Vec2]) {
+    let arcs = std.mem.take(mut s.arcs)
+    let near = std.mem.take(mut s.near)
+    let lines = std.mem.take(mut s.lines)
+    let projected = std.mem.take(mut s.projected)
     for i in 0..walkers.len() {
         let walker = walkers[i]
         out[i] = walker.preferred
         if !walker.avoids { continue }
+        let own = posts[walker.first_post.to_u64()..(walker.first_post + walker.posts).to_u64()]
+        let preferred = steer_round(walker, own, horizon, mut arcs)
+        out[i] = preferred
         s.nearest(walkers, i, s.reach + walker.max_speed * horizon + walker.radius, mut near)
+        if near.len() == 0 { continue }
         lines.clear()
         for n in near { lines.push(steer_avoidance_line(walker, walkers[n.index.to_u64()], horizon, step)) }
-        let preferred = walker.preferred
-        if lines.len() > 0 {
-            let stopped = walker.velocity.length() < preferred.length() * STEER_STOPPED
-            let turn = if stopped { STEER_STOPPED_RIGHT } else { STEER_KEEP_RIGHT }
-            preferred = preferred.add(math.Vec2.new(-preferred.y, preferred.x).scale(turn))
+        for p in own {
+            let room = walker.radius + p.radius + walker.max_speed * POST_HORIZON
+            if p.position.distance_sq(walker.position) < room * room && steer_meets(walker, p.as_walker()) { lines.push(steer_avoidance_line(walker, p.as_walker(), POST_HORIZON, step)) }
         }
+        let stopped = walker.velocity.length() < preferred.length() * STEER_STOPPED
+        let turn = if stopped { STEER_STOPPED_RIGHT } else { STEER_KEEP_RIGHT }
+        preferred = preferred.add(math.Vec2.new(-preferred.y, preferred.x).scale(turn))
         let solved = steer_solve_lines(lines, walker.max_speed, preferred, false)
         out[i] = if solved.failed < lines.len() {
             steer_closest_violation(lines, mut projected, solved.failed, walker.max_speed, solved.velocity)
         } else { solved.velocity }
     }
+    s.arcs = move arcs
+    s.near = move near
+    s.lines = move lines
+    s.projected = move projected
 }
 
 /// Writes into `out` the velocity each walker takes this tick, in `walkers` order. Walkers that do
 /// not avoid keep their preferred velocity. `step` is the tick length, used to separate walkers
 /// that already overlap.
-pub fn Steer.solve(mut s: Steer, walkers: [SteerWalker], horizon: f32, step: f32, mut out: [math.Vec2]) {
+pub fn Steer.solve(mut s: Steer, walkers: [SteerWalker], posts: [SteerPost], horizon: f32, step: f32, mut out: [math.Vec2]) {
     if walkers.len() == 0 { return }
     s.index(walkers, horizon)
-    s.choose(walkers, horizon, step, mut out)
+    s.choose(walkers, posts, horizon, step, mut out)
 }
 
 fn steer_avoidance_line(walker: SteerWalker, other: SteerWalker, horizon: f32, step: f32) -> SteerLine {

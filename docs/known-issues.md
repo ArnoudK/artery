@@ -34,7 +34,6 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - Cloud shadows are 32 m texels, 8 km each way, then an even mean. Under a closed sky they fade into one dim light. High thin clouds cast none.
 - The first cloud costs one picture a few milliseconds more, to make the shapes all clouds share.
 - Leaves are flat cards: edges and folds show from a hand's breadth away, and pine needles are coarse.
-- Tundra shrubs, crags, dead trees, dwarf birches, ferns, crystals, logs, stumps and reeds have one shape each.
 - Grass casts no shadow.
 - Caustics and shafts under water are patterns, not the light of the waves above them. Shade falls on them along the straight way to the sun, not bent as in water, like the shade on the bed.
 - A stone's wake in a river fades out beyond the 75% that contact shadows see past the picture. Without them, as at low quality, it fades towards the picture's edge. Stones that something nearer hides leave none.
@@ -81,7 +80,7 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - A level larger than memory cannot be loaded in parts.
 - Land views take 1.5–15 s to load.
 - A plants rule names one prefab file, and copies do not open levels nested in them.
-- Navigation knows nothing of trunks, boulders and bushes: walkers slide along them, and one that meets one head on may stay there.
+- Paths know nothing of trunks, boulders and bushes. Walkers with `nav_agent` or `path_walker` steer round those they reach within some 2 s, but where growth stands so close that it forms walls, one may circle in a pocket. Walkers that a game moves by `wish` itself do not steer.
 - A walker that slides round something upright, such as a trunk, rides up by its `stair` until it is past. One that is lifted so also stops at a passage lower than its height and `stair` together.
 
 ## Effects, sound and animation

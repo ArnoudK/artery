@@ -1,0 +1,82 @@
+/// How walkers steer round what stands still, such as trunks, boulders and bushes. A walker looks a little way ahead and
+/// sees which directions run into something. If its own way is among them it takes the free direction that turns it least,
+/// so it goes round several that stand close as round one. Dead in front of one it goes to the right, and the side it
+/// already goes to counts for more, so it does not waver. Where nothing is free it looks less far, and at last goes on.
+namespace artery.crowd
+
+/// Room kept between a walker and what it goes round.
+pub const POST_ROOM: f32 = 0.08
+/// How much further than to where it begins to turn a walker sees, so that it knows then which side is open. Whoever
+/// lists the posts near a walker lists those within its speed times the horizon times this.
+pub const POST_SEEN: f32 = 1.5
+/// Seconds within which walkers who avoid each other do not push each other into what stands still.
+const POST_HORIZON: f32 = 0.5
+/// How much turning away from where it already goes counts, against turning away from where it wishes to go.
+const POST_KEEP: f32 = 1.5
+/// Radians a walker turns further than it must, so that rounding leaves it clear.
+const POST_CLEAR: f32 = 0.01
+
+/// Something upright that stands still, as wide as `radius` and as high as from `feet` to `feet + height`.
+@derive(Copy) pub struct SteerPost { pub position: math.Vec2, pub radius: f32, pub feet: f32, pub height: f32 }
+
+/// The directions that run into a post: `half` to either side of `middle`, in radians to the right of the way a walker
+/// wishes to go, and how far it is to the post.
+@derive(Copy) struct SteerArc { middle: f32, half: f32, near: f32 }
+
+fn SteerPost.as_walker(p: SteerPost) -> SteerWalker {
+    SteerWalker { position: p.position, velocity: math.Vec2.ZERO, radius: p.radius, feet: p.feet, height: p.height, climb: 0.0, preferred: math.Vec2.ZERO, max_speed: 0.0, avoids: false }
+}
+
+fn turned_back(angle: f32) -> f32 { if angle > std.f32.PI { angle - std.f32.TAU } else if angle < -std.f32.PI { angle + std.f32.TAU } else { angle } }
+
+/// How far one must turn to `side`, 1 for the right and -1 for the left, until no post within `look` is in the way.
+fn free_turn(arcs: [SteerArc], side: f32, look: f32) -> Option<f32> {
+    let turn: f32 = 0.0
+    loop {
+        let further = turn
+        for a in arcs {
+            if a.near >= look { continue }
+            let off = turned_back(turn * side - a.middle)
+            if off.abs() < a.half { further = further.max(turn + a.half - off * side + POST_CLEAR) }
+        }
+        if further == turn { return .Some(turn) }
+        if further > std.f32.PI { return .None }
+        turn = further
+    }
+}
+
+/// The velocity that takes a walker past the posts near it, as fast as the one it prefers.
+fn steer_round(w: SteerWalker, posts: [SteerPost], horizon: f32, mut arcs: Vec<SteerArc>) -> math.Vec2 {
+    let speed = w.preferred.length()
+    if speed < STEER_EPSILON || posts.len == 0 { return w.preferred }
+    let ahead = w.preferred.scale(1.0 / speed)
+    let right = math.Vec2.new(-ahead.y, ahead.x)
+    let goal = w.position.add(ahead.scale(w.far))
+    let look: f32 = (speed * horizon).min(w.far)
+    let seen: f32 = (speed * horizon * POST_SEEN).min(w.far)
+    let blocked = false
+    arcs.clear()
+    for p in posts {
+        if !steer_meets(w, p.as_walker()) { continue }
+        let offset = p.position.sub(w.position)
+        let (far, need) = (offset.length(), w.radius + p.radius)
+        // What it walks to may be closer to the post than the room it keeps.
+        let both: f32 = need + (goal.distance(p.position) - need).max(0.0).min(POST_ROOM)
+        if far - both >= seen { continue }
+        let along: f32 = offset.dot(ahead).max(0.0).min(look)
+        if offset.distance(ahead.scale(along)) < both - 0.001 { blocked = true }
+        // One that stands too close already moves off as it goes round.
+        let half: f32 = if far > both { (both / far).asin() } else { std.f32.PI * 0.5 + (both - far) / both }
+        arcs.push(SteerArc { middle: offset.dot(right).atan2(offset.dot(ahead)), half: half, near: far - both })
+    }
+    if !blocked { return w.preferred }
+    let going: f32 = if w.velocity.length() < speed * STEER_STOPPED { 0.0 } else { w.velocity.dot(right).atan2(w.velocity.dot(ahead)) }
+    for share in [1.0f32, 0.5, 0.25] {
+        let (to_right, to_left) = (free_turn(arcs, 1.0, seen * share), free_turn(arcs, -1.0, seen * share))
+        // Exactly in front of one both sides cost the same but for rounding, and it goes to the right.
+        let costs: f32 = if to_right is .Some(r) { r + POST_KEEP * (r - going).abs() - 0.001 } else { std.f32.INFINITY }
+        let turn: f32 = if to_left is .Some(l) && l + POST_KEEP * (l + going).abs() < costs { -l } else if to_right is .Some(r) { r } else { continue }
+        return ahead.scale(turn.cos()).add(right.scale(turn.sin())).scale(speed)
+    }
+    w.preferred
+}

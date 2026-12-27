@@ -1,26 +1,59 @@
-/// Walkers on paths bend around each other and around other walkers with reciprocal avoidance. Those on another
-/// floor, or on and under a bridge, go on as if alone.
+/// Walkers on paths go round trunks, boulders and bushes, and bend around each other and around other walkers with
+/// reciprocal avoidance. Those on another floor, or on and under a bridge, go on as if alone.
 namespace artery.play
 
 /// Seconds of walking ahead that avoidance keeps clear.
 const AVOID_HORIZON: f32 = 2.0
 /// Seconds over which going up or down is evened out, for steps lift a walker by jerks.
 const CLIMB_EASE: f32 = 0.4
+/// Metres beyond the room it keeps at which a walker is beside a plant that stands on its goal.
+const BESIDE: f32 = 0.15
 
 /// How fast someone goes up, evened out over steps.
 @derive(Copy) struct Climb { who: artery.world.Entity, up: f32 }
 
-fn astep_row_in(moving: [u64], row: u64) -> bool {
-    for x in moving { if x == row { return true } }
+/// Lists the solid plants that a walker may meet on its way within `look` metres.
+fn posts_near(s: Set, w: artery.physics.Walker, look: f32, mut posts: Vec<artery.crowd.SteerPost>) {
+    for row in s.plant_rows {
+        let .Some(ps) = s.records[row].plants else { continue }
+        for c in ps.collider_chunks {
+            if collider_gap(w.feet, c.cx.to_f32() * ps.collider_chunk, c.cz.to_f32() * ps.collider_chunk, ps.collider_chunk) > look + w.radius + c.widest + artery.crowd.POST_ROOM { continue }
+            for p in c.bodies {
+                let (dx, dz, reach) = (p.at.x - w.feet.x, p.at.z - w.feet.z, look + w.radius + p.radius + artery.crowd.POST_ROOM)
+                if dx * dx + dz * dz < reach * reach { posts.push(p.post()) }
+            }
+        }
+    }
+}
+
+fn PlantCollider.post(p: PlantCollider) -> artery.crowd.SteerPost {
+    artery.crowd.SteerPost { position: math.Vec2.new(p.at.x, p.at.z), radius: p.radius, feet: p.at.y - p.height * 0.5, height: p.height }
+}
+
+/// Whether a plant stands on a place a walker goes to, and the walker beside that plant. It comes no nearer.
+fn beside_plant(s: Set, w: artery.physics.Walker, goal: math.Vec3) -> bool {
+    for row in s.plant_rows {
+        let .Some(ps) = s.records[row].plants else { continue }
+        for c in ps.collider_chunks {
+            if collider_gap(goal, c.cx.to_f32() * ps.collider_chunk, c.cz.to_f32() * ps.collider_chunk, ps.collider_chunk) > w.radius + c.widest { continue }
+            for p in c.bodies {
+                let need = w.radius + p.radius
+                let (gx, gz, fx, fz) = (p.at.x - goal.x, p.at.z - goal.z, p.at.x - w.feet.x, p.at.z - w.feet.z)
+                let reach = need + artery.crowd.POST_ROOM + BESIDE
+                if gx * gx + gz * gz < need * need && fx * fx + fz * fz < reach * reach && (p.at.y - goal.y).abs() < p.height + 1.0 { return true }
+            }
+        }
+    }
     false
 }
 
-/// Changes the wishes of path walkers so they do not walk through each other or anyone else.
-/// Every walker in the stage is seen as an obstacle; only those in `moving` steer.
-fn avoid_walkers(mut s: Set, mut stage: artery.engine.Stage, moving: [u64], seconds: f32) {
-    if moving.len() == 0 || seconds <= 0.0 { return }
+/// Changes the wishes of path walkers so they do not walk into plants, each other or anyone else. Every walker in the
+/// stage is seen as an obstacle; only those steer that have a way to go in `s.steer_far`.
+fn avoid_walkers(mut s: Set, mut stage: artery.engine.Stage, seconds: f32) {
     let row_count = stage.walkers.rows.len()
-    if row_count == 0 { return }
+    if seconds <= 0.0 || !(s.steer_far.any { f => f > 0.0 }) { return }
+    let posts = std.mem.take(mut s.steer_posts)
+    posts.clear()
     let bodies = std.mem.take(mut s.steer_bodies)
     let out = std.mem.take(mut s.steer_out)
     let steers = std.mem.take(mut s.steer_paths)
@@ -40,26 +73,30 @@ fn avoid_walkers(mut s: Set, mut stage: artery.engine.Stage, moving: [u64], seco
         let most: f32 = math.Vec2.new(w.went.x, w.went.z).length()
         climbs[i].up += (w.went.y - climbs[i].up) * ease
         let climb: f32 = climbs[i].up.max(-most).min(most)
-        let is_path = astep_row_in(moving, i)
+        let is_path = s.steer_far[i] > 0.0
         let want = if is_path { w.wish } else { w.went }
         let preferred = math.Vec2.new(want.x, want.z)
         let velocity = math.Vec2.new(w.went.x, w.went.z)
         let avoids = is_path && preferred.length_sq() > 0.0
+        let first = posts.len()
+        if avoids { posts_near(s, w.it, (preferred.length() * AVOID_HORIZON * artery.crowd.POST_SEEN).min(s.steer_far[i]), mut posts) }
         bodies.push(artery.crowd.SteerWalker {
             position: math.Vec2.new(w.it.feet.x, w.it.feet.z), velocity: velocity, radius: w.it.radius
             feet: w.it.feet.y, height: if w.it.low { w.it.crouched } else { w.it.standing }, climb: climb
             preferred: preferred, max_speed: if avoids { preferred.length().max(0.05) } else { velocity.length() }, avoids: avoids
+            far: s.steer_far[i], first_post: first.to_u32(), posts: (posts.len() - first).to_u32()
         })
         out.push(math.Vec2.ZERO)
         steers.push(avoids)
     }
-    s.steer.solve(bodies, AVOID_HORIZON, seconds, mut out)
+    s.steer.solve(bodies, posts, AVOID_HORIZON, seconds, mut out)
     for i in 0..row_count {
         if !steers[i] { continue }
         let v = out[i]
         if !v.is_finite() { continue }
         stage.walkers.rows[i].wish = v3(v.x, 0.0, v.y)
     }
+    s.steer_posts = move posts
     s.steer_climbs = move climbs
     s.steer_bodies = move bodies
     s.steer_out = move out
