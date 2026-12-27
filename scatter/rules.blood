@@ -62,10 +62,14 @@ pub struct Rule {
     pub asset: u32 = 0xFFFFFFFF
 }
 
-/// What a candidate for a plant takes.
+/// What looking at the ground under a place takes, and one round of settling a cell.
 const CELL_WORK: u64 = 19
+const DART_WORK: u64 = 3
 
-const ROUGH: f32 = 1048576.0
+/// Where nothing stands: further from everything than any spacing.
+const NOWHERE: f32 = 1e30
+/// How many places a cell tries in a round after the first.
+const TRIES: u32 = 4
 
 fn cell_hash(cx: i64, cz: i64, salt: u32) -> u32 {
     let x = (cx + 2097152).to_u32()
@@ -73,55 +77,154 @@ fn cell_hash(cx: i64, cz: i64, salt: u32) -> u32 {
     artery.terrain.scramble(x, z, salt)
 }
 
-/// Gathers what grows in the rectangle between two corners. Every cell of the world has its own
-/// few candidates, so the same ground gives the same plants whatever rectangle or order it is
-/// asked in, and enough spacing that no two stand closer than a rule's spacing. Gives about how long it took, in units
-/// of some ten nanoseconds.
+/// One place in every cell of a grid, or none, no two nearer than a rule's spacing.
+struct Places {
+    /// Cells along each side, and the first of them.
+    wide: u64 = 0
+    deep: u64 = 0
+    first_x: i64 = 0
+    first_z: i64 = 0
+    x: Vec<f32> = []
+    z: Vec<f32> = []
+    /// What each cell would like in this round, and who gives way to whom.
+    wish_x: Vec<f32> = []
+    wish_z: Vec<f32> = []
+    rank: Vec<u32> = []
+}
+
+fn wipe(mut list: Vec<f32>, count: u64) {
+    list.clear()
+    for _ in 0..count { list.push(NOWHERE) }
+}
+
+/// Whether nothing in the eight cells round `at` stands nearer to a place than the root of `near`.
+@inline fn clear_round(xs: [f32], zs: [f32], at: u64, wide: u64, x: f32, z: f32, near: f32) -> bool {
+    for row in [at - wide - 1, at - 1, at + wide - 1] {
+        for i in row..row + 3 {
+            if i == at { continue }
+            let (dx, dz): (f32, f32) = (xs[i] - x, zs[i] - z)
+            if dx * dx + dz * dz < near { return false }
+        }
+    }
+    true
+}
+
+/// How many rounds settle a rule that asks for `crowd` plants to a square as wide as its spacing.
+fn rounds_for(crowd: f32) -> u64 { 2 + (crowd * 8.0).min(3.0).to_u64() }
+
+/// Settles the grid in rounds. In each, cells without a place throw darts that land anywhere in them, and of darts too
+/// near one another the highest rank stays. So places lie as loosely as if there were no grid. A round looks two cells
+/// further, and what lies `2 * rounds - 1` cells inside the edges is the same whatever grid it is settled in.
+fn Places.settle(mut p: Places, cell: f32, spacing: f32, rounds: u64, salt: u32) {
+    let count = p.wide * p.deep
+    wipe(mut p.x, count)
+    wipe(mut p.z, count)
+    wipe(mut p.wish_x, count)
+    wipe(mut p.wish_z, count)
+    p.rank.clear()
+    for _ in 0..count { p.rank.push(0) }
+    let near: f32 = spacing * spacing
+    for round in 0..rounds {
+        let edge = round * 2
+        let tries = if round == 0 { 1u32 } else { TRIES }
+        let key = salt ^ (round.to_u32() + 1) * 64
+        for row in edge..p.deep - edge {
+            for col in edge..p.wide - edge {
+                let at = row * p.wide + col
+                p.wish_x[at] = NOWHERE
+                p.wish_z[at] = NOWHERE
+                if p.x[at] != NOWHERE { continue }
+                let (cx, cz) = (p.first_x + col.to_i64(), p.first_z + row.to_i64())
+                for t in 0..tries {
+                    let (a, b) = (cell_hash(cx, cz, key + t * 2), cell_hash(cx, cz, key + t * 2 + 1))
+                    let x: f32 = (cx.to_f32() + artery.terrain.share_of(a)) * cell
+                    let z: f32 = (cz.to_f32() + artery.terrain.share_of(b)) * cell
+                    if round > 0 && !clear_round(p.x, p.z, at, p.wide, x, z, near) { continue }
+                    p.wish_x[at] = x
+                    p.wish_z[at] = z
+                    // The bits that the place did not use.
+                    p.rank[at] = (a & 511) << 9 | b & 511
+                    break
+                }
+            }
+        }
+        for row in edge + 1..p.deep - edge - 1 {
+            for col in edge + 1..p.wide - edge - 1 {
+                let at = row * p.wide + col
+                let (x, z): (f32, f32) = (p.wish_x[at], p.wish_z[at])
+                if x == NOWHERE || !p.keeps(at, x, z, near) { continue }
+                p.x[at] = x
+                p.z[at] = z
+            }
+        }
+    }
+}
+
+/// Whether the wish of a cell outranks all wishes too near to it.
+@inline fn Places.keeps(p: Places, at: u64, x: f32, z: f32, near: f32) -> bool {
+    for row in [at - p.wide - 1, at - 1, at + p.wide - 1] {
+        for i in row..row + 3 {
+            if i == at { continue }
+            let (dx, dz): (f32, f32) = (p.wish_x[i] - x, p.wish_z[i] - z)
+            if dx * dx + dz * dz < near && p.rank[i] >= p.rank[at] { return false }
+        }
+    }
+    true
+}
+
+/// Gathers what grows in the rectangle between two corners. Every cell of the world settles its own place with its
+/// neighbours, so the same ground gives the same plants whatever rectangle or order it is asked in, no two of a rule
+/// stand closer than its spacing, and they show no rows. Where a rule asks for more than fit so, as many grow as find
+/// room. Gives about how long it took, in units of some ten nanoseconds.
 pub fn gather(g: artery.terrain.Ground, rules: [Rule], maps: [DensityMap], seed: u32,
     x0: f32, z0: f32, x1: f32, z1: f32, mut out: Vec<Plant>) -> u64 {
     let spent: u64 = 0
     let shape = g.shape
+    let places = Places {}
     for ri in 0..rules.len {
         let rule = rules[ri]
         if rule.density <= 0.0 || x1 <= x0 || z1 <= z0 { continue }
         let salt = artery.terrain.scramble(ri.to_u32(), 73, seed)
         let cell = std.num.max(rule.spacing, 1.0 / rule.density.sqrt())
+        let rounds = rounds_for(rule.spacing * rule.spacing / (cell * cell))
+        // One cell more, for a place on its far side may round to the corner.
+        let edge = rounds * 2
         let (start_x, start_z) = ((x0 / cell).floor().to_i64(), (z0 / cell).floor().to_i64())
         let (end_x, end_z) = ((x1 / cell).ceil().to_i64(), (z1 / cell).ceil().to_i64())
-        let steps_x = std.num.max(end_x - start_x, 0i64).to_u64()
-        let steps_z = std.num.max(end_z - start_z, 0i64).to_u64()
-        if steps_x * steps_z > 4000000 { continue }
-        spent += (steps_x + 1) * (steps_z + 1) * CELL_WORK
-        let usable = (cell - rule.spacing).max(0.0)
-        for dz in 0..steps_z + 1 {
-            let cz = start_z + dz.to_i64()
-            for dx in 0..steps_x + 1 {
-                let cx = start_x + dx.to_i64()
-                let r1 = cell_hash(cx, cz, salt ^ 1u32)
-                let r2 = cell_hash(cx, cz, salt ^ 2u32)
-                let x = cx.to_f32() * cell + rule.spacing * 0.5 + artery.terrain.share_of(r1) * usable
-                let z = cz.to_f32() * cell + rule.spacing * 0.5 + artery.terrain.share_of(r2) * usable
+        places.wide = std.num.max(end_x - start_x, 0i64).to_u64() + edge * 2
+        places.deep = std.num.max(end_z - start_z, 0i64).to_u64() + edge * 2
+        if places.wide * places.deep > 4000000 { continue }
+        places.first_x = start_x - edge.to_i64()
+        places.first_z = start_z - edge.to_i64()
+        places.settle(cell, rule.spacing, rounds, salt)
+        spent += places.wide * places.deep * rounds * DART_WORK + (places.wide - edge * 2) * (places.deep - edge * 2) * CELL_WORK
+        for row in edge - 1..places.deep - edge + 1 {
+            let cz = places.first_z + row.to_i64()
+            for col in edge - 1..places.wide - edge + 1 {
+                let cx = places.first_x + col.to_i64()
+                let (x, z): (f32, f32) = (places.x[row * places.wide + col], places.z[row * places.wide + col])
                 if x < x0 || x >= x1 || z < z0 || z >= z1 { continue }
-                let .Some(spot) = g.spot(x, z) else { continue }
-                if spot.hole { continue }
-                if rule.layer != ANY_LAYER && spot.layer != rule.layer { continue }
-                let .Some(masks) = g.masks(x, z) else { continue }
-                if rule.height.share(spot.height) <= 0.0 || rule.slope.share(masks.slope) <= 0.0
-                    || rule.flow.share(masks.flow) <= 0.0 || rule.curve.share(masks.curve) <= 0.0 { continue }
-                let r3 = cell_hash(cx, cz, salt ^ 3u32)
-                let r4 = cell_hash(cx, cz, salt ^ 4u32)
-                let r5 = cell_hash(cx, cz, salt ^ 5u32)
-                let r6 = cell_hash(cx, cz, salt ^ 6u32)
-                let share = rule.height.share(spot.height) * rule.slope.share(masks.slope)
-                    * rule.flow.share(masks.flow) * rule.curve.share(masks.curve)
-                if share <= 0.0 { continue }
+                // Each share is at most 1, so once the lot is over it nothing grows here, and the ground, which takes the
+                // most work, need not be looked at.
+                let lot = artery.terrain.share_of(cell_hash(cx, cz, salt ^ 5u32))
+                let share: f32 = 1.0
                 if rule.cluster_scale > 0.0 && rule.cluster_cover < 1.0 {
                     share *= artery.terrain.patch(x, z, rule.cluster_scale, rule.cluster_cover, salt)
+                    if lot >= share { continue }
                 }
                 if rule.density_map is .Some(mi) && mi.to_u64() < maps.len {
                     share *= maps[mi.to_u64()].share(shape, x, z)
+                    if lot >= share { continue }
                 }
-                if artery.terrain.share_of(r5) >= share { continue }
+                let .Some(spot) = g.spot(x, z) else { continue }
+                if spot.hole { continue }
+                if rule.layer != ANY_LAYER && spot.layer != rule.layer { continue }
+                share *= rule.height.share(spot.height)
+                if lot >= share { continue }
+                let .Some(masks) = g.masks(x, z) else { continue }
+                share *= rule.slope.share(masks.slope) * rule.flow.share(masks.flow) * rule.curve.share(masks.curve)
+                if lot >= share { continue }
+                let (r3, r4, r6) = (cell_hash(cx, cz, salt ^ 3u32), cell_hash(cx, cz, salt ^ 4u32), cell_hash(cx, cz, salt ^ 6u32))
                 let size = artery.terrain.mix(rule.low_size, rule.high_size, artery.terrain.share_of(r3))
                 let yaw = artery.terrain.share_of(r4) * std.f32.TAU
                 let tone = artery.terrain.share_of(r6)
