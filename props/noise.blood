@@ -1,0 +1,133 @@
+/// Noise that repeats, for pictures that tile, and noise in space, for worn shapes.
+namespace artery.props
+
+@overflow(wrap) @inline
+fn scramble(x: u32, y: u32, seed: u32) -> u32 {
+    let h = seed ^ x * 0x27D4EB2D ^ y * 0x9E3779B1
+    h = (h ^ h >> 15) * 0x2C1B3C6D
+    h = (h ^ h >> 12) * 0x297A2D39
+    h ^ h >> 15
+}
+
+/// The bits of a hash as 0 up to 1.
+@inline fn share(h: u32) -> f32 { std.f32.from_bits(h >> 9 | 0x3F800000) - 1.0 }
+
+/// The same, from other bits of it.
+@inline fn other_share(h: u32) -> f32 { std.f32.from_bits((h & 0xFFFF) << 7 | 0x3F800000) - 1.0 }
+
+@inline fn soft(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+/// 0 up to `low`, 1 from `high` on, and smooth between.
+@inline fn ramp(low: f32, high: f32, x: f32) -> f32 {
+    let t: f32 = ((x - low) / (high - low)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Keeps lattice lines above zero.
+const LATTICE: f32 = 4096.0
+
+/// A whole number brought into 0 up to `most`, as by a remainder that is never below zero.
+@inline fn within(whole: f32, most: u32) -> u32 {
+    let m = most.to_f32()
+    (whole - (whole / m).floor() * m).to_u32()
+}
+
+/// Smooth noise from about -1 to 1 that comes back after `wide` and `tall` units.
+fn tiled(x: f32, y: f32, wide: u32, tall: u32, seed: u32) -> f32 {
+    let (fx, fy): (f32, f32) = (x.floor(), y.floor())
+    let (u, v): (f32, f32) = (x - fx, y - fy)
+    let (x0, y0) = (within(fx, wide), within(fy, tall))
+    let (x1, y1): (u32, u32) = (if x0 + 1 == wide { 0 } else { x0 + 1 }, if y0 + 1 == tall { 0 } else { y0 + 1 })
+    let (a, b, c, d) = (lean(scramble(x0, y0, seed), u, v), lean(scramble(x1, y0, seed), u - 1.0, v), lean(scramble(x0, y1, seed), u, v - 1.0), lean(scramble(x1, y1, seed), u - 1.0, v - 1.0))
+    let (su, sv): (f32, f32) = (soft(u), soft(v))
+    mix(mix(a, b, su), mix(c, d, su), sv) * 1.5
+}
+
+@inline fn lean(h: u32, u: f32, v: f32) -> f32 { (share(h) * 2.0 - 1.0) * u + (other_share(h) * 2.0 - 1.0) * v }
+
+/// Layers of it, each half the size and half the height of the last.
+fn layered(x: f32, y: f32, wide: u32, tall: u32, layers: u32, seed: u32) -> f32 {
+    let (sum, high, grown): (f32, f32, u32) = (0.0, 0.5, 1)
+    for i in 0..layers {
+        sum += tiled(x * grown.to_f32(), y * grown.to_f32(), wide * grown, tall * grown, seed + i * 7919) * high
+        high *= 0.5
+        grown *= 2
+    }
+    sum
+}
+
+/// Noise that a picture needs as it lies, without bends: repeats across and up, layers, and seed.
+@derive(Copy) struct Field { wide: u32, tall: u32, layers: u32, seed: u32 }
+
+/// `layered` at every place of a row of a picture, at once. It is many times as fast, since a whole cell shares its corners.
+fn Field.row(f: Field, y: f32, mut out: Vec<f32>) {
+    let side = out.len()
+    for i in 0..side { out[i] = 0.0 }
+    let (high, grown): (f32, u32) = (0.75, 1)
+    for k in 0..f.layers {
+        let (wide, tall, seed) = (f.wide * grown, f.tall * grown, f.seed + k * 7919)
+        let at: f32 = y * tall.to_f32()
+        let row = at.floor()
+        let v: f32 = at - row
+        let sv: f32 = soft(v)
+        let y0 = within(row, tall)
+        let y1: u32 = if y0 + 1 == tall { 0 } else { y0 + 1 }
+        let step: f32 = wide.to_f32() / side.to_f32()
+        let i: u64 = 0
+        let (before, start) = (edge_of(scramble(0, y0, seed), scramble(0, y1, seed), v, sv), 0u64)
+        let first = before
+        for c in 0..wide {
+            let after = if c + 1 == wide { first } else { edge_of(scramble(c + 1, y0, seed), scramble(c + 1, y1, seed), v, sv) }
+            let end = std.num.min(((c + 1).to_u64() * side * 2 + wide.to_u64() - 1) / (wide.to_u64() * 2), side)
+            i = start
+            while i < end {
+                let u: f32 = (i.to_f32() + 0.5) * step - c.to_f32()
+                out[i] = out[i] + mix(before.0 * u + before.1, after.0 * (u - 1.0) + after.1, soft(u)) * high
+                i += 1
+            }
+            before = after
+            start = end
+        }
+        high *= 0.5
+        grown *= 2
+    }
+}
+
+/// How noise goes along X beside a lattice line, between the corners below and above: its slope, and its height on the line.
+@inline fn edge_of(low: u32, high: u32, v: f32, sv: f32) -> (f32, f32) {
+    (mix(share(low) * 2.0 - 1.0, share(high) * 2.0 - 1.0, sv), mix((other_share(low) * 2.0 - 1.0) * v, (other_share(high) * 2.0 - 1.0) * (v - 1.0), sv))
+}
+
+/// Points strewn one to a cell: how far the nearest is, how much farther the next, and the nearest's own number.
+fn cells(x: f32, y: f32, wide: u32, tall: u32, seed: u32) -> (f32, f32, u32) {
+    let (fx, fy): (f32, f32) = (x.floor(), y.floor())
+    let (ix, iy) = (within(fx, wide), within(fy, tall))
+    let (columns, rows): ([u32; 3], [u32; 3]) = ([if ix == 0 { wide - 1 } else { ix - 1 }, ix, if ix + 1 == wide { 0 } else { ix + 1 }], [if iy == 0 { tall - 1 } else { iy - 1 }, iy, if iy + 1 == tall { 0 } else { iy + 1 }])
+    let (near, next, who): (f32, f32, u32) = (9.0, 9.0, 0)
+    for j in 0..3u32 {
+        for i in 0..3u32 {
+            let h = scramble(columns[i.to_u64()], rows[j.to_u64()], seed)
+            let (dx, dy): (f32, f32) = (fx + i.to_f32() - 1.0 + share(h) - x, fy + j.to_f32() - 1.0 + other_share(h) - y)
+            let d: f32 = dx * dx + dy * dy
+            if d < near { next = near; near = d; who = h } else if d < next { next = d }
+        }
+    }
+    let far: f32 = near.sqrt()
+    (far, next.sqrt() - far, who)
+}
+
+/// Smooth noise in space, from -1 to 1.
+fn lumps(p: math.Vec3, seed: u32) -> f32 {
+    let f = p.floor()
+    let (u, v, w): (f32, f32, f32) = (soft(p.x - f.x), soft(p.y - f.y), soft(p.z - f.z))
+    let (x, y, z) = ((f.x + LATTICE).to_u32(), (f.y + LATTICE).to_u32(), (f.z + LATTICE).to_u32())
+    let (low, high) = (scramble(z, 77, seed), scramble(z + 1, 77, seed))
+    mix(square(x, y, u, v, low), square(x, y, u, v, high), w) * 2.0 - 1.0
+}
+
+/// Between the four corners of a square of the lattice.
+@inline fn square(x: u32, y: u32, u: f32, v: f32, seed: u32) -> f32 {
+    mix(mix(share(scramble(x, y, seed)), share(scramble(x + 1, y, seed)), u), mix(share(scramble(x, y + 1, seed)), share(scramble(x + 1, y + 1, seed)), u), v)
+}

@@ -87,9 +87,13 @@
 
 - **shape**: a `block` and a `plane` repeat a texture once a metre; a `ball`, `cylinder`, `capsule` and `cone` wrap it once around.
 - **paint**: `texture` multiplies `color`, and its alpha is the surface's. Pictures are resampled to the colour texture's size, or the first map's. The item shows once all are loaded.
-- **paint** and **model** share the folded `Finish` fields, from `coat` to `unlit`. Any `glass` above 0 draws through and bends what lies behind.
+- **paint**, **model** and **prop** share the folded `Finish` fields, from `coat` to `unlit`. Any `glass` above 0 draws through and bends what lies behind.
 - **toon**: works on shapes, models and figures and with all lights. Ink goes round silhouettes, thinner at folds and overlaps, and is hidden by what stands in front. Without this part it costs nothing.
 - **model**: `details` go by increasing `distance`.
+- **prop**: made from `kind`, `seed` and `wear`, with no file ([Props](design.md#props)). Items alike in these and in `Finish` share one mesh; `color` may differ and tints the main material alone: the timber, the stone, or a cottage's plaster.
+  - It stands on the item's origin with its front along +Z. `stone_bridge` (8 m), `timber_fence` and `stone_wall` (3 m each) run along X, and fences and walls join end to end. A bridge reaches 1.2 m below the ground and leaves 4.8 m open.
+  - `solid` gives it fixed boxes and cylinders. With a `body` part these move with it. `nav_agent` walks over bridges and in at cottage doors.
+  - It gives no light itself. A lantern's flame is at 0.62, 2.14, 0; put a `lamp` there on a child item. A fire wants a `lamp` and an `effect` too.
 - **figure**: `pieces` ride the skeleton by joint name; a joint of another name keeps its rest pose. Bodies with character extras need a `.shapes` file beside each model, and `morphs` then names creator shapes too ([Characters](characters.md)).
   - `height` above 0 scales it with its feet at the item's origin.
   - `soft_stacks`: groups of at least two names, each name in one group only. Where the sum of the moves is longer than the longest, only half the excess counts.
@@ -362,6 +366,28 @@ game2 uses degrees for cameras, motion and lights, radians for physics, and sRGB
 | `murk` | linear colour | `[0.0,0.0,0.0]` | Linear light taken away per metre inside glass; may be left out |
 | `unlit` | true/false | `false` | Draw flat without sun, lamps or sky; may be left out |
 | `shaders` | list of group { material shader shader_properties } | `[]` | Own surface shaders by material name; may be left out |
+
+### prop — A thing for outdoors, made from a kind and a seed, with no file (Look)
+
+| Field | Form | First | Help |
+| --- | --- | --- | --- |
+| `kind` | one of stone_bridge, timber_fence, stone_wall, ruin_pillar, crate, barrel, lantern_post, signpost, bench, stone_well, campfire, cottage | `"crate"` | What it is |
+| `seed` | whole 0 to 4294967295 | `0` | Another number makes another one of its kind; items that are alike share one mesh |
+| `wear` | number 0.0 to 1.0 | `0.35` | Age, from 0 for new to 1 for cracked and mossy, in steps of a sixteenth |
+| `color` | linear colour | `[1.0,1.0,1.0]` | Linear colour that its main material is multiplied by |
+| `solid` | true/false | `true` | Whether one bumps into it and can stand on it |
+| `coat` | number 0.0 to 1.0 | `0.0` | Clear layer on top, as on car paint, from 0 to 1; may be left out |
+| `coat_roughness` | number 0.0 to 1.0 | `0.1` | Roughness of the clear coat, from 0 to 1; may be left out |
+| `sheen` | linear colour | `[0.0,0.0,0.0]` | Linear colour fine fibres scatter back, as on velvet; may be left out |
+| `sheen_roughness` | number 0.0 to 1.0 | `0.5` | Roughness of the sheen layer, from 0 to 1; may be left out |
+| `stretch` | number -1.0 to 1.0 | `0.0` | Stretch highlights across U (up to 1) or along it (down to -1); may be left out |
+| `thin` | linear colour | `[0.0,0.0,0.0]` | Linear light that passes through a thin thing, such as a leaf or paper; may be left out |
+| `soft` | linear colour | `[0.0,0.0,0.0]` | How far each colour wanders under the surface; 1 is ten centimetres; may be left out |
+| `glass` | number 0.0 to 1.0 | `0.0` | How clear the surface is; above 0 bends what is behind it; may be left out |
+| `bending` | number 1.0 to 3.0 | `1.5` | Index of refraction inside glass; 1.33 for water, 1.5 for glass; may be left out |
+| `thickness` | number 0.0 to 10.0 m | `0.0` | Metres to the other side, for refraction and murk; may be left out |
+| `murk` | linear colour | `[0.0,0.0,0.0]` | Linear light taken away per metre inside glass; may be left out |
+| `unlit` | true/false | `false` | Draw flat without sun, lamps or sky; may be left out |
 
 ### figure — A model that moves by clips, a state machine, morphs and layers of clothing (Look)
 

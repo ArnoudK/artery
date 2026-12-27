@@ -199,6 +199,15 @@ Species: 0 oak, 1 pine, 2 birch, 3 leafy bush, 4 tundra shrub, 5 and 12 to 14 bo
 - A trunk is one tube that begins under the ground. Bark, moss and broken stone faces are made in the shader; leaves are cut from one picture of sixteen sprigs.
 - `Grass` grows tufts, flowers and broad-leaf `HERB`s: eight blades near the eye, four farther off, one wide one before it fades. Gusts roll over it in bent fronts, their way veers with place and time, and `Sphere`s such as players bend it. Blades darken towards the ground.
 
+## Props
+
+- `artery.props` makes things that stand about outdoors: a bridge, fences, dry walls, ruined pillars, crates, barrels, lantern posts, signposts, benches, wells, campfires and cottages. There are no files. A `Spec` is a kind, a seed and an age in sixteenths, and the same spec gives the same bits on every machine.
+- A prop is built stone by stone and board by board from a few tools in `build.blood`: worn blocks, turned rounds, bent sheets, rods. Each piece gets its own tone, strays a little from true, and more so with age. Dirt near the ground and green on old tops are vertex colours, so they follow the shape and not the picture.
+- Pictures are per surface (timber, stone, masonry, plaster, iron, char), not per prop, and come in five ages. `Paints` keeps them while props are made in a row, so a village paints each once.
+- `Maker` goes in steps of measured work, so that props are made between pictures and never in one long one. The largest single step is the shape of a cottage or a bridge, some 15 milliseconds.
+- `solids_of` gives boxes and upright cylinders from the same numbers as the shape. It needs no model, so what one stands on is there before what one sees.
+- In a level the `prop` part keeps one figure for each spec and finish. The tint is the item's own, so a hundred crates of ten colours are one mesh.
+
 ## Water
 
 `artery.water.Water` holds bodies made from plain data: `Body.sea(level, waves)`, `Body.basin(center, radius, level, waves)`, `Body.river(control, half, flow, waves)` or `Body.river_points`.

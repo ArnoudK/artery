@@ -1,0 +1,266 @@
+/// The `prop` part: things made from a kind and a seed instead of a file. Items that ask for the same share one figure.
+namespace artery.play
+
+@derive(std.Json) struct PropPart {
+    kind: str, seed: u32, wear: f32, color: Vec<f32>, solid: bool
+    coat: f32 = 0.0, coat_roughness: f32 = 0.1
+    sheen: Vec<f32> = [0.0, 0.0, 0.0], sheen_roughness: f32 = 0.5
+    stretch: f32 = 0.0
+    thin: Vec<f32> = [0.0, 0.0, 0.0], soft: Vec<f32> = [0.0, 0.0, 0.0]
+    glass: f32 = 0.0, bending: f32 = 1.5, thickness: f32 = 0.0, murk: Vec<f32> = [0.0, 0.0, 0.0]
+    unlit: bool = false
+}
+
+/// A prop that items use, and what came of it.
+struct PropAsset {
+    spec: artery.props.Spec
+    style: ModelStyle
+    /// Its own colour where a tint goes.
+    main: math.Vec3 = math.Vec3.ONE
+    /// Why it cannot be drawn, or empty.
+    why: str = ""
+    figure: Option<artery.figure.FigureId> = .None
+    trio: TriMesh = TriMesh { positions: [], indices: [] }
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+}
+
+/// What an item has of its prop.
+@derive(Copy) struct PropState {
+    asset: u64
+    tint: math.Vec3
+    solid: bool
+    instance: Option<artery.figure.InstanceId> = .None
+    /// Where the instance was last put.
+    place: math.Transform = math.Transform.IDENTITY
+    /// The size of the item when its solids were made.
+    size: math.Vec3 = math.Vec3.ZERO
+}
+
+fn prop_style(p: PropPart) -> ModelStyle {
+    ModelStyle {
+        coat: p.coat, coat_roughness: p.coat_roughness, sheen: vec3_or(p.sheen, math.Vec3.ZERO), sheen_roughness: p.sheen_roughness, stretch: p.stretch
+        thin: vec3_or(p.thin, math.Vec3.ZERO), soft: vec3_or(p.soft, math.Vec3.ZERO)
+        glass: p.glass, bending: p.bending, thickness: p.thickness, murk: vec3_or(p.murk, math.Vec3.ZERO), unlit: p.unlit
+    }
+}
+
+/// What is wrong with a prop part that could be read, or empty.
+fn prop_fault(p: PropPart) -> str {
+    try { let _ = artery.props.Spec.of(p.kind, p.seed, p.wear)? } catch { artery.props.Refused { why } => { return why.clone() } }
+    if p.color.len() != 3 { return "color needs three numbers" }
+    for c in p.color { if !c.is_finite() || c < 0.0 { return "color must not go below 0" } }
+    ""
+}
+
+/// The place in `prop_assets` of what a part asks for. Its tint is left out, which each item has of its own.
+fn ensure_prop(mut s: Set, spec: artery.props.Spec, style: ModelStyle) -> u64 {
+    let key = model_style_key(spec.key(), style)
+    if s.prop_keys.lookup_str(key) is .Some(at) { return at }
+    s.prop_assets.push(PropAsset { spec: spec, style: style.clone() })
+    let at = s.prop_assets.len() - 1
+    let _ = s.prop_keys.insert(key, at)
+    at
+}
+
+fn despawn_prop(mut s: Set, row: u64, mut stage: artery.engine.Stage) {
+    row_drop(mut s.prop_rows, row)
+    if std.mem.replace(mut s.records[row].prop, .None) is .Some(p) && p.instance is .Some(i) && stage.figures.has(i) { stage.figures.despawn(i) }
+}
+
+/// Follows a changed part. Its solids come at once with the item's physics, and its figure when it is made.
+fn sync_prop(mut s: Set, row: u64, old: artery.level.Item, new: artery.level.Item, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    if !part_changed(old, new, "prop") { return }
+    let id = s.records[row].id
+    s.figures_dirty = true
+    let before = s.records[row].prop
+    let was_marked = std.mem.replace(mut s.records[row].prop_marked, false)
+    if was_marked { s.records[row].marker = false }
+    let part: Option<PropPart> = read_part_checked(mut s, id, new, "prop")
+    let next: Option<PropState> = .None
+    if part is .Some(p) {
+        let why = prop_fault(p)
+        if why == "" {
+            try {
+                let at = ensure_prop(mut s, artery.props.Spec.of(p.kind, p.seed, p.wear)?, prop_style(p))
+                next = .Some(PropState { asset: at, tint: vec3_or(p.color, math.Vec3.ONE), solid: p.solid })
+            } catch { artery.props.Refused { why } => s.add_fault(id, "prop", why) }
+        } else { s.add_fault(id, "prop", why) }
+    }
+    if next is .Some(n) {
+        if before is .Some(b) {
+            if b.asset == n.asset {
+                // Only the tint or what is solid changed, so it stays as it is drawn.
+                s.records[row].prop = .Some(PropState { tint: n.tint, solid: n.solid, ..b })
+                tint_prop(s, row, mut stage)
+                return
+            }
+        }
+    }
+    despawn_prop(mut s, row, mut stage)
+    if next is .Some(n) {
+        s.records[row].prop = .Some(n)
+        row_add(mut s.prop_rows, row)
+        if !s.pending_props.contains(id) { s.pending_props.push(id) }
+    } else if new.find("prop").is_some() {
+        s.records[row].marker = true
+        s.records[row].prop_marked = true
+    }
+    refresh_bounds(mut s, row)
+    refresh_prop(mut s, mut stage, mut out, row)
+}
+
+fn tint_prop(s: Set, row: u64, mut stage: artery.engine.Stage) {
+    let .Some(p) = s.records[row].prop else { return }
+    let .Some(i) = p.instance else { return }
+    let a = s.prop_assets[p.asset]
+    // A colour given to a material takes the place of its own.
+    stage.figures.set_materials(i, [(a.spec.main_material(), a.main.mul(p.tint))])
+}
+
+/// Makes what is missing, for as long as this picture has work left, and gives items their instances.
+fn resolve_props(mut s: Set, mut stage: artery.engine.Stage) {
+    if s.pending_props.len() == 0 {
+        // Nothing more is made for now, so the pictures that props share while they are made can go.
+        if s.prop_paints is .Some(_) { s.prop_paints = .None; s.prop_maker = .None }
+        return
+    }
+    let budget = stage.work
+    let ids = std.mem.take(mut s.pending_props)
+    let waiting: Vec<u64> = []
+    for id in ids {
+        let .Some(row) = s.by_item.lookup(id) else { continue }
+        let .Some(p) = s.records[row].prop else { continue }
+        if p.instance is .Some(_) { continue }
+        if s.prop_assets[p.asset].figure is .None && s.prop_assets[p.asset].why == "" { make_prop(mut s, p.asset, mut stage, mut budget) }
+        if s.prop_assets[p.asset].why != "" {
+            s.add_fault(id, "prop", s.prop_assets[p.asset].why.clone())
+            continue
+        }
+        let .Some(fig) = s.prop_assets[p.asset].figure else { waiting.push(id); continue }
+        let world = stage.places.world(s.records[row].entity) ?? s.records[row].world
+        let inst = stage.figures.spawn(fig, world)
+        if s.records[row].toon is .Some(t) { stage.figures.set_toon(inst, .Some(t.clone())) }
+        s.records[row].prop = .Some(PropState { instance: .Some(inst), place: world, ..p })
+        tint_prop(s, row, mut stage)
+        refresh_bounds(mut s, row)
+    }
+    s.pending_props = move waiting
+    s.budget.spend(stage.work - budget)
+}
+
+/// Goes on with the prop that is being made, or begins this one when there is none.
+fn make_prop(mut s: Set, at: u64, mut stage: artery.engine.Stage, mut budget: u64) {
+    if s.prop_maker is .Some(m) && m.0 != at {
+        let wanted = false
+        for row in s.prop_rows { if s.records[row].prop is .Some(p) && p.asset == m.0 && p.instance is .None { wanted = true } }
+        if wanted { return }
+    }
+    if budget == 0 { return }
+    let held = std.mem.replace(mut s.prop_maker, .None)
+    let maker = if held is .Some(h) && h.0 == at { h.1 } else { artery.props.Maker.new(s.prop_assets[at].spec) }
+    let paints = std.mem.replace(mut s.prop_paints, .None) ?? artery.props.Paints.new()
+    while budget > 0 && !maker.is_done() { budget = budget.saturating_sub(maker.step(mut paints, budget)) }
+    s.prop_paints = .Some(move paints)
+    if !maker.is_done() { s.prop_maker = .Some((at, move maker)); return }
+    let model = (move maker).finish()
+    apply_model_style(mut model, s.prop_assets[at].style)
+    budget = budget.saturating_sub(parts_work(model))
+    let name = s.prop_assets[at].spec.main_material()
+    for x in model.materials { if x.name == name { s.prop_assets[at].main = x.color.truncate() } }
+    let trio = model_tri_mesh(model)
+    let (low, high) = model_mesh_box(trio)
+    try {
+        let figure = stage.figures.add(move model)?
+        s.prop_assets[at].figure = .Some(figure)
+        s.prop_assets[at].trio = move trio
+        s.prop_assets[at].low = low
+        s.prop_assets[at].high = high
+        s.room_eye = .None
+    } catch { artery.figure.Unfit { what } => { s.prop_assets[at].why = what.clone() } }
+}
+
+/// Lets go of figures that no item uses any more.
+fn collect_props(mut s: Set, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    let used: Vec<bool> = Vec.filled(s.prop_assets.len(), false)
+    for row in s.prop_rows { if s.records[row].prop is .Some(p) { used[p.asset] = true } }
+    for i in 0..used.len() {
+        if used[i] { continue }
+        let .Some(fig) = std.mem.replace(mut s.prop_assets[i].figure, .None) else { continue }
+        stage.figures.remove(mut out.gpu, fig)
+        s.prop_assets[i].trio = TriMesh { positions: [], indices: [] }
+    }
+}
+
+/// Puts instances where their items are.
+fn draw_props(mut s: Set, mut stage: artery.engine.Stage) {
+    for row in s.prop_rows {
+        let .Some(p) = s.records[row].prop else { continue }
+        let .Some(i) = p.instance else { continue }
+        let world = stage.places.world(s.records[row].entity) ?? s.records[row].world
+        s.records[row].world = world
+        if world == p.place { continue }
+        stage.figures.move_to(i, world)
+        s.records[row].prop = .Some(PropState { place: world, ..p })
+    }
+}
+
+/// How far an item's prop is, from 0 to 1.
+fn prop_share(s: Set, stage: artery.engine.Stage, p: PropState) -> f32 {
+    if s.prop_assets[p.asset].why != "" { return 1.0 }
+    if s.prop_assets[p.asset].figure is .Some(fig) { return DRESSED + (1.0 - DRESSED) * figure_share(stage, fig) }
+    if s.prop_maker is .Some(m) && m.0 == p.asset { DRESSED * m.1.share() } else { 0.0 }
+}
+
+/// Adds everything solid of an item's prop to its body, as large as the item is.
+fn add_prop_solids(mut s: Set, row: u64, b: artery.physics.BodyId, told: bool, mut stage: artery.engine.Stage) {
+    let .Some(p) = s.records[row].prop else { return }
+    if !p.solid { return }
+    let spec = s.prop_assets[p.asset].spec
+    let size = pose_of(s.records[row].world).scale
+    s.records[row].prop = .Some(PropState { size: size, ..p })
+    for x in artery.props.solids_of(spec) {
+        let place = artery.physics.Frame { at: x.place.at.mul(size), turn: x.place.turn }
+        let same: Option<artery.physics.Form> = match x.form {
+            .Box { half } => if size.x == size.y && size.y == size.z || x.place.turn == math.Quat.IDENTITY { .Some(.Box { half: half.mul(size) }) } else { .None }
+            .Cylinder { half, radius } => if size.x == size.z { .Some(.Cylinder { half: half * size.y, radius: radius * size.x }) } else { .None }
+            _ => .None
+        }
+        let shape = artery.physics.ShapeSpec { form: .Ball { radius: 1.0 }, place: place, density: spec.density(), told: told }
+        if same is .Some(form) { shape.form = form } else {
+            // Stretched askew it is no box any more, but still flat on all sides.
+            let points: Vec<math.Vec3> = []
+            for q in x.outline().0 { points.push(q.mul(size)) }
+            let .Some(hull) = stage.space.add_hull(points) else {
+                s.add_fault(s.records[row].id, "prop", "is stretched too thin to be solid")
+                continue
+            }
+            shape.form = .Hull { it: hull }
+            shape.place = artery.physics.Frame.HOME
+        }
+        let _ = stage.space.add_shape(b, shape)
+    }
+}
+
+/// Makes solids anew where an item, or one above it, was made larger or smaller.
+fn fit_prop_solids(mut s: Set, mut stage: artery.engine.Stage) {
+    let rows = s.prop_rows.clone()
+    for row in rows {
+        let .Some(p) = s.records[row].prop else { continue }
+        if !p.solid || pose_of(s.records[row].world).scale.distance(p.size) < 0.0001 { continue }
+        let item = s.records[row].item.clone()
+        build_body(mut s, row, item, mut stage)
+    }
+}
+
+/// The solids of a prop that stands still, as pieces that walkers find their way over and round.
+fn nav_prop(s: Set, stage: artery.engine.Stage, rec: Record, mut land: artery.navigate.Land) {
+    let .Some(p) = rec.prop else { return }
+    if !p.solid { return }
+    if rec.body is .Some(b) { if !(stage.space.motion(b) is .Static) { return } }
+    for x in artery.props.solids_of(s.prop_assets[p.asset].spec) {
+        let (points, corners) = x.outline()
+        for q in mut points { q = rec.world.transform_point3(q) }
+        let _ = land.add(artery.navigate.Piece.Triangles { points: move points, corners: move corners, area: artery.navigate.WALK, filled: true })
+    }
+}

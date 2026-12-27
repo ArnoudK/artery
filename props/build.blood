@@ -1,0 +1,367 @@
+/// The tools that props are built with: worn blocks, turned rounds, bent rods and flat sheets.
+namespace artery.props
+
+/// Triangles of one surface.
+struct Sheet { surface: Surface, positions: Vec<math.Vec3> = [], normals: Vec<math.Vec3> = [], uvs: Vec<math.Vec2> = [], colors: Vec<math.Vec4> = [], indices: Vec<u32> = [] }
+
+struct Build { sheets: Vec<Sheet>, dice: artery.world.Dice, wear: f32 }
+
+fn Build.new(spec: Spec) -> Build { Build { sheets: [], dice: spec.dice(), wear: spec.wear() } }
+
+fn Build.sheet(mut b: Build, s: Surface) -> u64 {
+    for i in 0..b.sheets.len() { if b.sheets[i].surface == s { return i } }
+    b.sheets.push(Sheet { surface: s })
+    b.sheets.len() - 1
+}
+
+/// A random number round 1, at most `by` off.
+fn Build.about(mut b: Build, by: f32) -> f32 { b.dice.between(1.0 - by, 1.0 + by) }
+
+/// A random turn of at most `most` radians about each axis.
+fn Build.askew(mut b: Build, most: f32) -> math.Quat {
+    let (x, y, z) = (b.dice.between(-most, most), b.dice.between(-most, most), b.dice.between(-most, most))
+    math.Quat.from_rotation_y(y).mul(math.Quat.from_rotation_x(x)).mul(math.Quat.from_rotation_z(z))
+}
+
+/// A tone for one piece, so that no two boards or stones are quite the same.
+fn Build.tone(mut b: Build, by: f32) -> math.Vec3 {
+    let (light, warm) = (b.about(by), b.dice.between(-by, by) * 0.35)
+    v3(light * (1.0 + warm), light, light * (1.0 - warm))
+}
+
+fn place(at: math.Vec3, turn: math.Quat) -> math.Transform { math.Transform.from_rotation_translation(turn, at) }
+fn at(x: f32, y: f32, z: f32) -> math.Transform { math.Transform.from_translation(v3(x, y, z)) }
+
+/// Adds a corner in the prop's space. What is near the ground gathers dirt, and what is old and looks up turns green.
+fn Build.corner(mut b: Build, sheet: u64, p: math.Vec3, n: math.Vec3, uv: math.Vec2, tone: math.Vec3) {
+    let c = tone
+    let s = b.sheets[sheet].surface
+    if s is .Timber | .Stone | .Masonry | .Plaster {
+        let dirt: f32 = 0.62 + 0.38 * ramp(-0.05, 0.42, p.y + 0.10 * lumps(p.scale(5.0).add(v3(40.0, 40.0, 40.0)), 5))
+        c = c.scale(dirt)
+        let green: f32 = b.wear * (0.55 * ramp(0.35, 0.95, n.y) + 0.45 * (1.0 - ramp(0.05, 0.5, p.y))) * ramp(-0.35, 0.45, lumps(p.scale(3.1).add(v3(60.0, 60.0, 60.0)), 6))
+        c = c.mul(math.Vec3.ONE.lerp(v3(0.60, 0.80, 0.36), green * 0.8))
+    }
+    b.sheets[sheet].positions.push(p)
+    b.sheets[sheet].normals.push(n)
+    b.sheets[sheet].uvs.push(uv)
+    b.sheets[sheet].colors.push(c.extend(1.0))
+}
+
+fn Build.count(b: Build, sheet: u64) -> u32 { b.sheets[sheet].positions.len().to_u32() }
+
+fn Build.triangle(mut b: Build, sheet: u64, i: u32, j: u32, k: u32) { for c in [i, j, k] { b.sheets[sheet].indices.push(c) } }
+
+const PX: u32 = 1
+const NX: u32 = 2
+const PY: u32 = 4
+const NY: u32 = 8
+const PZ: u32 = 16
+const NZ: u32 = 32
+
+/// How a block is cut.
+@derive(Copy) struct Cut {
+    /// Radius of its edges.
+    round: f32 = 0.01
+    /// Cells across the flat of each side. 0 is a plain box of six flats.
+    cells: u64 = 1
+    /// Cells along the grain, for long pieces that bend.
+    long: u64 = 1
+    /// How far corners stray along each axis.
+    stray: f32 = 0.0
+    /// How far its sides bulge and dent.
+    dents: f32 = 0.0
+    /// The axis that U runs along: 0 X, 1 Y, 2 Z.
+    grain: u32 = 0
+    /// Sides that nobody sees, which are left out.
+    without: u32 = 0
+    tone: math.Vec3 = math.Vec3.ONE
+    /// Lays the picture by the place in the prop, so that blocks side by side go on in one another.
+    joined: bool = false
+}
+
+fn pick(v: math.Vec3, axis: u32) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+fn axis_of(axis: u32) -> math.Vec3 { if axis == 0 { math.Vec3.X } else if axis == 1 { math.Vec3.Y } else { math.Vec3.Z } }
+
+/// How a block's sides are worn out of true.
+struct Wearing { half: math.Vec3, strays: Vec<math.Vec3>, dents: f32, seed: u32 }
+
+fn Wearing.move_it(w: Wearing, p: math.Vec3, n: math.Vec3) -> math.Vec3 {
+    let out = p
+    if w.strays.len() > 0 {
+        let (x, y, z): (f32, f32, f32) = (p.x / w.half.x * 0.5 + 0.5, p.y / w.half.y * 0.5 + 0.5, p.z / w.half.z * 0.5 + 0.5)
+        let s = w.strays.view_of()
+        out = out.add(s[0].lerp(s[1], x).lerp(s[2].lerp(s[3], x), y).lerp(s[4].lerp(s[5], x).lerp(s[6].lerp(s[7], x), y), z))
+    }
+    if w.dents > 0.0 { out = out.add(n.scale(w.dents * (lumps(p.scale(6.0).add(v3(50.0, 50.0, 50.0)), w.seed) * 0.7 + lumps(p.scale(15.0).add(v3(90.0, 90.0, 90.0)), w.seed) * 0.3))) }
+    out
+}
+
+/// A block with rounded edges, `half` its size from its middle.
+fn Build.block(mut b: Build, s: Surface, t: math.Transform, half: math.Vec3, cut: Cut) {
+    let sheet = b.sheet(s)
+    let tile = s.tile()
+    let wearing = Wearing { half: half, strays: [], dents: cut.dents, seed: b.dice.roll() }
+    if cut.stray > 0.0 { for _ in 0..8u64 { wearing.strays.push(v3(b.dice.between(-1.0, 1.0), b.dice.between(-1.0, 1.0), b.dice.between(-1.0, 1.0)).scale(cut.stray)) } }
+    let shift = if cut.joined { math.Vec2.ZERO } else { math.Vec2.new(b.dice.between(0.0, 1.0), b.dice.between(0.0, 1.0)) }
+    let round: f32 = if cut.cells == 0 { 0.0 } else { cut.round.min(half.x.min(half.y).min(half.z) * 0.8) }
+    let core = half.sub(math.Vec3.splat(round))
+    for side in 0..6u32 {
+        if cut.without & (1u32 << side) != 0 { continue }
+        let (axis, sign) = (side / 2, if side % 2 == 0 { 1.0f32 } else { -1.0f32 })
+        let (one, two) = ((axis + 1) % 3, (axis + 2) % 3)
+        let lines_u = lines(pick(half, one), round, if cut.cells > 0 && one == cut.grain { std.num.max(cut.cells, cut.long) } else { cut.cells })
+        let lines_v = lines(pick(half, two), round, if cut.cells > 0 && two == cut.grain { std.num.max(cut.cells, cut.long) } else { cut.cells })
+        let (first, across) = (b.count(sheet), lines_u.len().to_u32())
+        // U follows the grain, but for the ends.
+        let turned = cut.grain == two
+        for v in lines_v {
+            for u in lines_u {
+                let c = axis_of(axis).scale(sign * pick(half, axis)).add(axis_of(one).scale(u)).add(axis_of(two).scale(v))
+                let inner = c.clamp(core.neg(), core)
+                let n = if round > 0.0 { c.sub(inner).normalize_or_zero() } else { axis_of(axis).scale(sign) }
+                let p = if round > 0.0 { inner.add(n.scale(round)) } else { c }
+                let (worn, normal) = worn_corner(wearing, p, n, cut)
+                let world = t.transform_point3(worn)
+                let facing = t.transform_vector3(normal).normalize_or_zero()
+                let on = if cut.joined { t.transform_point3(c) } else { c }
+                let (a, d): (f32, f32) = if turned { (pick(on, two), pick(on, one)) } else { (pick(on, one), pick(on, two)) }
+                b.corner(sheet, world, facing, math.Vec2.new(a / tile.x, -d / tile.y).add(shift), cut.tone)
+            }
+        }
+        for j in 0..(lines_v.len() - 1).to_u32() {
+            for i in 0..across - 1 {
+                let a = first + j * across + i
+                if sign > 0.0 { b.triangle(sheet, a, a + 1, a + across); b.triangle(sheet, a + 1, a + across + 1, a + across) }
+                else { b.triangle(sheet, a, a + across, a + 1); b.triangle(sheet, a + 1, a + across, a + across + 1) }
+            }
+        }
+    }
+}
+
+/// Where a corner goes, and which way the worn side looks there.
+fn worn_corner(w: Wearing, p: math.Vec3, n: math.Vec3, cut: Cut) -> (math.Vec3, math.Vec3) {
+    let at = w.move_it(p, n)
+    if cut.stray == 0.0 && cut.dents == 0.0 { return (at, n) }
+    let one = n.cross(if n.x.abs() < 0.8 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+    let two = n.cross(one)
+    let step: f32 = 0.012
+    let slope = w.move_it(p.add(one.scale(step)), n).sub(at).cross(w.move_it(p.add(two.scale(step)), n).sub(at))
+    (at, slope.normalize_or_zero())
+}
+
+fn lines(half: f32, round: f32, cells: u64) -> Vec<f32> {
+    if cells == 0 { return [-half, half] }
+    let (out, flat): (Vec<f32>, f32) = ([-half], half - round)
+    for i in 0..cells + 1 { out.push(-flat + 2.0 * flat * i.to_f32() / cells.to_f32()) }
+    out.push(half)
+    out
+}
+
+/// Something turned about Y: `profile` goes from its foot to its top as radius and height, and `shape` scales the radius
+/// by angle and height.
+fn Build.turned(mut b: Build, s: Surface, t: math.Transform, profile: [math.Vec2], sides: u32, tone: math.Vec3, shape: (f32, f32) -> f32) {
+    let (sheet, tile) = (b.sheet(s), s.tile())
+    let most: f32 = 0.0
+    for p in profile { most = most.max(p.x) }
+    // Whole repeats, so that the picture closes on itself.
+    let around: f32 = (most * std.f32.TAU / tile.y).round().max(1.0)
+    let shift = math.Vec2.new(b.dice.between(0.0, 1.0), b.dice.between(0.0, 1.0))
+    let along: f32 = 0.0
+    for k in 0..profile.len - 1 {
+        let (low, high) = (profile[k], profile[k + 1])
+        let way = high.sub(low)
+        let long: f32 = way.length()
+        if long < 0.00001 { continue }
+        let own = math.Vec2.new(way.y / long, -way.x / long)
+        let before = if k > 0 { smoothed(own, profile[k - 1], low) } else { own }
+        let after = if k + 2 < profile.len { smoothed(own, high, profile[k + 2]) } else { own }
+        let first = b.count(sheet)
+        for end in 0..2u32 {
+            let (p, n, d): (math.Vec2, math.Vec2, f32) = if end == 0 { (low, before, along) } else { (high, after, along + long) }
+            for i in 0..sides + 1 {
+                let turn: f32 = std.f32.TAU * i.to_f32() / sides.to_f32()
+                let (sin, cos): (f32, f32) = turn.sin_cos()
+                let (out, aside) = (v3(sin, 0.0, cos), v3(cos, 0.0, -sin))
+                let (grows, next, last): (f32, f32, f32) = (shape(turn, p.y), shape(turn + 0.02, p.y), shape(turn - 0.02, p.y))
+                let lean: f32 = (next - last) / 0.04 / grows.max(0.05)
+                let normal = out.sub(aside.scale(lean)).scale(n.x).add(v3(0.0, n.y, 0.0)).normalize_or_zero()
+                let at = t.transform_point3(out.scale(p.x * grows).add(v3(0.0, p.y, 0.0)))
+                b.corner(sheet, at, t.transform_vector3(normal).normalize_or_zero(), math.Vec2.new(d / tile.x, i.to_f32() / sides.to_f32() * around).add(shift), tone)
+            }
+        }
+        for i in 0..sides {
+            let a = first + i
+            if low.x > 0.0 { b.triangle(sheet, a, a + 1, a + sides + 1) }
+            if high.x > 0.0 { b.triangle(sheet, a + 1, a + sides + 2, a + sides + 1) }
+        }
+        along += long
+    }
+}
+
+/// The normal between two pieces of a profile that meet gently, or the piece's own at an edge.
+fn smoothed(own: math.Vec2, from: math.Vec2, to: math.Vec2) -> math.Vec2 {
+    let way = to.sub(from)
+    let long: f32 = way.length()
+    if long < 0.00001 { return own }
+    let other = math.Vec2.new(way.y / long, -way.x / long)
+    if own.dot(other) < 0.72 { return own }
+    let sum = own.add(other)
+    sum.scale(1.0 / sum.length())
+}
+
+fn even(turn: f32, height: f32) -> f32 { let _ = (turn, height); 1.0 }
+
+/// A round rod along a path, closed at both ends.
+fn Build.rod(mut b: Build, s: Surface, path: [math.Vec3], radius: f32, sides: u32, tone: math.Vec3) requires path.len >= 2 {
+    let (sheet, tile) = (b.sheet(s), s.tile())
+    let around: f32 = (radius * std.f32.TAU / tile.y).max(0.25)
+    let (along, first) = (0.0f32, b.count(sheet))
+    let start = path[1].sub(path[0]).normalize_or_zero()
+    let side = start.cross(if start.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }).normalize_or_zero()
+    let ends: [(math.Vec3, math.Vec3); 2] = [(math.Vec3.ZERO, math.Vec3.ZERO), (math.Vec3.ZERO, math.Vec3.ZERO)]
+    for k in 0..path.len {
+        let way = path[std.num.min(k + 1, path.len - 1)].sub(path[if k == 0 { 0 } else { k - 1 }]).normalize_or_zero()
+        side = side.sub(way.scale(side.dot(way))).normalize_or_zero()
+        let up = way.cross(side)
+        if k > 0 { along += path[k].distance(path[k - 1]) }
+        for i in 0..sides + 1 {
+            let (sin, cos): (f32, f32) = (std.f32.TAU * i.to_f32() / sides.to_f32()).sin_cos()
+            let n = side.scale(cos).add(up.scale(sin))
+            b.corner(sheet, path[k].add(n.scale(radius)), n, math.Vec2.new(along / tile.x, i.to_f32() / sides.to_f32() * around), tone)
+        }
+        if k > 0 {
+            let a = first + (k.to_u32() - 1) * (sides + 1)
+            for i in a..a + sides {
+                b.triangle(sheet, i, i + 1, i + sides + 1)
+                b.triangle(sheet, i + 1, i + sides + 2, i + sides + 1)
+            }
+        }
+        if k == 0 { ends[0] = (way.neg(), side) } else { ends[1] = (way, side) }
+    }
+    for e in 0..2u64 {
+        let (middle, (n, across)) = (path[if e == 0 { 0 } else { path.len - 1 }], ends[e])
+        let up = n.cross(across)
+        let hub = b.count(sheet)
+        b.corner(sheet, middle, n, math.Vec2.ZERO, tone)
+        for i in 0..sides + 1 {
+            let (sin, cos): (f32, f32) = (std.f32.TAU * i.to_f32() / sides.to_f32()).sin_cos()
+            b.corner(sheet, middle.add(across.scale(cos * radius)).add(up.scale(sin * radius)), n, math.Vec2.new(cos * radius / tile.x, sin * radius / tile.y), tone)
+        }
+        for i in 0..sides { b.triangle(sheet, hub, hub + 1 + i, hub + 2 + i) }
+    }
+}
+
+/// A flat sheet with corners that run anticlockwise as `n` sees them, laid by metres from its first corner.
+fn Build.sheet_of(mut b: Build, s: Surface, corners: [math.Vec3], tone: math.Vec3) requires corners.len >= 3 {
+    let (sheet, tile) = (b.sheet(s), s.tile())
+    let u = corners[1].sub(corners[0]).normalize_or_zero()
+    let n = u.cross(corners[corners.len - 1].sub(corners[0])).normalize_or_zero()
+    let v = n.cross(u)
+    let shift = math.Vec2.new(b.dice.between(0.0, 1.0), b.dice.between(0.0, 1.0))
+    let first = b.count(sheet)
+    for c in corners {
+        let d = c.sub(corners[0])
+        b.corner(sheet, c, n, math.Vec2.new(d.dot(u) / tile.x, -d.dot(v) / tile.y).add(shift), tone)
+    }
+    // Spread from the last corner, so that an outline may have one notch if it ends there.
+    let last = corners.len.to_u32() - 1
+    for i in 0..last - 1 { b.triangle(sheet, first + last, first + i, first + i + 1) }
+}
+
+/// A round of stone or water that looks up.
+fn Build.pool(mut b: Build, s: Surface, middle: math.Vec3, radius: f32, sides: u32, tone: math.Vec3) {
+    let rim: Vec<math.Vec3> = []
+    for i in 0..sides {
+        let (sin, cos): (f32, f32) = (std.f32.TAU * i.to_f32() / sides.to_f32()).sin_cos()
+        rim.push(middle.add(v3(sin * radius, 0.0, cos * radius)))
+    }
+    b.sheet_of(s, rim, tone)
+}
+
+/// A sheet bent to `shape`, which takes shares from 0 to 1 across and up and gives a place. It is `size` metres across
+/// and up, and is seen from where up is anticlockwise of across. `upright` lays the grain upwards.
+fn Build.skin(mut b: Build, s: Surface, across: u32, up: u32, size: math.Vec2, upright: bool, tone: math.Vec3, shape: (f32, f32) -> math.Vec3) {
+    let (sheet, tile) = (b.sheet(s), s.tile())
+    let first = b.count(sheet)
+    let shift = math.Vec2.new(b.dice.between(0.0, 1.0), b.dice.between(0.0, 1.0))
+    let step: f32 = 0.004
+    for j in 0..up + 1 {
+        for i in 0..across + 1 {
+            let (x, y): (f32, f32) = (i.to_f32() / across.to_f32(), j.to_f32() / up.to_f32())
+            // A sheet may close to a point at an edge, so slopes are taken a little inside.
+            let (sx, sy): (f32, f32) = (x, y.max(0.01).min(0.99))
+            let (du, dv) = (shape(sx + step, sy).sub(shape(sx - step, sy)), shape(sx, sy + step).sub(shape(sx, sy - step)))
+            let n = du.cross(dv).normalize_or_zero()
+            let (a, d): (f32, f32) = if upright { (y * size.y, x * size.x) } else { (x * size.x, y * size.y) }
+            b.corner(sheet, shape(x, y), n, math.Vec2.new(a / tile.x, -d / tile.y).add(shift), tone)
+        }
+    }
+    for j in 0..up {
+        for i in 0..across {
+            let a = first + j * (across + 1) + i
+            b.triangle(sheet, a, a + 1, a + across + 1)
+            b.triangle(sheet, a + 1, a + across + 2, a + across + 1)
+        }
+    }
+}
+
+/// A flat outline, anticlockwise in X and Y as seen from +Z, made `thick` metres deep round Z = 0.
+fn Build.slab(mut b: Build, s: Surface, t: math.Transform, outline: [math.Vec2], thick: f32, tone: math.Vec3) {
+    let (front, back): (Vec<math.Vec3>, Vec<math.Vec3>) = ([], [])
+    for p in outline { front.push(t.transform_point3(v3(p.x, p.y, thick * 0.5))) }
+    for i in 0..outline.len {
+        // Beginning at the second corner keeps the first edge first, and so the grain along it.
+        let p = outline[(outline.len + 1 - i) % outline.len]
+        back.push(t.transform_point3(v3(p.x, p.y, -thick * 0.5)))
+    }
+    b.sheet_of(s, front, tone)
+    b.sheet_of(s, back, tone)
+    for i in 0..outline.len {
+        let (p, q) = (outline[i], outline[(i + 1) % outline.len])
+        b.sheet_of(s, [t.transform_point3(v3(p.x, p.y, -thick * 0.5)), t.transform_point3(v3(q.x, q.y, -thick * 0.5)), t.transform_point3(v3(q.x, q.y, thick * 0.5)), t.transform_point3(v3(p.x, p.y, thick * 0.5))], tone)
+    }
+}
+
+/// Four slopes over a rectangle, `half` its size, that meet `high` above its middle.
+fn Build.peak(mut b: Build, s: Surface, foot: math.Vec3, half: math.Vec2, high: f32, tone: math.Vec3) {
+    let c = [foot.add(v3(-half.x, 0.0, half.y)), foot.add(v3(half.x, 0.0, half.y)), foot.add(v3(half.x, 0.0, -half.y)), foot.add(v3(-half.x, 0.0, -half.y))]
+    for i in 0..4u64 { b.sheet_of(s, [c[i], c[(i + 1) % 4], foot.add(v3(0.0, high, 0.0))], tone) }
+}
+
+/// A board, plank or beam, sawn and a little warped. `grain` is the axis it is long on.
+fn Build.board(mut b: Build, t: math.Transform, half: math.Vec3, grain: u32) {
+    let old = b.wear
+    let tone = b.tone(0.14 + 0.08 * old)
+    b.block(.Timber, t, half, Cut { round: 0.006, long: 3, stray: 0.002 + 0.005 * old, dents: 0.0015 + 0.0035 * old, grain: grain, tone: tone })
+}
+
+/// Rows of wooden shingles up a slope: `eave` is the middle of its lower edge, `along` that edge and `up` the way to the ridge.
+fn Build.shingles(mut b: Build, eave: math.Vec3, along: math.Vec3, up: math.Vec3, wide: f32, long: f32, bare: f32) {
+    let n = up.cross(along)
+    let out = if n.y < 0.0 { n.neg() } else { n }
+    let rows = (long / bare).ceil().to_u32()
+    let thick: f32 = 0.009
+    for r in 0..rows {
+        let x: f32 = -wide * 0.5
+        while x < wide * 0.5 - 0.001 {
+            let w: f32 = b.dice.between(0.10, 0.21)
+            // No sliver is left at the end of a row.
+            if wide * 0.5 - (x + w) < 0.08 { w = wide * 0.5 - x }
+            let (slip, tone, lift): (f32, math.Vec3, f32) = (b.dice.between(-0.4, 1.0) * (0.008 + 0.022 * b.wear), b.tone(0.24), b.dice.between(0.0, 0.05) * b.wear)
+            let gone = b.dice.between(0.0, 1.0) < 0.05 * b.wear && r > 0
+            let length: f32 = (bare * 1.45).min(long - r.to_f32() * bare + 0.02)
+            if !gone {
+                // Its lower end lies on the row below.
+                let tilt: f32 = 0.055 + lift
+                let way = up.scale(tilt.cos()).sub(out.scale(tilt.sin()))
+                let up_side = out.scale(tilt.cos()).add(up.scale(tilt.sin()))
+                let foot = eave.add(along.scale(x + w * 0.5)).add(up.scale(r.to_f32() * bare - slip)).add(out.scale(thick + 0.030 + lift * 0.2))
+                let across = up_side.cross(way.neg())
+                let t = math.Transform.from_cols(across, up_side, way.neg(), foot.add(way.scale(length * 0.5)))
+                b.block(.Timber, t, v3(w * 0.5 - 0.0025, thick, length * 0.5), Cut { cells: 0, grain: 2, without: NY | NZ, tone: tone })
+            }
+            x += w
+        }
+    }
+}

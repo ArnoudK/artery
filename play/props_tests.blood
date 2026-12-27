@@ -1,0 +1,208 @@
+namespace artery.play
+
+fn prop_part(kind: str, seed: u32, wear: f32) -> artery.level.Part {
+    let k = kinds()
+    let p = k.list[k.find("prop") ?? 0].fresh()
+    p.value = artery.store.put(p.value, "kind", artery.store.text(kind))
+    p.value = artery.store.put(p.value, "seed", artery.store.number_i(seed.to_i64()))
+    p.value = artery.store.put(p.value, "wear", artery.store.number_f(wear.to_f64()))
+    p
+}
+
+fn prop_item(id: u64, move part: artery.level.Part, pose: artery.world.Pose) -> artery.level.Item { artery.level.Item { id: id, name: "prop$id", parts: [part], pose: pose } }
+
+fn quiet_stage(mut out: artery.app.Output) -> artery.engine.Stage { artery.engine.Stage.new(artery.app.Host.read(0, 48000), mut out) }
+
+/// Follows the level until every prop is there.
+fn stand_props(mut s: Set, l: artery.level.Level, mut stage: artery.engine.Stage, mut out: artery.app.Output) {
+    s.want(l, kinds(), [], mut stage, mut out)
+    stage.work = 2000000000
+    s.follow(l, [], mut stage, mut out)
+    assert s.pending_props.len() == 0
+}
+
+test "fifty like crates and fences share one figure each, whatever their tint, and let go of it" {
+    let out = artery.app.Output.new()
+    let (stage, l, s, c) = (quiet_stage(mut out), artery.level.Level.new(), Set.new(), artery.gpu.Checker.new())
+    for i in 0..100u64 {
+        let p = prop_part(if i % 2 == 0 { "crate" } else { "timber_fence" }, 4, 0.5)
+        if i % 4 == 0 { p.value = artery.store.put(p.value, "color", vlist([0.4, 0.8, 0.3])) }
+        l.put(prop_item(i + 1, move p, artery.world.Pose { at: v3(i.to_f32() * 3.0 - 150.0, 0.0, 0.0) }), i)
+    }
+    stand_props(mut s, l, mut stage, mut out)
+    assert s.prop_assets.len() == 2 && s.prop_rows.len() == 100
+    let figures: Vec<artery.figure.FigureId> = []
+    for a in s.prop_assets { let .Some(f) = a.figure else { assert false; continue }; figures.push(f) }
+    let camera = artery.render.Camera { eye: v3(0.0, 4.0, 30.0), target: math.Vec3.ZERO }
+    for _ in 0..200u64 {
+        stage.work = 100000000
+        s.draw(mut stage, camera, 0.016, mut out)
+        stage.figures.load(mut stage.renderer, mut out.gpu, 100000000)
+        stage.figures.settle(mut out.gpu)
+        let draws: Vec<artery.render.Draw> = []
+        stage.figures.draws(mut stage.renderer, mut out.gpu, camera, 360, mut draws)
+        stage.renderer.draw(mut out.gpu, 640, 360, 0.016, camera, stage.scene.light, stage.scene.things, draws)
+        c.read(out.gpu)?
+        out.gpu.begin()
+        if s.loading(stage) == 1.0 { break }
+    }
+    assert s.loading(stage) == 1.0 && s.problems().len() == 0
+    // Without the last crate its figure goes, and that of the fences stays.
+    let gone: Vec<u64> = []
+    for i in 0..50u64 { gone.push(i * 2 + 1) }
+    for id in gone { let _ = l.take(id) }
+    s.follow(l, gone, mut stage, mut out)
+    assert !stage.figures.holds(figures[0]) && stage.figures.holds(figures[1])
+    c.read(out.gpu)?
+}
+
+test "a prop's solids are there at once, turned and sized with its item" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let out = artery.app.Output.new()
+    let (stage, l, s) = (quiet_stage(mut out), artery.level.Level.new(), Set.new())
+    stage.work = 0
+    let turn = math.Quat.from_axis_angle(v3(d.between(-1.0, 1.0), 1.0, d.between(-1.0, 1.0)).normalize_or_zero(), d.between(-3.0, 3.0))
+    let scale = if d.below(2) == 0 { math.Vec3.splat(d.between(0.3, 3.0)) } else { v3(d.between(0.3, 3.0), d.between(0.3, 3.0), d.between(0.3, 3.0)) }
+    let names = artery.props.names()
+    let kind = names[d.below(names.len().to_u32()).to_u64()].clone()
+    let own = artery.world.Pose { at: v3(d.between(-9.0, 9.0), d.between(-9.0, 9.0), d.between(-9.0, 9.0)), turn: turn }
+    let number = d.roll()
+    // The size belongs to an item above, and changes after the prop stands.
+    l.put(artery.level.Item { id: 9, name: "above", parts: [], pose: artery.world.Pose { at: v3(1.0, 2.0, 3.0) } }, 0)
+    let item = prop_item(1, prop_part(kind, number, 0.5), own)
+    item.parent = 9
+    l.put(move item, 1)
+    s.want(l, kinds(), [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    assert s.pending_props.len() == 1 && s.records[s.by_item.lookup(1) ?? 99].body is .Some(_)
+    l.put(artery.level.Item { id: 9, name: "above", parts: [], pose: artery.world.Pose { at: v3(1.0, 2.0, 3.0), scale: scale } }, 0)
+    s.follow(l, [9], mut stage, mut out)
+    let pose = pose_of(l.placed(1))
+    let q = artery.physics.Query.new()
+    for x in artery.props.solids_of(artery.props.Spec.of(kind, number, 0.5)?) {
+        // The middle of each lies in something solid of this item: seen from far outside, it is behind a hit.
+        let middle = pose.at.add(pose.turn.mul_vec3(x.place.at.mul(pose.scale)))
+        let from = middle.add(v3(d.between(-1.0, 1.0), d.between(-1.0, 1.0), d.between(-1.0, 1.0)).normalize_or_zero().scale(60.0))
+        assert q.ray(stage.space, from, middle.sub(from), artery.physics.Filter {}) is .Some(_)
+    }
+    assert s.problems().len() == 0
+}
+
+test "a prop that is not solid has no body, and one with a body part can fall" {
+    let out = artery.app.Output.new()
+    let (stage, l, s) = (quiet_stage(mut out), artery.level.Level.new(), Set.new())
+    stage.work = 0
+    let ghost = prop_part("barrel", 1, 0.2)
+    ghost.value = artery.store.put(ghost.value, "solid", artery.store.flag(false))
+    l.put(prop_item(1, move ghost, artery.world.Pose {}), 0)
+    let k = kinds()
+    let body = k.list[k.find("body") ?? 0].fresh()
+    body.value = artery.store.put(body.value, "motion", artery.store.text("moving"))
+    let falls = prop_item(2, prop_part("crate", 1, 0.2), artery.world.Pose { at: v3(8.0, 3.0, 0.0) })
+    falls.parts.push(move body)
+    l.put(move falls, 1)
+    let floor = nav_part("collider", r#"{"shape":"box","size":[30,1,30],"offset":[0,-0.5,0],"friction":0.5,"bounce":0,"rolling":0,"layer":0,"touches":4294967295,"sensor":false,"one_way":[0,0,0]}"#)?
+    l.put(artery.level.Item { id: 3, name: "floor", parts: [floor] }, 2)
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    assert s.records[s.by_item.lookup(1) ?? 99].body is .None
+    let mass = stage.space.mass(s.records[s.by_item.lookup(2) ?? 99].body ?? assert false)
+    assert mass > 30.0 && mass < 90.0
+    for _ in 0..180 { s.step(mut stage, 1.0 / 60.0); stage.move_all() }
+    let at = stage.pose(s.entity(2) ?? artery.world.NOBODY).at
+    assert at.y.abs() < 0.03 && (at.x - 8.0).abs() < 0.05
+}
+
+/// Walks an item along X for some seconds and tells the highest it got.
+fn walk_x(mut s: Set, mut stage: artery.engine.Stage, id: u64, speed: f32, seconds: f32) -> f32 {
+    let e = s.entity(id) ?? artery.world.NOBODY
+    let top: f32 = -1000.0
+    for _ in 0..(seconds * 60.0).to_u32() {
+        s.step(mut stage, 1.0 / 60.0)
+        if stage.walkers.row(e) is .Some(w) { stage.walkers.rows[w].wish = v3(speed, 0.0, 0.0) }
+        stage.move_all()
+        top = top.max(stage.pose(e).at.y)
+    }
+    top
+}
+
+test "a walker crosses the bridge, and is held up by a wall" (seed: u64) {
+    let d = artery.world.Dice { state: seed }
+    let out = artery.app.Output.new()
+    let (stage, l, s) = (quiet_stage(mut out), artery.level.Level.new(), Set.new())
+    stage.work = 0
+    let floor = nav_part("collider", r#"{"shape":"box","size":[60,1,60],"offset":[0,-0.5,0],"friction":0.5,"bounce":0,"rolling":0,"layer":0,"touches":4294967295,"sensor":false,"one_way":[0,0,0]}"#)?
+    l.put(artery.level.Item { id: 1, name: "floor", parts: [floor] }, 0)
+    l.put(prop_item(2, prop_part("stone_bridge", d.roll(), d.between(0.0, 1.0)), artery.world.Pose {}), 1)
+    l.put(prop_item(3, prop_part("stone_wall", d.roll(), d.between(0.0, 1.0)), artery.world.Pose { at: v3(0.0, 0.0, 12.0), turn: math.Quat.from_rotation_y(1.5707964) }), 2)
+    l.put(artery.level.Item { id: 4, name: "crosses", parts: [walker_part()?], pose: artery.world.Pose { at: v3(-6.0, 0.05, d.between(-0.5, 0.5)) } }, 3)
+    l.put(artery.level.Item { id: 5, name: "stopped", parts: [walker_part()?], pose: artery.world.Pose { at: v3(-3.0, 0.05, 12.0 + d.between(-0.8, 0.8)) } }, 4)
+    s.want(l, kinds(), [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    let (crosses, stopped) = (s.entity(4) ?? artery.world.NOBODY, s.entity(5) ?? artery.world.NOBODY)
+    let top = walk_x(mut s, mut stage, 4, 2.0, 7.0)
+    assert top > 1.2 && top < 1.5
+    let end = stage.pose(crosses).at
+    assert end.x > 6.0 && end.y.abs() < 0.05
+    let _ = walk_x(mut s, mut stage, 5, 2.0, 4.0)
+    assert stage.pose(stopped).at.x < -0.2
+}
+
+test "a navigation agent goes round a cottage and over a bridge" {
+    let out = artery.app.Output.new()
+    let (stage, l, s) = (quiet_stage(mut out), artery.level.Level.new(), Set.new())
+    stage.work = 0
+    l.put(prop_item(2, prop_part("cottage", 3, 0.4), artery.world.Pose {}), 0)
+    s.want(l, kinds(), [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    let walker: WalkerPart = walker_part()?.read<WalkerPart>()?
+    let .Some(land) = nav_land(s, stage, walker) else { assert false; return }
+    while land.build(64, math.Vec3.ZERO) > 0 {}
+    let search = artery.navigate.Search.new()
+    // In through the door, over the floor boards.
+    let outcome = search.run(land.meshes[0], artery.navigate.Ask { from: v3(0.0, 0.12, 1.2), to: v3(1.4, 0.12, -1.0), reach: 0.5 }, artery.navigate.Costs.even())
+    assert outcome == .Found && search.path.len() > 0
+}
+
+test "an unknown kind, wear beyond its range and a bad colour are refused with a reason" {
+    let out = artery.app.Output.new()
+    let (stage, l, s) = (quiet_stage(mut out), artery.level.Level.new(), Set.new())
+    stage.work = 0
+    let k = kinds()
+    let kind = k.list[k.find("prop") ?? 0].clone()
+    let bad = [("kind", artery.store.text("castle")), ("wear", artery.store.number_f(1.5)), ("wear", artery.store.number_f(-0.1)), ("color", artery.store.list([artery.store.number_f(1.0)])), ("seed", artery.store.number_i(-4))]
+    for i in 0..bad.len() {
+        let p = prop_part("crate", 1, 0.5)
+        p.value = artery.store.put(p.value, bad[i].0, bad[i].1.clone())
+        assert kind.misfit(p.value) is .Some(_)
+        l.put(prop_item(i + 1, move p, artery.world.Pose {}), i)
+    }
+    s.want(l, k, [], mut stage, mut out)
+    s.follow(l, [], mut stage, mut out)
+    for i in 0..bad.len() {
+        let why = first_part_fault(s, i + 1, "prop")
+        assert why.len() > 5
+        assert s.records[s.by_item.lookup(i + 1) ?? 99].marker && s.records[s.by_item.lookup(i + 1) ?? 99].prop is .None
+    }
+    // Mended, it stands without its marker.
+    l.put(prop_item(1, prop_part("crate", 1, 0.5), artery.world.Pose {}), 0)
+    s.want(l, k, [1], mut stage, mut out)
+    s.follow(l, [1], mut stage, mut out)
+    assert first_part_fault(s, 1, "prop") == "" && !s.records[s.by_item.lookup(1) ?? 99].marker
+}
+
+test "a script places props, and changes one" {
+    let e = artery.level.Editing.new(artery.level.Level.new(), 50)
+    let r = artery.level.run_script(mut e, kinds(), r#"{"name": "Yard", "actions": [
+        {"do": "add", "name": "Bridge", "as": "bridge", "at": [0, 0, 4], "parts": {"prop": {"kind": "stone_bridge", "seed": 12, "wear": 0.7}}},
+        {"do": "add", "name": "Crate", "as": "crate", "at": [3, 0, 0], "parts": {"prop": {"kind": "crate"}}},
+        {"do": "set_part", "target": "$crate", "part": "prop", "value": {"kind": "barrel", "color": [0.5, 0.6, 0.7]}}
+    ]}"#, false)
+    assert r.why == ""
+    assert r.ok && r.faults.len() == 0 && e.look().items().len() == 2
+    let p: PropPart = e.look().items()[1].parts[0].read<PropPart>()?
+    assert p.kind == "barrel" && p.solid
+    let refused = artery.level.run_script(mut e, kinds(), r#"{"actions": [{"do": "add", "name": "No", "parts": {"prop": {"kind": "castle"}}}]}"#, false)
+    assert !refused.ok && refused.why.contains("castle")
+}
+

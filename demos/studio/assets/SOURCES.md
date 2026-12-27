@@ -4,3 +4,5 @@
 
 Fonts are from the interface demo (Alegreya Sans and Barlow Condensed, SIL Open Font License).
 `pictures/badge.png` and `sounds/tone.wav` are from the reload demo.
+
+`village_ground/` is the ground of `props.level.json`: five tiles of a small river valley written for it as functions of place, 256 m wide with half a metre between samples (CC0).

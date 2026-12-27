@@ -1,0 +1,125 @@
+/// Making a prop a little at a time: first its shape, then the pictures it needs, then its model.
+namespace artery.props
+
+@derive(Copy, Eq) enum Stage { Shape, Tangents, Pictures, Done }
+
+/// A prop on its way. Works out the same model however it is stepped.
+pub struct Maker {
+    priv spec: Spec
+    priv stage: Stage
+    /// The part or surface at hand.
+    priv item: u64
+    priv model: artery.model.Model
+    priv surfaces: Vec<Surface>
+    priv painting: Option<Painting>
+}
+
+pub fn Maker.new(spec: Spec) -> Maker {
+    Maker { spec: spec, stage: .Shape, item: 0, model: artery.model.Model { nodes: [], roots: [], meshes: [], materials: [], images: [], skins: [], clips: [] }, surfaces: [], painting: .None }
+}
+
+pub fn Maker.spec(m: Maker) -> Spec { m.spec }
+pub fn Maker.is_done(m: Maker) -> bool { m.stage is .Done }
+
+/// How far it has got, from 0 to 1.
+pub fn Maker.share(m: Maker) -> f32 {
+    match m.stage {
+        .Shape => 0.0, .Tangents => 0.1, .Done => 1.0
+        .Pictures => {
+            let now: f32 = if m.painting is .Some(p) { p.row.to_f32() / (p.surface.side() * 2).to_f32() } else { 0.0 }
+            0.2 + 0.8 * (m.item.to_f32() + now) / m.surfaces.len().to_f32()
+        }
+    }
+}
+
+/// Goes on for about `work`, in units of ten nanoseconds. Returns what it took, which is more where a piece cannot be cut smaller.
+pub fn Maker.step(mut m: Maker, mut paints: Paints, work: u64) -> u64 requires !m.is_done() {
+    match m.stage {
+        .Shape => {
+            let b = Build.new(m.spec)
+            b.build(m.spec)
+            let corners: u64 = 0
+            for s in b.sheets { corners += s.positions.len() }
+            m.lay_out(move b)
+            m.stage = .Tangents
+            corners * CORNER_WORK
+        }
+        .Tangents => {
+            let took = m.model.meshes[0].parts[m.item].positions.len() * TANGENT_WORK
+            let _ = m.model.meshes[0].parts[m.item].add_tangents(false)
+            m.item += 1
+            if m.item == m.surfaces.len() { m.stage = .Pictures; m.item = 0 }
+            took
+        }
+        .Pictures => m.paint(mut paints, work)
+        .Done => 0
+    }
+}
+
+/// What a corner of the shape takes, and its tangent.
+const CORNER_WORK: u64 = 60
+const TANGENT_WORK: u64 = 45
+
+pub fn Maker.finish(move m: Maker) -> artery.model.Model requires m.is_done() { m.model }
+
+fn Build.build(mut b: Build, spec: Spec) {
+    match spec.kind {
+        .StoneBridge => b.bridge(), .TimberFence => b.fence(), .StoneWall => b.wall(), .RuinPillar => b.pillar(spec)
+        .Crate => b.crate(), .Barrel => b.barrel(), .LanternPost => b.lantern(), .Signpost => b.signpost(spec)
+        .Bench => b.bench(), .StoneWell => b.well(), .Campfire => b.campfire(), .Cottage => b.cottage()
+    }
+}
+
+/// One node with one mesh, a part for each surface, and the materials without pictures.
+fn Maker.lay_out(mut m: Maker, move b: Build) {
+    let parts: Vec<artery.model.Part> = []
+    // Always in the same order, whatever a prop began with.
+    for s in SURFACES {
+        for i in 0..b.sheets.len() {
+            if b.sheets[i].surface != s { continue }
+            let x = std.mem.replace(mut b.sheets[i], Sheet { surface: s })
+            parts.push(artery.model.Part {
+                positions: move x.positions, normals: move x.normals, tangents: [], uvs: move x.uvs, uvs2: [], colors: move x.colors, joints: [], weights: [], indices: move x.indices
+                material: .Some(m.surfaces.len().to_u32()), morphs: []
+            })
+            m.model.materials.push(s.material(m.spec.wear()))
+            m.surfaces.push(s)
+            break
+        }
+    }
+    let name = m.spec.name()
+    m.model.meshes.push(artery.model.Mesh { name: name.clone(), parts: move parts, morphs: [] })
+    m.model.nodes.push(artery.model.Node { name: name, children: [], rest: artery.world.Pose {}, mesh: .Some(0) })
+    m.model.roots.push(0)
+}
+
+fn Maker.paint(mut m: Maker, mut paints: Paints, work: u64) -> u64 {
+    if m.item == m.surfaces.len() { m.stage = .Done; return 1 }
+    let (s, age) = (m.surfaces[m.item], m.spec.picture_age())
+    if s.side() == 0 { m.item += 1; return 1 }
+    if m.painting is .None && paints.find(s, age) is .Some(at) {
+        m.hang(paints, at)
+        return s.side() * s.side() / 4
+    }
+    let p = std.mem.replace(mut m.painting, .None) ?? Painting.new(s, age.to_f32() / AGES)
+    let took = p.step(work)
+    if p.is_done() {
+        paints.kept.push(Kept { surface: s, age: age, pictures: move p.pictures })
+        m.hang(paints, paints.kept.len() - 1)
+    } else { m.painting = .Some(move p) }
+    took
+}
+
+/// Gives the material at hand its pictures.
+fn Maker.hang(mut m: Maker, paints: Paints, at: u64) {
+    let first = m.model.images.len().to_u32()
+    for p in paints.kept[at].pictures { m.model.images.push(p.clone()) }
+    let x = std.mem.replace(mut m.model.materials[m.item], artery.model.Material { name: "" })
+    x.color_map = .Some(artery.model.TextureUse { image: first })
+    x.normal_map = .Some(artery.model.TextureUse { image: first + 1 })
+    x.rough_metal_map = .Some(artery.model.TextureUse { image: first + 2 })
+    x.occlusion_map = .Some(artery.model.TextureUse { image: first + 2 })
+    if paints.kept[at].pictures.len() > GLOW { x.emission_map = .Some(artery.model.TextureUse { image: first + 3 }) }
+    m.model.materials[m.item] = move x
+    m.item += 1
+}

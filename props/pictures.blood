@@ -1,0 +1,104 @@
+/// Painting the pictures of a surface a few rows at a time, and keeping them for the next prop.
+namespace artery.props
+
+/// Colour, directions, and occlusion with roughness and metalness, in that order, and light last for what glows.
+struct Painting {
+    surface: Surface
+    wear: f32
+    row: u64 = 0
+    heights: Vec<f32> = []
+    fields: Vec<Vec<f32>> = []
+    pictures: Vec<artery.model.Picture>
+}
+
+const COLOR: u64 = 0
+const RELIEF: u64 = 1
+const FINISH: u64 = 2
+const GLOW: u64 = 3
+
+fn blank(name: str, side: u64) -> artery.model.Picture {
+    artery.model.Picture { name: name.clone(), width: side.to_u32(), height: side.to_u32(), texels: Vec.with_capacity(side * side * 4) }
+}
+
+fn Painting.new(s: Surface, wear: f32) -> Painting {
+    let (side, name) = (s.side(), s.name())
+    let pictures: Vec<artery.model.Picture> = [blank("$name colour", side), blank("$name relief", side), blank("$name finish", side)]
+    if s is .Char { pictures.push(blank("$name glow", side)) }
+    let p = Painting { surface: s, wear: wear, heights: Vec.with_capacity(side * side), pictures: move pictures }
+    for _ in s.fields() { p.fields.push(Vec.filled(side, 0.0)) }
+    p
+}
+
+fn Painting.is_done(p: Painting) -> bool { p.row == p.surface.side() * 2 }
+
+/// Paints rows for about `work`, one at least. Returns what it took.
+fn Painting.step(mut p: Painting, work: u64) -> u64 {
+    let (side, spent) = (p.surface.side(), 0u64)
+    while spent < work && !p.is_done() {
+        if p.row < side { p.paint_row(p.row); spent += side * p.surface.effort() } else { p.shape_row(p.row - side); spent += side * 8 }
+        p.row += 1
+    }
+    spent
+}
+
+fn Painting.paint_row(mut p: Painting, row: u64) {
+    let side = p.surface.side()
+    let y: f32 = (row.to_f32() + 0.5) / side.to_f32()
+    let fields = p.surface.fields()
+    for k in 0..fields.len() { fields[k].row(y, mut p.fields[k]) }
+    for i in 0..side {
+        let s = p.surface.spot((i.to_f32() + 0.5) / side.to_f32(), y, p.fields, i, p.wear)
+        p.heights.push(s.height)
+        for v in [s.color.x, s.color.y, s.color.z] { p.pictures[COLOR].texels.push(byte_of(encoded(v))) }
+        p.pictures[COLOR].texels.push(255)
+        // Occlusion waits until the heights round it are known.
+        for v in [255u8, byte_of(s.rough), byte_of(s.metal), 255] { p.pictures[FINISH].texels.push(v) }
+        if p.pictures.len() > GLOW { for v in [byte_of(encoded(s.glow)), byte_of(encoded(s.glow)), byte_of(encoded(s.glow)), 255u8] { p.pictures[GLOW].texels.push(v) } }
+    }
+}
+
+/// Where the row `j` - 8 after `row` begins, going round at the ends.
+fn line_at(row: u64, j: u64, side: u64) -> u64 { (row + side + j - 8) % side * side }
+
+/// Slopes and hollows of a row, from the heights of all.
+fn Painting.shape_row(mut p: Painting, row: u64) {
+    let (side, tile) = (p.surface.side(), p.surface.tile())
+    let (step_x, step_y): (f32, f32) = (tile.x / side.to_f32(), tile.y / side.to_f32())
+    let (up, down, here) = (line_at(row, 7, side), line_at(row, 9, side), line_at(row, 8, side))
+    let (far_up, far_down) = (line_at(row, 3, side), line_at(row, 13, side))
+    for i in 0..side {
+        let (left, right) = ((i + side - 1) % side, (i + 1) % side)
+        let along: f32 = (p.heights[here + right] - p.heights[here + left]) / (2.0 * step_x)
+        let across: f32 = (p.heights[down + i] - p.heights[up + i]) / (2.0 * step_y)
+        // Y points up the picture, against its rows.
+        let n = v3(-along, across, 1.0).normalize_or_zero()
+        for v in [byte_of(n.x * 0.5 + 0.5), byte_of(n.y * 0.5 + 0.5), byte_of(n.z * 0.5 + 0.5), 255u8] { p.pictures[RELIEF].texels.push(v) }
+        let (far_left, far_right) = ((i + side - 5) % side, (i + 5) % side)
+        let round: f32 = (p.heights[here + far_left] + p.heights[here + far_right] + p.heights[far_up + i] + p.heights[far_down + i]) * 0.25
+        let deep: f32 = ((round - p.heights[here + i]) / (step_x * 5.0)).max(0.0)
+        p.pictures[FINISH].texels[(here + i) * 4] = byte_of(1.0 / (1.0 + 2.6 * deep))
+    }
+}
+
+/// A linear colour as sRGB, by roots alone. It is less than a step of a byte off, and many times as fast as powers.
+fn encoded(v: f32) -> f32 {
+    let c: f32 = v.max(0.0).min(1.0)
+    if c <= 0.0031308 { return c * 12.92 }
+    let a: f32 = c.sqrt()
+    let b: f32 = a.sqrt()
+    0.6620027 * a + 0.6841221 * b - 0.3235836 * b.sqrt() - 0.02254115 * c
+}
+
+fn byte_of(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_u32().to_u8() }
+
+struct Kept { surface: Surface, age: u32, pictures: Vec<artery.model.Picture> }
+
+/// Pictures that props share while they are made, so that each is painted once. Drop them when no more are to come.
+pub struct Paints { priv kept: Vec<Kept> }
+
+pub fn Paints.new() -> Paints { Paints { kept: [] } }
+
+fn Paints.find(p: Paints, s: Surface, age: u32) -> Option<u64> {
+    for i in 0..p.kept.len() { if p.kept[i].surface == s && p.kept[i].age == age { return .Some(i) } }
+    .None
+}
