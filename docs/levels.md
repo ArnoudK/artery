@@ -64,6 +64,7 @@
 | `group` | `target`, `name`, `parent?`, `at?`, `as?` |
 | `assert` | `target` or `where`; `exists?`, `part?`, `field?`, `equals?`, `count?` |
 | `query` | `target` or `where`; `part?`, `field?`, `as?` |
+| `inspect` | `target` or `where`; `as?` |
 
 - `target` accepts a unique name, 16-hex id, `$handle` from `as`, or a list of them. `where` filters by `name` (with `*`), `part`, `under`. `turn` accepts `[x, y, z]` degrees or `[x, y, z, w]` quaternion.
 - `Report.json()` returns `ok`, `dry_run`, `actions`, `created`, `touched`, `queries`, `faults`, plus `step`/`summary` or `failed` (0-based index)/`error`. Any failure rolls back completely.
