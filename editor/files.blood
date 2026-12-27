@@ -6,6 +6,41 @@ struct Opened { path: str, level: Option<artery.level.Level>, why: str, mark: u6
 
 struct PendingWrite { id: u32, path: str, text: str, mark: u64 }
 
+/// The text of the script box in a recovery copy: with the path of its file, what that held and its mark, as last read or saved.
+struct ScriptCopy { path: str, text: str, saved: str, mark: Option<u64> }
+
+/// What a recovery copy holds: a level with its path, a script, or both.
+struct Recovered { level: Option<(str, str)> = .None, script: Option<ScriptCopy> = .None }
+
+fn Recovered.text(r: Recovered) -> str {
+    let fields: Vec<(str, std.json.Value)> = []
+    if r.level is .Some(l) { fields.push(("path", artery.store.text(l.0))); fields.push(("text", artery.store.text(l.1))) }
+    if r.script is .Some(c) {
+        let own: Vec<(str, std.json.Value)> = [("path", artery.store.text(c.path)), ("text", artery.store.text(c.text)), ("saved", artery.store.text(c.saved))]
+        if c.mark is .Some(m) { own.push(("mark", artery.store.text(artery.level.id_text(m)))) }
+        fields.push(("script", artery.store.object(own)))
+    }
+    artery.store.object(fields).encode()
+}
+
+fn word_of(v: std.json.Value, name: str) -> Option<str> {
+    if v.get_view(name) is .Some(x) && x.as_str() is .Some(t) { .Some(t.clone()) } else { .None }
+}
+
+/// Reads a recovery copy, or None when it holds neither a level nor a script.
+fn Recovered.read(text: str) -> Option<Recovered> {
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let out = Recovered {}
+    if word_of(root, "path") is .Some(path) && word_of(root, "text") is .Some(level) { out.level = .Some((path, level)) }
+    if root.get_view("script") is .Some(v) {
+        if word_of(v, "path") is .Some(path) && word_of(v, "text") is .Some(own) && word_of(v, "saved") is .Some(saved) {
+            let mark: Option<u64> = if word_of(v, "mark") is .Some(m) { artery.level.read_id(m) } else { .None }
+            out.script = .Some(ScriptCopy { path: path, text: own, saved: saved, mark: mark })
+        }
+    }
+    if out.level is .None && out.script is .None { .None } else { .Some(out) }
+}
+
 /// One file's search for references to a file before renaming, moving or removing it.
 struct FileScan {
     target: str = "",
@@ -40,7 +75,9 @@ struct Files {
     pending_import: Option<(str, Vec<u8>)> = .None,
     list_note: str = "",
     mode: str = "",
-    recovered: Option<(str, str)> = .None,
+    recovered: Option<Recovered> = .None,
+    /// Whether the store holds a copy that this editor wrote or restored.
+    copy_kept: bool = false,
     opened: Option<Opened> = .None,
     external: Option<Opened> = .None,
     wrote: Option<(str, bool, str)> = .None,
@@ -162,14 +199,23 @@ fn Files.save(mut f: Files, mut out: artery.app.Output, path: str, text: str, fo
 }
 
 /// Keeps a recovery copy under one name, offered after a crash.
-fn Files.autosave(f: Files, mut out: artery.app.Output, path: str, text: str) {
+fn Files.autosave(mut f: Files, mut out: artery.app.Output, copy: Recovered) {
     if f.autosave_name.len == 0 { return }
-    let v = artery.store.object([("path", artery.store.text(path)), ("text", artery.store.text(text))])
-    out.ask.store(f.autosave_name, bytes_of(v.encode()))
+    out.ask.store(f.autosave_name, bytes_of(copy.text()))
+    f.copy_kept = true
 }
 
-fn Files.forget_autosave(f: Files, mut out: artery.app.Output) {
+fn Files.forget_autosave(mut f: Files, mut out: artery.app.Output) {
     if f.autosave_name.len > 0 { out.ask.forget(f.autosave_name) }
+    f.copy_kept = false
+}
+
+/// What the recovery copy is of, in words.
+fn Files.recovered_names(f: Files) -> str {
+    let .Some(r) = f.recovered else { return "" }
+    let level = if r.level is .Some(l) { if l.0 == "" { "a level without a file" } else { l.0.clone() } } else { "" }
+    let script = if r.script is .Some(c) { if c.path == "" { "a script without a file" } else { "the script ${c.path}" } } else { "" }
+    if level != "" && script != "" { "$level and $script" } else { "$level$script" }
 }
 
 fn Files.save_layout(f: Files, mut out: artery.app.Output, text: str) {
@@ -315,16 +361,7 @@ fn Files.arrive(mut f: Files, input: artery.app.Input, mut out: artery.app.Outpu
         }
         if id == f.autosave_req {
             if arr.bytes is .Some(b) {
-                if utf8(b) is .Some(t) {
-                    try {
-                        let v = std.json.Value.parse(t)?
-                        if v.get_view("path") is .Some(p) && v.get_view("text") is .Some(x) {
-                            if p.as_str() is .Some(path) && x.as_str() is .Some(text) {
-                                f.recovered = .Some((path.clone(), text.clone()))
-                            }
-                        }
-                    } catch { std.json.Bad { .. } => f.notes.push("the recovery copy could not be read") }
-                }
+                if utf8(b) is .Some(t) && Recovered.read(t) is .Some(r) { f.recovered = .Some(r) } else { f.notes.push("the recovery copy could not be read") }
             }
             continue
         }

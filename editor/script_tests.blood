@@ -463,6 +463,160 @@ test "finding goes through every place once and never within a character" (seed:
     assert b.hit_now() == .Some(n - 1)
 }
 
+/// The bars for finding and replacing, as they are drawn over the text when nothing else is.
+fn bars_of(s: Studio) -> (artery.paint.Rect, artery.paint.Rect) {
+    let text = script_box_parts(content_of(s))[1]
+    let find = script_strip(mut text)
+    (find, script_strip(mut text))
+}
+
+test "Ctrl+H replaces one place after the other or all at once, and Ctrl+Z brings the old words back" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.open_script_box(mut out)
+        no_frames(mut s, mut out, mut input, 60)
+        let text = "Post a\npost b\nPOST c\npost d"
+        s.script.set(text, "", .None)
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_H)
+        assert s.script.finding && s.script.replacing && s.ui.focus[0] == SCRIPT_FIND && !s.core.is_hidden(1)
+        typing(mut s, mut out, mut input, "post", false)
+        // With something to find the same keys go on to the other box.
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_H)
+        assert s.ui.focus[0] == SCRIPT_REPLACE
+        typing(mut s, mut out, mut input, "a post\nmore", true)
+        assert s.script.replace == "a post" && s.script.text == text
+        press_key(mut s, mut out, mut input, artery.app.KEY_ENTER)
+        // What it put in is not found again.
+        assert s.script.text == "a post a\npost b\nPOST c\npost d" && s.script.chosen() == (9, 13)
+        press_at(mut s, mut out, mut input, replace_button(bars_of(s).1, false).center().x, replace_button(bars_of(s).1, false).center().y, 0)
+        assert s.script.text == "a post a\na post b\nPOST c\npost d" && s.ui.focus[0] == SCRIPT_REPLACE
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_Z)
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_Z)
+        assert s.script.text == text && s.script.replace == "a post"
+        let all = replace_button(bars_of(s).1, true).center()
+        press_at(mut s, mut out, mut input, all.x, all.y, 0)
+        assert s.script.text == "a post a\na post b\na post c\na post d" && s.script.told[0].0.starts_with("Replaced 4 places")
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_Z)
+        assert s.script.text == text
+        // Nothing in their place takes them away, and with nothing found nothing changes.
+        s.script.replace = ""
+        press_at(mut s, mut out, mut input, all.x, all.y, 0)
+        assert s.script.text == " a\n b\n c\n d"
+        press_at(mut s, mut out, mut input, all.x, all.y, 0)
+        assert s.script.text == " a\n b\n c\n d" && s.script.told[0].0 == "There is nothing to replace."
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        assert !s.script.finding && !s.script.replacing && s.dialog == .Script && s.ui.focus[0] == SCRIPT_FIELD
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_F)
+        assert s.script.finding && !s.script.replacing && s.core.editing.steps().is_empty()
+    }
+}
+
+test "replacing all is one change that goes back whole, and keeps characters and the caret" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let bits = ["a", "A", "aa", "é", "狐", "狸", "\n", " ", "🦊"]
+    let b = ScriptBox {}
+    let text = std.text.Builder.new()
+    for _ in 0..d.below(80) { text.push_str(bits[d.below(9).to_u64()]) }
+    b.set(text.finish(), "", .None)
+    b.find = "${bits[d.below(9).to_u64()]}${if d.below(2) == 0 { bits[d.below(9).to_u64()] } else { "" }}"
+    b.hits_old = true
+    for _ in 0..d.below(4) { b.replace = "${b.replace}${bits[d.below(9).to_u64()]}" }
+    let at = d.below(b.text.len.to_u32() + 1).to_u64()
+    while !b.text.is_char_boundary(at) { at -= 1 }
+    b.go(at, false)
+    let (before, backs) = (b.text.clone(), b.back.len())
+    // The same, one after the other from the first.
+    let one = ScriptBox { text: before.clone(), find: b.find.clone(), replace: b.replace.clone() }
+    let hits = places_of(before, b.find)
+    for i in 0..hits.len() {
+        let from = hits[i] + i * one.replace.len - i * one.find.len
+        one.put(from, from + one.find.len, one.replace.clone(), false)
+    }
+    let n = b.replace_all()
+    assert b.text == one.text && b.text.is_char_boundary(b.caret) && b.anchor == b.caret
+    assert n == (if b.text == before { 0 } else { hits.len() })
+    let within = for h in hits { if h < at && at < h + b.find.len { break true } } else { false }
+    let passed = [h for h in hits if h < at].len()
+    if n > 0 && !within { assert b.caret == at + passed * b.replace.len - passed * b.find.len }
+    if n > 0 { assert b.back.len() == backs + 1; b.go_back(); assert b.text == before && b.caret == at } else { assert b.back.len() == backs }
+}
+
+test "an unsaved script is in the recovery copy, with a level or alone, and comes back as unsaved as it was" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.files.autosave_name = "studio.autosave"
+        let disk = "{\n\"actions\": []}"
+        s.open_script_file(mut out, "b.script.json")
+        give(mut s, mut out, mut input, s.script.request, bytes_of(disk))
+        assert kept_after(mut s, mut out, mut input) is .None
+        s.script.put(0, 0, "mine \"🦊\" ", false)
+        let .Some(alone) = kept_after(mut s, mut out, mut input) else { assert false; return }
+        assert alone.level is .None && !is_dirty(s)
+        // With the level changed too it holds both, and a save of the level leaves the script in it.
+        assert s.core.rename(1, "Box")
+        let .Some(both) = kept_after(mut s, mut out, mut input) else { assert false; return }
+        assert both.level is .Some(l) && l.0 == "a.level.json" && l.1 == s.core.editing.look().text() && both.script is .Some(_)
+        out.begin()
+        s.files.wrote = .Some(("a.level.json", true, ""))
+        no_frames(mut s, mut out, mut input, 1)
+        assert !is_dirty(s) && kept_after(mut s, mut out, mut input) is .Some(r) && r.level is .None && r.script is .Some(_)
+        // Another run of the editor finds both.
+        let next = open_studio(mut out, mut input, good_level())?
+        next.files.autosave_name = "studio.autosave"
+        next.files.autosave_req = 9999
+        give(mut next, mut out, mut input, 9999, bytes_of(both.text()))
+        no_frames(mut next, mut out, mut input, 2)
+        assert next.dialog == .Recover && next.files.recovered_names() == "a.level.json and the script b.script.json"
+        next.restore_recovered(mut out)
+        assert is_dirty(next) && next.core.item(1) is .Some(x) && x.name == "Box"
+        assert next.dialog == .Script && next.script.text == s.script.text && next.script.file.path == "b.script.json" && next.script.unsaved()
+        // A save asks for the file as it was read, so that a change by others since is not lost.
+        out.begin()
+        next.save_script(mut out)
+        assert asked_write(out) is .Some(a) && a.path == "b.script.json" && a.mark == .Some(artery.app.content_mark(bytes_of(disk)))
+        // With nothing unsaved any more the copy goes.
+        let w = next.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+        give(mut next, mut out, mut input, w.request, artery.app.result_ok(""))
+        next.never_saved = false
+        next.core.editing.mark_saved()
+        asking_frame(mut next, mut out, mut input, frame_event(), [])
+        assert asked_of(out.ask.words, artery.app.ASK_FORGET) is .Some(_) && !next.files.copy_kept
+        assert kept_after(mut next, mut out, mut input) is .None
+    }
+}
+
+/// What the store is given to keep in the ten seconds after now.
+fn kept_after(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input) -> Option<Recovered> {
+    s.autosave_wait = 9.999
+    asking_frame(mut s, mut out, mut input, frame_event(), [])
+    let .Some(w) = asked_of(out.ask.words, artery.app.ASK_STORE) else { return .None }
+    let (name, text) = (w[0].to_u64(), 1 + (w[0].to_u64() + 3) / 4)
+    assert name == "studio.autosave".len
+    Recovered.read(std.text.from_utf8_lossy(artery.app.unpack_bytes(w[text + 1..w.len()], w[text].to_u64())))
+}
+
+test "any text and any path come back out of a recovery copy, and no broken one is taken for something else" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let bits = ["a", "\"", "\\", "é", "狐", "\n", "{", "🦊", "\"script\":", "null"]
+    let words: Vec<str> = []
+    for _ in 0..4u32 { let t = std.text.Builder.new(); for _ in 0..d.below(20) { t.push_str(bits[d.below(10).to_u64()]) }; words.push(t.finish()) }
+    let r = Recovered {}
+    if d.below(3) != 0 { r.level = .Some((words[0].clone(), words[1].clone())) }
+    let mark: Option<u64> = if d.below(2) == 0 { .Some(d.roll().to_u64() << 32 | 7) } else { .None }
+    if r.level is .None || d.below(2) == 0 { r.script = .Some(ScriptCopy { path: words[2].clone(), text: words[3].clone(), saved: words[0].clone(), mark: mark }) }
+    let text = r.text()
+    let .Some(got) = Recovered.read(text) else { assert false; return }
+    assert got.text() == text && (got.level is .Some(_)) == (r.level is .Some(_)) && (got.script is .Some(_)) == (r.script is .Some(_))
+    if got.script is .Some(c) { assert c.path == words[2] && c.text == words[3] && c.saved == words[0] && c.mark == mark }
+    let cut = d.below(text.len.to_u32()).to_u64()
+    while !text.is_char_boundary(cut) { cut -= 1 }
+    assert Recovered.read(text[0..cut]) is .None
+}
+
 test "any typing keeps the text of the box whole, its rows in order and the caret on a character" (seed: u64) {
     provide { std.sys.SystemFs } {
         let d = artery.world.Dice { state: seed | 1 }

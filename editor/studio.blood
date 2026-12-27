@@ -366,7 +366,44 @@ fn leave_level(mut s: Studio, mut out: artery.app.Output, cmd: Command) {
     s.script.ask = .Unsaved { next: .Leave { cmd: cmd } }
 }
 
+/// Writes the recovery copy of what is unsaved, of the level only if asked to, or takes away one that nothing needs any more.
+fn Studio.keep_recovery(mut s: Studio, mut out: artery.app.Output, level: bool) {
+    // One from before stays until it is restored or discarded.
+    if s.files.recovered is .Some(_) { return }
+    let copy = Recovered { script: s.script.unsaved_copy() }
+    if level && is_dirty(s) { copy.level = .Some((s.files.path.clone(), s.core.editing.look().text())) }
+    if copy.level is .Some(_) || copy.script is .Some(_) { s.files.autosave(mut out, copy) } else if s.files.copy_kept { s.files.forget_autosave(mut out) }
+}
+
+/// Puts back what the recovery copy holds, as unsaved as it was. The copy stays in the store until that is saved or given up.
+fn Studio.restore_recovered(mut s: Studio, mut out: artery.app.Output) {
+    let .Some(r) = s.files.recovered.clone() else { return }
+    if r.level is .Some(l) {
+        try {
+            s.core.load(artery.level.Level.read(l.1)?)
+            s.files.path = l.0.clone()
+            s.never_saved = true
+            s.pending_all = true
+            s.tree.dirty = true
+            note(mut s, "Restored ${s.files.recovered_names()}")
+        } catch { artery.level.Bad { why } => {
+            note(mut s, "The recovery copy of ${l.0} cannot be read: $why")
+            if r.script is .None { return }
+        } }
+    }
+    s.files.recovered = .None
+    s.files.copy_kept = true
+    s.dialog = .None
+    if r.script is .Some(c) {
+        s.script.restore(c)
+        s.open_script_box(mut out)
+        s.tell_script("This text was not saved before. Save keeps it.", 3)
+        if r.level is .None { note(mut s, "Restored ${if c.path == "" { "the script" } else { c.path.clone() }}") }
+    }
+}
+
 fn leave_editor(mut s: Studio, mut out: artery.app.Output, cmd: Command) {
+    if s.files.copy_kept { s.files.forget_autosave(mut out) }
     if cmd == .OpenProject { s.choose_project(mut out) } else { out.ask.quit() }
 }
 
@@ -374,8 +411,8 @@ fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
     let action = s.pending_action
     s.pending_action = 0
     s.dialog = .None
-    // What was unsaved is saved by now, or was given up.
-    s.files.forget_autosave(mut out)
+    // What was unsaved of the level is saved by now, or was given up.
+    s.keep_recovery(mut out, false)
     match action {
         1 => {
             let p = s.pending_path.clone()
@@ -932,7 +969,7 @@ fn Studio.take_in(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
             s.disk_faults.clear()
             s.never_saved = false
             s.autosave_wait = 0.0
-            s.files.forget_autosave(mut out)
+            s.keep_recovery(mut out, false)
             if s.dialog == .Overwrite { s.dialog = .None }
             note(mut s, "Saved ${path}")
             s.keep_level(path)
@@ -997,14 +1034,16 @@ fn Studio.take_in(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
         s.dialog = .Recover
         s.recover_offered = true
     }
-    if is_dirty(s) {
+    if is_dirty(s) || s.script.unsaved() {
         s.autosave_wait += input.seconds
         if s.autosave_wait >= 10.0 {
             s.autosave_wait -= 10.0
-            let text = s.core.editing.look().text()
-            s.files.autosave(mut out, s.files.path.clone(), text)
+            s.keep_recovery(mut out, true)
         }
-    } else { s.autosave_wait = 0.0 }
+    } else {
+        s.autosave_wait = 0.0
+        if s.files.copy_kept { s.keep_recovery(mut out, true) }
+    }
 
     if !s.assets_watch {
         s.assets_watch = true
@@ -1113,6 +1152,7 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
             if ctrl_of(input) && (input.key_down(artery.app.KEY_ENTER) || input.key_down(artery.app.KEY_PAD_ENTER)) { if s.script.ask is .Nothing { s.run_script_box(false) } }
             else if ctrl_of(input) && input.key_down(artery.app.KEY_S) { if s.script.ask is .Nothing { s.save_script(mut out) } }
             else if ctrl_of(input) && input.key_down(artery.app.KEY_F) { if s.script.ask is .Nothing { s.open_script_find() } }
+            else if ctrl_of(input) && input.key_down(artery.app.KEY_H) { if s.script.ask is .Nothing { s.open_script_replace() } }
         } else if s.dialog == .NewLevel {
             if input.key_down(artery.app.KEY_ENTER) { s.confirm_new_level() }
         } else if s.dialog == .NoProject {
@@ -1639,8 +1679,9 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
             s.open_script_box(mut out)
             s.script.set(EXAMPLE_SCRIPT, "", .None)
             s.run_script_box(true)
-            s.open_script_find()
             s.script.look_for("post")
+            s.script.replace = "pillar"
+            s.open_script_replace()
         }
         _ => {
             s.layout.tab = 0

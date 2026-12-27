@@ -377,7 +377,7 @@ test "files list and write through the host and offer recovery copies and layout
     assert f.known.len() == 0 && f.list_note == "start the program with --edit"
     assert f.autosave_name == "studio.autosave"
     // Recovery copies still live in the store.
-    f.autosave(mut out, path.clone(), text.clone())
+    f.autosave(mut out, Recovered { level: .Some((path.clone(), text.clone())) })
     let stored = artery.store.object([("path", artery.store.text(path)), ("text", artery.store.text(text))]).encode()
     let bytes: Vec<u8> = []
     for i in 0..stored.len { bytes.push(stored.byte(i)) }
@@ -393,9 +393,7 @@ test "files list and write through the host and offer recovery copies and layout
     let inp = artery.app.Input.new()
     inp.files.push(artery.app.Arrival { request: got.autosave_req, bytes: .Some(bytes) })
     got.arrive(inp, mut out)
-    assert got.recovered is .Some(_)
-    let rec = got.recovered ?? ("", "")
-    assert rec.0 == path && rec.1 == text
+    assert got.recovered is .Some(r) && r.script is .None && r.level is .Some(l) && l.0 == path && l.1 == text
     let lyt = Layout {}
     read_layout(mut lyt, "left_w=300\nright_w=280\nfiles_h=120\nleft_fold=1\nright_fold=0\nfiles_fold=1\ntab=1\n")
     assert lyt.left_w == 300.0 && lyt.right_w == 280.0 && lyt.files_h == 120.0 && lyt.left_fold && !lyt.right_fold && lyt.files_fold && lyt.tab == 1
@@ -1962,7 +1960,7 @@ test "every template puts one faultless item before the view, chosen, and undo t
         let now = l.faults(s.core.kinds)
         for f in now[faults..now.len()] { assert f.item == item.id && (f.why.contains("file") || f.why.contains("character")) }
         let far = item.pose.at.distance(s.core.camera.eye)
-        assert far.is_finite() && (what == .Terrain || what == .Water || far < FARTHEST_ADD + 12.0)
+        assert far.is_finite() && (what == .Terrain || what == .Water || far < FARTHEST_ADD * 2.0 + 12.0)
         if what == .Camera { assert far < 0.001 }
         if what is .Prop { at } {
             let v = item.parts[0].value
@@ -1976,7 +1974,29 @@ test "every template puts one faultless item before the view, chosen, and undo t
     }
 }
 
-test "what is added again and again at one view stands beside what is there, a step of its own each" (seed: u64) {
+/// The room of an item in the world.
+fn room_in_world(s: Studio, x: artery.level.Item) -> Room {
+    let room = s.room_of(x)
+    let (low, high) = artery.play.transform_box(s.core.editing.look().placed(x.id), room.low, room.high)
+    Room { low: low, high: high }
+}
+
+/// Puts a template before the view of both and checks that it stands clear of all there was, by their sizes.
+fn add_clear(mut s: Studio, mut twin: Studio, what: Template, mut out: artery.app.Output) {
+    let steps = s.core.history_len()
+    execute(mut s, .Add { what: what }, mut out)
+    execute(mut twin, .Add { what: what }, mut out)
+    assert s.core.history_len() == steps + 1 && s.core.selected.len() == 1
+    let (.Some(x), .Some(y)) = (s.core.item(s.core.selected[0]), twin.core.item(twin.core.selected[0])) else { assert false; return }
+    assert x.pose.at == y.pose.at && x.name == y.name
+    let own = room_in_world(s, x)
+    // What is below the stand is in the ground.
+    own.low.y = own.low.y.max(0.0)
+    let kinds = [p.kind.clone() for p in x.parts]
+    for o in s.core.editing.look().items() { assert o.id == x.id || !takes_place(o, kinds) || !own.crowds(room_in_world(s, o)) }
+}
+
+test "what is added again and again at one view stands clear of what is there, a step of its own each" (seed: u64) {
     let d = artery.world.Dice { state: seed | 1 }
     let (first, second) = (artery.app.Output.new(), artery.app.Output.new())
     let s = Studio.new(artery.app.Host.read(0, 48000), mut first)
@@ -1990,14 +2010,19 @@ test "what is added again and again at one view stands beside what is there, a s
     s.core.load(l.clone())
     s.core.snap = d.below(3) != 0
     s.core.snap_move = [0.25f32, 0.3, 1.0, 2.0][d.below(4).to_u64()]
-    s.core.camera.eye = tv3(d.between(-9.0, 9.0), d.between(2.0, 9.0), d.between(-9.0, 9.0))
+    // From so high up that no cottage ever holds the eye.
+    s.core.camera.eye = tv3(d.between(-9.0, 9.0), d.between(15.0, 25.0), d.between(-9.0, 9.0))
     let point = s.stand_point().0
-    // Something tall stands there already, and its middle is far up.
-    let tall = d.below(2) == 0
-    if tall {
+    // Something stands there already, turned and stretched, in a group that is so too.
+    let there = d.below(3)
+    if there > 0 {
         let post = refreshing_part(test_kinds(), "shape")
-        post.value = artery.store.put(post.value, "size", artery.store.list([artery.store.number_f(0.5), artery.store.number_f(4.0), artery.store.number_f(0.5)]))
-        l.put(artery.level.Item { id: 3, name: "Post", parent: 0, pose: artery.world.Pose { at: point.add(tv3(0.0, 2.0, 0.0)) }, parts: [post] }, 2)
+        let size = tv3(d.between(0.2, 9.0), d.between(1.0, 6.0), d.between(0.2, 9.0))
+        post.value = artery.store.put(post.value, "size", artery.store.list([artery.store.number_f(size.x.to_f64()), artery.store.number_f(size.y.to_f64()), artery.store.number_f(size.z.to_f64())]))
+        let turn = math.Quat.from_axis_angle(math.Vec3.Y, d.between(-3.0, 3.0))
+        let above: u64 = if there == 2 { 4 } else { 0 }
+        if above != 0 { l.put(artery.level.Item { id: 4, name: "Group", parent: 0, pose: artery.world.Pose { at: point, turn: turn, scale: math.Vec3.splat(d.between(0.5, 2.0)) } }, 2) }
+        l.put(artery.level.Item { id: 3, name: "Post", parent: above, pose: artery.world.Pose { at: if above != 0 { tv3(0.0, size.y * 0.5, 0.0) } else { point.add(tv3(0.0, size.y * 0.5, 0.0)) }, turn: turn }, parts: [post] }, l.items().len())
         let camera = s.core.camera
         s.core.load(l.clone())
         s.core.camera = camera
@@ -2006,39 +2031,86 @@ test "what is added again and again at one view stands beside what is there, a s
     twin.core.snap = s.core.snap
     twin.core.snap_move = s.core.snap_move
     twin.core.camera = s.core.camera
-    let all = [t.what for t in templates_for(s.core.kinds) if t.what is .Prop { .. } || t.what == .Block || t.what == .Lamp || t.what == .Empty || t.what == .Sun]
+    let all = [t.what for t in templates_for(s.core.kinds) if t.what is .Prop { .. } || t.what == .Block || t.what == .Lamp || t.what == .Empty || t.what == .Sun || t.what == .Figure || t.what == .Model]
     let texts: Vec<str> = [s.core.editing.look().text()]
     let one = all[d.below(all.len().to_u32()).to_u64()]
     let mixed = d.below(2) == 0
-    for i in 0..30u64 {
+    for i in 0..16u64 {
         let what = if mixed { all[d.below(all.len().to_u32()).to_u64()] } else { one }
-        execute(mut s, .Add { what: what }, mut first)
-        execute(mut twin, .Add { what: what }, mut second)
-        assert s.core.history_len() == i + 1
+        add_clear(mut s, mut twin, what, mut first)
         texts.push(s.core.editing.look().text())
         let .Some(x) = s.core.item(s.core.selected[0]) else { assert false; return }
-        let aside = (x.pose.at.x - point.x).abs().max((x.pose.at.z - point.z).abs())
-        if i == 0 && what != .Lamp { assert (aside > 0.9) == (tall && what != .Sun) && (aside < 0.001 || aside > 0.9) }
-        // One without parts is only in the way of its like.
-        for o in s.core.editing.look().items() { assert o.id == x.id || o.id < 3 || o.parts.is_empty() && !x.parts.is_empty() || o.pose.at.distance(x.pose.at) > 0.4 }
-        // A tight spiral: thirty things are within six steps.
-        assert aside <= (if s.core.snap { s.core.snap_move.max(ASIDE) } else { ASIDE }) * 3.01
+        if i == 0 && there == 0 { assert x.pose.at.x == point.x && x.pose.at.z == point.z }
         if s.core.snap { assert (x.pose.at.x / s.core.snap_move - (x.pose.at.x / s.core.snap_move).round()).abs() < 0.01 }
     }
-    let places = [x.pose.at for x in s.core.editing.look().items()]
-    let again = [x.pose.at for x in twin.core.editing.look().items()]
-    for i in 0..places.len() { assert places[i] == again[i] }
-    for i in 0..30u64 { assert s.core.undo() && s.core.editing.look().text() == texts[29 - i] }
+    for i in 0..16u64 { assert s.core.undo() && s.core.editing.look().text() == texts[15 - i] }
 }
 
-test "the spiral reaches every place round its middle once" {
-    let seen: Map<(i32, i32), bool> = Map.new()
-    for n in 0..81u64 {
-        let p = spiral(n)
-        assert !seen.contains(p) && p.0 >= -4 && p.0 <= 4 && p.1 >= -4 && p.1 <= 4
-        let _ = seen.insert(p, true)
+test "wide things added at one place stand in a row, each just clear of the last" {
+    let (first, second) = (artery.app.Output.new(), artery.app.Output.new())
+    for name in ["stone_well", "cottage", "cliff_outcrop", "stone_bridge"] {
+        let s = Studio.new(artery.app.Host.read(0, 48000), mut first)
+        let twin = Studio.new(artery.app.Host.read(0, 48000), mut second)
+        s.core.camera.eye = tv3(0.0, 30.0, 20.0)
+        twin.core.camera = s.core.camera
+        let which: u64 = for i in 0..prop_kinds(s.core.kinds).len() { if prop_kinds(s.core.kinds)[i] == name { break i } } else { assert false; 0 }
+        let places: Vec<math.Vec3> = []
+        for _ in 0..3 {
+            add_clear(mut s, mut twin, .Prop { at: which }, mut first)
+            if s.core.item(s.core.selected[0]) is .Some(x) { places.push(x.pose.at) }
+        }
+        let room = s.room_of(s.core.item(s.core.selected[0]) ?? artery.level.Item { id: 0, name: "", parent: 0, parts: [] })
+        // It goes the shorter way, and no more than a step farther than it has to.
+        let (wide, deep) = (room.high.x - room.low.x, room.high.z - room.low.z)
+        let least = wide.min(deep) + ASIDE
+        for i in 1..3u64 { let far = places[i].distance(places[0]); assert far >= least - 0.01 && far < least + ASIDE + 0.01 }
+        assert places[1].add(places[2]).scale(0.5).distance(places[0]) < 0.6
     }
-    assert spiral(0) == (0, 0) && spiral(1) == (1, 0) && spiral(9) == (2, -1)
+}
+
+test "small things go on top of a wide one, and like things and wider ones beside it" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let size = artery.store.list([artery.store.number_f(3.0), artery.store.number_f(1.0), artery.store.number_f(3.0)])
+        let s = open_studio(mut out, mut input, level_words([item_words(1, "Table", "0,0.5,0", part_words("shape", "size", size))]))?
+        s.core.camera.eye = tv3(0.3, 9.0, 0.4)
+        s.core.camera.target = tv3(0.3, 0.0, 0.3)
+        let tops: Vec<f32> = []
+        for _ in 0..4u64 {
+            no_frames(mut s, mut out, mut input, 3)
+            // The second time what one looks at is the first block, and it goes beside that, on the same table.
+            assert s.stand_point().1 == (if tops.is_empty() { .Some(1u64) } else { .Some(s.core.selected[0]) }) || tops.len() > 1
+            s.add_template(.Block)
+            if s.core.item(s.core.selected[0]) is .Some(x) {
+                tops.push(x.pose.at.y)
+                assert (x.pose.at.x.abs() <= 1.5 && x.pose.at.z.abs() <= 1.5) == (x.pose.at.y == 1.5)
+            }
+        }
+        assert tops[0] == 1.5 && tops[1] == 1.5
+        for _ in 0..4u64 { assert s.core.undo() }
+        no_frames(mut s, mut out, mut input, 3)
+        for i in 0..prop_kinds(s.core.kinds).len() {
+            if prop_kinds(s.core.kinds)[i] != "cottage" { continue }
+            s.add_template(.Prop { at: i })
+            if s.core.item(s.core.selected[0]) is .Some(x) {
+                assert x.pose.at.y == 0.0
+                assert !room_in_world(s, x).crowds(Room { low: tv3(-1.5, 0.0, -1.5), high: tv3(1.5, 1.0, 1.5) })
+            }
+        }
+    }
+}
+
+test "the rings reach every place round their middle once" {
+    let seen: Map<(i32, i32), bool> = Map.new()
+    for ring in 0..5u64 {
+        for n in 0..ring_len(ring) {
+            let p = ring_place(ring, n)
+            assert !seen.contains(p) && std.num.max(p.0.abs(), p.1.abs()) == ring.to_i32()
+            let _ = seen.insert(p, true)
+        }
+    }
+    assert seen.len() == 81 && ring_place(1, 0) == (1, 0) && ring_place(1, 1) == (-1, 0)
 }
 
 test "every kind of prop is in a list beside the Add menu, and in the search" {

@@ -8,6 +8,8 @@ const SCRIPT_FIELD: u64 = 0xEDE010
 const SCRIPT_PATH: u64 = 0xEDE030
 /// Where the words to find in it are typed.
 const SCRIPT_FIND: u64 = 0xEDE040
+/// Where the words are typed that go in their place, with its two buttons behind it.
+const SCRIPT_REPLACE: u64 = 0xEDE048
 const NOT_A_SCRIPT: str = "A script's path stays within the project and ends in .script.json"
 /// The most earlier texts that Ctrl+Z leads back to.
 const MOST_BACK: u64 = 100
@@ -128,6 +130,9 @@ struct ScriptBox {
     /// Whether the bar for finding is there, what it looks for, and where that begins in the text.
     finding: bool = false
     find: str = ""
+    /// Whether the bar for replacing is there too, and what it puts in.
+    replacing: bool = false
+    replace: str = ""
     hits: Vec<u64> = []
     /// Whether the text or what is looked for changed since `hits`.
     hits_old: bool = true
@@ -145,6 +150,19 @@ fn ScriptBox.changed(mut b: ScriptBox) {
 
 /// Whether something would be lost that is in no file.
 fn ScriptBox.unsaved(b: ScriptBox) -> bool { (b.text != b.file.text || b.disk is .Some(.Gone)) && (b.file.path != "" || b.text.trim() != "") }
+
+/// What a recovery copy keeps of a text that is not saved.
+fn ScriptBox.unsaved_copy(b: ScriptBox) -> Option<ScriptCopy> {
+    if !b.unsaved() { return .None }
+    .Some(ScriptCopy { path: b.file.path.clone(), text: b.text.clone(), saved: b.file.text.clone(), mark: b.file.mark })
+}
+
+/// Puts in a text from a recovery copy, which is as unsaved as it was. Its file is looked at again, for it may have changed since.
+fn ScriptBox.restore(mut b: ScriptBox, c: ScriptCopy) {
+    b.set(c.text, c.path, .None)
+    b.file = ScriptFile { path: c.path.clone(), text: c.saved.clone(), mark: c.mark }
+    b.look = true
+}
 
 /// Keeps the text as it is now to go back to.
 fn ScriptBox.keep(mut b: ScriptBox, move file: Option<ScriptFile>) {
@@ -497,6 +515,7 @@ fn Studio.open_script_box(mut s: Studio, mut out: artery.app.Output) {
     s.help_open = false
     s.dialog = .Script
     s.script.finding = false
+    s.script.replacing = false
     // Not every host tells of changes, so the file is looked at whenever its text is.
     s.script.look = true
     s.script.ask = .Nothing
@@ -747,6 +766,44 @@ fn ScriptBox.look_for(mut b: ScriptBox, word: str) {
     b.go_find(b.chosen().0, false)
 }
 
+/// Puts the other words in place of the found ones that are chosen, and goes on to the next. Where none are chosen it only goes
+/// there. Answers whether it replaced any.
+fn ScriptBox.replace_one(mut b: ScriptBox) -> bool {
+    b.find_all()
+    let (from, to) = b.chosen()
+    if b.hit_now() is .None { b.go_find(from, false); return false }
+    if b.text[from..to] == b.replace { b.go_find(to, false); return false }
+    let with = b.replace.clone()
+    b.put(from, to, with, false)
+    b.go_find(b.caret, false)
+    true
+}
+
+/// Puts the other words in place of all that are found, as one change that goes back as one. Answers how many there were.
+fn ScriptBox.replace_all(mut b: ScriptBox) -> u64 {
+    b.find_all()
+    let n = b.hits.len()
+    let out = std.text.Builder.new()
+    // The caret keeps to the text round it, and goes behind the new words where it was within old ones.
+    let (at, caret) = (0u64, b.caret)
+    for hit in b.hits {
+        out.push_str(b.text[at..hit])
+        out.push_str(b.replace)
+        at = hit + b.find.len
+        if hit < b.caret { caret = if b.caret < at { out.len() } else { out.len() + b.caret - at } }
+    }
+    out.push_str(b.text[at..b.text.len])
+    let text = out.finish()
+    if text == b.text { return 0 }
+    b.keep(.None)
+    b.typed = false
+    b.text = text
+    b.caret = caret
+    b.anchor = caret
+    b.changed()
+    n
+}
+
 /// Shows the bar for finding, with what is chosen in the text if that is within a line.
 fn Studio.open_script_find(mut s: Studio) {
     let (from, to) = s.script.chosen()
@@ -755,27 +812,65 @@ fn Studio.open_script_find(mut s: Studio) {
     s.ui.choose_all(SCRIPT_FIND, s.script.find)
 }
 
+/// Shows the bar for replacing below that for finding. Once there is something to find, the keys go to what takes its place.
+fn Studio.open_script_replace(mut s: Studio) {
+    if !s.script.finding || s.ui.focus[0] == SCRIPT_FIELD { s.open_script_find() }
+    s.script.replacing = true
+    if s.script.find != "" { s.ui.choose_all(SCRIPT_REPLACE, s.script.replace) }
+}
+
 fn Studio.close_script_find(mut s: Studio) {
     s.script.finding = false
+    s.script.replacing = false
     s.ui.focus[0] = SCRIPT_FIELD
 }
 
 /// The first line of what is typed or pasted into a box of one line.
 fn one_line(text: str) -> str { clean_text(text).split("\n")[0].clone() }
 
+/// Leaves of what was typed or pasted this frame only what goes into a box of one line. Hosts differ in whether Enter, or a
+/// letter with Ctrl, comes as text too.
+fn Studio.keep_to_line(mut s: Studio, input: artery.app.Input) {
+    s.ui.typed = if ctrl_of(input) && (input.key_down(artery.app.KEY_F) || input.key_down(artery.app.KEY_H) || input.key_down(artery.app.KEY_Z)) { "" } else { one_line(s.ui.typed) }
+    s.ui.pasted = one_line(s.ui.pasted)
+}
+
+fn enter_in(s: Studio, id: u64, input: artery.app.Input) -> bool {
+    s.ui.focus[0] == id && !ctrl_of(input) && (input.key_typed(artery.app.KEY_ENTER) || input.key_typed(artery.app.KEY_PAD_ENTER))
+}
+
+/// The box for the words that go in place of the found ones, and the buttons that put them there: one, and all.
+fn Studio.draw_script_replace(mut s: Studio, input: artery.app.Input, r: artery.paint.Rect) {
+    if s.ui.focus[0] == SCRIPT_REPLACE { s.keep_to_line(input) }
+    let with = s.script.replace.clone()
+    if s.ui.text_field(SCRIPT_REPLACE, artery.paint.Rect.new(r.x, r.y, r.w - 172.0, r.h), mut with, "Replace with").changed { s.script.replace = with }
+    let enter = enter_in(s, SCRIPT_REPLACE, input)
+    if compact_button(mut s, SCRIPT_REPLACE + 1, replace_button(r, false), "Replace", .Normal) || enter {
+        let _ = s.script.replace_one()
+        s.ui.focus[0] = SCRIPT_REPLACE
+    }
+    if compact_button(mut s, SCRIPT_REPLACE + 2, replace_button(r, true), "Replace All", .Normal) {
+        let n = s.script.replace_all()
+        s.tell_script(if n == 0 { "There is nothing to replace." } else { "Replaced ${count_of(n, "place")}. Ctrl+Z brings the old words back." }, if n == 0 { 3 } else { 1 })
+        s.ui.focus[0] = SCRIPT_REPLACE
+    }
+}
+
+fn replace_button(strip: artery.paint.Rect, all: bool) -> artery.paint.Rect {
+    artery.paint.Rect.new(strip.x + strip.w - (if all { 88.0 } else { 166.0 }), strip.y, if all { 88.0 } else { 72.0 }, strip.h)
+}
+
 fn Studio.draw_script_find(mut s: Studio, input: artery.app.Input, r: artery.paint.Rect) {
     let t = s.theme.clone()
     let right = r.x + r.w
-    if s.ui.focus[0] == SCRIPT_FIND {
-        // Hosts differ in whether Enter, or a letter with Ctrl, comes as text too.
-        s.ui.typed = if ctrl_of(input) && input.key_down(artery.app.KEY_F) { "" } else { one_line(s.ui.typed) }
-        s.ui.pasted = one_line(s.ui.pasted)
-    }
+    // These boxes have no history of their own, so that what was replaced comes back from here too.
+    if (s.ui.focus[0] == SCRIPT_FIND || s.ui.focus[0] == SCRIPT_REPLACE) && ctrl_of(input) && input.key_typed(artery.app.KEY_Z) { s.script.go_back() }
+    if s.ui.focus[0] == SCRIPT_FIND { s.keep_to_line(input) }
     let find = s.script.find.clone()
     let _ = s.ui.text_field(SCRIPT_FIND, artery.paint.Rect.new(r.x, r.y, r.w - 172.0, r.h), mut find, "Find in the script")
     if find != s.script.find { s.script.look_for(find) }
     let (from, to) = s.script.chosen()
-    let enter = s.ui.focus[0] == SCRIPT_FIND && !ctrl_of(input) && (input.key_typed(artery.app.KEY_ENTER) || input.key_typed(artery.app.KEY_PAD_ENTER))
+    let enter = enter_in(s, SCRIPT_FIND, input)
     let back = s.ui.icon_button_at(SCRIPT_FIND + 1, artery.paint.Rect.new(right - 88.0, r.y, 28.0, r.h), .ArrowUp, .Ghost, t.dim).changed
     let on = s.ui.icon_button_at(SCRIPT_FIND + 2, artery.paint.Rect.new(right - 58.0, r.y, 28.0, r.h), .ArrowDown, .Ghost, t.dim).changed
     if back || enter && shift_of(input) { s.script.go_find(from, true) } else if on || enter { s.script.go_find(to, false) }
@@ -928,11 +1023,12 @@ fn Studio.draw_script_box(mut s: Studio, input: artery.app.Input, mut out: arter
     }
     // The text and what a run told.
     let head = "${if s.script.file.path != "" { s.script.file.path.clone() } else { "Script" }}${if s.script.unsaved() { " *" } else { "" }}"
-    row_text(mut s, 0xEDE005, artery.paint.Rect.new(text_r.x, text_r.y - 20.0, text_r.w * 0.6, small), head, dim, .Start)
-    row_text(mut s, 0xEDE006, artery.paint.Rect.new(text_r.x + text_r.w * 0.6, text_r.y - 20.0, text_r.w * 0.4, small), "Ctrl+F finds, Ctrl+S saves, Ctrl+Enter applies", artery.ui.Theme.small(t, t.faint), .End)
+    row_text(mut s, 0xEDE005, artery.paint.Rect.new(text_r.x, text_r.y - 20.0, text_r.w * 0.4, small), head, dim, .Start)
+    row_text(mut s, 0xEDE006, artery.paint.Rect.new(text_r.x + text_r.w * 0.4, text_r.y - 20.0, text_r.w * 0.6, small), "Ctrl+F finds, Ctrl+H replaces, Ctrl+S saves, Ctrl+Enter applies", artery.ui.Theme.small(t, t.faint), .End)
     // What takes room from the text: a notice about its file, and the bar for finding.
     if s.script.disk is .Some(_) { s.draw_script_notice(script_strip(mut text_r)) }
     if s.script.finding { s.draw_script_find(input, script_strip(mut text_r)) }
+    if s.script.replacing { s.draw_script_replace(input, script_strip(mut text_r)) }
     s.draw_script_text(input, text_r)
     let _ = s.ui.label(0xEDE007, artery.paint.Rect.new(told_r.x, told_r.y - 20.0, 200.0, small), "Report", dim, .Start, 1, false, 1)
     if s.script.json.len > 0 && compact_button(mut s, 0xEDE008, artery.paint.Rect.new(told_r.x + told_r.w - 84.0, told_r.y - 23.0, 84.0, 20.0), "Copy Report", .Quiet) {

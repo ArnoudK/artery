@@ -69,11 +69,12 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 
 ## Editor
 
-- Something new makes room for what stands at the same place, but goes by places and not by sizes, so it may reach into a wide item beside it.
+- Something new goes by the boxes of other items, so a place under an arch or a roof counts as taken. A model whose file no other item has loaded yet counts as a metre wide until it is there.
 - `Check Project` checks levels against the kinds and whether their files are there. It does not read the models and pictures themselves.
 - While a level opens, a frame may take 0.15 s, or 0.35 s on one core, and the browser has only one: whole images and parts of models are made at once so that it is ready sooner.
 - The editor and its Play do not hand out a game's own `Game.pieces`.
-- The script box has no highlighting and does not replace what it finds. Unsaved script text is not in the recovery copy, and closing the window does not ask about it.
+- The script box has no highlighting.
+- Closing the window asks about nothing unsaved. The recovery copy brings it back, but for the last ten seconds.
 
 ## World and walkers
 

@@ -197,7 +197,8 @@ Species: 0 oak, 1 pine, 2 birch, 3 leafy bush, 4 tundra shrub, 5 and 12 to 14 bo
 - `Plants.draws` goes from near to far. Add plants first, then grass, then terrain: what is hidden behind leaves is then never shaded.
 - The middle mesh casts the close one's shadow, and the picture casts it farther off. Pictures keep colour, normals and openness, so the sun lights them as it lights the mesh.
 - A trunk is one tube that begins under the ground. Bark, moss and broken stone faces are made in the shader; leaves are cut from one picture of sixteen sprigs.
-- `Grass` grows tufts, flowers and broad-leaf `HERB`s: eight blades near the eye, four farther off, one wide one before it fades. Gusts roll over it in bent fronts, their way veers with place and time, and `Sphere`s such as players bend it. Blades darken towards the ground.
+- `Grass` grows tufts, flowers and broad-leaf `HERB`s: eight blades near the eye, four farther off, one wide one before it fades. `Sphere`s such as players bend it. Blades darken towards the ground.
+- One wind moves grass, bushes and trees. Gusts roll over the land in bent fronts, and their way veers with place and time (`wind.blood`). `Grass.wind` and `Plants.wind` say how strong it is, from 0 for a dead calm; a level's `plants` part gives both the same `wind`, so a wood and the meadow before it bend and rest together. Meshes and far pictures bend alike, bushes more than trees.
 
 ## Props
 

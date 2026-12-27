@@ -88,23 +88,27 @@ fn Studio.stand_point(s: Studio) -> (math.Vec3, Option<u64>) {
     let (at, far) = (c.eye.add(ahead.scale(c.eye.distance(c.target).max(1.0).min(12.0))), FARTHEST_ADD)
     if ray_plane(c.eye, ahead, math.Vec3.ZERO, math.Vec3.Y) is .Some(t) && t < far { at = c.eye.add(ahead.scale(t)); at.y = 0.0; far = t }
     let on: Option<u64> = .None
-    if s.view_set.pick(s.stage, c.eye, ahead) is .Some(h) && h.1 < far && h.2.y > 0.7 && !s.core.is_hidden(h.0) { at = c.eye.add(ahead.scale(h.1)); on = .Some(h.0) }
+    if s.view_set.pick(s.stage, c.eye, ahead.scale(far)) is .Some(h) && h.2.y > 0.7 && !s.core.is_hidden(h.0) { at = c.eye.add(ahead.scale(h.1)); on = .Some(h.0) }
     if s.core.snap { at.x = snap_to(at.x, s.core.snap_move); at.z = snap_to(at.z, s.core.snap_move) }
     (at, on)
 }
 
-/// Two items nearer to each other than this many metres stand in the same place.
-const SAME_PLACE: f32 = 0.05
-/// How far apart new items are put that would all stand in one place. With snapping it is as many steps as fit into it, and at least one.
-const ASIDE: f32 = 1.5
+/// What reaches into another by no more than this many metres only touches it, as what stands on something does.
+const TOUCH: f32 = 0.05
+/// How many metres are left free round something new, and the steps in which a place for it is looked for. With snapping a
+/// step is as many snap steps as fit into it, and at least one.
+const ASIDE: f32 = 0.5
+/// How many places on top of something are tried before the new thing goes beside it.
+const MOST_LOOKS: u64 = 200
 
 /// The kinds of part that are of the whole scene. An item of nothing else leaves room where its mark is.
-const OF_SCENE: [str; 5] = ["terrain", "water", "sun", "surroundings", "camera"]
+const OF_SCENE: [str; 5] = ["plants", "light_grid", "sun", "surroundings", "camera"]
 
 /// Whether an item takes the place it is at from a new one with parts of these kinds. A flat ground leaves room for all, and
 /// what has no body only takes it from its like.
 fn takes_place(x: artery.level.Item, kinds: [str]) -> bool {
     if x.find("shape") is .Some(at) && x.parts[at].value.get_view("form") is .Some(form) && form.as_str() == .Some("plane") { return false }
+    if x.find("terrain") is .Some(_) || x.find("water") is .Some(_) { return false }
     if x.parts.is_empty() { return kinds.len == 0 }
     for p in x.parts {
         if !(for k in OF_SCENE { if k == p.kind { break true } } else { false }) { return true }
@@ -119,54 +123,118 @@ fn foot_of(x: artery.level.Item, at: math.Transform) -> f32 {
     at.translation.y - half.to_f32() * at.y_axis.length()
 }
 
-/// The `n`th place of a square spiral round 0, which it goes out along without leaving any out.
-fn spiral(n: u64) -> (i32, i32) {
-    let (x, z, dx, dz) = (0i32, 0i32, 1i32, 0i32)
-    let (run, left) = (1u64, 1u64)
-    let turns = 0u64
-    for _ in 0..n {
-        x += dx
-        z += dz
-        left -= 1
-        if left > 0 { continue }
-        let was = dx
-        dx = -dz
-        dz = was
-        turns += 1
-        if turns % 2 == 0 { run += 1 }
-        left = run
-    }
-    (x, z)
+/// A box in the world or in an item's own space.
+@derive(Copy) struct Room { low: math.Vec3, high: math.Vec3 }
+
+/// The room an item takes in its own space. What has no size, or none that is known yet, takes that of its mark or of its like.
+fn Studio.room_of(s: Studio, x: artery.level.Item) -> Room {
+    if s.view_set.room_of(x) is .Some(b) { return Room { low: b.0, high: b.1 } }
+    if x.find("figure") is .Some(_) || x.find("character") is .Some(_) { return Room { low: v3(-0.4, 0.0, -0.4), high: v3(0.4, 1.8, 0.4) } }
+    if x.find("model") is .Some(_) { return Room { low: v3(-0.5, 0.0, -0.5), high: v3(0.5, 1.0, 0.5) } }
+    Room { low: v3(-0.25, -0.25, -0.25), high: v3(0.25, 0.25, 0.25) }
 }
 
-/// Where something new stands that is `lift` above what it stands on: at `at`, or, when an item is there already, at the next free
-/// place of a spiral round it. On an item it stays on that item's surface where there is any.
-fn Studio.free_place(s: Studio, at: math.Vec3, on: Option<u64>, lift: f32, kinds: [str]) -> math.Vec3 {
-    let l = s.core.editing.look()
-    let there: Vec<(math.Vec3, f32)> = []
-    for x in l.items() {
-        if !takes_place(x, kinds) { continue }
-        let placed = l.placed(x.id)
-        there.push((placed.translation, foot_of(x, placed)))
+/// Whether two rooms are too near to each other: over each other in height, and less than `ASIDE` apart across the ground.
+fn Room.crowds(a: Room, b: Room) -> bool {
+    let near = ASIDE - 0.001
+    a.low.x < b.high.x + near && b.low.x < a.high.x + near && a.low.z < b.high.z + near && b.low.z < a.high.z + near
+        && a.low.y < b.high.y - TOUCH && b.low.y < a.high.y - TOUCH
+}
+
+fn Room.holds(a: Room, p: math.Vec3) -> bool { p.x > a.low.x && p.x < a.high.x && p.y > a.low.y && p.y < a.high.y && p.z > a.low.z && p.z < a.high.z }
+
+/// How many places are `ring` steps from the middle of a square grid, along x or z.
+fn ring_len(ring: u64) -> u64 { if ring == 0 { 1 } else { ring * 8 } }
+
+/// The `n`th place of a ring: straight to the right first, then to the left, before and behind.
+fn ring_place(ring: u64, n: u64) -> (i32, i32) {
+    let r = ring.to_i32()
+    let (side, j): (u64, i32) = if n < 4 { (n * 2, 0) } else { ((n - 4) % 8, ((n - 4) / 8 + 1).to_i32()) }
+    if ring == 0 { return (0, 0) }
+    match side { 0 => (r, j), 1 => (r, -j), 2 => (-r, j), 3 => (-r, -j), 4 => (j, r), 5 => (-j, r), 6 => (j, -r), _ => (-j, -r) }
+}
+
+/// The place nearest to `at` where something new has room among `there`. `own` is its room `lift` above what it stands on.
+/// With `on` it has to stand on the surface of that item.
+fn Studio.nearest_free(s: Studio, at: math.Vec3, on: Option<u64>, lift: f32, own: Room, there: [(u64, Room)]) -> Option<math.Vec3> {
+    let step = if s.core.snap && s.core.snap_move > 0.0 { (ASIDE / s.core.snap_move + 0.001).floor().max(1.0) * s.core.snap_move } else { ASIDE }
+    // What reaches below its stand is in the ground.
+    let (low, high) = (v3(own.low.x, (own.low.y + lift).max(0.0), own.low.z), v3(own.high.x, own.high.y + lift, own.high.z))
+    // Beyond everything there is, all is free.
+    let out: f32 = 0.0
+    let others: Vec<Room> = []
+    for o in there {
+        if on == .Some(o.0) { continue }
+        others.push(o.1)
+        let span = (o.1.high.x - at.x - low.x).max(high.x + at.x - o.1.low.x).max(o.1.high.z - at.z - low.z).max(high.z + at.z - o.1.low.z)
+        out = out.max(span + ASIDE)
     }
-    let step = if s.core.snap && s.core.snap_move > 0.0 { (ASIDE / s.core.snap_move).floor().max(1.0) * s.core.snap_move } else { ASIDE }
-    // Each item is in the way of one place at most.
-    for n in 0..=there.len() {
-        let (x, z) = spiral(n)
-        let p = math.Vec3.new(at.x + x.to_f32() * step, at.y, at.z + z.to_f32() * step)
-        if n > 0 && on is .Some(id) {
-            let above = math.Vec3.new(p.x, p.y + step, p.z)
-            if s.view_set.pick(s.stage, above, math.Vec3.new(0.0, -1.0, 0.0)) is .Some(h) && h.0 == id && h.1 < step * 2.0 && h.2.y > 0.7 { p.y = above.y - h.1 }
+    let most = (out.min(FARTHEST_ADD) / step).ceil().to_u64() + 1
+    let best: Option<(u64, math.Vec3)> = .None
+    let looks = 0u64
+    for ring in 0..=most {
+        if best is .Some(b) && ring * ring >= b.0 { break }
+        for n in 0..ring_len(ring) {
+            let (x, z) = ring_place(ring, n)
+            let far = (x * x + z * z).to_u64()
+            if best is .Some(b) && far >= b.0 { continue }
+            let p = v3(at.x + x.to_f32() * step, at.y, at.z + z.to_f32() * step)
+            if others.any({ o => Room.crowds(Room { low: p.add(low), high: p.add(high) }, o) }) { continue }
+            if ring > 0 && on is .Some(id) {
+                looks += 1
+                if looks > MOST_LOOKS { return if best is .Some(b) { .Some(b.1) } else { .None } }
+                let .Some(y) = s.surface_at(p, .Some(id)) else { continue }
+                p.y = y
+                if others.any({ o => Room.crowds(Room { low: p.add(low), high: p.add(high) }, o) }) { continue }
+            }
+            best = .Some((far, v3(p.x, p.y + lift, p.z)))
         }
-        // What hangs over the ground, as a lamp does, may do so over what stands there.
-        let stands = lift <= 0.5
-        let free = for o in there {
-            if (o.0.x - p.x).abs() > SAME_PLACE || (o.0.z - p.z).abs() > SAME_PLACE { continue }
-            if (o.0.y - p.y - lift).abs() <= SAME_PLACE || stands && (o.1 - p.y).abs() <= SAME_PLACE { break false }
-        } else { true }
-        if free { return math.Vec3.new(p.x, p.y + lift, p.z) }
     }
-    math.Vec3.new(at.x, at.y + lift, at.z)
+    if best is .Some(b) { .Some(b.1) } else { .None }
+}
+
+/// How high a surface near a place is that faces up: that of one item, or of any.
+fn Studio.surface_at(s: Studio, p: math.Vec3, of: Option<u64>) -> Option<f32> {
+    let above = 1.5f32
+    let .Some(h) = s.view_set.pick(s.stage, v3(p.x, p.y + above, p.z), v3(0.0, -2.0 * above, 0.0)) else { return .None }
+    if h.2.y <= 0.7 || of is .Some(id) && h.0 != id { return .None }
+    .Some(p.y + above - h.1)
+}
+
+/// Where an item of these parts stands that is `lift` above what it stands on: at `at`, or at the nearest place where it is clear
+/// of every other by their sizes. On top of an item it stays there if that is wider than itself and has room, and goes beside it
+/// if not.
+fn Studio.free_place(s: Studio, at: math.Vec3, on: Option<u64>, lift: f32, x: artery.level.Item) -> Option<math.Vec3> {
+    let l = s.core.editing.look()
+    let own = s.room_of(x)
+    let kinds = [p.kind.clone() for p in x.parts]
+    let there: Vec<(u64, Room)> = []
+    for o in l.items() {
+        if !takes_place(o, kinds) { continue }
+        let room = s.room_of(o)
+        let (low, high) = artery.play.transform_box(l.placed(o.id), room.low, room.high)
+        room = Room { low: low, high: high }
+        // One looks at a place within a room from within it, so the room itself is not in the way.
+        if !room.holds(s.core.camera.eye) { there.push((o.id, room)) }
+    }
+    let (spot, stands) = (at, on)
+    // From what it would stand on to what that stands on, and so on down to the ground.
+    for _ in 0..8u32 {
+        let .Some(id) = stands else { break }
+        let under: Option<Room> = for o in there { if o.0 == id { break .Some(o.1) } } else { .None }
+        let wider = if under is .Some(u) { u.high.x - u.low.x > own.high.x - own.low.x + TOUCH && u.high.z - u.low.z > own.high.z - own.low.z + TOUCH } else { true }
+        if wider && s.nearest_free(spot, stands, lift, own, there) is .Some(p) { return .Some(p) }
+        stands = .None
+        if under is .None { break }
+        if s.core.item(id) is .Some(o) { spot.y = foot_of(o, l.placed(id)) }
+        if s.view_set.pick(s.stage, v3(spot.x, spot.y - 0.01, spot.z), v3(0.0, -0.5, 0.0)) is .Some(h) && h.0 != id && h.2.y > 0.7 {
+            spot.y -= 0.01 + h.1
+            stands = .Some(h.0)
+        }
+    }
+    let .Some(p) = s.nearest_free(spot, .None, lift, own, there) else { return .None }
+    if on is .Some(_) && s.surface_at(v3(p.x, spot.y, p.z), .None) is .Some(y) { p.y = y + lift }
+    .Some(p)
 }
 
 /// The turn that makes an item's -Z look along `ahead` with its Y as near to `up` as that allows.
@@ -197,8 +265,7 @@ fn Studio.add_template(mut s: Studio, what: Template) {
         parts.push(s.core.kinds.list[ki].fresh())
     }
     let lift: f32 = match what { .Block => 0.5, .Lamp => 2.0, .Spot => 3.0, .Sun => 6.0, .Sky => 5.0, .Sound => 1.0, _ => 0.0 }
-    let (stand, on) = s.stand_point()
-    let at = s.free_place(stand, on, lift, row.kinds)
+    let at = math.Vec3.ZERO
     let turn = math.Quat.IDENTITY
     let told = ""
     match what {
@@ -208,7 +275,7 @@ fn Studio.add_template(mut s: Studio, what: Template) {
             turn = look_turn(s.core.camera.forward(), s.core.camera.up)
         }
         // These are of the whole world, so their place says nothing but where their mark is.
-        .Terrain | .Water => at = math.Vec3.ZERO
+        .Terrain | .Water => {}
         .Model | .Figure | .Sound | .Character => {
             let (kind, field) = (row.kinds[0].clone(), if what == .Character { "character" } else { "file" })
             let file = s.chosen_for(kind, field)
@@ -220,7 +287,15 @@ fn Studio.add_template(mut s: Studio, what: Template) {
     }
     let id = s.core.fresh_id()
     let name = free_name(s.core.editing.look(), row.name)
-    let item = artery.level.Item { id: id, name: name.clone(), parent: artery.level.NOTHING, pose: artery.world.Pose { at: at, turn: turn }, parts: parts }
+    let item = artery.level.Item { id: id, name: name.clone(), parent: artery.level.NOTHING, parts: parts }
+    if what != .Camera && what != .Terrain && what != .Water {
+        let (stand, on) = s.stand_point()
+        if s.free_place(stand, on, lift, item) is .Some(p) { at = p } else {
+            at = v3(stand.x, stand.y + lift, stand.z)
+            told = "$told where others stand: there is no room within ${FARTHEST_ADD.to_i64()} m"
+        }
+    }
+    item.pose = artery.world.Pose { at: at, turn: turn }
     if !s.core.apply("Add $name", [item], [], 0) { note(mut s, "Could not add $name: ${s.core.last_error}"); return }
     s.core.select_only(id)
     s.layout.tab = if what == .Character { 2 } else { 0 }
