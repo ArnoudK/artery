@@ -9,6 +9,10 @@ namespace artery.props
     hollow: f32
     /// How thick moss grows there, from 0 to 1.
     moss: f32
+    /// How much it is seen along X, Y and Z. They add up to 1.
+    sides: math.Vec3
+    /// How much of it is bark, for what was a tree.
+    bark: f32
 }
 
 struct Sculpting {
@@ -21,9 +25,11 @@ struct Sculpting {
     looks: Vec<Look>
 }
 
-/// What a brick takes, and a corner's look, in tens of nanoseconds.
-const BRICK_WORK: u64 = 11000
+/// What a corner's look takes, in tens of nanoseconds.
 const LOOK_WORK: u64 = 70
+
+/// What one of its bricks takes, in tens of nanoseconds.
+fn Sculpture.brick_work(s: Sculpture) -> u64 { match s { .Outcrop { .. } => 26000, .Ruin { .. } => 20000, .Stump { .. } => 23000, _ => 11000 } }
 
 /// How far off a corner is looked at.
 const AFAR: f32 = 0.11
@@ -45,13 +51,15 @@ fn Sculpting.share(s: Sculpting) -> f32 {
 /// Goes on for about `work`, one brick or corner at least. Returns what it took.
 fn Sculpting.step(mut s: Sculpting, work: u64) -> u64 fails { artery.sdf.Refused } {
     if s.mesh is .None {
-        let end = std.num.min(s.bricks + work / BRICK_WORK + 1, s.plan.bricks())
-        let took = (end - s.bricks) * BRICK_WORK
+        let each = s.form.brick_work()
+        let end = std.num.min(s.bricks + work / each + 1, s.plan.bricks())
+        let took = (end - s.bricks) * each
         s.plan.fill(s.form, s.bricks, end, mut s.piece)?
         s.bricks = end
         if end == s.plan.bricks() {
             let mesh = s.plan.join([std.mem.replace(mut s.piece, artery.sdf.Piece.new())])?
             mesh.drop_above(0.0)
+            mesh.relax(1)
             s.looks.reserve(mesh.positions.len())
             s.mesh = .Some(move mesh)
         }
@@ -62,7 +70,7 @@ fn Sculpting.step(mut s: Sculpting, work: u64) -> u64 fails { artery.sdf.Refused
     let took = (end - s.looks.len()) * LOOK_WORK
     for i in s.looks.len()..end {
         let p = m.positions[i]
-        let look = s.form.look(p)
+        let look = s.form.look(p, m.normals[i])
         s.looks.push(look)
         // Moss is thick, and rounds off what is under it.
         let deep: f32 = look.moss * (0.020 + 0.022 * artery.sdf.noise(p.scale(6.0), 77))
@@ -75,33 +83,35 @@ fn Sculpting.step(mut s: Sculpting, work: u64) -> u64 fails { artery.sdf.Refused
 
 @inline fn Sculpture.from_afar(s: Sculpture, p: math.Vec3, x: f32, y: f32, z: f32) -> f32 { artery.sdf.Field.distance<Sculpture>(s, v3(p.x + x * AFAR, p.y + y * AFAR, p.z + z * AFAR)) }
 
-fn Sculpture.look(s: Sculpture, p: math.Vec3) -> Look {
+fn Sculpture.look(s: Sculpture, p: math.Vec3, n: math.Vec3) -> Look {
     let (a, b): (f32, f32) = (s.from_afar(p, 1.0, -1.0, -1.0), s.from_afar(p, -1.0, -1.0, 1.0))
     let (c, d): (f32, f32) = (s.from_afar(p, -1.0, 1.0, -1.0), s.from_afar(p, 1.0, 1.0, 1.0))
     let broad = v3(a - b - c + d, -a - b + c + d, -a + b - c + d).normalize_or_zero()
     let hollow: f32 = -(a + b + c + d) / (4.0 * AFAR)
-    Look { broad: broad, hollow: hollow, moss: s.moss(p, broad, hollow) }
+    // Both the rough lie and the wall itself count, so that no picture is stretched far and few are cut up.
+    let sides = broad.add(n).abs()
+    Look { broad: broad, hollow: hollow, moss: s.moss(p, broad, hollow), sides: sides.scale(1.0 / (sides.x + sides.y + sides.z).max(0.001)), bark: if s is .Stump { it } { it.bark_at(p) } else { 1.0 } }
 }
 
 /// Moss likes what looks up, hollows, and the side away from the sun.
 fn Sculpture.moss(s: Sculpture, p: math.Vec3, n: math.Vec3, hollow: f32) -> f32 {
-    let (much, seed): (f32, u32) = match s {
-        .Boulder { it } => (0.62 + 0.38 * it.wear, it.seed), .Arch { it } => (0.90 * it.wear, it.seed), .Monolith { it } => (0.72 * it.wear, it.seed)
-    }
+    let (wear, seed) = s.nature()
+    let much: f32 = match s { .Boulder { .. } => 0.62 + 0.38 * wear, .Arch { .. } => 0.90 * wear, .Monolith { .. } => 0.72 * wear, .Outcrop { .. } => 0.46 + 0.40 * wear, .Ruin { .. } => 0.92 * wear, .Stump { .. } => 0.42 + 0.52 * wear }
     let likes: f32 = 0.80 * n.y - 0.16 * n.z + 0.9 * hollow.max(-0.2).min(0.3) + 0.55 * artery.sdf.layered(p.scale(1.9), 3, seed ^ 51)
     // Near the ground it climbs up the sides.
     let low: f32 = 0.35 * (1.0 - ramp(0.0, 0.55, p.y))
-    ramp(-0.10, 0.16, likes + low - (1.12 - 0.92 * much))
+    ramp(-0.16, 0.22, likes + low - (1.12 - 0.92 * much))
 }
 
 /// The colour that the stone's picture is multiplied by.
 fn Sculpture.tone(s: Sculpture, p: math.Vec3, k: Look) -> math.Vec3 {
-    let (wear, seed): (f32, u32) = match s { .Boulder { it } => (it.wear, it.seed), .Arch { it } => (it.wear, it.seed), .Monolith { it } => (it.wear, it.seed) }
+    let (wear, seed) = s.nature()
     // Each bed, or each stone of the ring, has its own.
     let own = match s {
         .Boulder { it } => scramble(it.bed_at(it.bent(p)).0, 5, seed)
         .Arch { .. } => scramble((arch_place(artery.sdf.warped(p, 0.85, 0.06 + 0.05 * wear, seed)).0 / ARCH_STONE + 64.5).to_u32(), 5, seed)
-        .Monolith { .. } => scramble(1, 5, seed)
+        .Outcrop { it } => it.stone_at(p), .Ruin { it } => it.stone_at(p)
+        .Monolith { .. } | .Stump { .. } => scramble(1, 5, seed)
     }
     let (light, warm): (f32, f32) = (0.70 + 0.30 * share(own), (other_share(own) - 0.5) * 0.13)
     let c = v3(light * (1.0 + warm), light, light * (1.0 - warm)).scale(1.0 + 0.16 * artery.sdf.noise(p.scale(2.2), seed ^ 61))
@@ -110,48 +120,153 @@ fn Sculpture.tone(s: Sculpture, p: math.Vec3, k: Look) -> math.Vec3 {
     let crust: f32 = ramp(0.0, 0.10, spread - 0.62 + 0.46 * wear) * (1.0 - k.moss) * ramp(0.15, 0.7, p.y)
     let gold: f32 = ramp(0.18, 0.30, artery.sdf.noise(p.scale(1.7), seed ^ 65))
     c = c.lerp(v3(1.36, 1.44, 1.30).lerp(v3(1.60, 1.12, 0.32), gold), crust * 0.72)
-    // Under a thin edge of moss the stone is as green as the moss beside it.
-    c.lerp(v3(0.30, 0.41, 0.145), ramp(0.10, 0.50, k.moss))
+    // Round moss the stone is stained green.
+    c.lerp(v3(0.44, 0.52, 0.24), 0.50 * ramp(0.0, 0.45, k.moss))
 }
+
+/// How far moss hides what is under it. Thin moss is only a stain, and thick moss hides all.
+fn Look.cover(k: Look) -> f32 { ((k.moss - 0.22) / 0.50).max(0.0).min(1.0) }
 
 /// How much light gets into a hollow.
 fn Look.open(k: Look) -> f32 { (1.0 - 1.5 * (k.hollow - 0.03).max(0.0)).max(0.35) }
 
-/// Lays the pictures from the side that each triangle looks to, and adds it all to the prop.
-fn Build.carved(mut b: Build, move s: Sculpting) {
-    let .Some(m) = move s.mesh else { return }
-    let origins = m.crease(0.62)
-    let (smooth, count) = (s.looks.len(), m.positions.len())
-    for o in origins { s.looks.push(s.looks[o.to_u64()]) }
-    let tones: Vec<math.Vec3> = Vec.with_capacity(count)
-    for i in 0..smooth { tones.push(s.form.tone(m.positions[i], s.looks[i])) }
-    for o in origins { tones.push(tones[o.to_u64()]) }
-    let shift = math.Vec2.new(b.dice.between(0.0, 1.0), b.dice.between(0.0, 1.0))
-    let sheets = [b.sheet(.Stone), b.sheet(.Moss)]
-    let tile = Surface.tile(.Stone)
-    // Where a corner went: for stone and moss, seen along X, Y and Z.
-    let laid: Vec<u32> = Vec.filled(count * 6, UNLAID)
-    for t in 0..m.triangles() {
-        let c = [m.indices[t * 3].to_u64(), m.indices[t * 3 + 1].to_u64(), m.indices[t * 3 + 2].to_u64()]
-        // Both the rough lie and the wall itself count, so that no picture is stretched far and few are cut up.
-        let n = math.Vec3.ZERO
-        for i in c { n = n.add(s.looks[i].broad).add(m.normals[i]) }
-        n = n.abs()
-        let axis: u64 = if n.x > n.y && n.x > n.z { 0 } else if n.y > n.z { 1 } else { 2 }
-        let mossy: u64 = if s.looks[c[0]].moss.min(s.looks[c[1]].moss).min(s.looks[c[2]].moss) > 0.5 { 1 } else { 0 }
-        for i in c {
-            let slot = i * 6 + mossy * 3 + axis
-            if laid[slot] == UNLAID {
-                laid[slot] = b.count(sheets[mossy])
-                let p = m.positions[i]
-                let uv = if axis == 0 { math.Vec2.new(p.z, -p.y) } else if axis == 1 { math.Vec2.new(p.x, p.z) } else { math.Vec2.new(p.x, -p.y) }
-                let tone = if mossy == 1 { math.Vec3.splat(0.75 + 0.35 * s.looks[i].moss) } else { tones[i] }
-                b.corner(sheets[mossy], p, m.normals[i], math.Vec2.new(uv.x / tile.x, uv.y / tile.y).add(shift), tone.scale(s.looks[i].open()))
-            }
-            b.sheets[sheets[mossy]].indices.push(laid[slot])
-        }
-    }
-    b.sheets.retain({ x => x.indices.len() > 0 })
+/// The share, of all that a corner is seen along, over which one picture goes over into the next.
+const FADE: f32 = 0.08
+/// How far a layer lies over the one under it.
+const LAYER: f32 = 0.0016
+
+/// The alpha of a layer that has won over the ones under it by `by`: at 0.5 nothing of it is left, and at 0.9 all is.
+fn faded(by: f32) -> f32 { 0.49 + 0.42 * ((by / FADE + 1.0) * 0.5).max(0.0).min(1.0) }
+
+/// How a triangle's picture is laid: seen along X, Y or Z, or wound round Y, where the last begins its turn anew.
+const WOUND: u64 = 3
+const WOUND_ON: u64 = 4
+
+/// A mesh while pictures are laid over it.
+///
+/// No picture ends at the side of a triangle. Where two ways to look at the stone are about as good, or moss is thin, the
+/// triangle is there once for each, one a hair over the other, and what lies above is eaten away by its own relief.
+struct Laying {
+    form: Sculpture
+    mesh: artery.sdf.Mesh
+    looks: Vec<Look>
+    /// For each corner that was split off at a sharp edge, the one it came from.
+    origins: Vec<u32>
+    tones: Vec<math.Vec3>
+    shift: math.Vec2
+    /// Turns round Y of each corner, for what was a tree.
+    turns: Vec<f32>
+    /// Where a corner went, for each of `USES`.
+    laid: Vec<u32>
+    /// The triangle that comes next.
+    next: u64
 }
 
+/// What a corner may be laid as: the surfaces in `sheet_for`, each in five ways, first or over another.
+const USES: u64 = 40
 const UNLAID: u32 = 0xFFFFFFFF
+
+/// Tones a corner, and lays a triangle, in tens of nanoseconds.
+const TONE_WORK: u64 = 40
+const LAY_WORK: u64 = 14
+
+/// Begins to lay pictures over a mesh that is done.
+fn Sculpting.lay(move s: Sculpting, mut b: Build) -> Laying requires s.is_done() {
+    let m = (move s.mesh) ?? artery.sdf.Mesh { positions: [], normals: [], indices: [] }
+    let origins = m.crease(0.45)
+    let count = m.positions.len()
+    for o in origins { s.looks.push(s.looks[o.to_u64()]) }
+    let turns: Vec<f32> = []
+    if s.form is .Stump { .. } { for p in m.positions { turns.push(std.f32.atan2(p.x, p.z) / std.f32.TAU + 0.5) } }
+    let shift = math.Vec2.new(b.dice.between(0.0, 1.0), b.dice.between(0.0, 1.0))
+    Laying { form: move s.form, mesh: move m, looks: move s.looks, origins: move origins, tones: Vec.with_capacity(count), shift: shift, turns: move turns, laid: Vec.filled(count * USES, UNLAID), next: 0 }
+}
+
+fn Laying.is_done(l: Laying) -> bool { l.next == l.mesh.triangles() }
+
+/// How far it has got, from 0 to 1.
+fn Laying.share(l: Laying) -> f32 { 0.5 * l.tones.len().to_f32() / l.mesh.positions.len().to_f32() + 0.5 * l.next.to_f32() / l.mesh.triangles().to_f32() }
+
+/// Goes on for about `work`: first the tones of corners, then triangles. Returns what it took.
+fn Build.lay_on(mut b: Build, mut l: Laying, work: u64) -> u64 {
+    let (count, begun) = (l.mesh.positions.len(), l.tones.len())
+    if begun < count {
+        let end = std.num.min(begun + work / TONE_WORK + 1, count)
+        // Corners that were split off come last, and are toned as those they were split from.
+        let smooth = count - l.origins.len()
+        for i in begun..end { l.tones.push(if i < smooth { l.form.tone(l.mesh.positions[i], l.looks[i]) } else { l.tones[l.origins[i - smooth].to_u64()] }) }
+        return (end - begun) * TONE_WORK
+    }
+    let (first, end) = (l.next, std.num.min(l.next + work / LAY_WORK + 1, l.mesh.triangles()))
+    let wood = l.form is .Stump { .. }
+    for t in first..end {
+        let c = [l.mesh.indices[t * 3].to_u64(), l.mesh.indices[t * 3 + 1].to_u64(), l.mesh.indices[t * 3 + 2].to_u64()]
+        let (one, two, three): (f32, f32, f32) = (l.looks[c[0]].cover(), l.looks[c[1]].cover(), l.looks[c[2]].cover())
+        let (least, most): (f32, f32) = (one.min(two).min(three), one.max(two).max(three))
+        if least < 1.0 { if wood { b.lay_wood(mut l, c) } else { b.lay_sides(mut l, c, .Stone, .StoneEdge) } }
+        if most > 0.0 { b.lay_sides(mut l, c, if least < 1.0 { .MossEdge } else { .Moss }, .MossEdge) }
+    }
+    l.next = end
+    if end == l.mesh.triangles() { b.sheets.retain({ x => x.indices.len() > 0 }) }
+    (end - first) * LAY_WORK
+}
+
+/// Lays a triangle as it is seen along X, Y and Z: the first way that counts lies at the bottom, and others fade in over it.
+fn Build.lay_sides(mut b: Build, mut l: Laying, c: [u64; 3], first: Surface, others: Surface) {
+    let below = false
+    for axis in 0..3u64 {
+        let counts = for i in c { let w = l.looks[i].sides; if side_of(w, axis) > w.x.max(w.y).max(w.z) - FADE { break true } } else { false }
+        if !counts { continue }
+        b.lay(mut l, c, Layer { surface: if below { others } else { first }, way: axis, over: below })
+        below = true
+    }
+}
+
+@inline fn side_of(v: math.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+/// Lays a triangle of wood, of bark, or of bark that ends over wood, wound round the trunk.
+fn Build.lay_wood(mut b: Build, mut l: Laying, c: [u64; 3]) {
+    let (low, high) = (l.looks[c[0]].bark.min(l.looks[c[1]].bark).min(l.looks[c[2]].bark), l.looks[c[0]].bark.max(l.looks[c[1]].bark).max(l.looks[c[2]].bark))
+    if low >= 1.0 { b.lay(mut l, c, Layer { surface: .Bark, way: WOUND }); return }
+    b.lay(mut l, c, Layer { surface: .Timber, way: WOUND })
+    if high > 0.0 { b.lay(mut l, c, Layer { surface: .BarkEdge, way: WOUND, over: true }) }
+}
+
+/// How a triangle is laid once. `over` says that it lies over another of its own stuff.
+@derive(Copy) struct Layer { surface: Surface, way: u64, over: bool = false }
+
+fn Build.lay(mut b: Build, mut l: Laying, c: [u64; 3], layer: Layer) {
+    let (surface, way, sheet) = (layer.surface, layer.way, b.sheet(layer.surface))
+    let kind: u64 = match surface { .Stone | .Timber => 0, .StoneEdge | .BarkEdge => 1, .Moss => 2, .Bark => 0, _ => 3 }
+    // Bark and bare wood never share a sheet, but do share corners.
+    let use_of = (if surface is .Bark { 4 } else if layer.over { kind + 4 } else { kind }) * 5
+    let split = way == WOUND && l.turns[c[0]].max(l.turns[c[1]]).max(l.turns[c[2]]) - l.turns[c[0]].min(l.turns[c[1]]).min(l.turns[c[2]]) > 0.5
+    for i in c {
+        let laid_way = if split && l.turns[i] < 0.5 { WOUND_ON } else { way }
+        let slot = i * USES + use_of + laid_way
+        if l.laid[slot] == UNLAID { l.laid[slot] = b.count(sheet); b.lay_corner(l, i, Layer { way: laid_way, ..layer }) }
+        b.sheets[sheet].indices.push(l.laid[slot])
+    }
+}
+
+fn Build.lay_corner(mut b: Build, l: Laying, i: u64, layer: Layer) {
+    let (surface, way, k, p, sheet) = (layer.surface, layer.way, l.looks[i], l.mesh.positions[i], b.sheet(layer.surface))
+    let stuff = surface.painted()
+    let tile = stuff.tile()
+    let uv = match way {
+        0 => math.Vec2.new(p.z, -p.y), 1 => math.Vec2.new(p.x, p.z), 2 => math.Vec2.new(p.x, -p.y)
+        // The grain runs up the trunk and out along the roots, in whole repeats round it.
+        _ => math.Vec2.new((p.x * p.x + p.z * p.z).sqrt() - p.y, (l.turns[i] + (if way == WOUND_ON { 1.0 } else { 0.0 })) * 3.0 * tile.x)
+    }
+    let alpha: f32 = 1.0
+    if layer.over {
+        let w = k.sides
+        alpha = if way >= WOUND { faded((k.bark * 2.0 - 1.0) * FADE) } else { faded(if way == 1 { w.y - w.x } else { w.z - w.x.max(w.y) }) }
+    }
+    if surface is .MossEdge { alpha = alpha.min(faded((k.cover() * 2.0 - 1.0) * FADE)) }
+    let up: f32 = (if layer.over { LAYER } else { 0.0 }) + (if surface is .MossEdge { LAYER * 2.0 } else { 0.0 })
+    let tone = match stuff { .Moss => math.Vec3.splat(0.75 + 0.35 * k.moss), .Timber => l.tones[i].mul(v3(0.40, 0.47, 0.56)).scale(0.62 + 0.38 * ramp(0.25, 0.95, p.y)), _ => l.tones[i] }
+    b.corner(sheet, p.add(k.broad.scale(up)), l.mesh.normals[i], math.Vec2.new(uv.x / tile.x, uv.y / tile.y).add(l.shift), tone.scale(k.open()))
+    let last = b.sheets[sheet].colors.len() - 1
+    b.sheets[sheet].colors[last] = b.sheets[sheet].colors[last].truncate().extend(alpha)
+}

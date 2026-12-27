@@ -90,7 +90,7 @@
 - **paint**, **model** and **prop** share the folded `Finish` fields, from `coat` to `unlit`. Any `glass` above 0 draws through and bends what lies behind.
 - **toon**: works on shapes, models and figures and with all lights. Ink goes round silhouettes, thinner at folds and overlaps, and is hidden by what stands in front. Without this part it costs nothing.
 - **model**: `details` go by increasing `distance`.
-- **prop**: made from `kind`, `seed` and `wear`, with no file ([Props](design.md#props)). Items alike in these and in `Finish` share one mesh; `color` may differ and tints the main material alone: the timber, the stone, or a cottage's plaster.
+- **prop**: made from `kind`, `seed` and `wear`, with no file ([Props](design.md#props)). Items alike in these and in `Finish` share one mesh; `color` may differ and tints the main material alone: the timber, the stone, a cottage's plaster, or a stump's bark. `cliff_outcrop` is a ledge some 5 m long and 2.5 m high with a flat top to walk on: its face looks along +Z, and its back goes into a slope. `ruin_arch` leaves a way of 1.9 m free along Z and is whole at `wear` 0; from about 0.4 its ring may have fallen in. `hollow_stump` spreads its roots over some 3 m.
   - It stands on the item's origin with its front along +Z. `stone_bridge` (8 m), `timber_fence` and `stone_wall` (3 m each) run along X, and fences and walls join end to end. A bridge reaches 1.2 m below the ground and leaves 4.8 m open.
   - `mossy_boulder` (some 2 m), `stone_arch` (3.5 m along X and as high, 2.2 m open) and `standing_stone` (2.3 to 3 m high, rings cut in its front) reach 0.16 m below the ground, so they may stand on a slope. Moss covers a boulder at any age, and the other two only as they get older.
   - `solid` gives it fixed boxes and cylinders. With a `body` part these move with it. `nav_agent` walks over bridges and in at cottage doors.
@@ -372,7 +372,7 @@ game2 uses degrees for cameras, motion and lights, radians for physics, and sRGB
 
 | Field | Form | First | Help |
 | --- | --- | --- | --- |
-| `kind` | one of stone_bridge, timber_fence, stone_wall, ruin_pillar, crate, barrel, lantern_post, signpost, bench, stone_well, campfire, cottage, mossy_boulder, stone_arch, standing_stone | `"crate"` | What it is |
+| `kind` | one of stone_bridge, timber_fence, stone_wall, ruin_pillar, crate, barrel, lantern_post, signpost, bench, stone_well, campfire, cottage, mossy_boulder, stone_arch, standing_stone, cliff_outcrop, ruin_arch, hollow_stump | `"crate"` | What it is |
 | `seed` | whole 0 to 4294967295 | `0` | Another number makes another one of its kind; items that are alike share one mesh |
 | `wear` | number 0.0 to 1.0 | `0.35` | Age, from 0 for new to 1 for cracked and mossy, in steps of a sixteenth |
 | `color` | linear colour | `[1.0,1.0,1.0]` | Linear colour that its main material is multiplied by |
