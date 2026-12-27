@@ -268,6 +268,201 @@ test "a new script asks for a path, and nothing unsaved goes for another script 
     }
 }
 
+/// Another program changes the open script: the host tells of it, and the file is read again.
+fn change_script(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, bytes: Option<Vec<u8>>) {
+    let path = s.script.file.path.clone()
+    out.begin()
+    input.read(frame_event())
+    for w in s.script.watched { if w.1 == path { input.changed.push(w.0) } }
+    assert input.changed.len() == 1
+    s.whole_prepare(input, mut out)
+    input.changed.clear()
+    let id = read_request_for_path(out.ask.words, path)
+    assert id != 0 && id == s.script.disk_request
+    asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: id, bytes: bytes.clone() }])
+    input.files.clear()
+}
+
+/// Presses Reload on the notice over the text.
+fn press_reload(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input) {
+    let text = script_box_parts(content_of(s))[1]
+    let at = reload_button(script_strip(mut text)).center()
+    press_at(mut s, mut out, mut input, at.x, at.y, 0)
+}
+
+test "a script that changes on disk is told of, and only Reload puts it in, from which Ctrl+Z leads back" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.open_script_file(mut out, "b.script.json")
+        give(mut s, mut out, mut input, s.script.request, bytes_of("{\"actions\": [1]}"))
+        no_frames(mut s, mut out, mut input, 60)
+        // The same bytes again say nothing.
+        change_script(mut s, mut out, mut input, .Some(bytes_of("{\"actions\": [1]}")))
+        assert s.script.disk is .None
+        change_script(mut s, mut out, mut input, .Some(bytes_of("{\r\n\"actions\": [2]}")))
+        assert s.script.disk is .Some(.Other { .. }) && s.script.text == "{\"actions\": [1]}" && !s.script.unsaved()
+        press_reload(mut s, mut out, mut input)
+        assert s.script.disk is .None && s.script.text == "{\n\"actions\": [2]}" && !s.script.unsaved() && s.status == "Read b.script.json again"
+        // With unsaved changes nothing is lost: they are one step back, with the notice.
+        s.script.put(0, 0, "mine ", false)
+        change_script(mut s, mut out, mut input, .Some(bytes_of("theirs")))
+        assert s.script.unsaved() && s.script.text.starts_with("mine ")
+        press_reload(mut s, mut out, mut input)
+        assert s.script.text == "theirs" && !s.script.unsaved()
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_Z)
+        assert s.script.text.starts_with("mine ") && s.script.unsaved() && s.script.disk_request != 0
+        give(mut s, mut out, mut input, s.script.disk_request, bytes_of("theirs"))
+        assert s.script.disk is .Some(.Other { .. })
+        // What the disk holds is what is here: there is nothing to ask.
+        change_script(mut s, mut out, mut input, .Some(bytes_of(s.script.text)))
+        assert s.script.disk is .None && !s.script.unsaved()
+        change_script(mut s, mut out, mut input, .Some([0xFFu8, 0xFE]))
+        assert s.script.disk is .Some(.NoText)
+        // A file that went is not in any file any more, and is as it was once it is back.
+        change_script(mut s, mut out, mut input, .None)
+        assert s.script.disk is .Some(.Gone) && s.script.unsaved()
+        change_script(mut s, mut out, mut input, .Some(bytes_of(s.script.text)))
+        assert s.script.disk is .None && !s.script.unsaved()
+        // The dialog's own save is no change from outside, though the host tells of it first.
+        s.script.put(0, 0, "more ", false)
+        s.save_script(mut out)
+        let w = s.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+        change_script(mut s, mut out, mut input, .Some(bytes_of(s.script.text)))
+        assert s.script.disk is .None
+        give(mut s, mut out, mut input, w.request, artery.app.result_ok(""))
+        assert s.script.disk is .None && !s.script.unsaved()
+        // Hosts that tell of nothing: it is looked at when the dialog opens and when the window gets the keys back.
+        s.dialog = .None
+        s.open_script_box(mut out)
+        no_frames(mut s, mut out, mut input, 1)
+        assert s.script.disk_request != 0
+        give(mut s, mut out, mut input, s.script.disk_request, bytes_of(s.script.text))
+        for on in [0u32, 1] {
+            let ev = frame_event()
+            ev.push(artery.app.EVENT_FOCUS); ev.push(1); ev.push(on)
+            asking_frame(mut s, mut out, mut input, ev, [])
+            assert (s.script.disk_request != 0) == (on == 1)
+        }
+    }
+}
+
+test "whatever happens to a script on disk and here, no text is lost unasked and a notice is there while they differ" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let d = artery.world.Dice { state: seed | 1 }
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.open_script_file(mut out, "b.script.json")
+        let disk: Option<str> = .Some("a")
+        give(mut s, mut out, mut input, s.script.request, bytes_of("a"))
+        for i in 0..60 {
+            let before = s.script.text.clone()
+            let asked = false
+            match d.below(7) {
+                0 | 1 => { disk = .Some(["a", "b\r\n", "狐狸", "", before.clone()][d.below(5).to_u64()].clone()); change_script(mut s, mut out, mut input, .Some(bytes_of(disk ?? ""))) }
+                2 => { disk = .None; change_script(mut s, mut out, mut input, .None) }
+                3 => { s.script.put(0, 0, "x$i", false); asked = true }
+                4 => { s.reload_script(); asked = true }
+                // The first text to go back to is of before the file.
+                5 => if s.script.back.len() > 1 { s.script.go_back(); asked = true }
+                _ => {
+                    // The host refuses what was made for another text, as hosts do.
+                    s.save_script(mut out)
+                    let w = s.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+                    let same = if disk is .Some(x) { s.script.file.mark == .Some(artery.app.content_mark(bytes_of(x))) } else { true }
+                    if same { disk = .Some(s.script.text.clone()) }
+                    give(mut s, mut out, mut input, w.request, if same { artery.app.result_ok("") } else { artery.app.result_bad("the file changed since it was read") })
+                    if !same { assert s.script.ask is .Replace { .. }; s.drop_script_ask() }
+                }
+            }
+            no_frames(mut s, mut out, mut input, 1)
+            if s.script.disk_request != 0 {
+                asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: s.script.disk_request, bytes: if disk is .Some(x) { .Some(bytes_of(x)) } else { .None } }])
+                input.files.clear()
+            }
+            assert asked || s.script.text == before
+            let same = if disk is .Some(x) { s.script.file.mark == .Some(artery.app.content_mark(bytes_of(x))) } else { false }
+            assert (s.script.disk is .None) == same
+            if same && s.script.text != clean_text(disk ?? "") { assert s.script.unsaved() || s.script.file.path == "" }
+        }
+    }
+}
+
+test "Ctrl+F finds in the script, goes round with Enter and Shift+Enter, and Escape gives the keys back" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.open_script_box(mut out)
+        no_frames(mut s, mut out, mut input, 60)
+        s.script.set("Post a\npost b\nPOST c\n${"\n".repeat(80)}post d", "", .None)
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_F)
+        assert s.script.finding && s.ui.focus[0] == SCRIPT_FIND
+        let text = s.script.text.clone()
+        typing(mut s, mut out, mut input, "po", false)
+        typing(mut s, mut out, mut input, "st", false)
+        assert s.script.find == "post" && s.script.hits.len() == 4 && s.script.hit_now() == .Some(0) && s.script.text == text
+        // Enter that comes as text too is still only a key.
+        let ev = frame_event(); push_key(mut ev, artery.app.KEY_ENTER, true)
+        let words = artery.app.option_event("\n")
+        words[0] = artery.app.EVENT_TEXT
+        for w in words { ev.push(w) }
+        asking_frame(mut s, mut out, mut input, ev, [])
+        ev = frame_event(); push_key(mut ev, artery.app.KEY_ENTER, false)
+        asking_frame(mut s, mut out, mut input, ev, [])
+        assert s.script.hit_now() == .Some(1) && s.script.find == "post"
+        press_with(mut s, mut out, mut input, artery.app.KEY_LEFT_SHIFT, artery.app.KEY_ENTER)
+        press_with(mut s, mut out, mut input, artery.app.KEY_LEFT_SHIFT, artery.app.KEY_ENTER)
+        assert s.script.hit_now() == .Some(3)
+        no_frames(mut s, mut out, mut input, 2)
+        assert s.ui.scroll_of(SCRIPT_FIELD + 1) > 400.0
+        press_key(mut s, mut out, mut input, artery.app.KEY_ENTER)
+        assert s.script.hit_now() == .Some(0) && s.core.editing.steps().is_empty()
+        // Escape shuts the bar and leaves the dialog, with what was found chosen; typing takes its place.
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        assert !s.script.finding && s.dialog == .Script && s.ui.focus[0] == SCRIPT_FIELD
+        typing(mut s, mut out, mut input, "Gate", false)
+        assert s.script.text.starts_with("Gate a\npost b")
+        // With something chosen the bar looks for that, and typing takes the place of the old words.
+        s.script.go(5, false)
+        s.script.go(6, true)
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_F)
+        assert s.script.find == "a" && s.script.hits.len() == 2
+        typing(mut s, mut out, mut input, "zebra", false)
+        assert s.script.find == "zebra" && s.script.hits.is_empty() && s.script.text.starts_with("Gate a")
+        typing(mut s, mut out, mut input, "\nmore", true)
+        assert s.script.find == "zebra"
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        assert s.dialog == .None
+    }
+}
+
+test "finding goes through every place once and never within a character" (seed: u64) {
+    let d = artery.world.Dice { state: seed | 1 }
+    let bits = ["a", "A", "aa", "é", "狐", "狸", "\n", " ", "🦊"]
+    let b = ScriptBox {}
+    let text = std.text.Builder.new()
+    for _ in 0..d.below(80) { text.push_str(bits[d.below(9).to_u64()]) }
+    b.set(text.finish(), "", .None)
+    let word = "${bits[d.below(9).to_u64()]}${if d.below(2) == 0 { bits[d.below(9).to_u64()] } else { "" }}"
+    b.look_for(word)
+    let n = b.hits.len()
+    for i in 0..n {
+        let (from, to) = (b.hits[i], b.hits[i] + word.len)
+        assert b.text.is_char_boundary(from) && b.text.is_char_boundary(to) && b.text[from..to].clone().replace("A", "a") == word.replace("A", "a")
+        assert i == 0 || from >= b.hits[i - 1] + word.len
+        assert b.hit_now() == .Some(i)
+        b.go_find(b.chosen().1, false)
+    }
+    if n == 0 { assert !b.text.contains(word) && b.chosen() == (0, 0); return }
+    assert b.hit_now() == .Some(0)
+    b.go_find(b.chosen().0, true)
+    assert b.hit_now() == .Some(n - 1)
+}
+
 test "any typing keeps the text of the box whole, its rows in order and the caret on a character" (seed: u64) {
     provide { std.sys.SystemFs } {
         let d = artery.world.Dice { state: seed | 1 }

@@ -81,15 +81,92 @@ fn free_name(l: artery.level.Level, word: str) -> str {
 const FARTHEST_ADD: f32 = 60.0
 
 /// Where something new stands: on what the middle of the view shows if that faces up, on the ground
-/// at y = 0 there, or before the eye when the view shows neither near by.
-fn Studio.stand_point(s: Studio) -> math.Vec3 {
+/// at y = 0 there, or before the eye when the view shows neither near by. With the item it stands on, if there is one.
+fn Studio.stand_point(s: Studio) -> (math.Vec3, Option<u64>) {
     let c = s.core.camera
     let ahead = c.forward()
     let (at, far) = (c.eye.add(ahead.scale(c.eye.distance(c.target).max(1.0).min(12.0))), FARTHEST_ADD)
     if ray_plane(c.eye, ahead, math.Vec3.ZERO, math.Vec3.Y) is .Some(t) && t < far { at = c.eye.add(ahead.scale(t)); at.y = 0.0; far = t }
-    if s.view_set.pick(s.stage, c.eye, ahead) is .Some(h) && h.1 < far && h.2.y > 0.7 && !s.core.is_hidden(h.0) { at = c.eye.add(ahead.scale(h.1)) }
+    let on: Option<u64> = .None
+    if s.view_set.pick(s.stage, c.eye, ahead) is .Some(h) && h.1 < far && h.2.y > 0.7 && !s.core.is_hidden(h.0) { at = c.eye.add(ahead.scale(h.1)); on = .Some(h.0) }
     if s.core.snap { at.x = snap_to(at.x, s.core.snap_move); at.z = snap_to(at.z, s.core.snap_move) }
-    at
+    (at, on)
+}
+
+/// Two items nearer to each other than this many metres stand in the same place.
+const SAME_PLACE: f32 = 0.05
+/// How far apart new items are put that would all stand in one place. With snapping it is as many steps as fit into it, and at least one.
+const ASIDE: f32 = 1.5
+
+/// The kinds of part that are of the whole scene. An item of nothing else leaves room where its mark is.
+const OF_SCENE: [str; 5] = ["terrain", "water", "sun", "surroundings", "camera"]
+
+/// Whether an item takes the place it is at from a new one with parts of these kinds. A flat ground leaves room for all, and
+/// what has no body only takes it from its like.
+fn takes_place(x: artery.level.Item, kinds: [str]) -> bool {
+    if x.find("shape") is .Some(at) && x.parts[at].value.get_view("form") is .Some(form) && form.as_str() == .Some("plane") { return false }
+    if x.parts.is_empty() { return kinds.len == 0 }
+    for p in x.parts {
+        if !(for k in OF_SCENE { if k == p.kind { break true } } else { false }) { return true }
+        for k in kinds { if k == p.kind { return true } }
+    }
+    false
+}
+
+/// How high up an item begins: at its place, or for a shape, whose place is its middle, half its height below that.
+fn foot_of(x: artery.level.Item, at: math.Transform) -> f32 {
+    let half: f64 = if x.find("shape") is .Some(i) && x.parts[i].value.get_view("size") is .Some(size) && size.at_view(1) is .Some(h) { (h.as_f64() ?? 0.0) * 0.5 } else { 0.0 }
+    at.translation.y - half.to_f32() * at.y_axis.length()
+}
+
+/// The `n`th place of a square spiral round 0, which it goes out along without leaving any out.
+fn spiral(n: u64) -> (i32, i32) {
+    let (x, z, dx, dz) = (0i32, 0i32, 1i32, 0i32)
+    let (run, left) = (1u64, 1u64)
+    let turns = 0u64
+    for _ in 0..n {
+        x += dx
+        z += dz
+        left -= 1
+        if left > 0 { continue }
+        let was = dx
+        dx = -dz
+        dz = was
+        turns += 1
+        if turns % 2 == 0 { run += 1 }
+        left = run
+    }
+    (x, z)
+}
+
+/// Where something new stands that is `lift` above what it stands on: at `at`, or, when an item is there already, at the next free
+/// place of a spiral round it. On an item it stays on that item's surface where there is any.
+fn Studio.free_place(s: Studio, at: math.Vec3, on: Option<u64>, lift: f32, kinds: [str]) -> math.Vec3 {
+    let l = s.core.editing.look()
+    let there: Vec<(math.Vec3, f32)> = []
+    for x in l.items() {
+        if !takes_place(x, kinds) { continue }
+        let placed = l.placed(x.id)
+        there.push((placed.translation, foot_of(x, placed)))
+    }
+    let step = if s.core.snap && s.core.snap_move > 0.0 { (ASIDE / s.core.snap_move).floor().max(1.0) * s.core.snap_move } else { ASIDE }
+    // Each item is in the way of one place at most.
+    for n in 0..=there.len() {
+        let (x, z) = spiral(n)
+        let p = math.Vec3.new(at.x + x.to_f32() * step, at.y, at.z + z.to_f32() * step)
+        if n > 0 && on is .Some(id) {
+            let above = math.Vec3.new(p.x, p.y + step, p.z)
+            if s.view_set.pick(s.stage, above, math.Vec3.new(0.0, -1.0, 0.0)) is .Some(h) && h.0 == id && h.1 < step * 2.0 && h.2.y > 0.7 { p.y = above.y - h.1 }
+        }
+        // What hangs over the ground, as a lamp does, may do so over what stands there.
+        let stands = lift <= 0.5
+        let free = for o in there {
+            if (o.0.x - p.x).abs() > SAME_PLACE || (o.0.z - p.z).abs() > SAME_PLACE { continue }
+            if (o.0.y - p.y - lift).abs() <= SAME_PLACE || stands && (o.1 - p.y).abs() <= SAME_PLACE { break false }
+        } else { true }
+        if free { return math.Vec3.new(p.x, p.y + lift, p.z) }
+    }
+    math.Vec3.new(at.x, at.y + lift, at.z)
 }
 
 /// The turn that makes an item's -Z look along `ahead` with its Y as near to `up` as that allows.
@@ -111,7 +188,7 @@ fn Studio.chosen_for(s: Studio, kind: str, field: str) -> str {
     ""
 }
 
-/// Puts a template before the camera and selects it. One undo step.
+/// Puts a template before the camera, beside what stands there already, and selects it. One undo step.
 fn Studio.add_template(mut s: Studio, what: Template) {
     let row = template_row(s.core.kinds, what)
     let parts: Vec<artery.level.Part> = []
@@ -119,33 +196,27 @@ fn Studio.add_template(mut s: Studio, what: Template) {
         let .Some(ki) = s.core.kinds.find(name) else { note(mut s, "This game has no kind of part '$name'"); return }
         parts.push(s.core.kinds.list[ki].fresh())
     }
-    let at = s.stand_point()
+    let lift: f32 = match what { .Block => 0.5, .Lamp => 2.0, .Spot => 3.0, .Sun => 6.0, .Sky => 5.0, .Sound => 1.0, _ => 0.0 }
+    let (stand, on) = s.stand_point()
+    let at = s.free_place(stand, on, lift, row.kinds)
     let turn = math.Quat.IDENTITY
     let told = ""
     match what {
-        .Block => at.y += 0.5
-        .Lamp => at.y += 2.0
-        .Spot => {
-            at.y += 3.0
-            parts[0].value = artery.store.put(parts[0].value.clone(), "kind", artery.store.text("spot"))
-        }
+        .Spot => parts[0].value = artery.store.put(parts[0].value.clone(), "kind", artery.store.text("spot"))
         .Camera => {
             at = s.core.camera.eye
             turn = look_turn(s.core.camera.forward(), s.core.camera.up)
         }
         // These are of the whole world, so their place says nothing but where their mark is.
         .Terrain | .Water => at = math.Vec3.ZERO
-        .Sun => at.y += 6.0
-        .Sky => at.y += 5.0
         .Model | .Figure | .Sound | .Character => {
             let (kind, field) = (row.kinds[0].clone(), if what == .Character { "character" } else { "file" })
             let file = s.chosen_for(kind, field)
             if file.len > 0 { parts[0].value = artery.store.put(parts[0].value.clone(), field, artery.store.text(file)) }
             told = if file.len > 0 { " of $file" } else { ": choose its $field in Parts" }
-            if what == .Sound { at.y += 1.0 }
         }
         .Prop { at: which } => parts[0].value = artery.store.put(parts[0].value.clone(), "kind", artery.store.text(prop_kinds(s.core.kinds)[which]))
-        .Empty | .Effect => {}
+        _ => {}
     }
     let id = s.core.fresh_id()
     let name = free_name(s.core.editing.look(), row.name)

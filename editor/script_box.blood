@@ -6,6 +6,8 @@ namespace artery.editor
 const SCRIPT_FIELD: u64 = 0xEDE010
 /// Where the path to save it under is typed.
 const SCRIPT_PATH: u64 = 0xEDE030
+/// Where the words to find in it are typed.
+const SCRIPT_FIND: u64 = 0xEDE040
 const NOT_A_SCRIPT: str = "A script's path stays within the project and ends in .script.json"
 /// The most earlier texts that Ctrl+Z leads back to.
 const MOST_BACK: u64 = 100
@@ -77,6 +79,9 @@ struct ScriptWrite {
 /// A text to go back to with its caret, and the file it was of when another one has taken its place.
 struct ScriptPast { text: str, caret: u64, file: Option<ScriptFile> = .None }
 
+/// What the script's file holds now, where that is not what was read or saved last.
+enum ScriptDisk { Gone, NoText, Other { text: str, mark: u64 } }
+
 struct ScriptBox {
     text: str = ""
     file: ScriptFile = ScriptFile {}
@@ -110,11 +115,28 @@ struct ScriptBox {
     told_height: f32 = 0.0
     /// The last run's report as a program reads it.
     json: str = ""
+    /// What the notice over the text is about, if there is one.
+    disk: Option<ScriptDisk> = .None
+    /// The read that looks at the file again, or 0, and the path it is of.
+    disk_request: u32 = 0
+    disk_path: str = ""
+    /// Whether to look at the file again, and whether another window had the keys.
+    look: bool = false
+    away: bool = false
+    /// The files that the host watches, by the request it tells of them with.
+    watched: Vec<(u32, str)> = []
+    /// Whether the bar for finding is there, what it looks for, and where that begins in the text.
+    finding: bool = false
+    find: str = ""
+    hits: Vec<u64> = []
+    /// Whether the text or what is looked for changed since `hits`.
+    hits_old: bool = true
 }
 
 /// Forgets what a run told, for the text is no longer the one that ran.
 fn ScriptBox.changed(mut b: ScriptBox) {
     b.wide = -1.0
+    b.hits_old = true
     b.told.clear()
     b.json.clear()
     b.follow = true
@@ -122,7 +144,7 @@ fn ScriptBox.changed(mut b: ScriptBox) {
 }
 
 /// Whether something would be lost that is in no file.
-fn ScriptBox.unsaved(b: ScriptBox) -> bool { b.text != b.file.text && (b.file.path != "" || b.text.trim() != "") }
+fn ScriptBox.unsaved(b: ScriptBox) -> bool { (b.text != b.file.text || b.disk is .Some(.Gone)) && (b.file.path != "" || b.text.trim() != "") }
 
 /// Keeps the text as it is now to go back to.
 fn ScriptBox.keep(mut b: ScriptBox, move file: Option<ScriptFile>) {
@@ -150,6 +172,7 @@ fn ScriptBox.put(mut b: ScriptBox, from: u64, to: u64, with: str, typing: bool) 
 /// Puts in a whole other text with the file it is of. Going back brings the old one with its file.
 fn ScriptBox.set(mut b: ScriptBox, text: str, path: str, mark: Option<u64>) {
     let file = ScriptFile { path: path.clone(), text: clean_text(text), mark: mark }
+    b.forget_disk()
     if b.file.path == path && b.text == file.text { b.file = file; return }
     let old = std.mem.replace(mut b.file, file.clone())
     b.keep(.Some(old))
@@ -165,7 +188,7 @@ fn ScriptBox.go_back(mut b: ScriptBox) {
     b.text = was.text.clone()
     b.caret = was.caret
     b.anchor = was.caret
-    if was.file is .Some(f) { b.file = f.clone() }
+    if was.file is .Some(f) { b.file = f.clone(); b.disk = .None; b.look = true }
     b.typed = false
     b.changed()
 }
@@ -429,6 +452,10 @@ fn Studio.draw_script_text(mut s: Studio, input: artery.app.Input, r: artery.pai
     }
     let (from, to) = s.script.chosen()
     let boxes: Vec<[f32; 4]> = []
+    if s.script.finding { s.script.find_all() }
+    // The first place found that may reach into the rows that show.
+    let hit = 0u64
+    while hit < s.script.hits.len() && s.script.hits[hit] + s.script.find.len <= s.script.rows[std.num.min(sc.from, s.script.rows.len() - 1)].0 { hit += 1 }
     for row in sc.from..std.num.min(sc.to, sc.from + room) {
         let at = s.lay_script_row(row, room, style)
         let y = inner.y - sc.offset + row.to_f32() * row_h
@@ -438,6 +465,17 @@ fn Studio.draw_script_text(mut s: Studio, input: artery.app.Input, r: artery.pai
             // The end of a line that is chosen as well shows as a little more.
             if to > span.1 && (row + 1 == s.script.rows.len() || s.script.rows[row + 1].0 > span.1) { boxes.push([s.script.laid[at].para.caret(span.1 - span.0).x, 0.0, 5.0, row_h]) }
             for b in boxes { s.ui.painter.rect(artery.paint.Rect.new(inner.x + b[0], y, b[2], row_h), artery.paint.Ink.fade(t.accent, 0.32)) }
+        }
+        if s.script.finding {
+            let i = hit
+            while i < s.script.hits.len() && s.script.hits[i] < span.1 {
+                let (a, b) = (std.num.max(s.script.hits[i], span.0), std.num.min(s.script.hits[i] + s.script.find.len, span.1))
+                if b > a && s.script.hits[i] != from {
+                    s.script.laid[at].para.chosen(a - span.0, b - span.0, mut boxes)
+                    for x in boxes { s.ui.painter.rect(artery.paint.Rect.new(inner.x + x[0], y, x[2], row_h), artery.paint.Ink.fade(t.warn, 0.24)) }
+                }
+                i += 1
+            }
         }
         let para = s.script.laid[at].para
         s.ui.painter.paragraph(s.ui.fonts, para, math.Vec2.new(inner.x, y + (row_h - para.height) * 0.5))
@@ -458,6 +496,9 @@ fn Studio.open_script_box(mut s: Studio, mut out: artery.app.Output) {
     s.palette_open = false
     s.help_open = false
     s.dialog = .Script
+    s.script.finding = false
+    // Not every host tells of changes, so the file is looked at whenever its text is.
+    s.script.look = true
     s.script.ask = .Nothing
     s.script.after_save = .None
     s.script.told.clear()
@@ -533,7 +574,11 @@ fn Studio.take_script_written(mut s: Studio, mut out: artery.app.Output, w: Scri
     let path = w.file.path.clone()
     let (kept, why) = if bytes is .Some(b) { artery.app.result_read(b) ?? (false, "the host gave no answer") } else { (false, "this host cannot write project files") }
     if kept {
-        if s.script.file.path == w.from { s.script.file = w.file.clone() }
+        if s.script.file.path == w.from {
+            s.script.file = w.file.clone()
+            if s.script.disk is .Some(_) { s.script.look = true }
+            s.script.forget_disk()
+        }
         for i in 0..s.script.back.len() {
             if s.script.back[i].file is .Some(f) && f.path == path { s.script.back[i].file = .Some(w.file.clone()) }
         }
@@ -567,6 +612,12 @@ fn Studio.take_script_arrival(mut s: Studio, input: artery.app.Input, mut out: a
         if std.mem.take(mut s.script.writing) is .Some(w) { s.take_script_written(mut out, w, a.bytes) }
         break
     }
+    s.take_script_file(input, mut out)
+    s.look_at_script_file(input, mut out)
+}
+
+/// Takes the script that was asked for.
+fn Studio.take_script_file(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
     if s.script.request == 0 { return }
     for a in input.files {
         if a.request != s.script.request { continue }
@@ -575,6 +626,7 @@ fn Studio.take_script_arrival(mut s: Studio, input: artery.app.Input, mut out: a
         let text: Option<str> = if a.bytes is .Some(b) { utf8(b) } else { .None }
         if text is .Some(x) {
             s.script.set(x, path, if a.bytes is .Some(b) { .Some(artery.app.content_mark(b)) } else { .None })
+            if !s.script.is_watched(path) { out.ask.watch(a.request, path); s.script.watched.push((a.request, path.clone())) }
             s.status = "Read $path"
         } else {
             let why = if a.bytes is .Some(_) { "it is not text" } else { "the file is not there, or could not be read" }
@@ -583,6 +635,174 @@ fn Studio.take_script_arrival(mut s: Studio, input: artery.app.Input, mut out: a
         return
     }
 }
+
+/// Drops what is known of the file on the disk. An answer that is still on its way is of before, so it is asked for anew.
+fn ScriptBox.forget_disk(mut b: ScriptBox) {
+    b.disk = .None
+    if b.disk_request != 0 { b.disk_request = 0; b.look = true }
+}
+
+fn ScriptBox.is_watched(b: ScriptBox, path: str) -> bool {
+    for w in b.watched { if w.1 == path { return true } }
+    false
+}
+
+/// Has the open file watched, and reads it again when it may have changed: when the host says so, when the dialog opens and when
+/// the window gets the keys back. What it holds only shows as a notice, and takes the place of the text when that is asked for.
+fn Studio.look_at_script_file(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    if s.script.away && input.focused && s.dialog == .Script { s.script.look = true }
+    s.script.away = !input.focused
+    if s.script.disk_request != 0 {
+        for a in input.files {
+            if a.request != s.script.disk_request { continue }
+            s.script.disk_request = 0
+            if s.script.disk_path == s.script.file.path { s.script.take_disk(a.bytes) }
+            break
+        }
+    }
+    let path = s.script.file.path.clone()
+    if path == "" { s.script.look = false; return }
+    let known = s.script.is_watched(path)
+    for w in s.script.watched { if w.1 == path && input.changed.contains(w.0) { s.script.look = true } }
+    if known && !s.script.look { return }
+    s.script.look = false
+    s.script.disk_request = out.ask.read(path)
+    if !known { out.ask.watch(s.script.disk_request, path); s.script.watched.push((s.script.disk_request, path.clone())) }
+    s.script.disk_path = path
+}
+
+/// Compares what the file holds now with what was read or saved last.
+fn ScriptBox.take_disk(mut b: ScriptBox, bytes: Option<Vec<u8>>) {
+    let .Some(now) = bytes else { b.disk = .Some(.Gone); return }
+    let mark = artery.app.content_mark(now)
+    if b.file.mark == .Some(mark) { b.disk = .None; return }
+    // The dialog's own save, which the host has not answered yet.
+    if b.writing is .Some(w) && w.file.path == b.file.path && w.file.mark == .Some(mark) { return }
+    let .Some(text) = utf8(now) else { b.disk = .Some(.NoText); return }
+    if clean_text(text) == b.text {
+        b.file.text = b.text.clone()
+        b.file.mark = .Some(mark)
+        b.disk = .None
+        return
+    }
+    b.disk = .Some(.Other { text: text, mark: mark })
+}
+
+/// Puts what the file holds now in place of the text. Ctrl+Z brings back what was there, saved or not.
+fn Studio.reload_script(mut s: Studio) {
+    let .Some(.Other { text, mark }) = s.script.disk.clone() else { return }
+    let (path, caret) = (s.script.file.path.clone(), s.script.caret)
+    s.drop_script_ask()
+    s.script.set(text, path, .Some(mark))
+    caret = std.num.min(caret, s.script.text.len)
+    while !s.script.text.is_char_boundary(caret) { caret -= 1 }
+    s.script.go(caret, false)
+    note(mut s, "Read $path again")
+}
+
+fn small_letter(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Where `word` begins in a text, one after the other. Big and small letters of ASCII are the same.
+fn places_of(text: str, word: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if word.len == 0 { return out }
+    let at = 0u64
+    while at + word.len <= text.len {
+        let same = for i in 0..word.len { if small_letter(text.byte(at + i)) != small_letter(word.byte(i)) { break false } } else { true }
+        if same { out.push(at); at += word.len } else { at += 1 }
+    }
+    out
+}
+
+fn ScriptBox.find_all(mut b: ScriptBox) {
+    if !b.hits_old { return }
+    b.hits_old = false
+    b.hits = places_of(b.text, b.find)
+}
+
+/// Which of the places found is the one that is chosen, counted from 0.
+fn ScriptBox.hit_now(b: ScriptBox) -> Option<u64> {
+    let (from, to) = b.chosen()
+    if to - from != b.find.len { return .None }
+    for i in 0..b.hits.len() { if b.hits[i] == from { return .Some(i) } }
+    .None
+}
+
+/// Chooses the first place found that begins at a byte or behind it, or before it for `back`. It goes round at the ends.
+fn ScriptBox.go_find(mut b: ScriptBox, at: u64, back: bool) {
+    b.find_all()
+    let n = b.hits.len()
+    if n == 0 { return }
+    let before = 0u64
+    while before < n && b.hits[before] < at { before += 1 }
+    let hit = b.hits[if back { (before + n - 1) % n } else { before % n }]
+    b.go(hit, false)
+    b.go(hit + b.find.len, true)
+}
+
+/// Looks for something else, from where the choice begins.
+fn ScriptBox.look_for(mut b: ScriptBox, word: str) {
+    b.find = word.clone()
+    b.hits_old = true
+    b.go_find(b.chosen().0, false)
+}
+
+/// Shows the bar for finding, with what is chosen in the text if that is within a line.
+fn Studio.open_script_find(mut s: Studio) {
+    let (from, to) = s.script.chosen()
+    if s.ui.focus[0] == SCRIPT_FIELD && from != to && !s.script.text[from..to].contains("\n") { s.script.look_for(s.script.text[from..to].clone()) }
+    s.script.finding = true
+    s.ui.choose_all(SCRIPT_FIND, s.script.find)
+}
+
+fn Studio.close_script_find(mut s: Studio) {
+    s.script.finding = false
+    s.ui.focus[0] = SCRIPT_FIELD
+}
+
+/// The first line of what is typed or pasted into a box of one line.
+fn one_line(text: str) -> str { clean_text(text).split("\n")[0].clone() }
+
+fn Studio.draw_script_find(mut s: Studio, input: artery.app.Input, r: artery.paint.Rect) {
+    let t = s.theme.clone()
+    let right = r.x + r.w
+    if s.ui.focus[0] == SCRIPT_FIND {
+        // Hosts differ in whether Enter, or a letter with Ctrl, comes as text too.
+        s.ui.typed = if ctrl_of(input) && input.key_down(artery.app.KEY_F) { "" } else { one_line(s.ui.typed) }
+        s.ui.pasted = one_line(s.ui.pasted)
+    }
+    let find = s.script.find.clone()
+    let _ = s.ui.text_field(SCRIPT_FIND, artery.paint.Rect.new(r.x, r.y, r.w - 172.0, r.h), mut find, "Find in the script")
+    if find != s.script.find { s.script.look_for(find) }
+    let (from, to) = s.script.chosen()
+    let enter = s.ui.focus[0] == SCRIPT_FIND && !ctrl_of(input) && (input.key_typed(artery.app.KEY_ENTER) || input.key_typed(artery.app.KEY_PAD_ENTER))
+    let back = s.ui.icon_button_at(SCRIPT_FIND + 1, artery.paint.Rect.new(right - 88.0, r.y, 28.0, r.h), .ArrowUp, .Ghost, t.dim).changed
+    let on = s.ui.icon_button_at(SCRIPT_FIND + 2, artery.paint.Rect.new(right - 58.0, r.y, 28.0, r.h), .ArrowDown, .Ghost, t.dim).changed
+    if back || enter && shift_of(input) { s.script.go_find(from, true) } else if on || enter { s.script.go_find(to, false) }
+    if back || on { s.ui.focus[0] = SCRIPT_FIND }
+    s.script.find_all()
+    let n = s.script.hits.len()
+    let told = if s.script.find == "" { "" } else if n == 0 { "None" } else if s.script.hit_now() is .Some(i) { "${i + 1} / $n" } else { "$n found" }
+    row_text(mut s, SCRIPT_FIND + 3, artery.paint.Rect.new(right - 166.0, r.y, 72.0, r.h), told, artery.ui.Theme.small(t, if n == 0 { t.warn } else { t.dim }), .Center)
+    if s.ui.icon_button_at(SCRIPT_FIND + 4, artery.paint.Rect.new(right - 28.0, r.y, 28.0, r.h), .Cross, .Ghost, t.dim).changed { s.close_script_find() }
+}
+
+/// Tells that the file is not what was read any more, and offers what it holds now.
+fn Studio.draw_script_notice(mut s: Studio, r: artery.paint.Rect) {
+    let t = s.theme.clone()
+    let path = s.script.file.path.clone()
+    let (told, other) = match s.script.disk {
+        .None => return
+        .Some(.Gone) => ("$path is not there any more. Save writes it anew.", false)
+        .Some(.NoText) => ("$path changed on disk, and is not text any more.", false)
+        .Some(.Other { .. }) => (if s.script.unsaved() { "$path changed on disk, and you have unsaved changes. After Reload, Ctrl+Z brings yours back." } else { "$path changed on disk since it was read." }, true)
+    }
+    s.ui.painter.round(r, t.radius_small, artery.paint.Ink.fade(t.warn, 0.16))
+    row_text(mut s, 0xEDE050, artery.paint.Rect.new(r.x + 10.0, r.y, r.w - (if other { 98.0 } else { 20.0 }), r.h), told, artery.ui.Theme.small(t, t.warn), .Start)
+    if other && compact_button(mut s, 0xEDE051, reload_button(r), "Reload", .Primary) { s.reload_script() }
+}
+
+fn reload_button(notice: artery.paint.Rect) -> artery.paint.Rect { artery.paint.Rect.new(notice.x + notice.w - 75.0, notice.y + 3.0, 72.0, notice.h - 6.0) }
 
 /// The first locked item that a run changes, by its name.
 fn Studio.locked_of(s: Studio, touched: [u64]) -> Option<str> {
@@ -673,6 +893,14 @@ fn script_box_parts(c: artery.paint.Rect) -> [artery.paint.Rect; 4] {
     ]
 }
 
+/// Takes a strip for one row of things off the top of the text's room.
+fn script_strip(mut r: artery.paint.Rect) -> artery.paint.Rect {
+    let strip = artery.paint.Rect.new(r.x, r.y, r.w, 28.0)
+    r.y += 34.0
+    r.h = (r.h - 34.0).max(24.0)
+    strip
+}
+
 fn Studio.draw_script_box(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
     let t = s.theme.clone()
     let d = s.ui.dialog(0xEDE001, script_box_rect(s), "Run script")
@@ -701,7 +929,10 @@ fn Studio.draw_script_box(mut s: Studio, input: artery.app.Input, mut out: arter
     // The text and what a run told.
     let head = "${if s.script.file.path != "" { s.script.file.path.clone() } else { "Script" }}${if s.script.unsaved() { " *" } else { "" }}"
     row_text(mut s, 0xEDE005, artery.paint.Rect.new(text_r.x, text_r.y - 20.0, text_r.w * 0.6, small), head, dim, .Start)
-    row_text(mut s, 0xEDE006, artery.paint.Rect.new(text_r.x + text_r.w * 0.6, text_r.y - 20.0, text_r.w * 0.4, small), "Ctrl+S saves, Ctrl+Enter applies", artery.ui.Theme.small(t, t.faint), .End)
+    row_text(mut s, 0xEDE006, artery.paint.Rect.new(text_r.x + text_r.w * 0.6, text_r.y - 20.0, text_r.w * 0.4, small), "Ctrl+F finds, Ctrl+S saves, Ctrl+Enter applies", artery.ui.Theme.small(t, t.faint), .End)
+    // What takes room from the text: a notice about its file, and the bar for finding.
+    if s.script.disk is .Some(_) { s.draw_script_notice(script_strip(mut text_r)) }
+    if s.script.finding { s.draw_script_find(input, script_strip(mut text_r)) }
     s.draw_script_text(input, text_r)
     let _ = s.ui.label(0xEDE007, artery.paint.Rect.new(told_r.x, told_r.y - 20.0, 200.0, small), "Report", dim, .Start, 1, false, 1)
     if s.script.json.len > 0 && compact_button(mut s, 0xEDE008, artery.paint.Rect.new(told_r.x + told_r.w - 84.0, told_r.y - 23.0, 84.0, 20.0), "Copy Report", .Quiet) {

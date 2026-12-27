@@ -33,6 +33,7 @@
 ## Tree
 
 - `+` and the `Add` menu insert ready-made templates (Empty, Block, Prop, Lamp, Spot Lamp, Sun, Sky and Air, Camera, Model, Figure, Character, Terrain, Water, Effect, Sound, Light Grid — only kinds the game has) at the middle of the view and select them; the same entries are in `Ctrl+Shift+P`.
+- Where an item stands at that very place already, the new one goes to the next free place of a square spiral round it, 1.5 m apart (with snapping, as many snap steps as fit into 1.5 m, and at least one). So a click on the same entry again and again puts things beside each other, each an undo step of its own. A lamp may hang over what stands there. Flat grounds, terrain, water, suns, skies, cameras and items without parts leave room for other things, and a new `Camera`, `Terrain` or `Water` always goes to its own place.
 - `Prop` opens a list beside the menu with every kind the game's [`prop`](levels.md) part offers, such as Stone Bridge, Barrel or Cottage. Each is one item, solid, on the ground. In the search, `prop` lists them all.
 - Right-click an item for its menu (Rename, Duplicate, Frame, Drop to Ground, Group, Hide, Lock, Copy ID, Copy Item JSON, Delete). Drag a row onto another item to reparent it while keeping its world place. `Shift` and `Ctrl` clicks extend and toggle the selection.
 - The eye (`H`) hides an item from view and picking; the lock (`Shift+L`) keeps it from being moved or edited. Search finds by name, kind or id.
@@ -81,6 +82,8 @@ Select one item with an `appearance` part. The panel is [`artery.creator`](chara
   - The text and its file stay while the dialog is shut, until the editor closes. A `*` marks unsaved changes.
   - `Save` (`Ctrl+S` in the dialog) writes the open file, or asks for a path when there is none, such as `scripts/yard.script.json`. `Save As…` always asks. The folder is made if needed.
   - A save that fails says why in the report and keeps the text. A file that another program changed, or that is already there, is written over only when you say so.
+  - `Ctrl+F` finds in the script: a bar over the text counts the places (`2 / 7`) and marks them. `Enter` or `↓` goes to the next, `Shift+Enter` or `↑` to the one before, round at the ends. Big and small letters are the same. `Esc` shuts the bar and gives the keys back to the text, where the place found stays chosen.
+  - When another program changes the open file, a notice over the text says so, and that there are unsaved changes if there are. Nothing is replaced until you press `Reload`, and `Ctrl+Z` then brings back your text. The file is looked at when the host tells of a change, when the dialog opens and when the window gets the keys back; the last two are what notices a change in a folder picked in the browser. A file that went is told of too.
   - Another script, the example, `Quit` and `Open Project…` ask first about unsaved changes. `Ctrl+Z` also leads back past a change of file, to the earlier text with its own path.
 - A changed model reloads in place and keeps the preview's clip, time, morphs, bones and camera.
 
@@ -122,6 +125,18 @@ build/studio my_project --level level.json --script changes.script.json
 - `--dry-run` tells what would happen and saves nothing. With `--read-only` a script runs only so.
 - The save is a whole new file renamed into place. It is refused when the level changed since it was read. A script that changes nothing leaves the file alone.
 - An open editor on the same level sees the save as an edit from outside.
+- A script that only asks changes nothing, so it serves to look into a level, with or without `--dry-run`. What it asks comes in `queries` of the report:
+
+```json
+{"actions": [
+{"do": "query", "where": {"part": "lamp"}, "as": "lamps"},
+{"do": "query", "where": {"name": "Post*"}, "part": "paint", "field": "color"},
+{"do": "inspect", "target": "Pillar"},
+{"do": "inspect", "where": {"under": "Yard"}, "as": "yard"}
+]}
+```
+
+  `query` lists items in short: `id`, `name`, `parent`, `at`, `world` and the kinds of their `parts`, with the `value` of one part or field if asked. `inspect` takes `target` or `where`, and `as?`, and tells items whole: each as the level's file has it, with `turn`, `scale` and every field of every part, and `world` (its place in the world), `children` (ids right below it) and `faults`. `"where": {}` is every item. Both see what the actions before them did.
 - It does not go with `--shot`, `--record`, `--replay` or `--sound`. The browser has no command line; `Ctrl+E` runs scripts there.
 
 ## Your own game
