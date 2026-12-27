@@ -201,12 +201,24 @@ Species: 0 oak, 1 pine, 2 birch, 3 leafy bush, 4 tundra shrub, 5 and 12 to 14 bo
 
 ## Props
 
-- `artery.props` makes things that stand about outdoors: a bridge, fences, dry walls, ruined pillars, crates, barrels, lantern posts, signposts, benches, wells, campfires and cottages. There are no files. A `Spec` is a kind, a seed and an age in sixteenths, and the same spec gives the same bits on every machine.
+- `artery.props` makes things that stand about outdoors: a bridge, fences, dry walls, ruined pillars, crates, barrels, lantern posts, signposts, benches, wells, campfires, cottages, boulders, stone arches and standing stones. There are no files. A `Spec` is a kind, a seed and an age in sixteenths, and the same spec gives the same bits on every machine.
 - A prop is built stone by stone and board by board from a few tools in `build.blood`: worn blocks, turned rounds, bent sheets, rods. Each piece gets its own tone, strays a little from true, and more so with age. Dirt near the ground and green on old tops are vertex colours, so they follow the shape and not the picture.
-- Pictures are per surface (timber, stone, masonry, plaster, iron, char), not per prop, and come in five ages. `Paints` keeps them while props are made in a row, so a village paints each once.
+- Boulders, arches and standing stones are carved instead: `sculptures.blood` gives each as a distance, and `artery.sdf` makes its mesh. `sculpting.blood` then asks the same distance a little way off for hollows, moss and the side a picture is laid from. Such a shape takes 60 to 85 milliseconds on one core for 18 to 27 thousand triangles, brick by brick.
+- Pictures are per surface (timber, stone, masonry, plaster, iron, char, moss), not per prop, and come in five ages. `Paints` keeps them while props are made in a row, so a village paints each once.
 - `Maker` goes in steps of measured work, so that props are made between pictures and never in one long one. The largest single step is the shape of a cottage or a bridge, some 15 milliseconds.
-- `solids_of` gives boxes and upright cylinders from the same numbers as the shape. It needs no model, so what one stands on is there before what one sees.
+- `solids_of` gives boxes and upright cylinders from the same numbers as the shape, or fitted to its distance. It needs no model, so what one stands on is there before what one sees.
 - In a level the `prop` part keeps one figure for each spec and finish. The tint is the item's own, so a hundred crates of ten colours are one mesh.
+
+## Shapes by distance
+
+`artery.sdf` makes closed meshes of anything that can say how far a place is from its surface, below zero inside. It is adapted from Bloodshot (MIT, `sdf/LICENSE`).
+
+- Give a type `Field.distance`. `sphere`, `rounded_box` and other plain shapes, `smooth_union`, `smooth_subtract`, `smooth_intersect`, `noise`, `layered` and `warped` are there to build it from.
+- `mesh(field, grid)` does it at once. `plan` finds the bricks of eight cells a side that the surface may go through, `Plan.fill` meshes any range of them, and `Plan.join` welds the pieces. The bits do not depend on how the bricks were cut, so work can be spread over pictures or cores (`Program.pieces`), and are the same in the browser. The package starts no threads.
+- `Grid.steepness` is the most that the distance changes in a metre. Too low a number leaves holes: test with `Mesh.open_edges` over seeds. An empty brick costs little, so leave room round the shape.
+- `.Nets` gives even triangles and is what props use. `.Cubes` gives slivers, but no edge ever has more than two triangles.
+- A grid without size, a cell of 0, a distance that is no number, a shape that reaches the grid's edge, or no surface at all is refused with the reason.
+- `Mesh.crease` splits corners at sharp edges, and `Mesh.drop_above` drops crumbs that hang in the air.
 
 ## Water
 

@@ -1,0 +1,157 @@
+/// Making a carved prop a little at a time: its mesh brick by brick, then moss, hollows and tones for each corner.
+namespace artery.props
+
+/// What a corner of the mesh is like, seen a little from afar.
+@derive(Copy) struct Look {
+    /// The way it looks when small dents are left out.
+    broad: math.Vec3
+    /// How far it lies in a hollow, below 0 for one that stands out.
+    hollow: f32
+    /// How thick moss grows there, from 0 to 1.
+    moss: f32
+}
+
+struct Sculpting {
+    form: Sculpture
+    plan: artery.sdf.Plan
+    piece: artery.sdf.Piece
+    /// Bricks that are done.
+    bricks: u64
+    mesh: Option<artery.sdf.Mesh>
+    looks: Vec<Look>
+}
+
+/// What a brick takes, and a corner's look, in tens of nanoseconds.
+const BRICK_WORK: u64 = 11000
+const LOOK_WORK: u64 = 70
+
+/// How far off a corner is looked at.
+const AFAR: f32 = 0.11
+
+fn Sculpting.new(spec: Spec) -> Sculpting fails { artery.sdf.Refused } {
+    let form = Sculpture.of(spec)
+    let plan = artery.sdf.plan(form, form.grid())?
+    Sculpting { form: move form, plan: move plan, piece: artery.sdf.Piece.new(), bricks: 0, mesh: .None, looks: [] }
+}
+
+fn Sculpting.is_done(s: Sculpting) -> bool { if s.mesh is .Some(m) { s.looks.len() == m.positions.len() } else { false } }
+
+/// How far it has got, from 0 to 1.
+fn Sculpting.share(s: Sculpting) -> f32 {
+    if s.mesh is .Some(m) { return 0.6 + 0.4 * s.looks.len().to_f32() / m.positions.len().to_f32() }
+    0.6 * s.bricks.to_f32() / s.plan.bricks().to_f32()
+}
+
+/// Goes on for about `work`, one brick or corner at least. Returns what it took.
+fn Sculpting.step(mut s: Sculpting, work: u64) -> u64 fails { artery.sdf.Refused } {
+    if s.mesh is .None {
+        let end = std.num.min(s.bricks + work / BRICK_WORK + 1, s.plan.bricks())
+        let took = (end - s.bricks) * BRICK_WORK
+        s.plan.fill(s.form, s.bricks, end, mut s.piece)?
+        s.bricks = end
+        if end == s.plan.bricks() {
+            let mesh = s.plan.join([std.mem.replace(mut s.piece, artery.sdf.Piece.new())])?
+            mesh.drop_above(0.0)
+            s.looks.reserve(mesh.positions.len())
+            s.mesh = .Some(move mesh)
+        }
+        return took
+    }
+    let .Some(m) = std.mem.replace(mut s.mesh, .None) else { return 0 }
+    let end = std.num.min(s.looks.len() + work / LOOK_WORK + 1, m.positions.len())
+    let took = (end - s.looks.len()) * LOOK_WORK
+    for i in s.looks.len()..end {
+        let p = m.positions[i]
+        let look = s.form.look(p)
+        s.looks.push(look)
+        // Moss is thick, and rounds off what is under it.
+        let deep: f32 = look.moss * (0.020 + 0.022 * artery.sdf.noise(p.scale(6.0), 77))
+        m.positions[i] = p.add(look.broad.scale(deep))
+        m.normals[i] = m.normals[i].lerp(look.broad, look.moss * 0.75).normalize_or_zero()
+    }
+    s.mesh = .Some(move m)
+    took
+}
+
+@inline fn Sculpture.from_afar(s: Sculpture, p: math.Vec3, x: f32, y: f32, z: f32) -> f32 { artery.sdf.Field.distance<Sculpture>(s, v3(p.x + x * AFAR, p.y + y * AFAR, p.z + z * AFAR)) }
+
+fn Sculpture.look(s: Sculpture, p: math.Vec3) -> Look {
+    let (a, b): (f32, f32) = (s.from_afar(p, 1.0, -1.0, -1.0), s.from_afar(p, -1.0, -1.0, 1.0))
+    let (c, d): (f32, f32) = (s.from_afar(p, -1.0, 1.0, -1.0), s.from_afar(p, 1.0, 1.0, 1.0))
+    let broad = v3(a - b - c + d, -a - b + c + d, -a + b - c + d).normalize_or_zero()
+    let hollow: f32 = -(a + b + c + d) / (4.0 * AFAR)
+    Look { broad: broad, hollow: hollow, moss: s.moss(p, broad, hollow) }
+}
+
+/// Moss likes what looks up, hollows, and the side away from the sun.
+fn Sculpture.moss(s: Sculpture, p: math.Vec3, n: math.Vec3, hollow: f32) -> f32 {
+    let (much, seed): (f32, u32) = match s {
+        .Boulder { it } => (0.62 + 0.38 * it.wear, it.seed), .Arch { it } => (0.90 * it.wear, it.seed), .Monolith { it } => (0.72 * it.wear, it.seed)
+    }
+    let likes: f32 = 0.80 * n.y - 0.16 * n.z + 0.9 * hollow.max(-0.2).min(0.3) + 0.55 * artery.sdf.layered(p.scale(1.9), 3, seed ^ 51)
+    // Near the ground it climbs up the sides.
+    let low: f32 = 0.35 * (1.0 - ramp(0.0, 0.55, p.y))
+    ramp(-0.10, 0.16, likes + low - (1.12 - 0.92 * much))
+}
+
+/// The colour that the stone's picture is multiplied by.
+fn Sculpture.tone(s: Sculpture, p: math.Vec3, k: Look) -> math.Vec3 {
+    let (wear, seed): (f32, u32) = match s { .Boulder { it } => (it.wear, it.seed), .Arch { it } => (it.wear, it.seed), .Monolith { it } => (it.wear, it.seed) }
+    // Each bed, or each stone of the ring, has its own.
+    let own = match s {
+        .Boulder { it } => scramble(it.bed_at(it.bent(p)).0, 5, seed)
+        .Arch { .. } => scramble((arch_place(artery.sdf.warped(p, 0.85, 0.06 + 0.05 * wear, seed)).0 / ARCH_STONE + 64.5).to_u32(), 5, seed)
+        .Monolith { .. } => scramble(1, 5, seed)
+    }
+    let (light, warm): (f32, f32) = (0.70 + 0.30 * share(own), (other_share(own) - 0.5) * 0.13)
+    let c = v3(light * (1.0 + warm), light, light * (1.0 - warm)).scale(1.0 + 0.16 * artery.sdf.noise(p.scale(2.2), seed ^ 61))
+    // Lichen in pale crusts, and here and there in yellow ones, where moss leaves room and rain reaches.
+    let spread: f32 = artery.sdf.noise(p.scale(4.6), seed ^ 62) + 0.6 * artery.sdf.noise(p.scale(1.2), seed ^ 63) + 0.25 * artery.sdf.noise(p.scale(13.0), seed ^ 64)
+    let crust: f32 = ramp(0.0, 0.10, spread - 0.62 + 0.46 * wear) * (1.0 - k.moss) * ramp(0.15, 0.7, p.y)
+    let gold: f32 = ramp(0.18, 0.30, artery.sdf.noise(p.scale(1.7), seed ^ 65))
+    c = c.lerp(v3(1.36, 1.44, 1.30).lerp(v3(1.60, 1.12, 0.32), gold), crust * 0.72)
+    // Under a thin edge of moss the stone is as green as the moss beside it.
+    c.lerp(v3(0.30, 0.41, 0.145), ramp(0.10, 0.50, k.moss))
+}
+
+/// How much light gets into a hollow.
+fn Look.open(k: Look) -> f32 { (1.0 - 1.5 * (k.hollow - 0.03).max(0.0)).max(0.35) }
+
+/// Lays the pictures from the side that each triangle looks to, and adds it all to the prop.
+fn Build.carved(mut b: Build, move s: Sculpting) {
+    let .Some(m) = move s.mesh else { return }
+    let origins = m.crease(0.62)
+    let (smooth, count) = (s.looks.len(), m.positions.len())
+    for o in origins { s.looks.push(s.looks[o.to_u64()]) }
+    let tones: Vec<math.Vec3> = Vec.with_capacity(count)
+    for i in 0..smooth { tones.push(s.form.tone(m.positions[i], s.looks[i])) }
+    for o in origins { tones.push(tones[o.to_u64()]) }
+    let shift = math.Vec2.new(b.dice.between(0.0, 1.0), b.dice.between(0.0, 1.0))
+    let sheets = [b.sheet(.Stone), b.sheet(.Moss)]
+    let tile = Surface.tile(.Stone)
+    // Where a corner went: for stone and moss, seen along X, Y and Z.
+    let laid: Vec<u32> = Vec.filled(count * 6, UNLAID)
+    for t in 0..m.triangles() {
+        let c = [m.indices[t * 3].to_u64(), m.indices[t * 3 + 1].to_u64(), m.indices[t * 3 + 2].to_u64()]
+        // Both the rough lie and the wall itself count, so that no picture is stretched far and few are cut up.
+        let n = math.Vec3.ZERO
+        for i in c { n = n.add(s.looks[i].broad).add(m.normals[i]) }
+        n = n.abs()
+        let axis: u64 = if n.x > n.y && n.x > n.z { 0 } else if n.y > n.z { 1 } else { 2 }
+        let mossy: u64 = if s.looks[c[0]].moss.min(s.looks[c[1]].moss).min(s.looks[c[2]].moss) > 0.5 { 1 } else { 0 }
+        for i in c {
+            let slot = i * 6 + mossy * 3 + axis
+            if laid[slot] == UNLAID {
+                laid[slot] = b.count(sheets[mossy])
+                let p = m.positions[i]
+                let uv = if axis == 0 { math.Vec2.new(p.z, -p.y) } else if axis == 1 { math.Vec2.new(p.x, p.z) } else { math.Vec2.new(p.x, -p.y) }
+                let tone = if mossy == 1 { math.Vec3.splat(0.75 + 0.35 * s.looks[i].moss) } else { tones[i] }
+                b.corner(sheets[mossy], p, m.normals[i], math.Vec2.new(uv.x / tile.x, uv.y / tile.y).add(shift), tone.scale(s.looks[i].open()))
+            }
+            b.sheets[sheets[mossy]].indices.push(laid[slot])
+        }
+    }
+    b.sheets.retain({ x => x.indices.len() > 0 })
+}
+
+const UNLAID: u32 = 0xFFFFFFFF
