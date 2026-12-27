@@ -5,12 +5,11 @@ fn no_frames(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.In
     for _ in 0..count { asking_frame(mut s, mut out, mut input, frame_event(), []) }
 }
 
-/// Presses a button of the dialog: 0 Close, 1 Example, 2 Dry Run, 3 Apply.
+/// Presses a button of the dialog: 0 Close, 1 Example, 2 Dry Run, 3 Apply, 4 Save, 5 Save As. What is asked has its answers at 0, 2 and 3.
 fn press_script(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, which: u64) {
     let c = content_of(s)
-    let bar = script_box_parts(c)[3]
-    let x = [bar.x + 40.0, bar.x + 140.0, bar.x + bar.w - 156.0, bar.x + bar.w - 50.0][which]
-    press_at(mut s, mut out, mut input, x, bar.y + 17.0, 0)
+    let at = script_button(script_box_parts(c)[3], which).center()
+    press_at(mut s, mut out, mut input, at.x, at.y, 0)
 }
 
 /// The dialog's room within its frame, as `Ui.dialog` leaves it once it has settled.
@@ -112,7 +111,7 @@ test "a script of the project opens from the files, and the example from its but
         let id = s.script.request
         asking_frame(mut s, mut out, mut input, frame_event(), [answer(id, "{\"actions\":[{\"do\":\"query\",\"where\":{}}]}")])
         input.files.clear()
-        assert s.script.path == "b.script.json" && s.script.text.starts_with("{\"actions\"")
+        assert s.script.file.path == "b.script.json" && s.script.text.starts_with("{\"actions\"")
         no_frames(mut s, mut out, mut input, 60)
         press_script(mut s, mut out, mut input, 3)
         assert s.script.told[0].0.starts_with("Every action is right") && s.core.editing.steps().is_empty() && !is_dirty(s)
@@ -123,9 +122,9 @@ test "a script of the project opens from the files, and the example from its but
         let id2 = s.script.request
         asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: id2, bytes: .None }])
         input.files.clear()
-        assert s.script.told[0].0.contains("Cannot read tools/c.script.json") && s.script.path == "b.script.json"
+        assert s.script.told[0].0.contains("Cannot read tools/c.script.json") && s.script.file.path == "b.script.json"
         press_script(mut s, mut out, mut input, 1)
-        assert s.script.text == EXAMPLE_SCRIPT && s.script.path == ""
+        assert s.script.text == EXAMPLE_SCRIPT && s.script.file.path == ""
         press_script(mut s, mut out, mut input, 0)
         assert s.dialog == .None
         assert copy_by(mut s, mut out, mut input, .CopyScriptExample) == EXAMPLE_SCRIPT
@@ -135,6 +134,137 @@ test "a script of the project opens from the files, and the example from its but
         assert s.palette_hits[0].cmd == .RunScript
         assert import_fault("x.script.json", bytes_of("{\"actions\":[]}")) is .Some(why) && why.contains("is empty")
         assert import_fault("x.script.json", bytes_of(EXAMPLE_SCRIPT)) is .None
+    }
+}
+
+const TURN: str = "{\"actions\":[{\"do\":\"turn\",\"target\":\"Crate\",\"to\":[0,20,0]}]}"
+
+/// A file that the last frame asked the host to write: its request, path, text, what it must still be, and whether by force.
+struct Asked { id: u32, path: str, text: str, mark: Option<u64>, force: bool }
+
+fn asked_write(out: artery.app.Output) -> Option<Asked> {
+    let .Some(w) = asked_of(out.ask.words, artery.app.ASK_WRITE) else { return .None }
+    let len = w[5].to_u64()
+    let end = 6 + (len + 3) / 4
+    let mark: Option<u64> = if w[2] != 0 { .Some(w[3].to_u64() | w[4].to_u64() << 32) } else { .None }
+    .Some(Asked {
+        id: w[0], force: w[1] != 0, mark: mark, path: std.text.from_utf8_lossy(artery.app.unpack_bytes(w[6..end], len))
+        text: std.text.from_utf8_lossy(artery.app.unpack_bytes(w[end + 1..w.len()], w[end].to_u64()))
+    })
+}
+
+fn give(mut s: Studio, mut out: artery.app.Output, mut input: artery.app.Input, id: u32, move bytes: Vec<u8>) {
+    asking_frame(mut s, mut out, mut input, frame_event(), [artery.app.Arrival { request: id, bytes: .Some(bytes) }])
+    input.files.clear()
+}
+
+test "a script is kept in its file: changes stay while the dialog is shut, a save writes them, and a refused one says why" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        let disk = "{\r\n\"actions\": []}"
+        s.open_script_file(mut out, "b.script.json")
+        give(mut s, mut out, mut input, s.script.request, bytes_of(disk))
+        assert s.script.file.path == "b.script.json" && !s.script.unsaved()
+        no_frames(mut s, mut out, mut input, 60)
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_A)
+        typing(mut s, mut out, mut input, TURN, true)
+        assert s.script.text == TURN && s.script.unsaved()
+        // Shut and opened again it is as it was left.
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        assert s.dialog == .None
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_E)
+        assert s.dialog == .Script && s.script.text == TURN && s.script.file.path == "b.script.json" && s.script.unsaved()
+        no_frames(mut s, mut out, mut input, 60)
+        // Ctrl+S is the script's here, and not the level's.
+        let ev = frame_event(); push_key(mut ev, CTRL, true); push_key(mut ev, artery.app.KEY_S, true)
+        asking_frame(mut s, mut out, mut input, ev, [])
+        let .Some(a) = asked_write(out) else { assert false; return }
+        assert a.path == "b.script.json" && a.text == TURN && !a.force && a.mark == .Some(artery.app.content_mark(bytes_of(disk)))
+        ev = frame_event(); push_key(mut ev, artery.app.KEY_S, false); push_key(mut ev, CTRL, false)
+        asking_frame(mut s, mut out, mut input, ev, [])
+        give(mut s, mut out, mut input, a.id, artery.app.result_bad("the file could not be written"))
+        assert s.script.unsaved() && s.script.told[0].0 == "Could not save b.script.json: the file could not be written" && s.script.told[0].1 == 2
+        // Another program wrote it since: that is asked about, and Escape leaves the question alone.
+        s.save_script(mut out)
+        let w = s.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+        give(mut s, mut out, mut input, w.request, artery.app.result_bad("the file changed since it was read"))
+        assert s.script.ask is .Replace { .. } && s.script.unsaved()
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        assert s.script.ask is .Nothing && s.dialog == .Script && s.script.text == TURN
+        s.save_script(mut out)
+        let w = s.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+        give(mut s, mut out, mut input, w.request, artery.app.result_bad("the file changed since it was read"))
+        press_script(mut s, mut out, mut input, 3)
+        let w = s.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+        // What is typed before the answer comes is still to be saved.
+        typing(mut s, mut out, mut input, " ", false)
+        give(mut s, mut out, mut input, w.request, artery.app.result_ok(""))
+        assert s.script.writing is .None && s.script.file.text == TURN && s.script.unsaved() && s.status == "Saved b.script.json"
+        press_with(mut s, mut out, mut input, CTRL, artery.app.KEY_Z)
+        assert s.script.text == TURN && !s.script.unsaved()
+    }
+}
+
+test "a new script asks for a path, and nothing unsaved goes for another script or for leaving without a question" {
+    provide { std.sys.SystemFs } {
+        let out = artery.app.Output.new()
+        let input = artery.app.Input.new()
+        let s = open_studio(mut out, mut input, good_level())?
+        s.files.known = ["b.script.json"]
+        s.open_script_box(mut out)
+        no_frames(mut s, mut out, mut input, 60)
+        typing(mut s, mut out, mut input, TURN, true)
+        let list = script_box_parts(content_of(s))[0]
+        press_at(mut s, mut out, mut input, list.x + 60.0, list.y + 16.0, 0)
+        assert s.script.ask is .Unsaved { .. } && s.script.request == 0 && s.script.text == TURN
+        // Cancel, then Save, which has no path yet.
+        press_script(mut s, mut out, mut input, 0)
+        assert s.script.ask is .Nothing && s.dialog == .Script
+        press_at(mut s, mut out, mut input, list.x + 60.0, list.y + 16.0, 0)
+        press_script(mut s, mut out, mut input, 3)
+        assert s.script.ask is .Path && s.script.path_text == "scripts/new.script.json"
+        no_frames(mut s, mut out, mut input, 2)
+        for wrong in ["../out.script.json", "scripts/x.json", ".script.json", ""] {
+            s.script.path_text = wrong.clone()
+            press_key(mut s, mut out, mut input, artery.app.KEY_ENTER)
+            assert s.script.ask is .Path && s.script.writing is .None && s.script.told[0].0 == NOT_A_SCRIPT
+        }
+        s.script.path_text = "scripts/x.script.json"
+        press_key(mut s, mut out, mut input, artery.app.KEY_ENTER)
+        // The Enter was for the path, and is no new line in the script.
+        let w = s.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+        assert w.file.path == "scripts/x.script.json" && s.script.text == TURN
+        give(mut s, mut out, mut input, w.request, artery.app.result_ok(""))
+        assert s.files.known.contains("scripts/x.script.json") && s.script.file.path == "scripts/x.script.json"
+        // Now what was clicked at first comes.
+        assert s.script.wanted == "b.script.json" && s.script.request != 0
+        give(mut s, mut out, mut input, s.script.request, bytes_of("{\"actions\":[]}"))
+        assert s.script.file.path == "b.script.json" && !s.script.unsaved()
+        // Going back brings the old text with its own file, so that a save cannot put it into the other one.
+        s.script.go_back()
+        assert s.script.text == TURN && s.script.file.path == "scripts/x.script.json" && !s.script.unsaved()
+        s.script.follow_move("scripts/x.script.json", "y.script.json")
+        assert s.script.file.path == "y.script.json"
+        // To quit asks about it too, and a refusal keeps the editor open.
+        s.script.put(0, 0, " ", false)
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        execute(mut s, .Quit, mut out)
+        assert s.dialog == .Script && s.script.ask is .Unsaved { .. } && asked_of(out.ask.words, artery.app.ASK_QUIT) is .None
+        no_frames(mut s, mut out, mut input, 60)
+        press_script(mut s, mut out, mut input, 3)
+        let w = s.script.writing.clone() ?? ScriptWrite { request: 0, file: ScriptFile {}, from: "", next: .None }
+        give(mut s, mut out, mut input, w.request, artery.app.result_bad("the file could not be written"))
+        assert s.dialog == .Script && s.script.unsaved() && asked_of(out.ask.words, artery.app.ASK_QUIT) is .None
+        execute(mut s, .Quit, mut out)
+        no_frames(mut s, mut out, mut input, 1)
+        out.begin()
+        s.save_script(mut out)
+        press_key(mut s, mut out, mut input, artery.app.KEY_ESCAPE)
+        execute(mut s, .Quit, mut out)
+        s.do_next_script(mut out, .Leave { cmd: .Quit })
+        assert asked_of(out.ask.words, artery.app.ASK_QUIT) is .Some(_)
     }
 }
 
@@ -182,7 +312,7 @@ test "the arrows keep their place across rows, and words go as one" {
         let input = artery.app.Input.new()
         let s = open_studio(mut out, mut input, good_level())?
         s.open_script_box(mut out)
-        s.script.set("aaaaaaaa\nb\naaaaaaaa", "")
+        s.script.set("aaaaaaaa\nb\naaaaaaaa", "", .None)
         no_frames(mut s, mut out, mut input, 2)
         press_key(mut s, mut out, mut input, artery.app.KEY_END)
         assert s.script.caret == 8
@@ -207,7 +337,7 @@ test "the history names each step and what it did, goes to any, and marks the sa
         s.layout.tab = 1
         assert s.core.rename(1, "Box")
         s.run_script_box(false)
-        s.script.set(EXAMPLE_SCRIPT, "")
+        s.script.set(EXAMPLE_SCRIPT, "", .None)
         s.run_script_box(false)
         s.core.editing.mark_saved()
         s.core.select_only(2)

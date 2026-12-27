@@ -359,6 +359,17 @@ fn request_save_to(mut s: Studio, mut out: artery.app.Output, path: str, force: 
     s.status = "Saving ${path}…"
 }
 
+/// Leaves for good once nothing of the level is unsaved: the script box may still hold something that is.
+fn leave_level(mut s: Studio, mut out: artery.app.Output, cmd: Command) {
+    if !s.script.unsaved() { leave_editor(mut s, mut out, cmd); return }
+    s.open_script_box(mut out)
+    s.script.ask = .Unsaved { next: .Leave { cmd: cmd } }
+}
+
+fn leave_editor(mut s: Studio, mut out: artery.app.Output, cmd: Command) {
+    if cmd == .OpenProject { s.choose_project(mut out) } else { out.ask.quit() }
+}
+
 fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
     let action = s.pending_action
     s.pending_action = 0
@@ -377,8 +388,8 @@ fn perform_pending(mut s: Studio, mut out: artery.app.Output) {
             s.files.open(mut out, p.clone())
             s.status = "Opening ${p}…"
         }
-        3 => out.ask.quit()
-        4 => s.choose_project(mut out)
+        3 => leave_level(mut s, mut out, .Quit)
+        4 => leave_level(mut s, mut out, .OpenProject)
         _ => {}
     }
 }
@@ -401,8 +412,9 @@ fn push_commands(s: Studio, q: str, low: u32, high: u32, mut hits: Vec<PaletteHi
     for want in low..=high {
         for r in s.rows {
             if command_rank(q, r) != .Some(want) { continue }
-            let sub = if r.label.len > 0 { "${r.group} · ${r.label}" } else { r.group.clone() }
-            hits.push(PaletteHit { kind: 0, cmd: r.cmd, id: 0, title: if r.group == "Add" { "Add ${r.name}" } else { r.name.clone() }, sub: sub })
+            let menu = if r.group == PROP_MENU { "Add · $PROP_MENU" } else { r.group.clone() }
+            let sub = if r.label.len > 0 { "$menu · ${r.label}" } else { menu }
+            hits.push(PaletteHit { kind: 0, cmd: r.cmd, id: 0, title: if r.group == "Add" || r.group == PROP_MENU { "Add ${r.name}" } else { r.name.clone() }, sub: sub })
         }
     }
 }
@@ -629,10 +641,10 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
             s.dialog_buf = "levels/new.level.json"
         }
         .OpenProject => {
-            if is_dirty(s) { s.pending_action = 4; s.dialog = .Confirm } else { s.choose_project(mut out) }
+            if is_dirty(s) { s.pending_action = 4; s.dialog = .Confirm } else { leave_level(mut s, mut out, cmd) }
         }
         .Open => { s.files.refresh_list(mut out); s.dialog = .Open }
-        .Quit => { if is_dirty(s) { s.pending_action = 3; s.dialog = .Confirm } else { out.ask.quit() } }
+        .Quit => { if is_dirty(s) { s.pending_action = 3; s.dialog = .Confirm } else { leave_level(mut s, mut out, cmd) } }
         .Play => {
             if s.playing == 0 { s.play_request = true }
             else if s.playing == 3 { s.playing = 2; s.status = "Playing" }
@@ -665,6 +677,7 @@ fn execute(mut s: Studio, cmd: Command, mut out: artery.app.Output) {
             }
         }
         .CommandSearch => open_palette(mut s, false)
+        .FindProp => { open_palette(mut s, false); s.palette_query = PROP_MENU; refresh_palette(mut s) }
         .AddPart => { if s.core.selected.is_empty() { note(mut s, "Select an item to give it a part") } else { open_palette(mut s, true) } }
         .Help => s.help_open = !s.help_open
         .EditName => {
@@ -858,10 +871,11 @@ fn Studio.take_in(mut s: Studio, input: artery.app.Input, mut out: artery.app.Ou
     s.take_project_arrivals(input, mut out)
     s.take_file_scan_arrivals(input)
     s.take_check_arrivals(input)
-    s.take_script_arrival(input)
+    s.take_script_arrival(input, mut out)
     if s.files.take_moved() is .Some(mv) {
         if mv.2 { s.apply_reference_updates(mut out, mv.0, mv.1) }
         if mv.0 == s.files.path { s.files.follow_move(mut out, mv.1) }
+        s.script.follow_move(mv.0, mv.1)
         clear_file_scan(mut s)
     }
     s.take_reference_writes(input)
@@ -1074,6 +1088,12 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
     if s.dialog != .None {
         if input.key_down(artery.app.KEY_ESCAPE) {
             if s.dialog == .Recover { return }
+            if s.dialog == .Script && !(s.script.ask is .Nothing) {
+                // It closes the question alone, and the dialog stays.
+                s.drop_script_ask()
+                s.ui.cancel[0] = false
+                return
+            }
             if s.dialog == .Overwrite { s.write_why = ""; s.save_kind = 0 }
             if s.dialog == .Disk { s.disk_change = .None }
             if s.dialog == .ImportOverwrite { s.files.pending_import = .None; s.files.drop_queue.clear() }
@@ -1085,7 +1105,8 @@ fn Studio.handle_keys(mut s: Studio, input: artery.app.Input, mut out: artery.ap
             return
         }
         if s.dialog == .Script {
-            if ctrl_of(input) && (input.key_down(artery.app.KEY_ENTER) || input.key_down(artery.app.KEY_PAD_ENTER)) { s.run_script_box(false) }
+            if ctrl_of(input) && (input.key_down(artery.app.KEY_ENTER) || input.key_down(artery.app.KEY_PAD_ENTER)) { if s.script.ask is .Nothing { s.run_script_box(false) } }
+            else if ctrl_of(input) && input.key_down(artery.app.KEY_S) { if s.script.ask is .Nothing { s.save_script(mut out) } }
         } else if s.dialog == .NewLevel {
             if input.key_down(artery.app.KEY_ENTER) { s.confirm_new_level() }
         } else if s.dialog == .NoProject {
@@ -1531,6 +1552,7 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
     s.help_open = false
     s.palette_open = false
     s.dialog = .None
+    s.close_menu()
     s.tree.query.clear()
     s.tree.dirty = true
     s.core.clear_selection()
@@ -1572,7 +1594,7 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
                 }
                 s.core.select_only(pick)
             }
-            s.script.set(EXAMPLE_SCRIPT, "")
+            s.script.set(EXAMPLE_SCRIPT, "", .None)
             s.run_script_box(false)
             if s.core.undo() && s.core.undo() { let _ = s.core.redo() }
             s.layout.tab = 1
@@ -1590,24 +1612,20 @@ fn Studio.run_tour(mut s: Studio, mut out: artery.app.Output) {
             refresh_palette(mut s)
         }
         6 => {
-            s.layout.tab = 0
             s.core.tool = .Move
-            let pick = tour_pick(s)
-            if pick != 0 { s.core.select_only(pick) }
             s.core.camera.look_axis(.Free)
-            let _ = s.core.camera.eye
+            s.open_menu("Add", math.Vec2.new(88.0, 38.0), true)
+            s.popup.props = true
         }
         7 => {
-            s.layout.tab = 0
             s.core.tool = .Move
-            let pick = tour_pick(s)
-            if pick != 0 { s.core.select_only(pick) }
-            s.core.snap = true
+            let well = prop_kinds(s.core.kinds).view_of()
+            for at in 0..well.len { if well[at] == "stone_well" { s.add_template(.Prop { at: at }) } }
             frame_selection(mut s)
         }
         8 => {
             s.open_script_box(mut out)
-            s.script.set(EXAMPLE_SCRIPT, "")
+            s.script.set(EXAMPLE_SCRIPT, "", .None)
             s.run_script_box(true)
         }
         _ => {

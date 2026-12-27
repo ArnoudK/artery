@@ -32,7 +32,8 @@
 
 ## Tree
 
-- `+` and the `Add` menu insert ready-made templates (Empty, Block, Lamp, Spot Lamp, Sun, Sky and Air, Camera, Model, Figure, Character, Terrain, Water, Effect, Sound, Light Grid — only kinds the game has) at the middle of the view and select them; the same entries are in `Ctrl+Shift+P`.
+- `+` and the `Add` menu insert ready-made templates (Empty, Block, Prop, Lamp, Spot Lamp, Sun, Sky and Air, Camera, Model, Figure, Character, Terrain, Water, Effect, Sound, Light Grid — only kinds the game has) at the middle of the view and select them; the same entries are in `Ctrl+Shift+P`.
+- `Prop` opens a list beside the menu with every kind the game's [`prop`](levels.md) part offers, such as Stone Bridge, Barrel or Cottage. Each is one item, solid, on the ground. In the search, `prop` lists them all.
 - Right-click an item for its menu (Rename, Duplicate, Frame, Drop to Ground, Group, Hide, Lock, Copy ID, Copy Item JSON, Delete). Drag a row onto another item to reparent it while keeping its world place. `Shift` and `Ctrl` clicks extend and toggle the selection.
 - The eye (`H`) hides an item from view and picking; the lock (`Shift+L`) keeps it from being moved or edited. Search finds by name, kind or id.
 
@@ -77,6 +78,10 @@ Select one item with an `appearance` part. The panel is [`artery.creator`](chara
 - The editor watches the open level and its models and rigs. **To change a level from a script or agent, write the file atomically.** Without unsaved edits it reloads at once as one undoable step (`External edit: <path>`) keeping camera and surviving selection; with unsaved edits it asks `Keep mine` or `Take theirs`. A faulty file leaves the last good level in place and lists its faults until mended (and a broken first level opens once fixed). A save over a file that changed since it was read is refused, with an offer to overwrite. Ids are 16 hex digits and never 0; see [levels.md](levels.md#the-file).
 - **For agents and scripts**: `Tools › Copy Camera` copies `EX EY EZ TX TY TZ FOV` for `--camera` (`Copy Camera for Browser` copies `camera=...`); `Copy Scene Summary` copies path, camera, item tree and faults; `Edit › Copy ID` and `Copy Item JSON` copy the selection; `Tools › Copy Part Schema` copies `Kinds.schema_json()`; `Tools › Check Project` checks every level in the project and lists faults in Problems.
 - **Scripts (`Ctrl+E`)**: `Tools › Run Script…` (also double-click/right-click a `.script.json` in Files, or `Tools › Copy Script Example`) lets you preview (`Dry Run`) or atomically apply (`Apply` / `Ctrl+Enter`) a JSON action script as one undoable step, with a copyable JSON report (`Copy Report`). Locked items are refused. See [levels.md](levels.md#scripts-of-actions).
+  - The text and its file stay while the dialog is shut, until the editor closes. A `*` marks unsaved changes.
+  - `Save` (`Ctrl+S` in the dialog) writes the open file, or asks for a path when there is none, such as `scripts/yard.script.json`. `Save As…` always asks. The folder is made if needed.
+  - A save that fails says why in the report and keeps the text. A file that another program changed, or that is already there, is written over only when you say so.
+  - Another script, the example, `Quit` and `Open Project…` ask first about unsaved changes. `Ctrl+Z` also leads back past a change of file, to the earlier text with its own path.
 - A changed model reloads in place and keeps the preview's clip, time, morphs, bones and camera.
 
 ## Pictures without a window

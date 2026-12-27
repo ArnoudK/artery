@@ -4,6 +4,9 @@ namespace artery.editor
 
 /// Where the text of the open script is typed.
 const SCRIPT_FIELD: u64 = 0xEDE010
+/// Where the path to save it under is typed.
+const SCRIPT_PATH: u64 = 0xEDE030
+const NOT_A_SCRIPT: str = "A script's path stays within the project and ends in .script.json"
 /// The most earlier texts that Ctrl+Z leads back to.
 const MOST_BACK: u64 = 100
 /// The most lines of one kind that the report shows. A copy of it has them all.
@@ -39,10 +42,50 @@ const EXAMPLE_SCRIPT: str = r#"{
 /// One row of the text as it was laid out last.
 struct LaidRow { row: u64, version: u32, para: artery.text.Paragraph }
 
+/// The file a script is kept in, as this editor last read or wrote it.
+struct ScriptFile {
+    /// Its path in the project, or empty for a text that has no file yet.
+    path: str = ""
+    text: str = ""
+    /// What its bytes were, by which a save sees whether another program changed it since.
+    mark: Option<u64> = .None
+}
+
+/// What takes the place of the text once nothing is unsaved.
+enum ScriptNext { File { path: str }, Example, Leave { cmd: Command } }
+
+/// What the dialog asks in place of its buttons.
+enum ScriptAsk {
+    Nothing
+    /// Where to keep the script.
+    Path
+    /// Whether to save before something else takes its place.
+    Unsaved { next: ScriptNext }
+    /// Whether to write over a file at this path, and why that is a question.
+    Replace { path: str, why: str }
+}
+
+/// A save that the host has not answered yet, and what comes after it.
+struct ScriptWrite {
+    request: u32
+    file: ScriptFile
+    /// The path of the file that was open as it began.
+    from: str
+    next: Option<ScriptNext>
+}
+
+/// A text to go back to with its caret, and the file it was of when another one has taken its place.
+struct ScriptPast { text: str, caret: u64, file: Option<ScriptFile> = .None }
+
 struct ScriptBox {
     text: str = ""
-    /// The file it was read from, or empty.
-    path: str = ""
+    file: ScriptFile = ScriptFile {}
+    ask: ScriptAsk = .Nothing
+    /// The path as it is being typed.
+    path_text: str = ""
+    writing: Option<ScriptWrite> = .None
+    /// What comes after a save whose path or replacing is still being asked for.
+    after_save: Option<ScriptNext> = .None
     /// The bytes that each row on the screen shows. A long line goes on in the next row.
     rows: Vec<(u64, u64)> = []
     /// The width that `rows` are for, or below 0 when the text has changed since.
@@ -56,8 +99,8 @@ struct ScriptBox {
     /// Whether to bring the caret into sight.
     follow: bool = false
     blink: f32 = 0.0
-    /// Earlier texts with their carets, the last one last.
-    back: Vec<(str, u64)> = []
+    /// Earlier texts, the last one last.
+    back: Vec<ScriptPast> = []
     /// Whether the last change was typing, which goes back as a whole.
     typed: bool = false
     request: u32 = 0
@@ -78,12 +121,20 @@ fn ScriptBox.changed(mut b: ScriptBox) {
     b.across = -1.0
 }
 
+/// Whether something would be lost that is in no file.
+fn ScriptBox.unsaved(b: ScriptBox) -> bool { b.text != b.file.text && (b.file.path != "" || b.text.trim() != "") }
+
+/// Keeps the text as it is now to go back to.
+fn ScriptBox.keep(mut b: ScriptBox, move file: Option<ScriptFile>) {
+    b.back.push(ScriptPast { text: b.text.clone(), caret: b.caret, file: file })
+    if b.back.len() > MOST_BACK { try { let _ = b.back.remove(0)? } catch { std.NotFound { .. } => assert false } }
+}
+
 /// Puts `with` in place of the bytes from `from` to `to`. Typing goes back as one with the typing before it.
 fn ScriptBox.put(mut b: ScriptBox, from: u64, to: u64, with: str, typing: bool) {
     if from == to && with.len == 0 { return }
     if !typing || !b.typed {
-        b.back.push((b.text.clone(), b.caret))
-        if b.back.len() > MOST_BACK { try { let _ = b.back.remove(0)? } catch { std.NotFound { .. } => assert false } }
+        b.keep(.None)
     }
     b.typed = typing
     let out = std.text.Builder.new()
@@ -96,20 +147,25 @@ fn ScriptBox.put(mut b: ScriptBox, from: u64, to: u64, with: str, typing: bool) 
     b.changed()
 }
 
-/// Puts a whole other text in, which can be taken back too.
-fn ScriptBox.set(mut b: ScriptBox, text: str, path: str) {
-    let whole = b.text.len
-    b.put(0, whole, clean_text(text), false)
-    b.path = path.clone()
+/// Puts in a whole other text with the file it is of. Going back brings the old one with its file.
+fn ScriptBox.set(mut b: ScriptBox, text: str, path: str, mark: Option<u64>) {
+    let file = ScriptFile { path: path.clone(), text: clean_text(text), mark: mark }
+    if b.file.path == path && b.text == file.text { b.file = file; return }
+    let old = std.mem.replace(mut b.file, file.clone())
+    b.keep(.Some(old))
+    b.text = file.text
+    b.typed = false
     b.caret = 0
     b.anchor = 0
+    b.changed()
 }
 
 fn ScriptBox.go_back(mut b: ScriptBox) {
     let was = try { b.back.pop()? } catch { std.NotFound { .. } => return }
-    b.text = was.0
-    b.caret = was.1
-    b.anchor = was.1
+    b.text = was.text.clone()
+    b.caret = was.caret
+    b.anchor = was.caret
+    if was.file is .Some(f) { b.file = f.clone() }
     b.typed = false
     b.changed()
 }
@@ -402,20 +458,115 @@ fn Studio.open_script_box(mut s: Studio, mut out: artery.app.Output) {
     s.palette_open = false
     s.help_open = false
     s.dialog = .Script
+    s.script.ask = .Nothing
+    s.script.after_save = .None
     s.script.told.clear()
     s.script.json.clear()
     s.ui.focus[0] = SCRIPT_FIELD
 }
 
-/// Opens the dialog with a script of the project once it is read.
+/// Opens the dialog with a script of the project once it is read, and asks first about one that is not saved.
 fn Studio.open_script_file(mut s: Studio, mut out: artery.app.Output, path: str) {
     s.open_script_box(mut out)
+    s.next_script(mut out, .File { path: path.clone() })
+}
+
+/// Goes on to something else, or asks first when that would lose changes.
+fn Studio.next_script(mut s: Studio, mut out: artery.app.Output, next: ScriptNext) {
+    if s.script.unsaved() { s.script.ask = .Unsaved { next: next.clone() } } else { s.do_next_script(mut out, next) }
+}
+
+fn Studio.do_next_script(mut s: Studio, mut out: artery.app.Output, next: ScriptNext) {
+    s.drop_script_ask()
+    match next {
+        .File { path } => s.read_script(mut out, path)
+        .Example => s.script.set(EXAMPLE_SCRIPT, "", .None)
+        .Leave { cmd } => { s.dialog = .None; leave_editor(mut s, mut out, cmd) }
+    }
+}
+
+fn Studio.read_script(mut s: Studio, mut out: artery.app.Output, path: str) {
     s.script.wanted = path.clone()
     s.script.request = out.ask.read(path)
     s.status = "Reading $path…"
 }
 
-fn Studio.take_script_arrival(mut s: Studio, input: artery.app.Input) {
+/// Saves the script in its file, or asks for a path when it has none.
+fn Studio.save_script(mut s: Studio, mut out: artery.app.Output) {
+    if s.script.file.path == "" { s.ask_script_path(); return }
+    s.write_script(mut out, s.script.file.path.clone(), false)
+}
+
+fn Studio.ask_script_path(mut s: Studio) {
+    s.script.path_text = if s.script.file.path != "" { s.script.file.path.clone() } else { "scripts/new.script.json" }
+    s.script.ask = .Path
+    s.ui.focus[0] = SCRIPT_PATH
+}
+
+/// Takes the path that was typed.
+fn Studio.confirm_script_path(mut s: Studio, mut out: artery.app.Output) {
+    let path = s.script.path_text.trim().clone()
+    if !artery.level.is_script_path(path) { s.tell_script(NOT_A_SCRIPT, 2); return }
+    s.write_script(mut out, path, false)
+}
+
+/// Puts one line in the report, in place of what a run told.
+fn Studio.tell_script(mut s: Studio, line: str, tone: u8) {
+    s.script.json.clear()
+    s.script.told = [(line.clone(), tone)]
+    s.ui.scroll_to(SCRIPT_FIELD + 8, 0.0)
+}
+
+fn Studio.write_script(mut s: Studio, mut out: artery.app.Output, path: str, force: bool) {
+    if s.script.writing is .Some(w) { s.tell_script("${w.file.path} is still being saved", 3); return }
+    let bytes = bytes_of(s.script.text)
+    let file = ScriptFile { path: path.clone(), text: s.script.text.clone(), mark: .Some(artery.app.content_mark(bytes)) }
+    let expected: Option<u64> = if path == s.script.file.path { s.script.file.mark } else { .None }
+    s.script.writing = .Some(ScriptWrite { request: out.ask.write_file(path, bytes, expected, force), file: file, from: s.script.file.path.clone(), next: std.mem.take(mut s.script.after_save) })
+    s.script.ask = .Nothing
+    s.ui.focus[0] = SCRIPT_FIELD
+    s.status = "Saving $path…"
+}
+
+/// What the host answered to a save. What was to come next comes only if the script is kept.
+fn Studio.take_script_written(mut s: Studio, mut out: artery.app.Output, w: ScriptWrite, bytes: Option<Vec<u8>>) {
+    let path = w.file.path.clone()
+    let (kept, why) = if bytes is .Some(b) { artery.app.result_read(b) ?? (false, "the host gave no answer") } else { (false, "this host cannot write project files") }
+    if kept {
+        if s.script.file.path == w.from { s.script.file = w.file.clone() }
+        for i in 0..s.script.back.len() {
+            if s.script.back[i].file is .Some(f) && f.path == path { s.script.back[i].file = .Some(w.file.clone()) }
+        }
+        add_known(mut s.files, path)
+        // The report of a run stays. What else is told there is of an earlier try.
+        if s.script.json == "" { s.tell_script("Saved $path", 1) }
+        note(mut s, "Saved $path")
+        if w.next is .Some(next) && s.dialog == .Script { s.next_script(mut out, next) }
+        return
+    }
+    if s.dialog == .Script && (why == "the file changed since it was read" || why == "the file is already there") {
+        s.script.after_save = w.next.clone()
+        s.script.ask = .Replace { path: path.clone(), why: why.clone() }
+    }
+    s.tell_script("Could not save $path: $why", 2)
+    note(mut s, "Could not save $path: $why")
+}
+
+/// Keeps to the file when it is moved within the project.
+fn ScriptBox.follow_move(mut b: ScriptBox, from: str, to: str) {
+    if b.file.path == from { b.file.path = to.clone() }
+    for i in 0..b.back.len() {
+        if b.back[i].file is .Some(f) && f.path == from { b.back[i].file = .Some(ScriptFile { path: to.clone(), ..f.clone() }) }
+    }
+}
+
+fn Studio.take_script_arrival(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output) {
+    let wanted: u32 = if s.script.writing is .Some(w) { w.request } else { 0 }
+    for a in input.files {
+        if wanted == 0 || a.request != wanted { continue }
+        if std.mem.take(mut s.script.writing) is .Some(w) { s.take_script_written(mut out, w, a.bytes) }
+        break
+    }
     if s.script.request == 0 { return }
     for a in input.files {
         if a.request != s.script.request { continue }
@@ -423,12 +574,11 @@ fn Studio.take_script_arrival(mut s: Studio, input: artery.app.Input) {
         let path = s.script.wanted.clone()
         let text: Option<str> = if a.bytes is .Some(b) { utf8(b) } else { .None }
         if text is .Some(x) {
-            s.script.set(x, path)
+            s.script.set(x, path, if a.bytes is .Some(b) { .Some(artery.app.content_mark(b)) } else { .None })
             s.status = "Read $path"
         } else {
             let why = if a.bytes is .Some(_) { "it is not text" } else { "the file is not there, or could not be read" }
-            s.script.json.clear()
-            s.script.told = [("Cannot read $path: $why", 2u8)]
+            s.tell_script("Cannot read $path: $why", 2)
         }
         return
     }
@@ -542,16 +692,16 @@ fn Studio.draw_script_box(mut s: Studio, input: artery.app.Input, mut out: arter
         for i in sc.from..sc.to {
             let row = artery.paint.Rect.new(list.x, list.y - sc.offset + i.to_f32() * row_h, list.w, row_h)
             let resp = s.ui.button_at(0xEDE100 + i % 128, row, "", .Ghost)
-            if paths[i] == s.script.path { s.ui.painter.round(row.inset(1.0), 4.0, t.selected) }
+            if paths[i] == s.script.file.path { s.ui.painter.round(row.inset(1.0), 4.0, t.selected) }
             row_text(mut s, 0xEDE200 + i % 128, artery.paint.Rect.new(row.x + 8.0, row.y, row.w - 16.0, row.h), paths[i], artery.ui.Theme.small(t, t.text), .Start)
-            if resp.clicked && list.contains(s.ui.pointer) { s.open_script_file(mut out, paths[i]) }
+            if resp.clicked { s.open_script_file(mut out, paths[i]) }
         }
         s.ui.end_virtual()
     }
     // The text and what a run told.
-    let head = if s.script.path.len > 0 { s.script.path.clone() } else { "Script" }
+    let head = "${if s.script.file.path != "" { s.script.file.path.clone() } else { "Script" }}${if s.script.unsaved() { " *" } else { "" }}"
     row_text(mut s, 0xEDE005, artery.paint.Rect.new(text_r.x, text_r.y - 20.0, text_r.w * 0.6, small), head, dim, .Start)
-    row_text(mut s, 0xEDE006, artery.paint.Rect.new(text_r.x + text_r.w * 0.6, text_r.y - 20.0, text_r.w * 0.4, small), "Ctrl+Enter applies it", artery.ui.Theme.small(t, t.faint), .End)
+    row_text(mut s, 0xEDE006, artery.paint.Rect.new(text_r.x + text_r.w * 0.6, text_r.y - 20.0, text_r.w * 0.4, small), "Ctrl+S saves, Ctrl+Enter applies", artery.ui.Theme.small(t, t.faint), .End)
     s.draw_script_text(input, text_r)
     let _ = s.ui.label(0xEDE007, artery.paint.Rect.new(told_r.x, told_r.y - 20.0, 200.0, small), "Report", dim, .Start, 1, false, 1)
     if s.script.json.len > 0 && compact_button(mut s, 0xEDE008, artery.paint.Rect.new(told_r.x + told_r.w - 84.0, told_r.y - 23.0, 84.0, 20.0), "Copy Report", .Quiet) {
@@ -573,9 +723,60 @@ fn Studio.draw_script_box(mut s: Studio, input: artery.app.Input, mut out: arter
     }
     s.script.told_height = y + sc.offset - inner.y
     s.ui.end_scroll()
-    // The buttons.
-    if s.ui.button_at(0xEDE00A, artery.paint.Rect.new(bar.x, bar.y, 84.0, bar.h), "Close", .Quiet).changed { s.dialog = .None }
-    if s.ui.button_at(0xEDE00B, artery.paint.Rect.new(bar.x + 92.0, bar.y, 96.0, bar.h), "Example", .Quiet).changed { s.script.set(EXAMPLE_SCRIPT, ""); s.ui.focus[0] = SCRIPT_FIELD }
-    if s.ui.button_at(0xEDE00C, artery.paint.Rect.new(bar.x + bar.w - 206.0, bar.y, 100.0, bar.h), "Dry Run", .Normal).changed { s.run_script_box(true) }
-    if s.ui.button_at(0xEDE00D, artery.paint.Rect.new(bar.x + bar.w - 100.0, bar.y, 100.0, bar.h), "Apply", .Primary).changed { s.run_script_box(false) }
+    s.draw_script_bar(input, mut out, bar)
+}
+
+/// The buttons along the bottom of the dialog, or what is asked in their place.
+fn Studio.draw_script_bar(mut s: Studio, input: artery.app.Input, mut out: artery.app.Output, bar: artery.paint.Rect) {
+    let t = s.theme.clone()
+    let right = bar.x + bar.w
+    match s.script.ask.clone() {
+        .Nothing => {
+            if s.ui.button_at(0xEDE00A, script_button(bar, 0), "Close", .Quiet).changed { s.dialog = .None }
+            if s.ui.button_at(0xEDE00B, script_button(bar, 1), "Example", .Quiet).changed { s.next_script(mut out, .Example) }
+            if s.ui.button_at(0xEDE00E, script_button(bar, 4), "Save", .Quiet).changed { s.save_script(mut out) }
+            if s.ui.button_at(0xEDE00F, script_button(bar, 5), "Save As…", .Quiet).changed { s.ask_script_path() }
+            if s.ui.button_at(0xEDE00C, script_button(bar, 2), "Dry Run", .Normal).changed { s.run_script_box(true) }
+            if s.ui.button_at(0xEDE00D, script_button(bar, 3), "Apply", .Primary).changed { s.run_script_box(false) }
+        }
+        .Path => {
+            if s.ui.button_at(0xEDE031, script_button(bar, 0), "Cancel", .Quiet).changed { s.drop_script_ask() }
+            let text = s.script.path_text.clone()
+            if s.ui.text_field(SCRIPT_PATH, artery.paint.Rect.new(bar.x + 92.0, bar.y, bar.w - 200.0, bar.h), mut text, "scripts/name.script.json").changed { s.script.path_text = text }
+            if s.ui.button_at(0xEDE032, script_button(bar, 3), "Save", .Primary).changed { s.confirm_script_path(mut out) }
+            // Here, after the text was drawn, so that the text does not take the same Enter for a line end.
+            else if s.ui.focus[0] == SCRIPT_PATH && (input.key_down(artery.app.KEY_ENTER) || input.key_down(artery.app.KEY_PAD_ENTER)) { s.confirm_script_path(mut out) }
+        }
+        .Unsaved { next } => {
+            if s.ui.button_at(0xEDE033, script_button(bar, 0), "Cancel", .Quiet).changed { s.drop_script_ask() }
+            let what = if s.script.file.path != "" { s.script.file.path.clone() } else { "this script" }
+            row_text(mut s, 0xEDE034, artery.paint.Rect.new(bar.x + 96.0, bar.y, right - 212.0 - bar.x - 96.0, bar.h), "Save your changes to $what first?", artery.ui.Theme.body(t, t.warn), .Start)
+            if s.ui.button_at(0xEDE035, script_button(bar, 2), "Discard", .Danger).changed { s.do_next_script(mut out, next) }
+            else if s.ui.button_at(0xEDE036, script_button(bar, 3), "Save", .Primary).changed {
+                s.script.after_save = .Some(next)
+                s.save_script(mut out)
+            }
+        }
+        .Replace { path, why } => {
+            if s.ui.button_at(0xEDE037, script_button(bar, 0), "Cancel", .Quiet).changed { s.drop_script_ask() }
+            row_text(mut s, 0xEDE038, artery.paint.Rect.new(bar.x + 96.0, bar.y, right - 112.0 - bar.x - 96.0, bar.h), "$path: $why. Write over it?", artery.ui.Theme.body(t, t.warn), .Start)
+            if s.ui.button_at(0xEDE039, script_button(bar, 3), "Overwrite", .Danger).changed { s.write_script(mut out, path, true) }
+        }
+    }
+}
+
+/// Gives the buttons back without doing what was asked about.
+fn Studio.drop_script_ask(mut s: Studio) {
+    s.script.ask = .Nothing
+    s.script.after_save = .None
+    s.ui.focus[0] = SCRIPT_FIELD
+}
+
+/// Where a button of the bar is: from the left Close, Example, Save (4) and Save As (5), and at the right Dry Run (2) and Apply (3).
+fn script_button(bar: artery.paint.Rect, which: u64) -> artery.paint.Rect {
+    let (x, w): (f32, f32) = match which {
+        0 => (0.0, 84.0), 1 => (92.0, 84.0), 2 => (bar.w - 206.0, 100.0), 3 => (bar.w - 100.0, 100.0)
+        4 => (bar.w - 370.0, 64.0), _ => (bar.w - 302.0, 88.0)
+    }
+    artery.paint.Rect.new(bar.x + x, bar.y, w, bar.h)
 }

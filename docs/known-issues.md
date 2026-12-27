@@ -75,7 +75,7 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - `Check Project` checks levels against the kinds and whether their files are there. It does not read the models and pictures themselves.
 - While a level opens, a frame may take 0.15 s, or 0.35 s on one core, and the browser has only one: whole images and parts of models are made at once so that it is ready sooner.
 - The editor and its Play do not hand out a game's own `Game.pieces`.
-- The script box has no search/highlighting, doesn't save edits back to the `.script.json` file, and doesn't auto-reload the file if it changes on disk.
+- The script box has no search or highlighting, and does not reload a file that changes on disk; a save then asks before it writes over it. Unsaved script text is not in the recovery copy, and closing the window does not ask about it.
 
 ## World and walkers
 
