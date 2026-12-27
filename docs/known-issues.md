@@ -36,7 +36,6 @@ What is known to be wrong, weak or missing, worst first in each part. Whoever fi
 - Leaves are flat cards: edges and folds show from a hand's breadth away, and pine needles are coarse.
 - Tundra shrubs, crags, dead trees, dwarf birches, ferns, crystals, logs, stumps and reeds have one shape each.
 - From above, dense woods show the rows their plants are spaced in.
-- `artery.play` draws terrain before grass and plants, so levels pay for ground that leaves hide. `demos/land` does not.
 - Grass casts no shadow. Trees and bushes always sway the same way; only grass follows veering gusts.
 - Caustics and shafts under water are patterns, not the light of the waves above them. Shade falls on them along the straight way to the sun, not bent as in water, like the shade on the bed.
 - A stone's wake in a river fades out beyond the 75% that contact shadows see past the picture. Without them, as at low quality, it fades towards the picture's edge. Stones that something nearer hides leave none.
